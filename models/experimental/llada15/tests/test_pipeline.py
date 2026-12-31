@@ -16,6 +16,7 @@ from models.experimental.llada15.tests import reference
 from models.experimental.llada15.tests.text_checks import PROMPTS, text_defects
 from models.experimental.llada15.tt.pipeline import LLaDAPipeline
 from models.experimental.llada15.tt.sampler import MASK_TOKEN_ID
+from models.experimental.llada15.tt.transformer import LOSSLESS, LOW_PRECISION
 
 # (block length, prompt) where the model's own code on CPU also gives an unusable answer. In one block of 256 it can
 # grow sure of the end tokens before it has written any text, and fills the whole answer with them; for the market it
@@ -26,17 +27,20 @@ REFERENCE_FAILS = {
     (256, "two kids building a sandcastle at sunset"),
     (256, "a hummingbird drinking from a red flower, slow motion"),
 }
+# Lost by LOW_PRECISION alone: it ends this answer before writing any text, which the lossless model does not.
+LOW_PRECISION_FAILS = {(256, "a lighthouse in a storm, cinematic")}
 
 
 @pytest.mark.timeout(840)
+@pytest.mark.parametrize("precision", [LOSSLESS, LOW_PRECISION], ids=["lossless", "low_precision"])
 @pytest.mark.parametrize(
     "mesh_device, device_params",
     [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 200_000_000})],
     ids=["1x4"],
     indirect=True,
 )
-def test_prompt_upsampling(mesh_device):
-    pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
+def test_prompt_upsampling(mesh_device, precision):
+    pipeline = LLaDAPipeline(mesh_device, reference.model_dir(), precision=precision)
 
     def generate(user, block_length):
         messages = [
@@ -61,6 +65,7 @@ def test_prompt_upsampling(mesh_device):
     finally:
         pipeline.release()
 
-    defects = {key: found for key, found in results.items() if found and key not in REFERENCE_FAILS}
+    known = REFERENCE_FAILS | (LOW_PRECISION_FAILS if precision == LOW_PRECISION else set())
+    defects = {key: found for key, found in results.items() if found and key not in known}
     assert not defects
     assert not any(MASK_TOKEN_ID in tokens for tokens in answers.values())

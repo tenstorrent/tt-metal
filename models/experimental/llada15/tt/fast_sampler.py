@@ -10,13 +10,7 @@ so the number of steps depends on the text. With a threshold above 1 it makes th
 import torch
 
 import ttnn
-from models.experimental.llada15.tt.sampler import (
-    MASK_TOKEN_ID,
-    LLaDASampler,
-    _argmax_last_dim,
-    _fp32_compute_config,
-    predict_tokens,
-)
+from models.experimental.llada15.tt.sampler import MASK_TOKEN_ID, LLaDASampler, predict_tokens
 
 
 class FastSampler(LLaDASampler):
@@ -30,7 +24,14 @@ class FastSampler(LLaDASampler):
     def __init__(self, mesh_device, *, end_token_ids, **kwargs):
         super().__init__(mesh_device, **kwargs)
         self._end_token_ids = end_token_ids
-        self._compute_config = _fp32_compute_config(mesh_device)
+        self._compute_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        self.positions = self._to_device(torch.arange(self.gen_length))
         self.from_end = self._to_device(self.gen_length - torch.arange(self.gen_length))
         self.threshold = self._to_device(torch.zeros(1))
         self.end_tokens_last = self._to_device(torch.zeros(1))
@@ -42,6 +43,10 @@ class FastSampler(LLaDASampler):
 
     def _max(self, x):
         return ttnn.max(x, dim=-1, keepdim=True, compute_kernel_config=self._compute_config)
+
+    def _argmax(self, x):
+        index = ttnn.argmax(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), dim=-1, keepdim=True)
+        return ttnn.typecast(ttnn.to_layout(index, ttnn.TILE_LAYOUT), ttnn.float32)
 
     def step(self, logits):
         """Write one or more tokens. Once no position is masked, a step changes nothing but the step index."""
@@ -60,7 +65,7 @@ class FastSampler(LLaDASampler):
         text_left = self._max(ttnn.where(held, 0.0, candidate))
 
         confidence = ttnn.where(candidate, ttnn.where(held, 0.0, probability), -1.0)
-        most_confident = ttnn.eq(self.positions, _argmax_last_dim(confidence))
+        most_confident = ttnn.eq(self.positions, self._argmax(confidence))
         above = ttnn.where(ttnn.multiply(held, text_left), 0.0, ttnn.gt(probability, self.threshold))
         write = ttnn.multiply(candidate, ttnn.maximum(most_confident, above))
 

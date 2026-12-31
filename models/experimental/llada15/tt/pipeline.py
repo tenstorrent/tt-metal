@@ -27,7 +27,14 @@ import ttnn
 from models.experimental.llada15.tt.fast_sampler import FastSampler
 from models.experimental.llada15.tt.prompt_kv import PromptKV
 from models.experimental.llada15.tt.sampler import MASK_TOKEN_ID, LLaDASampler
-from models.experimental.llada15.tt.transformer import LLaDAConfig, LLaDATransformer, padding_mask, rope_tables
+from models.experimental.llada15.tt.transformer import (
+    LOSSLESS,
+    LLaDAConfig,
+    LLaDATransformer,
+    Precision,
+    padding_mask,
+    rope_tables,
+)
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.utils.tensor import from_torch, to_torch
 
@@ -78,6 +85,7 @@ class LLaDAPipeline:
         gen_length: int = 256,
         num_links: int = 2,
         topology: ttnn.Topology = ttnn.Topology.Ring,
+        precision: Precision = LOSSLESS,
     ) -> None:
         checkpoint_dir = Path(checkpoint_dir)
         self.mesh_device = mesh_device
@@ -85,7 +93,7 @@ class LLaDAPipeline:
         self.gen_length = gen_length
         self.tokenizer = PreTrainedTokenizerFast.from_pretrained(checkpoint_dir)
 
-        config = LLaDAConfig()
+        config = LLaDAConfig(precision=precision)
         ccl_manager = CCLManager(mesh_device, num_links=num_links, topology=topology)
         self.transformer = LLaDATransformer(config, mesh_device=mesh_device, ccl_manager=ccl_manager)
         self.transformer.load_torch_state_dict(load_checkpoint(checkpoint_dir, "model.transformer."))
@@ -109,6 +117,7 @@ class LLaDAPipeline:
                 head_dim=config.head_dim,
                 prompt_length=input_length,
                 total_length=end,
+                dtype=precision.activations,
                 mesh_device=mesh_device,
             )
             for _ in range(config.n_layers)

@@ -6,83 +6,207 @@
 Every step predicts a token for each generated position, scores it by its softmax probability, and writes the most
 confident prediction among the positions that are still masked. The vocabulary is split over the mesh axis ``mesh_axis``.
 
-Token ids are held in FP32, which is exact below 2^24, so that the whole step is float arithmetic on tiles.
+The work is done by three small programs in ``kernels/sampler``, run with ``ttnn.generic_op``; ``stats.hpp`` there
+describes the numbers they exchange. Token ids are held in FP32, which is exact below 2^24.
 """
+
+import struct
+from pathlib import Path
 
 import torch
 
 import ttnn
+from models.tt_dit.utils.generic_op import accessor_args, cb_descriptor, compute_config, kernel_descriptor
 
 MASK_TOKEN_ID = 126336
 
+KERNEL_DIR = Path(__file__).parent / "kernels" / "sampler"
+TILE = 32
+TILE_BYTES = 4096  # FP32
+NUM_STATS = 4
+TILE_ROWS_PER_STATS_TILE = 4  # merged_page() in stats.hpp
+MAX_PARTS = 16  # blocks per tile: cores that can share a tile row, and chips that can share the vocabulary
+READ_BATCH = 8  # tiles; a multiple of CHUNK in stats_sfpu.hpp
+CB_LOGITS, CB_PART, CB_SLOTS, CB_MERGED, CB_SCRATCH = range(5)  # as in stats.hpp
 
-def _fp32_compute_config(device):
-    return ttnn.init_device_compute_kernel_config(
-        device.arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=True,
+
+def _core_set(cores):
+    return ttnn.CoreRangeSet([ttnn.CoreRange(core, core) for core in cores])
+
+
+def _fp32_tiles(cb, tiles, cores):
+    return cb_descriptor(cb, tiles, cores, TILE_BYTES, ttnn.float32)
+
+
+def _allocate(shape, device):
+    return ttnn.allocate_tensor_on_device(
+        ttnn.Shape(shape), ttnn.float32, ttnn.TILE_LAYOUT, device, ttnn.DRAM_MEMORY_CONFIG
     )
 
 
-def _argmax_last_dim(x):
-    """Argmax over the last dim as FP32 tiles. ``ttnn.argmax`` is multi-core only for row-major input."""
-    index = ttnn.argmax(ttnn.to_layout(x, ttnn.ROW_MAJOR_LAYOUT), dim=-1, keepdim=True)
-    return ttnn.typecast(ttnn.to_layout(index, ttnn.TILE_LAYOUT), ttnn.float32)
+def _addresses(*tensors):
+    return [tensor.buffer_address() for tensor in tensors]
+
+
+def _per_core(cores, args):
+    runtime_args = ttnn.RuntimeArgs()
+    for core, values in zip(cores, args, strict=True):
+        runtime_args[core.x][core.y] = values
+    return runtime_args
+
+
+def _kernel(name, cores, config, *, compile_time=(), common=(), per_core=None):
+    return kernel_descriptor(str(KERNEL_DIR / name), cores, compile_time, common, config, per_core)
+
+
+def _scan(logits):
+    """Per row of this chip's logits: peak, its local id, and the softmax mass in units of the peak.
+
+    A tile row is split over a group of cores, whose first one merges their results.
+    """
+    device = logits.device()
+    tile_rows, tile_columns = logits.shape[-2] // TILE, logits.shape[-1] // TILE
+    grid = device.compute_with_storage_grid_size()
+    parts = min(grid.x * grid.y // tile_rows, tile_columns, MAX_PARTS)
+    if parts == 0 or logits.shape[-2] % TILE or logits.shape[-1] % TILE:
+        raise ValueError(f"cannot split logits {logits.shape} over a {grid.x}x{grid.y} grid")
+
+    cores = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(tile_rows * parts)]
+    starts = [tile_columns * part // parts for part in range(parts + 1)]
+    reader_args, writer_args, compute_args = [], [], []
+    for i in range(len(cores)):
+        tile_row, part = divmod(i, parts)
+        first, tiles = starts[part], starts[part + 1] - starts[part]
+        leader = device.worker_core_from_logical_core(cores[tile_row * parts])
+        reader_args.append([tile_row * tile_columns + first, tiles])
+        writer_args.append([part, leader.x, leader.y, int(part == 0), tile_row])
+        compute_args.append([first, tiles, int(part == 0)])
+
+    stats = _allocate([1, 1, TILE, -(-tile_rows // TILE_ROWS_PER_STATS_TILE) * TILE], device)
+    core_set = _core_set(cores)
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel(
+                "scan_reader.cpp",
+                core_set,
+                ttnn.ReaderConfigDescriptor(),
+                compile_time=[READ_BATCH, *accessor_args(logits)],
+                common=_addresses(logits),
+                per_core=_per_core(cores, reader_args),
+            ),
+            _kernel(
+                "scan_writer.cpp",
+                core_set,
+                ttnn.WriterConfigDescriptor(),
+                compile_time=[parts, *accessor_args(stats)],
+                common=_addresses(stats),
+                per_core=_per_core(cores, writer_args),
+            ),
+            _kernel(
+                "scan_compute.cpp",
+                core_set,
+                compute_config(full_sync=True, unpack_to_dest_fp32=(CB_LOGITS, CB_SLOTS)),
+                compile_time=[parts],
+                per_core=_per_core(cores, compute_args),
+            ),
+        ],
+        semaphores=[ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)],
+        cbs=[
+            _fp32_tiles(CB_LOGITS, 2 * READ_BATCH, core_set),
+            _fp32_tiles(CB_PART, NUM_STATS, core_set),
+            _fp32_tiles(CB_SLOTS, NUM_STATS, core_set),
+            _fp32_tiles(CB_MERGED, 1, core_set),
+            _fp32_tiles(CB_SCRATCH, 1, core_set),
+        ],
+    )
+    return ttnn.generic_op([logits, stats], program)
+
+
+def _combine(stats, *, rows, num_shards, shard_width):
+    """(token, probability) from the statistics of all chips, [1, num_shards, 32, ...]. One core per tile row."""
+    device = stats.device()
+    tile_rows = rows // TILE
+    grid = device.compute_with_storage_grid_size()
+    cores = [ttnn.CoreCoord(i % grid.x, i // grid.x) for i in range(tile_rows)]
+    core_set = _core_set(cores)
+    tile_row_args = [[tile_row] for tile_row in range(tile_rows)]
+    token, probability = (_allocate([1, 1, 1, rows], device) for _ in range(2))
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel(
+                "combine_reader.cpp",
+                core_set,
+                ttnn.ReaderConfigDescriptor(),
+                compile_time=[num_shards, stats.shape[-1] // TILE, *accessor_args(stats)],
+                common=_addresses(stats),
+                per_core=_per_core(cores, tile_row_args),
+            ),
+            _kernel(
+                "combine_writer.cpp",
+                core_set,
+                ttnn.WriterConfigDescriptor(),
+                compile_time=accessor_args(token, probability),
+                common=_addresses(token, probability),
+                per_core=_per_core(cores, tile_row_args),
+            ),
+            _kernel(
+                "combine_compute.cpp",
+                core_set,
+                compute_config(full_sync=True, unpack_to_dest_fp32=(CB_SLOTS,)),
+                compile_time=[num_shards, shard_width],
+            ),
+        ],
+        semaphores=[],
+        cbs=[
+            _fp32_tiles(CB_SLOTS, NUM_STATS, core_set),
+            _fp32_tiles(CB_MERGED, 1, core_set),
+            _fp32_tiles(CB_SCRATCH, 2, core_set),
+        ],
+    )
+    ttnn.generic_op([stats, token, probability], program)
+    return token, probability
+
+
+def _unmask(token, probability, opens_at, tokens, step_index):
+    """Write the most confident open prediction into ``tokens`` and add 1 to ``step_index``, both in place."""
+    positions = tokens.shape[-1]
+    mask_bits = struct.unpack("<I", struct.pack("<f", float(MASK_TOKEN_ID)))[0]
+    tensors = [token, probability, opens_at, tokens, step_index]
+    lines = 4 * -(-positions // TILE) + 1  # line 0 of every tile of the five tensors
+    core = _core_set([ttnn.CoreCoord(0, 0)])
+    program = ttnn.ProgramDescriptor(
+        kernels=[
+            _kernel(
+                "unmask.cpp",
+                core,
+                ttnn.ReaderConfigDescriptor(),
+                compile_time=[positions, mask_bits, *accessor_args(*tensors)],
+                common=_addresses(*tensors),
+            )
+        ],
+        semaphores=[],
+        cbs=[cb_descriptor(CB_SCRATCH, 1, core, lines * TILE * 4, ttnn.uint32)],
+    )
+    ttnn.generic_op(tensors, program)
 
 
 def predict_tokens(logits, *, ccl_manager, mesh_axis=1):
     """Most likely token of every row and its softmax probability, over a vocabulary split across ``mesh_axis``.
 
     Args:
-        logits: [1, 1, rows, vocab / devices] tiles per device, BFLOAT16 or FLOAT32.
+        logits: [1, 1, rows, vocab / devices] tiles per device, BFLOAT16 or FLOAT32. Both sizes are multiples of 32.
 
     Returns:
         (token, probability), each [1, 1, 1, rows] FLOAT32 tiles, equal on every device. Ties go to the lowest id.
     """
-    device = logits.device()
-    num_shards = device.shape[mesh_axis]
-    shard_width = logits.shape[-1]
-    compute = _fp32_compute_config(device)
-
+    rows, shard_width = logits.shape[-2], logits.shape[-1]
+    num_shards = logits.device().shape[mesh_axis]
+    if num_shards > MAX_PARTS:
+        raise ValueError(f"the vocabulary is split over {num_shards} devices; the kernels take {MAX_PARTS}")
     if logits.dtype != ttnn.float32:
         logits = ttnn.typecast(logits, ttnn.float32)
-
-    # Per shard: the maximum, its local id, and sum(exp(logit - maximum)). One small gather then combines the shards.
-    peak = ttnn.max(logits, dim=-1, keepdim=True, compute_kernel_config=compute)
-    index = _argmax_last_dim(logits)
-    # The maximum's own terms (1.0 each) are summed apart from the tail: added to a running total that already
-    # holds them, thousands of tiny terms lose 1e-5 to rounding, enough to swap two close confidences.
-    shifted = ttnn.subtract(logits, peak)
-    at_peak = ttnn.eq(shifted, 0.0)
-    tail = ttnn.where(at_peak, 0.0, ttnn.exp(shifted))
-    mass = ttnn.add(
-        ttnn.sum(at_peak, dim=-1, keepdim=True, compute_kernel_config=compute),
-        ttnn.sum(tail, dim=-1, keepdim=True, compute_kernel_config=compute),
-    )
-    stats = ttnn.concat([ttnn.transpose(t, -2, -1) for t in (peak, index, mass)], dim=1)
-    if num_shards > 1:
-        stats = ccl_manager.all_gather_persistent_buffer(stats, dim=1, mesh_axis=mesh_axis)
-
-    rows = stats.shape[-1]
-
-    def stat(shard, i):
-        c = 3 * shard + i
-        return ttnn.slice(stats, [0, c, 0, 0], [1, c + 1, 1, rows])
-
-    best, token = stat(0, 0), stat(0, 1)
-    for shard in range(1, num_shards):
-        shard_peak = stat(shard, 0)
-        higher = ttnn.gt(shard_peak, best)  # strict: an equal maximum in a later shard has a higher id
-        token = ttnn.where(higher, ttnn.add(stat(shard, 1), float(shard * shard_width)), token)
-        best = ttnn.where(higher, shard_peak, best)
-
-    total = None
-    for shard in range(num_shards):
-        part = ttnn.multiply(stat(shard, 2), ttnn.exp(ttnn.subtract(stat(shard, 0), best)))
-        total = part if total is None else ttnn.add(total, part)
-    return token, ttnn.reciprocal(total)
+    stats = ccl_manager.all_gather_persistent_buffer(_scan(logits), dim=1, mesh_axis=mesh_axis)
+    return _combine(stats, rows=rows, num_shards=num_shards, shard_width=shard_width)
 
 
 class LLaDASampler:
@@ -98,7 +222,6 @@ class LLaDASampler:
         self.gen_length = gen_length
         self.mesh_axis = mesh_axis
 
-        self.positions = self._to_device(torch.arange(gen_length))
         self.tokens = self._to_device(torch.full((gen_length,), MASK_TOKEN_ID))
         self.opens_at = self._to_device(torch.zeros(gen_length))
         self.step_index = self._to_device(torch.zeros(1))
@@ -130,16 +253,7 @@ class LLaDASampler:
     def step(self, logits):
         """Write one token, given the logits [1, 1, gen_length, vocab / devices] of the generated positions."""
         token, probability = predict_tokens(logits, ccl_manager=self.ccl_manager, mesh_axis=self.mesh_axis)
-
-        masked = ttnn.eq(self.tokens, float(MASK_TOKEN_ID))
-        candidate = ttnn.multiply(masked, ttnn.le(self.opens_at, self.step_index))
-        confidence = ttnn.where(candidate, probability, -1.0)
-        chosen = ttnn.eq(self.positions, _argmax_last_dim(confidence))
-        # Without the candidate factor, a step with nothing left to unmask would overwrite position 0.
-        write = ttnn.multiply(chosen, candidate)
-
-        ttnn.copy(ttnn.where(write, token, self.tokens), self.tokens)
-        ttnn.copy(ttnn.add(self.step_index, 1.0), self.step_index)
+        _unmask(token, probability, self.opens_at, self.tokens, self.step_index)
 
     def token_ids(self):
         """Generated ids so far, [1, 1, 1, gen_length] row-major UINT32, as ``ttnn.embedding`` takes them."""

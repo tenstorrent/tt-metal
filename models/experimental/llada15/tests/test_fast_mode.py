@@ -20,6 +20,15 @@ from models.tt_dit.parallel.manager import CCLManager
 
 GEN_LENGTH = 256
 
+PROMPT = "a robot chef cooking pancakes in a tiny kitchen"
+
+on_a_ring = pytest.mark.parametrize(
+    "mesh_device, device_params",
+    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 200_000_000})],
+    ids=["1x4"],
+    indirect=True,
+)
+
 
 def select(tokens, step, prediction, probability, *, block_length, threshold, end_tokens_last):
     """The positions one step writes, as a list: Fast-dLLM's rule, written position by position."""
@@ -114,16 +123,11 @@ def test_threshold_selection(mesh_device):
 
 
 @pytest.mark.timeout(600)
-@pytest.mark.parametrize(
-    "mesh_device, device_params",
-    [((1, 4), {"fabric_config": ttnn.FabricConfig.FABRIC_1D_RING, "trace_region_size": 200_000_000})],
-    ids=["1x4"],
-    indirect=True,
-)
+@on_a_ring
 def test_threshold_above_one_is_reference(mesh_device):
     """All 256 ids equal reference mode's, before and after a real fast request, and reference mode is the default."""
     pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
-    ids = reference._encode_prompt("a robot chef cooking pancakes in a tiny kitchen")
+    ids = reference._encode_prompt(PROMPT)
     try:
         for block_length in (256, 32):
             expected = pipeline.generate(ids, block_length=block_length)
@@ -134,27 +138,86 @@ def test_threshold_above_one_is_reference(mesh_device):
             logger.info(f"block {block_length}, threshold 0.9: {pipeline.forwards} forwards")
             assert pipeline.forwards < GEN_LENGTH and MASK_TOKEN_ID not in quick
             assert pipeline.generate(ids, block_length=block_length) == expected
-
-        # Threshold 0 writes every prediction in one step. With the prompt's keys and values just stored from the same
-        # input, a step over the generated positions alone must predict what the full step does. Half of the answer is
-        # masked, as in the spec's forward check: on an empty answer, near-ties at confidence 0.1 flip with rounding.
-        half = torch.tensor(expected)
-        masked = torch.randperm(GEN_LENGTH, generator=torch.Generator().manual_seed(0))[: GEN_LENGTH // 2]
-        half[masked] = MASK_TOKEN_ID
-
-        def predict(step):
-            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
-            sampler = pipeline.fast_sampler
-            ttnn.copy_host_to_device_tensor(sampler._host_tensor(half), sampler.tokens)
-            pipeline.fast_step(step, prompt_refresh=2)
-            return torch.tensor(pipeline._read_ids(sampler))[masked]
-
-        full, short = predict(0), predict(1)
-        same = (full == short).sum().item()
-        logger.info(f"short step against full step: {same}/{len(masked)} predictions equal")
-        assert same >= 0.99 * len(masked)  # the spec's top-1 bar for a forward
         reused = pipeline.generate(ids, block_length=32, fast=FastMode(threshold=0.9, prompt_refresh=8))
         assert MASK_TOKEN_ID not in reused
         assert pipeline.generate(ids, block_length=32) == expected
+    finally:
+        pipeline.release()
+
+
+def partly_masked(answer, num_masked):
+    """``answer`` with ``num_masked`` positions masked again, and those positions."""
+    masked = torch.randperm(GEN_LENGTH, generator=torch.Generator().manual_seed(0))[:num_masked]
+    tokens = torch.tensor(answer)
+    tokens[masked] = MASK_TOKEN_ID
+    return tokens, masked
+
+
+def write_answer(sampler, tokens):
+    ttnn.copy_host_to_device_tensor(sampler._host_tensor(tokens), sampler.tokens)
+
+
+@pytest.mark.timeout(600)
+@on_a_ring
+def test_refresh_step_is_reference_step(mesh_device):
+    """The step that stores the prompt's keys and values gives reference mode's logits, bit for bit, and its token."""
+    pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
+    ids = reference._encode_prompt(PROMPT)
+    total = pipeline.input_length + GEN_LENGTH
+
+    def logits(sampler, prompt_kv):
+        tokens = ttnn.reshape(ttnn.concat([pipeline._prompt, sampler.token_ids()], dim=-1), (1, total))
+        out = pipeline.transformer.forward(tokens, rope=pipeline._rope, mask=pipeline._mask, prompt_kv=prompt_kv)
+        return [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out)]
+
+    try:
+        pipeline.start(ids, block_length=GEN_LENGTH)
+        answers = {}
+        # Without traces first: a trace does not expect new buffers beside it.
+        for num_masked in (GEN_LENGTH, GEN_LENGTH // 2):
+            tokens, _ = partly_masked([1000 + p for p in range(GEN_LENGTH)], num_masked)
+            write_answer(pipeline.sampler, tokens)
+            plain, storing = logits(pipeline.sampler, None), logits(pipeline.sampler, pipeline._prompt_kv)
+            assert all(torch.equal(a, b) for a, b in zip(plain, storing, strict=True)), f"{num_masked} masked"
+            answers[num_masked] = tokens
+
+        for num_masked, tokens in answers.items():
+            pipeline.start(ids, block_length=GEN_LENGTH)
+            write_answer(pipeline.sampler, tokens)
+            pipeline.step()
+            expected = pipeline.generated_ids()
+            assert expected.count(MASK_TOKEN_ID) == num_masked - 1
+            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=2.0, prompt_refresh=2))
+            write_answer(pipeline.fast_sampler, tokens)
+            pipeline.fast_step(0, prompt_refresh=2)
+            assert pipeline._read_ids(pipeline.fast_sampler) == expected, f"{num_masked} masked"
+    finally:
+        pipeline.release()
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("num_masked", [GEN_LENGTH // 2, GEN_LENGTH], ids=["half_masked", "all_masked"])
+@on_a_ring
+def test_short_step_matches_full_step(mesh_device, num_masked):
+    """With the prompt's keys and values just stored from the same input, a step over the generated positions alone
+    predicts what the full step does.
+
+    All masked is the state at the start of every request, and the harder case: predictions near confidence 0.1 are close
+    to ties, which rounding can flip. With other matmul blocks this prompt gave 253 of 256, below the bar."""
+    pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
+    ids = reference._encode_prompt(PROMPT)
+    try:
+        tokens, masked = partly_masked(pipeline.generate(ids, block_length=32), num_masked)
+
+        def predict(step):  # threshold 0 writes every prediction in one step
+            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
+            write_answer(pipeline.fast_sampler, tokens)
+            pipeline.fast_step(step, prompt_refresh=2)
+            return torch.tensor(pipeline._read_ids(pipeline.fast_sampler))[masked]
+
+        full, short = predict(0), predict(1)
+        same = (full == short).sum().item()
+        logger.info(f"short step against full step, {num_masked} masked: {same}/{num_masked} predictions equal")
+        assert same >= 0.99 * num_masked, f"{same}/{num_masked}"  # the spec's top-1 bar for a forward
     finally:
         pipeline.release()
