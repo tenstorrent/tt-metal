@@ -5,26 +5,28 @@
 """Chip-to-chip weight transport over the disaggregated transfer HTTP API.
 
 Trainer side (:class:`DisaggregatedWeightSender`):
-  - Allocates 1 fixed-address DRAM publish pad (``slot 0``) on a single-device
-    trainer mesh and exports ``train_weights.pb`` once at startup.
+  - Allocates 1 fixed-address DRAM publish pad (``slot 0``) on the trainer mesh
+    (single-device or multi-device, replicated or sharded, tiled or 64B-aligned
+    row-major) and exports ``train_weights.pb`` once at startup.
   - On each ``send_weights(weights, dst_slot=...)``:
-      1. Validates keys, tensor contracts, and shapes upfront, then on-chip
-         copies ``weights[k]`` -> ``send_pads[k]`` (handling dynamic views such
-         as fused ``kv_proj`` split into ``k_proj`` / ``v_proj``) and
-         synchronizes the trainer device.
+      1. Validates keys, tensor contracts, layouts, shard placements, and shapes
+         upfront, then copies ``weights[k]`` -> ``send_pads[k]`` (handling
+         device ``ttnn.Tensor`` views as well as host ``torch.Tensor`` inputs)
+         and synchronizes the trainer device.
       2. Issues one HTTP ``POST /migrate`` moving ``layer [0, 1)``,
          ``positions [0, 1)`` (expanded by ``KvChunkTensorType.Snapshot`` to
          each tier's full chunk extent), ``src_slot=0 -> dst_slot``.
   - ``close()`` deallocates the staging DRAM pads.
 
 Rollout side (:class:`DisaggregatedWeightReceiver`):
-  - Allocates fixed-address DRAM staging pads on a single-device rollout mesh
-    (default ``num_slots=1``; pass ``num_slots >= 2`` for multi-slot staging)
-    and exports ``rollout_weights.pb`` once at startup.
+  - Allocates fixed-address DRAM staging pads on one or more rollout submeshes
+    (default ``num_slots=1``; pass ``num_slots >= 2`` for multi-slot staging),
+    or binds directly to caller-owned ``live_weights`` DRAM tensors, and
+    exports ``rollout_weights.pb`` once at startup.
   - ``slot_weight_dicts(slot)`` exposes per-submesh ``{hf_key: ttnn.Tensor}``
     views so callers can apply weights directly or via
     ``commit_slot(slot, *, sampler, version)``.
-  - ``close()`` deallocates all staging DRAM pads.
+  - ``close()`` deallocates owned staging DRAM pads (no-op for ``live_weights``).
 """
 
 from __future__ import annotations
@@ -547,12 +549,21 @@ class DisaggregatedWeightSender:
                     allow_sharded=self.allow_sharded,
                     allow_row_major=self.allow_row_major,
                 )
+                if src.layout != dst.layout:
+                    raise ValueError(f"Weight '{key}' layout {src.layout} does not match staging pad {dst.layout}")
                 src_shape = (tuple(int(d) for d in src.shape), tuple(int(d) for d in src.padded_shape))
                 dst_shape = (tuple(int(d) for d in dst.shape), tuple(int(d) for d in dst.padded_shape))
                 if src_shape != dst_shape:
                     raise ValueError(
                         f"Weight '{key}' shape/padded_shape {src_shape} does not match staging pad {dst_shape}"
                     )
+                if self.allow_sharded:
+                    src_shards = _tensor_shard_dims(src)
+                    dst_shards = _tensor_shard_dims(dst)
+                    if src_shards != dst_shards:
+                        raise ValueError(
+                            f"Weight '{key}' shard_dims {src_shards} does not match staging pad {dst_shards}"
+                        )
             else:
                 _validate_host_tensor_for_pad(key, src, dst, self.mesh_device)
 
@@ -667,8 +678,8 @@ class DisaggregatedWeightReceiver:
             raise ValueError("DisaggregatedWeightReceiver requires either manifest or live_weights")
         self.host_name = host_name
         self.direct_dram = live_weights is not None
-        self.allow_sharded = bool(allow_sharded) or self.direct_dram
-        self.allow_row_major = bool(allow_row_major) or self.direct_dram
+        self.allow_sharded = bool(allow_sharded)
+        self.allow_row_major = bool(allow_row_major)
         self._owns_pads = not self.direct_dram
         self.active_slot: int = 0
 
@@ -679,6 +690,9 @@ class DisaggregatedWeightReceiver:
             if len(live_list) != len(self.submeshes):
                 raise ValueError(f"live_weights has {len(live_list)} entries for {len(self.submeshes)} submeshes")
             keys = sorted(live_list[0].keys())
+            for lw_idx, lw in enumerate(live_list[1:], start=1):
+                if sorted(lw.keys()) != keys:
+                    raise ValueError(f"live_weights[{lw_idx}] keys differ from live_weights[0]")
             self.manifest = (
                 [dict(e) for e in manifest]
                 if manifest is not None

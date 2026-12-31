@@ -625,6 +625,56 @@ def test_weight_table_sharded_1d_and_2d_placements_and_mesh_validation(fresh_dev
         with expect_error(ValueError, "global_shape"):
             weight_table.allocate_weight_pads(bad_manifest, device, num_slots=1)
 
+        # Wrong shard_dims length for mesh_shape or out-of-range shard_dim must fail upfront.
+        with expect_error(ValueError, "does not match mesh_shape"):
+            weight_table.allocate_weight_pads(
+                [dict(manifest_1d[0], shard_dims=[None, 3, 2])], device, num_slots=1
+            )
+        with expect_error(ValueError, "out of range"):
+            weight_table.allocate_weight_pads(
+                [dict(manifest_1d[0], shard_dims=[None, 9])], device, num_slots=1
+            )
+
+        # Mismatched shard placement across slots (sharded slot 0 vs replicated slot 1) must fail.
+        t_rep, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=77)
+        with expect_error(ValueError, "shard groups"):
+            weight_table.build_weight_chunk_table(
+                [{"w": t_1d}, {"w": t_rep}],
+                devices=device,
+                host_name="mesh-0",
+                allow_sharded=True,
+            )
+
+
+def test_allocate_weight_pads_rejects_sharded_manifest_on_single_device_mesh(expect_error):
+    device = _device()
+    with expect_error(ValueError, "global_shape"):
+        weight_table.allocate_weight_pads(
+            [
+                {"key": "a", "shape": [1, 1, 32, 32]},
+                {
+                    "key": "b",
+                    "shape": [1, 1, 64, 64],
+                    "shard_dims": [None, 3],
+                    "global_shape": [1, 1, 64, 128],
+                },
+            ],
+            device,
+            num_slots=1,
+        )
+    with expect_error(ValueError, "does not match mesh_shape"):
+        weight_table.allocate_weight_pads(
+            [{"key": "b", "shape": [1, 1, 64, 64], "shard_dims": [None, 3, 2]}],
+            device,
+            num_slots=1,
+        )
+    with expect_error(ValueError, "non-sharded manifest global_shape"):
+        weight_table.allocate_weight_pads(
+            [{"key": "b", "shape": [1, 1, 64, 64], "global_shape": [1, 1, 64, 128]}],
+            device,
+            num_slots=1,
+        )
+
 
 def test_weight_table_allow_row_major(expect_error):
     device = _device()

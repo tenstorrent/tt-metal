@@ -300,11 +300,17 @@ def _mesh_mapper_for_shard_dims(dev: Any, shard_dims: Sequence[Optional[int]]) -
     norm_dims = _normalize_shard_dims_for_mesh(shard_dims, mesh_shape, "mesh_mapper")
     if all(d is None for d in norm_dims):
         return ttnn.ReplicateTensorToMesh(dev)
+    non_singleton_axes = [sz for sz in mesh_shape if sz > 1]
     non_singleton_sharded = [d for d, sz in zip(norm_dims, mesh_shape) if d is not None and sz > 1]
     if len(non_singleton_sharded) > 1 and len(set(non_singleton_sharded)) < len(non_singleton_sharded):
-        # 1-D ShardTensorToMesh over a multi-axis non-singleton mesh (e.g. 2x2):
-        # shard along the single tensor dim across the flattened mesh.
-        return ttnn.ShardTensorToMesh(dev, dim=non_singleton_sharded[0])
+        if len(set(non_singleton_sharded)) == 1 and len(non_singleton_sharded) == len(non_singleton_axes):
+            # 1-D ShardTensorToMesh over a multi-axis non-singleton mesh (e.g. 2x2):
+            # shard along the single tensor dim across the flattened mesh.
+            return ttnn.ShardTensorToMesh(dev, dim=non_singleton_sharded[0])
+        raise ValueError(
+            f"mesh_mapper: duplicate shard dim across a subset of non-singleton axes "
+            f"(shard_dims={norm_dims}, mesh_shape={mesh_shape})"
+        )
     placements = [
         ttnn.PlacementShard(d) if (d is not None and sz > 1) else ttnn.PlacementReplicate()
         for d, sz in zip(norm_dims, mesh_shape)
@@ -421,16 +427,53 @@ def _validate_manifest(
         if layout != ttnn.TILE_LAYOUT and not (allow_row_major and layout == ttnn.ROW_MAJOR_LAYOUT):
             raise ValueError(f"manifest entry {key!r} must use TILE_LAYOUT, got {layout}")
 
-        shard_dims = entry.get("shard_dims")
-        global_shape = entry.get("global_shape")
+        raw_shard_dims = entry.get("shard_dims")
+        parsed_shard_dims: Optional[List[Optional[int]]] = None
+        if raw_shard_dims is not None:
+            if not isinstance(raw_shard_dims, (list, tuple)) or not raw_shard_dims:
+                raise ValueError(
+                    f"manifest entry {key!r} shard_dims must be a non-empty list/tuple, got {raw_shard_dims!r}"
+                )
+            rank = len(shape)
+            parsed_shard_dims = []
+            for d in raw_shard_dims:
+                if d is None:
+                    parsed_shard_dims.append(None)
+                elif isinstance(d, bool) or not isinstance(d, int):
+                    raise ValueError(
+                        f"manifest entry {key!r} shard_dims elements must be int or None, got {raw_shard_dims!r}"
+                    )
+                else:
+                    norm_d = d if d >= 0 else rank + d
+                    if not (0 <= norm_d < rank):
+                        raise ValueError(
+                            f"manifest entry {key!r} shard_dim {d} out of range for rank-{rank} shape {shape}"
+                        )
+                    parsed_shard_dims.append(norm_d)
+
+        raw_global_shape = entry.get("global_shape")
+        parsed_global_shape: Optional[List[int]] = None
+        if raw_global_shape is not None:
+            if not isinstance(raw_global_shape, (list, tuple)) or len(raw_global_shape) != len(shape):
+                raise ValueError(
+                    f"manifest entry {key!r} global_shape must match rank {len(shape)}, got {raw_global_shape!r}"
+                )
+            parsed_global_shape = []
+            for d in raw_global_shape:
+                if isinstance(d, bool) or not isinstance(d, int) or d <= 0:
+                    raise ValueError(
+                        f"manifest entry {key!r} global_shape dims must be positive ints, got {raw_global_shape!r}"
+                    )
+                parsed_global_shape.append(d)
+
         parsed.append(
             (
                 key,
                 shape,
                 dtype,
                 layout,
-                list(shard_dims) if shard_dims is not None else None,
-                [int(d) for d in global_shape] if global_shape is not None else None,
+                parsed_shard_dims,
+                parsed_global_shape,
             )
         )
     return parsed
@@ -447,9 +490,9 @@ def allocate_weight_pads(
 
     ``devices`` may be a single ``ttnn.MeshDevice`` (returning ``slots[slot][key] = ttnn.Tensor``)
     or a sequence of submesh ``ttnn.MeshDevice``s (returning ``slots[slot][key] = [ttnn.Tensor, ...]``).
-    Entries containing a non-empty ``shard_dims`` list are allocated with matching
-    ``ttnn.ShardTensor2dMesh`` topology so multi-device TP/SP pads preserve per-shard
-    placements for in-place ``ttnn.copy``.
+    Entries containing a non-empty ``shard_dims`` list are allocated via
+    ``ttnn.create_mesh_mapper(dev, ttnn.MeshMapperConfig(placements))`` so multi-device
+    pads preserve per-shard placements for in-place ``ttnn.copy``.
     """
     if isinstance(num_slots, bool) or not isinstance(num_slots, int) or num_slots < 1:
         raise ValueError(f"num_slots must be an integer >= 1, got {num_slots!r}")
@@ -460,16 +503,15 @@ def allocate_weight_pads(
 
     parsed_manifest = _validate_manifest(manifest, allow_row_major=allow_row_major)
 
-    import torch
-
-    slots: List[Dict[str, Any]] = []
-    for _ in range(num_slots):
-        pad_dict: Dict[str, Any] = {}
-        for key, shape, dtype, layout, shard_dims, global_shape in parsed_manifest:
-            has_sharding = shard_dims is not None and any(d is not None for d in shard_dims)
-            tensors = []
-            for dev in dev_list:
-                if has_sharding and hasattr(dev, "shape") and int(dev.get_num_devices()) > 1:
+    # Pre-validate sharded manifest entries against every target device mesh before allocating any DRAM.
+    # Maps (key, dev_idx) -> (gshape, mapper) for multi-device sharded allocations.
+    sharded_plan: Dict[Tuple[str, int], Tuple[List[int], Any]] = {}
+    for key, shape, _dtype, _layout, shard_dims, global_shape in parsed_manifest:
+        has_sharding = shard_dims is not None and any(d is not None for d in shard_dims)
+        for dev_idx, dev in enumerate(dev_list):
+            if has_sharding:
+                assert shard_dims is not None
+                if hasattr(dev, "shape"):
                     mesh_shape = tuple(int(x) for x in dev.shape)
                     norm_shard_dims = _normalize_shard_dims_for_mesh(shard_dims, mesh_shape, f"manifest entry {key!r}")
                     expected_gshape = _global_shape_from_local(shape, mesh_shape, norm_shard_dims)
@@ -479,11 +521,37 @@ def allocate_weight_pads(
                             f"local shape={list(shape)} sharded with shard_dims={norm_shard_dims} "
                             f"on mesh_shape={mesh_shape} (expected global_shape={expected_gshape})"
                         )
-                    gshape = expected_gshape
-                    torch_dtype = torch.float32 if dtype == ttnn.DataType.FLOAT32 else torch.bfloat16
-                    mapper = _mesh_mapper_for_shard_dims(dev, norm_shard_dims)
-                    tensors.append(
-                        ttnn.from_torch(
+                    if int(dev.get_num_devices()) > 1:
+                        sharded_plan[(key, dev_idx)] = (
+                            expected_gshape,
+                            _mesh_mapper_for_shard_dims(dev, norm_shard_dims),
+                        )
+                elif global_shape is not None and list(global_shape) != list(shape):
+                    raise ValueError(
+                        f"manifest entry {key!r}: sharded manifest global_shape={list(global_shape)} "
+                        f"!= local shape={list(shape)} on single-device mesh"
+                    )
+            elif global_shape is not None and list(global_shape) != list(shape):
+                raise ValueError(
+                    f"manifest entry {key!r}: non-sharded manifest global_shape={list(global_shape)} "
+                    f"!= shape={list(shape)}"
+                )
+
+    import torch
+
+    allocated_tensors: List["ttnn.Tensor"] = []
+    slots: List[Dict[str, Any]] = []
+    try:
+        for _ in range(num_slots):
+            pad_dict: Dict[str, Any] = {}
+            for key, shape, dtype, layout, _shard_dims, _global_shape in parsed_manifest:
+                tensors = []
+                for dev_idx, dev in enumerate(dev_list):
+                    plan = sharded_plan.get((key, dev_idx))
+                    if plan is not None:
+                        gshape, mapper = plan
+                        torch_dtype = torch.float32 if dtype == ttnn.DataType.FLOAT32 else torch.bfloat16
+                        t = ttnn.from_torch(
                             torch.zeros(gshape, dtype=torch_dtype),
                             dtype=dtype,
                             layout=layout,
@@ -491,26 +559,24 @@ def allocate_weight_pads(
                             memory_config=ttnn.DRAM_MEMORY_CONFIG,
                             mesh_mapper=mapper,
                         )
-                    )
-                else:
-                    if has_sharding and global_shape is not None and list(global_shape) != list(shape):
-                        raise ValueError(
-                            f"manifest entry {key!r}: sharded manifest global_shape={list(global_shape)} "
-                            f"!= local shape={list(shape)} on single-device mesh"
-                        )
-                    tensors.append(
-                        ttnn.allocate_tensor_on_device(
+                    else:
+                        t = ttnn.allocate_tensor_on_device(
                             ttnn.Shape(shape),
                             dtype,
                             layout,
                             dev,
                             ttnn.DRAM_MEMORY_CONFIG,
                         )
-                    )
-            pad_dict[key] = tensors if multi else tensors[0]
-        slots.append(pad_dict)
-    for dev in dev_list:
-        ttnn.synchronize_device(dev)
+                    allocated_tensors.append(t)
+                    tensors.append(t)
+                pad_dict[key] = tensors if multi else tensors[0]
+            slots.append(pad_dict)
+        for dev in dev_list:
+            ttnn.synchronize_device(dev)
+    except BaseException:
+        for t in allocated_tensors:
+            ttnn.deallocate(t)
+        raise
     return slots
 
 
@@ -713,6 +779,7 @@ def build_weight_chunk_table(
 
     tier_sizes = _resolve_chunk_tiers(max_chunk_bytes, include_row_major_tiers=allow_row_major)
     expected_shapes: Dict[Tuple[str, int], Tuple[Tuple[int, ...], Tuple[int, ...]]] = {}
+    expected_shard_groups: Dict[str, List[Tuple[int, ...]]] = {}
     digest_specs: List[Tuple[Any, ...]] = []
     group_key_to_id: Dict[Tuple[int, ...], int] = {}
     ordered_group_keys: List[Tuple[int, ...]] = []
@@ -750,6 +817,12 @@ def build_weight_chunk_table(
                     f"slot {slot_idx} key {key!r}: got {len(chip_tensors)} chip tensors for {len(fabric_nodes)} nodes"
                 )
             shard_groups = _shard_groups_for_pad_value(pad_dict[key], dev_list, allow_sharded=allow_sharded)
+            if key not in expected_shard_groups:
+                expected_shard_groups[key] = shard_groups
+            elif shard_groups != expected_shard_groups[key]:
+                raise ValueError(
+                    f"slot {slot_idx} key {key!r}: shard groups {shard_groups} != slot 0 {expected_shard_groups[key]}"
+                )
             for sg_idx, group_chip_indices in enumerate(shard_groups):
                 gid = _intern_group(group_chip_indices)
                 rep_ci = group_chip_indices[0]
