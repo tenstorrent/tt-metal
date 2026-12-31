@@ -12,7 +12,8 @@ CHUNK = 2560
 RECORD = 32
 CONV_HISTORY = 3
 BFP8_TILE_BYTES = 1088
-KV_PITCH = 704  # 656 physical bytes rounded to the Blackhole DRAM page, checked at allocation.
+KV_DIM = 512  # One 256-wide V followed by one 256-wide K.
+KV_PITCH = 576  # 528 bytes rounded to the Blackhole DRAM page, checked at allocation.
 KINDS = ("kvpe", "index", "kda_recurrent", "kda_convolution")
 SNAPSHOT = KINDS[2:]
 CONFIGS = ("00", "01", "02", "03")
@@ -29,8 +30,7 @@ class KvLayout:
     banks = 8
     chunk = CHUNK
     cache_format = MlaKvCacheFormat.SCALED_FP8
-    # The scaled-FP8 writer uses the latent field for separate V and K. Leave its RoPE tail zero.
-    qk_rope_head_dim = 64
+    qk_rope_head_dim = 0
     blk = chunk // sp
     per_chip = blk // tp
     geo = KdaContractGeometry(

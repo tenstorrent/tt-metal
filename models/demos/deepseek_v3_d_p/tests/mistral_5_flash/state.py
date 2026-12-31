@@ -24,7 +24,7 @@ def stages():
 def build_table(cfg, layouts, *, users, depth=1048576):
     """Supply the same tensor metadata to the production builder without allocating a Galaxy."""
     slab = partial(token_slab, (4, 4), tp_deduped=True)
-    main = slab(layouts[0][0]["base_addr"], 656, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
+    main = slab(layouts[0][0]["base_addr"], 528, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT)
     state = SimpleNamespace(
         kvpe=SimpleNamespace(storage=main),
         index=slab(layouts[1][0]["base_addr"], 128),

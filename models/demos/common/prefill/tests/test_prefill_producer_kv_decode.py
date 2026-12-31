@@ -37,16 +37,17 @@ def test_decode_row_major_fp8_kv_chunk_with_page_padding():
     assert torch.equal(actual, values.float())
 
 
-def test_decode_packed_scaled_fp8_kv_chunk_with_page_padding():
+@pytest.mark.parametrize("rope_dim,pitch", [(64, 672), (64, 704), (0, 576), (0, 528)])
+def test_decode_packed_scaled_fp8_kv_chunk_with_page_padding(rope_dim, pitch):
     latent = torch.arange(32 * 512, dtype=torch.float32).reshape(32, 512).remainder(31).sub(15).to(torch.float8_e4m3fn)
     scales = torch.tensor([0.25, 0.5, 1.0, 2.0], dtype=torch.float32).repeat(32, 1)
-    rope = torch.arange(32 * 64, dtype=torch.float32).reshape(32, 64).to(torch.bfloat16)
-    rows = torch.full((32, 672), 0xA5, dtype=torch.uint8)
+    rope = torch.arange(32 * rope_dim, dtype=torch.float32).reshape(32, rope_dim).to(torch.bfloat16)
+    rows = torch.full((32, pitch), 0xA5, dtype=torch.uint8)
     rows[:, :512] = latent.view(torch.uint8)
     rows[:, 512:528] = scales.view(torch.uint8)
-    rows[:, 528:656] = rope.view(torch.uint8)
+    rows[:, 528 : 528 + 2 * rope_dim] = rope.view(torch.uint8)
 
-    actual = _decode_kv_chunk(rows.numpy().tobytes(), head_dim=576)
+    actual = _decode_kv_chunk(rows.numpy().tobytes(), head_dim=512 + rope_dim)
     expected = torch.cat((latent.float() * scales.repeat_interleave(128, dim=-1), rope.float()), dim=-1)
 
     assert torch.equal(actual, expected)

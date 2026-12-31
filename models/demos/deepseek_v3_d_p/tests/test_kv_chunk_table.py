@@ -87,7 +87,7 @@ def test_adapter_answers_match_the_published_table(tmp_path, monkeypatch, model,
         assert adapter.cache_kind(table.num_configs()) == published.unknown_kind
     layers = published.num_layers
     tensor_type = ttnn.experimental.disaggregation.KvChunkTensorType
-    expected = [("kvpe", 576, case.KV_RECORD_BYTES)]
+    expected = [("kvpe", case.KV_HEAD_DIM, case.KV_RECORD_BYTES)]
     if case.INDEXED:
         expected.append(("index", 128, 4 * 1088))
     expected.extend([("kda_recurrent", None, 16384), ("kda_convolution", None, 384)])

@@ -285,7 +285,8 @@ def test_two_stage_cache_footprint(mesh_device, device_params, model, width, ran
     allocated = usage() - before
     kv_batch, idx_batch, estimate, snapshots, slabs, counts = case.stage_cache_layout(adapter, hf, p, state)
     kv, index = state.kvpe.storage, state.index
-    assert (kv.dtype, kv.layout, kv.buffer_aligned_page_size()) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, 704)
+    assert (kv.dtype, kv.layout) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
+    assert kv.buffer_aligned_page_size() * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK == case.KV_RECORD_BYTES
     assert (index.dtype, index.layout, index.buffer_aligned_page_size()) == (ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088)
     assert p.num_users == case.STAGE.slots
     for tensor, shape, dtype, page in snapshots:
@@ -295,7 +296,7 @@ def test_two_stage_cache_footprint(mesh_device, device_params, model, width, ran
     assert [s.count for s in slabs] == counts
     if slabs:
         assert {s.base_addr for s in slabs} == addresses
-    assert tuple(kv.shape) == (kv_batch, 1, 66560, 656)
+    assert tuple(kv.shape) == (kv_batch, 1, 66560, case.KV_PACKED_BYTES)
     assert tuple(index.shape) == (idx_batch, 1, 66560, 128)
     logger.info(f"{model} rank={rank} F{width} slots={p.num_users} bank_bytes={allocated} estimated={estimate}")
     assert estimate <= allocated < estimate + (64 << 10)
@@ -403,7 +404,9 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
 
     batch, _, local_rows, _ = caches.kvpe.storage.shape
     rows_shape = (batch, tp, sp * local_rows)
-    latent, rope = (_on_device(torch.randn(*rows_shape, width)) for width in (512, 64))
+    geometry = caches.kvpe.geometry
+    latent = _on_device(torch.randn(*rows_shape, geometry.latent_dim))
+    rope = _on_device(torch.randn(*rows_shape, geometry.rope_dim)) if geometry.rope_dim else None
     sources = {"kvpe": caches.kvpe.pack(latent, rope)}
     if caches.index is not None:
         sources["index"] = _on_device(torch.randn(*rows_shape, caches.index.shape[-1]), dtype=ttnn.bfloat8_b)
@@ -414,7 +417,8 @@ def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model
         cache.update_tensor_topology(topology)
         ttnn.deallocate(source)
     ttnn.deallocate(latent)
-    ttnn.deallocate(rope)
+    if rope is not None:
+        ttnn.deallocate(rope)
 
     # KDA state: a per-(slot, layer) pattern written straight into the slabs.
     kda = caches.kda_states
