@@ -17,7 +17,8 @@ constexpr uint32_t OWN = QUERY_ROWS * HEAD_TILES;  // tiles of q, k or v that a 
 constexpr uint32_t KEY_CHUNK = 3;                // tile columns of scores in DST at a time
 
 // CB_K is [keys / KEY_CHUNK][HEAD_TILES][KEY_CHUNK], CB_V [keys][HEAD_TILES], scores and weights [QUERY_ROWS][keys].
-// CB_K_OWN is the memory of CB_K, seen by the packer that writes this core's share.
+// CB_K_OWN is the memory of CB_K, seen by the packer that writes this core's share. CB_WEIGHTS is that of CB_SCORES:
+// the weights of a chunk are packed over its scores, after the unpacker has read them.
 constexpr uint32_t CB_QK_IN = 0, CB_ROPE = 1, CB_MASK = 2, CB_K = 3, CB_K_OWN = 4, CB_V = 5, CB_Q = 6, CB_SCORES = 7,
                    CB_WEIGHTS = 8, CB_STATS = 9, CB_OUT = 10;
 

@@ -20,22 +20,23 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<qkv_args.next_compile_time_args_offset()>();
     const auto qkv = TensorAccessor(qkv_args, get_common_arg_val<uint32_t>(0));
     const auto out = TensorAccessor(out_args, get_common_arg_val<uint32_t>(1));
+    const uint32_t tile = get_tile_size(CB_V);  // of v and the output: BFLOAT16 or BFLOAT8_B
     const uint32_t head = get_arg_val<uint32_t>(0);
     const uint32_t first = get_arg_val<uint32_t>(1);
 
     cb_reserve_back(CB_V, KEYS * HEAD_TILES);
-    const uint32_t own = get_write_ptr(CB_V) + first * HEAD_TILES * BF16_TILE;
+    const uint32_t own = get_write_ptr(CB_V) + first * HEAD_TILES * tile;
     for (uint32_t r = 0; r < QUERY_ROWS; ++r) {
         const uint32_t page = (first + r) * 3 * WIDTH + 2 * WIDTH + head * HEAD_TILES;
         for (uint32_t t = 0; t < HEAD_TILES; ++t) {
-            noc_async_read(qkv.get_noc_addr(page + t), own + (r * HEAD_TILES + t) * BF16_TILE, BF16_TILE);
+            noc_async_read(qkv.get_noc_addr(page + t), own + (r * HEAD_TILES + t) * tile, tile);
         }
     }
     noc_async_read_barrier();
     const Head group(2, CORES, V_ARRIVED, V_READY);
-    group.give(own, OWN * BF16_TILE);
+    group.give(own, OWN * tile);
     group.collect();
-    group.spread(0, get_write_ptr(CB_V), KEYS * HEAD_TILES * BF16_TILE);
+    group.spread(0, get_write_ptr(CB_V), KEYS * HEAD_TILES * tile);
     cb_push_back(CB_V, KEYS * HEAD_TILES);
 
     for (uint32_t r = 0; r < QUERY_ROWS; ++r) {
@@ -43,7 +44,7 @@ void kernel_main() {
         const uint32_t l1 = get_read_ptr(CB_OUT);
         for (uint32_t t = 0; t < HEAD_TILES; ++t) {
             noc_async_write(
-                l1 + t * BF16_TILE, out.get_noc_addr((first + r) * WIDTH + head * HEAD_TILES + t), BF16_TILE);
+                l1 + t * tile, out.get_noc_addr((first + r) * WIDTH + head * HEAD_TILES + t), tile);
         }
         noc_async_write_barrier();
         cb_pop_front(CB_OUT, HEAD_TILES);
