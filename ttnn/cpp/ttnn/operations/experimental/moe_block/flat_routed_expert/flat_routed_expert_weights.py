@@ -49,13 +49,14 @@ def down_k_block_tiles(pcd, it):
     return max(k for k in (8, 4, 2, 1) if k * pcd <= 16 and it % k == 0)
 
 
-def _hg_units(Wg, Wu, half):
-    """Interleave half tiles of gate and up along the output columns."""
+def _hg_units(Wg, Wu, half=16):
+    """(Wg, Wu) [H, I] -> [H, 2 I]: unit u's 32 columns = gate 16 u..16 u + 15 then up 16 u..16 u + 15
+    (half: the values a half unit, 16 in full tiles)."""
     H, I = Wg.shape
     return torch.cat([Wg.reshape(H, I // half, half), Wu.reshape(H, I // half, half)], dim=2).reshape(H, 2 * I)
 
 
-def flat_weight_regions(W_l, lay, *, tile=32):
+def flat_weight_regions(W_l, lay, tile=32):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
     Wd [I, H]), or (Wu, Wd) for a nongated plan.
     lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
@@ -109,7 +110,7 @@ def flat_weight_regions(W_l, lay, *, tile=32):
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
-    # A plan with a down projection K split assigns each down core a contiguous interval of the intermediate axis.
+    # K-split plans assign each down worker a contiguous interval of the intermediate axis.
     kt = lay.get("down_k_tiles") or it
     starts = lay.get("down_k_first") or [0] * lay["down_core_count"]
     if len(starts) != lay["down_core_count"] or kt <= 0 or any(s < 0 or s + kt > it for s in starts):
@@ -153,8 +154,7 @@ def bank_host_tensor(regions, banks):
     """Equal-size regions [tiles, 32, 32] -> the [rows, banks * 32] host matrix whose column block b is bank b: region
     i contiguous in bank i % banks at row offset (i // banks) * region rows (zero regions pad the list to whole
     banks)."""
-    tile = regions[0].shape[-1]
-    per = -(-len(regions) // banks)
+    per, tile = -(-len(regions) // banks), regions[0].shape[-1]
     regions = list(regions) + [torch.zeros_like(regions[0])] * (per * banks - len(regions))
     return torch.cat(
         [torch.cat([regions[b + h * banks] for h in range(per)]).reshape(-1, tile) for b in range(banks)], dim=1

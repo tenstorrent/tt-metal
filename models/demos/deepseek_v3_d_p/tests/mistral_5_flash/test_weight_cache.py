@@ -110,7 +110,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
 
     reads = inputs["experts"].read
     cold = block()
-    saved = cold._host_sources([0], nongated=True)
+    saved = cold._host_sources([0])
     assert len(saved) == len(cache) == 2
     assert all(p.parent == cold.host_source_cache for p in cache)
     assert cold.host_source_cache.name == "projected-v1" and cold.host_source_cache.parent.parent == tmp_path
@@ -118,17 +118,17 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
 
     warm = block()
     reads.clear()
-    assert all(a is b for a, b in zip(saved, warm._host_sources([0], nongated=True), strict=True))
+    assert all(a is b for a, b in zip(saved, warm._host_sources([0]), strict=True))
     assert not reads and "direction" not in vars(warm._host_experts[0].source)
     with monkeypatch.context() as shared:
         shared.setattr("models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache.SHARED_ROOT", tmp_path)
         published = block()
-    assert all(a is b for a, b in zip(saved, published._host_sources([0], nongated=True), strict=True))
+    assert all(a is b for a, b in zip(saved, published._host_sources([0]), strict=True))
     del cache[cold.host_source_cache / "layer_3.local_0_up_proj"]
     with expect_error(FileNotFoundError, "Missing cached up_proj"):
-        published._host_sources([0], nongated=True)
+        published._host_sources([0])
     assert not reads
-    recovered = warm._host_sources([0], nongated=True)
+    recovered = warm._host_sources([0])
     assert all(torch.equal(a, b) for a, b in zip(saved, recovered, strict=True))
     assert len(set(reads)) == len(reads) == 16 and {name for _, name in reads} == {"w1"}
 
@@ -138,7 +138,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     monkeypatch.setattr(ttnn, "from_torch", fail)
     warm.host_source_cache = None
     with expect_error(RuntimeError, "transfer failed"):
-        warm._host_sources([0], nongated=True)
+        warm._host_sources([0])
 
 
 @pytest.mark.parametrize("layer", [5, 41])

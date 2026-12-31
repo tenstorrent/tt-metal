@@ -348,17 +348,19 @@ class TtMoEBlockFfn:
         *,
         host_source_cache: Optional[Path] = None,
     ):
+        if cache_path is not None and host_source_cache is not None:
+            raise ValueError("Choose either cache_path or host_source_cache for routed experts")
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
         self.options = options or MoEBlockFfnOptions()
         self.routed_dtype = self.options.routed_weights_dtype or ttnn.bfloat4_b
         assert self.routed_dtype in _ROUTED_DTYPE_TAG, f"MoE block: {self.routed_dtype} routed experts (bfp4 or bfp8)"
         self._file_layer_idx = self.layer_idx if cache_layer_idx_override is None else int(cache_layer_idx_override)
-        # Synthetic state dicts must never alias the checkpoint cache. Only
-        # a caller that keys its sources by conversion and layout opts in.
-        self.host_source_cache = host_source_cache
         # (everything model-specific comes from the model's adapter: moe_impl.py)
         self.adapter = model_adapter(model_cfg)
-        self.model_config = getattr(model_cfg, "model_config", model_cfg)
+        self.model_config = model_config_of(model_cfg)
+        # Optional owner-sharded tensorbins for lazily projected host weights. The caller keys
+        # them by conversion and placement, separately from the original checkpoint's cache.
+        self.host_source_cache = host_source_cache
         self.dims, self.act = moe_block_dims(model_cfg)
         self.shared_act = getattr(self.model_config, "SHARED_EXPERT_ACTIVATION", self.act)
         self.words_slab = moe_block_words_slab(model_cfg)
@@ -402,13 +404,7 @@ class TtMoEBlockFfn:
     def _block(self, chunk, forward_chunks: int = 1):
         validate_moe_block_capacity(forward_chunks)
         opts = self.options
-        key = (
-            id(self.mesh),
-            chunk,
-            int(forward_chunks),
-            opts,
-            id(self.model_config),
-        )
+        key = (id(self.mesh), chunk, int(forward_chunks), opts, id(self.model_config))
         hit = _BLOCKS.get(key)
         if hit is not None and hit[0] is not self.mesh:  # (another mesh at this id: its block goes now)
             _BLOCKS.pop(key)[1].release()
@@ -473,7 +469,7 @@ class TtMoEBlockFfn:
 
     @staticmethod
     def _routed_layout(block) -> dict:
-        """The flat plan already accounts for the combine's L1 regions."""
+        """Use the streaming plan already fitted to the combine arena, including its weight layout."""
         return block.plan.flat_plan.as_dict()
 
     def _packing(self, block) -> tuple:
@@ -499,15 +495,15 @@ class TtMoEBlockFfn:
         return head, self._routed_key(self._routed_layout(block))
 
     def _routed(self, block, sources=None):
-        """This layer's flat expert tensors (gidx, w_gu, w_d), laid out on the device from TtMoe's bfp4 cache - or from
-        sources(experts): the same plain sources (s = le * 3 + gate / up / down, [1, 1, in, out] bfp4 a chip, DRAM) made
-        some other way (_host_sources)."""
+        """Gather the layer's two or three routed matrices per expert from DRAM into the block's flat layout."""
         fw = flat_weights_module()
         R, C = tuple(self.mesh.shape)
         N, E = R * C, self.dims.num_experts
         epc, Hr, I = E // N, self.dims.routed_width, self.dims.routed_expert_hidden_dim
         lay = self._routed_layout(block)
         nongated = lay.get("nongated", False)
+        if nongated and sources is None:
+            raise ValueError("Non-gated routed experts require explicit up and down sources")
         key = (Hr, I, epc, self._routed_key(lay))  # (the face map is a function of the plan's packing fields)
         # (the layer's sources go to DRAM GATHER_EXPERTS local experts at a time and are freed after their gather:
         # all 3 epc of them next to the laid-out dest held one layer's routed weights twice - 65 MB a bank on K3, which
@@ -532,8 +528,6 @@ class TtMoEBlockFfn:
         if sources is not None:
             source_label = "host weights"  # (no TtMoe cache, no checkpoint looked up)
         else:
-            if nongated:
-                raise ValueError("Non-gated routed experts require explicit up and down sources")
             if self.expert_cache is None:
                 assert self.adapter is not None, "MoE block: a model without an adapter gives its cache_path"
                 folder = self.adapter.moe_block_routed_cache(tuple(self.mesh.shape), self.options.sp_axis)
@@ -550,11 +544,10 @@ class TtMoEBlockFfn:
         n_srcs = 0
         for e0, e1, sub in batches:
             t1 = time.time()
-            experts = range(e0, e1)
-            srcs = sources(experts, nongated=True) if nongated else sources(experts)
-            expected_sources = (2 if nongated else 3) * len(experts)
-            if len(srcs) != expected_sources:
-                raise ValueError(f"Flat gather expected {expected_sources} weight sources, got {len(srcs)}")
+            srcs = sources(range(e0, e1))
+            expected = (2 if nongated else 3) * (e1 - e0)
+            if len(srcs) != expected:
+                raise ValueError(f"Flat gather expected {expected} weight sources, got {len(srcs)}")
             t2 = time.time()
             for n, (rows, fm) in sub.items():
                 gather(self.mesh, srcs, fm, dst[n], pages=rows)
@@ -578,7 +571,7 @@ class TtMoEBlockFfn:
         )
         return gidx, dst["w_gu"], dst["w_d"]
 
-    def _host_sources(self, experts, *, nongated=False):
+    def _host_sources(self, experts):
         """The state dict's routed experts as flat_gather's plain sources (RoutedExpertCache.load's layout): per local expert le
         and projection, chip n's expert n * epc + le transposed to [in, out], routed_dtype in DRAM - a batch of experts at a
         time, so the host holds one projection of every chip at once (not the layer packed)."""
@@ -590,9 +583,9 @@ class TtMoEBlockFfn:
         assert len(rw) == E, f"MoE block: {len(rw)} routed experts in the state dict, the model has {E}"
         same = N > 1 and all(rw[n * epc + i] is rw[i] for n in range(1, N) for i in range(epc))
         chips = to_mesh_order(list(range(N)), self.mesh.shape, self.options.sp_axis)
+        projections = ("up_proj", "down_proj") if self.act == "relu2_softcap" else ("gate_proj", "up_proj", "down_proj")
         srcs = []
         for le in experts:
-            projections = ("up_proj", "down_proj") if nongated else ("gate_proj", "up_proj", "down_proj")
             for proj in projections:
 
                 def prepare(_, le=le, proj=proj):
@@ -606,9 +599,9 @@ class TtMoEBlockFfn:
                     layout=ttnn.TILE_LAYOUT,
                     device=self.mesh,
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
-                    if same
-                    else ttnn.ShardTensorToMesh(self.mesh, dim=0),
+                    mesh_mapper=(
+                        ttnn.ReplicateTensorToMesh(self.mesh) if same else ttnn.ShardTensorToMesh(self.mesh, dim=0)
+                    ),
                 )
                 if self.host_source_cache is None:
                     srcs.append(ttnn.from_torch(prepare(None), **kwargs))

@@ -91,12 +91,11 @@ HeadDeviceWeights prepare_head_weights(
             const float* first;
             size_t stride;
         };
-        // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
-        // [H, latent / TP] - its position's rows of the latent down, transposed)
+        // Each intermediate tile contributes either an interleaved gate/up pair or just the up projection.
         auto gate_up_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
             const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / projections) * 32;
-            const auto& source = shape.nongated || w_tile % 2 ? up : gate;
-            return {source.data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
+            const auto& src = shape.nongated || w_tile % 2 ? up : gate;
+            return {src.data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
         };
         auto down_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
             return {
