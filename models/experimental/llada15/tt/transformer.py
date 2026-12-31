@@ -42,8 +42,7 @@ class Precision:
 
 
 LOSSLESS = Precision()
-# 98.1 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless. Use it with short
-# blocks: at block length 256 more answers end before they have begun than in lossless.
+# 98.2 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless.
 LOW_PRECISION = Precision(
     weights=ttnn.bfloat8_b,
     activations=ttnn.bfloat8_b,
