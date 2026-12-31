@@ -511,7 +511,7 @@ def build_weight_chunk_table(
         os.close(fd)
         try:
             disagg.export_to_protobuf_file(table, tmp_path)
-            os.chmod(tmp_path, 0o644)
+            os.chmod(tmp_path, 0o640)
             os.replace(tmp_path, pb_dest)
         except BaseException:
             if os.path.exists(tmp_path):

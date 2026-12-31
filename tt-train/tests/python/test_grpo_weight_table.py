@@ -325,9 +325,9 @@ def test_build_weight_chunk_table_readback_and_protobuf_roundtrip(tmp_path):
     restored = disagg.import_from_protobuf_file(pb_path)
     assert restored.num_configs() == table.num_configs()
     assert restored.total_entries() == table.total_entries()
-    # Atomic write must not leave stray temp files alongside the exported protobuf and must be world-readable.
+    # Atomic write must not leave stray temp files alongside the exported protobuf and must be group-readable.
     assert [p.name for p in tmp_path.iterdir()] == ["weights.pb"]
-    assert stat.S_IMODE(os.stat(pb_path).st_mode) == 0o644
+    assert stat.S_IMODE(os.stat(pb_path).st_mode) == 0o640
     assert len(summary.layout_digest) == 64
 
     # Slot 0 and slot 1 must assign the exact same (key, bank, pad_relative_offset, size) to every (cfg_id, pos).
