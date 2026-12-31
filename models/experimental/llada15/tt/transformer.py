@@ -86,7 +86,7 @@ BLOCKS = {
 # The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
 HEAD_1D = True
 
-# RoPE and attention in one program, for BFLOAT16 activations and FP32 registers.
+# RoPE and attention in one program, always with FP32 registers. Off: TTNN's ops, with the registers of sdpa_fp32.
 FUSED_ATTENTION = True
 
 # Finite, so that a row with every key masked cannot produce NaN.
@@ -275,23 +275,32 @@ def rope_tables(
 ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     """cos and sin of every position, [1, 1, sequence, head_dim], for the half-rotating (Hugging Face) RoPE.
 
-    FLOAT32, as the model's ``rope_full_precision`` asks.
+    FLOAT32, as the model's ``rope_full_precision`` asks. In L1: every block reads them, from every core.
     """
     exponent = torch.arange(0, config.head_dim, 2, dtype=torch.float64) / config.head_dim
     angles = torch.outer(torch.arange(sequence_length, dtype=torch.float64), config.rope_theta**-exponent)
     angles = torch.cat([angles, angles], dim=-1)[None, None]
-    return tuple(from_torch(t.float(), device=device, dtype=ttnn.float32) for t in (angles.cos(), angles.sin()))
+    return tuple(
+        from_torch(t.float(), device=device, dtype=ttnn.float32, memory_config=ttnn.L1_MEMORY_CONFIG)
+        for t in (angles.cos(), angles.sin())
+    )
 
 
 def padding_mask(keep: torch.Tensor, *, device: ttnn.MeshDevice, on_host: bool = False) -> ttnn.Tensor:
-    """Additive attention mask [1, 1, sequence, sequence] that hides the keys where ``keep`` [sequence] is 0.
+    """Additive attention mask [1, 1, sequence, sequence] that hides the keys where ``keep`` [sequence] is 0, in L1.
 
     A trace holds the address of the mask it was captured with. For the next request, write a mask made with
     ``on_host`` into that tensor with ``ttnn.copy_host_to_device_tensor``. A forward without a mask is another
     program, so a trace that must also serve unpadded prompts takes an all-ones ``keep``.
     """
     mask = torch.where(keep.bool(), 0.0, MASKED).expand(keep.shape[0], -1)
-    return from_torch(mask[None, None].contiguous(), device=device, on_host=on_host, mesh_axes=[None] * 4)
+    return from_torch(
+        mask[None, None].contiguous(),
+        device=device,
+        on_host=on_host,
+        mesh_axes=[None] * 4,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
 
 
 class LLaDAAttention(Module):
@@ -307,7 +316,6 @@ class LLaDAAttention(Module):
         self.qkv_proj = ColParallelLinear(config.d_model, 3 * config.d_model, **linear_args)
         self.attn_out = RowParallelLinear(config.d_model, config.d_model, **linear_args)
 
-        self._fp32 = config.precision.sdpa_fp32
         self._sdpa_fidelity = config.precision.sdpa_fidelity
         self._rope_compute_config = _compute_config(mesh_device, ttnn.MathFidelity.HiFi4)
         self._sdpa_compute_config = _compute_config(
@@ -322,7 +330,7 @@ class LLaDAAttention(Module):
 
     def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
         qkv = _gather_matmul(self.qkv_proj, x)
-        if FUSED_ATTENTION and self._fp32 and qkv.dtype == ttnn.bfloat16:
+        if FUSED_ATTENTION:
             x = attention(
                 qkv,
                 num_heads=self._num_local_heads,
@@ -355,7 +363,7 @@ class LLaDAAttention(Module):
             q,
             k,
             v,
-            attn_mask=mask,
+            attn_mask=mask,  # this op takes it from DRAM only
             is_causal=False,
             program_config=ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=self._grid, q_chunk_size=64, k_chunk_size=128, exp_approx_mode=False
@@ -477,6 +485,8 @@ class LLaDATransformer(Module):
         mask: ttnn.Tensor | None = None,
         gen_length: int = 256,
     ) -> ttnn.Tensor:
+        if mask is not None and not FUSED_ATTENTION:
+            mask = ttnn.to_memory_config(mask, ttnn.DRAM_MEMORY_CONFIG)  # once for all blocks: SDPA refuses L1
         x = self.embed(ids)
         for block in self.blocks:
             x = block.forward(x, rope=rope, mask=mask)
