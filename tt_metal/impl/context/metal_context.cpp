@@ -428,8 +428,7 @@ void MetalContext::release_device_power_after_close() {
         options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
         return;
     }
-    cluster.set_power_release_hook(this, [this] { return prepare_power_release(); });
-    cluster.schedule_device_power_release(*delay_ms);
+    cluster.schedule_device_power_release(*delay_ms, this, [this] { return prepare_power_release(); });
 }
 
 bool MetalContext::prepare_power_release() {
