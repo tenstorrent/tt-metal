@@ -1762,6 +1762,41 @@
   team: models
   budget_type: e2e
 
+# Scratch (not for main): MiniMax-H3 first requests at new sizes on the BH quad galaxy.
+- name: TT-DiT MiniMax-H3 multihost quad first-request scratch
+  cmd: |
+    export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0
+    MGD="${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/32x4_quad_bh_galaxy_torus_xy_graph_descriptor.textproto"
+    TEST="${TT_METAL_HOME}/models/tt_dit/tests/models/minimax_h3/test_scratch_h3_first_request.py"
+    mkdir -p "${PIPELINE_DIR}/ranklogs" "${TTRUN_CWD}"
+    RESOLVED_HOSTS=$(awk 'NF {printf "%s,", $1}' /etc/ttop/hostfile | sed 's/,$//')
+    # The weights: a model store if one has them, else one download into the shared scratch dir.
+    for hub in /mnt/weka/model-weights/video/huggingface/hub /mnt/models/huggingface/hub /mnt/MLPerf/huggingface/hub; do
+      ls -d "$hub"/models--MiniMaxAI--MiniMax-H3/snapshots/*/transformer 2>/dev/null && { export HF_HUB_CACHE="$hub"; break; }
+    done
+    export HF_HUB_CACHE="${HF_HUB_CACHE:-${PIPELINE_DIR}/hf}"
+    export MINIMAX_H3_MODEL_PATH=$(TT_DIT_ALLOW_HF_DOWNLOAD=1 python3 -c "from models.tt_dit.pipelines.minimax_h3.weights_minimax_h3 import resolve_weights_dir; print(resolve_weights_dir('transformer', 'text_encoder', 'vae', 'audio_vae'))" | tail -1) || exit $?
+    echo "MINIMAX_H3_MODEL_PATH=${MINIMAX_H3_MODEL_PATH}"
+    export H3_SCRATCH_CASES="${H3_SCRATCH_CASES:-16:9x124,16:9x141,576x1728@124,16:9x209,384x1536@362,640x1600@175}"
+    cd "${TTRUN_CWD}"
+    python3 "${TTRUN_PY}" \
+      --skip-executable-check \
+      --tcp-interface ens5f0np0 \
+      --mesh-graph-descriptor "${MGD}" \
+      --hosts "${RESOLVED_HOSTS}" \
+      --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
+      -- \
+      python3 -m pytest --timeout 9000 -q -s "${TEST}" -k 4x32 || exit $?
+  model: minimax-h3
+  model_family: MiniMax
+  skus:
+    bh_sc4:
+      timeout: 180
+      tier: 1
+      release_ready: false
+  team: models
+  budget_type: e2e
+
 - name: TT-DiT Wan2.2-I2V-A14B multihost quad e2e tests
   cmd: |
     export HF_HUB_OFFLINE=1
