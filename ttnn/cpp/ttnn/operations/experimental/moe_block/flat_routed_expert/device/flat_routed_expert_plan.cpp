@@ -359,6 +359,7 @@ std::vector<FlatRoutedExpertPlan::DownGroup> FlatRoutedExpertPlan::down_groups()
         groups[{!writes, down_columns_per_core[d], out}].push_back(d);
     }
     std::vector<DownGroup> result;
+    result.reserve(groups.size());
     for (auto& [key, cores] : groups) {
         result.push_back({!std::get<0>(key), std::get<1>(key), std::get<2>(key), std::move(cores)});
     }
@@ -465,6 +466,67 @@ std::string describe_down_projection_k_split(const FlatRoutedExpertPlan& p, uint
         load > gate_up_load && requested == FlatLayoutOptions::kAutoDownProjectionKSplit
             ? ", but no team size fits and lowers it"
             : "");
+}
+
+// Gives the down cores of a K split their team and member, once the gate/up cores are placed. Member s of every team
+// takes K slice s, the h of the gate/up column groups [s g, (s + 1) g): the down cores nearest those gate/up cores'
+// centroid, then teams by (y, x).
+void place_down_teams(FlatRoutedExpertPlan& p) {
+    const uint32_t ND = p.down_cores.size(), ks = p.down_projection_k_split, teams = ND / ks,
+                   slice_groups = p.column_groups / ks;
+    const uint32_t columns = p.hidden_tiles;
+    std::vector<double> cx(ks, 0), cy(ks, 0), cn(ks, 0);
+    for (uint32_t r = 0; r < p.gate_up_weight_slots; ++r) {
+        for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
+            const uint32_t cg = r * p.column_groups_per_weight_slot + j;
+            const uint32_t s = cg / slice_groups;
+            const Core c = p.gate_up_cores[p.gate_up_core_index(r, j)];
+            cx[s] += c.x;
+            cy[s] += c.y;
+            cn[s] += 1;
+        }
+    }
+    std::vector<std::tuple<double, uint32_t, uint32_t>> cand;
+    for (uint32_t s = 0; s < ks; ++s) {
+        for (uint32_t d = 0; d < ND; ++d) {
+            const double dx = p.down_cores[d].x - cx[s] / cn[s], dy = p.down_cores[d].y - cy[s] / cn[s];
+            cand.emplace_back(dx * dx + dy * dy, s, d);
+        }
+    }
+    std::sort(cand.begin(), cand.end());
+    std::vector<std::vector<uint32_t>> slice(ks);
+    std::vector<bool> taken(ND, false);
+    for (const auto& [dist, s, d] : cand) {
+        if (!taken[d] && slice[s].size() < teams) {
+            slice[s].push_back(d);
+            taken[d] = true;
+        }
+    }
+    p.down_k_first.assign(ND, 0);
+    p.down_member.assign(ND, 0);
+    p.down_team.assign(ND, 0);
+    p.down_out_first.assign(ND, 0);
+    p.down_out_columns.assign(ND, 0);
+    p.down_teams.assign(teams, std::vector<uint32_t>(ks, 0));
+    for (uint32_t s = 0; s < ks; ++s) {
+        std::sort(slice[s].begin(), slice[s].end(), [&](uint32_t a, uint32_t b) {
+            return std::make_pair(p.down_cores[a].y, p.down_cores[a].x) <
+                   std::make_pair(p.down_cores[b].y, p.down_cores[b].x);
+        });
+        for (uint32_t t = 0; t < teams; ++t) {
+            const uint32_t d = slice[s][t];
+            p.down_k_first[d] = s * p.down_k_tiles;
+            p.down_member[d] = s;
+            p.down_team[d] = t;
+            p.down_columns_per_core[d] = columns / teams + (t < columns % teams ? 1 : 0);
+            p.down_first_columns[d] = t * (columns / teams) + std::min(t, columns % teams);
+            const uint32_t w = s % p.down_writers, own = p.down_columns_per_core[d];
+            p.down_out_columns[d] = own / p.down_writers + (w < own % p.down_writers ? 1 : 0);
+            p.down_out_first[d] =
+                p.down_first_columns[d] + w * (own / p.down_writers) + std::min(w, own % p.down_writers);
+            p.down_teams[t][s] = d;
+        }
+    }
 }
 
 // The plan at at most mt_max row tiles a sub-block and hbuf_max down-core h buffers, its arena under `budget` bytes a
@@ -893,9 +955,13 @@ FlatRoutedExpertPlan make_plan(
     const uint32_t out_tiles = p.row_tiles_per_sub_block * out_columns;
     // the bf16 partials of the team's columns, and the landing buffers of the reduce
     const uint32_t partial_bytes =
-        p.down_projection_k_split > 1 ? al(p.down_rs_depth * p.row_tiles_per_sub_block * pcd * kBf16TileBytes) : 0;
+        p.down_projection_k_split > 1
+            ? al(FlatRoutedExpertPlan::down_rs_depth * p.row_tiles_per_sub_block * pcd * kBf16TileBytes)
+            : 0;
     const uint32_t reduce_bytes =
-        p.down_projection_k_split > 1 ? al(p.down_rs_depth * p.down_landing_tiles(out_columns) * kBf16TileBytes) : 0;
+        p.down_projection_k_split > 1
+            ? al(FlatRoutedExpertPlan::down_rs_depth * p.down_landing_tiles(out_columns) * kBf16TileBytes)
+            : 0;
 
     // gate/up cores per weight slot (every gate/up core reads its own blocks on NOC0): each slot's cores by the NOC0
     // hops from its bank's anchor (the bank's optimal worker core, next to its endpoint) to the core, the direction its
@@ -1002,62 +1068,7 @@ FlatRoutedExpertPlan make_plan(
         }
     }
     if (p.down_projection_k_split > 1) {
-        // Member s of every team takes K slice s, the h of the gate/up column groups [s g, (s + 1) g): the down cores
-        // nearest those gate/up cores' centroid, then teams by (y, x).
-        const uint32_t ks = p.down_projection_k_split, teams = ND / ks, slice_groups = p.column_groups / ks;
-        const uint32_t columns = p.hidden_tiles;
-        std::vector<double> cx(ks, 0), cy(ks, 0), cn(ks, 0);
-        for (uint32_t r = 0; r < n_slots; ++r) {
-            for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
-                const uint32_t cg = r * p.column_groups_per_weight_slot + j;
-                const uint32_t s = cg / slice_groups;
-                const Core c = p.gate_up_cores[p.gate_up_core_index(r, j)];
-                cx[s] += c.x;
-                cy[s] += c.y;
-                cn[s] += 1;
-            }
-        }
-        std::vector<std::tuple<double, uint32_t, uint32_t>> cand;
-        for (uint32_t s = 0; s < ks; ++s) {
-            for (uint32_t d = 0; d < ND; ++d) {
-                const double dx = p.down_cores[d].x - cx[s] / cn[s], dy = p.down_cores[d].y - cy[s] / cn[s];
-                cand.emplace_back(dx * dx + dy * dy, s, d);
-            }
-        }
-        std::sort(cand.begin(), cand.end());
-        std::vector<std::vector<uint32_t>> slice(ks);
-        std::vector<bool> taken(ND, false);
-        for (const auto& [dist, s, d] : cand) {
-            if (!taken[d] && slice[s].size() < teams) {
-                slice[s].push_back(d);
-                taken[d] = true;
-            }
-        }
-        p.down_k_first.assign(ND, 0);
-        p.down_member.assign(ND, 0);
-        p.down_team.assign(ND, 0);
-        p.down_out_first.assign(ND, 0);
-        p.down_out_columns.assign(ND, 0);
-        p.down_teams.assign(teams, std::vector<uint32_t>(ks, 0));
-        for (uint32_t s = 0; s < ks; ++s) {
-            std::sort(slice[s].begin(), slice[s].end(), [&](uint32_t a, uint32_t b) {
-                return std::make_pair(p.down_cores[a].y, p.down_cores[a].x) <
-                       std::make_pair(p.down_cores[b].y, p.down_cores[b].x);
-            });
-            for (uint32_t t = 0; t < teams; ++t) {
-                const uint32_t d = slice[s][t];
-                p.down_k_first[d] = s * p.down_k_tiles;
-                p.down_member[d] = s;
-                p.down_team[d] = t;
-                p.down_columns_per_core[d] = columns / teams + (t < columns % teams ? 1 : 0);
-                p.down_first_columns[d] = t * (columns / teams) + std::min(t, columns % teams);
-                const uint32_t w = s % p.down_writers, own = p.down_columns_per_core[d];
-                p.down_out_columns[d] = own / p.down_writers + (w < own % p.down_writers ? 1 : 0);
-                p.down_out_first[d] =
-                    p.down_first_columns[d] + w * (own / p.down_writers) + std::min(w, own % p.down_writers);
-                p.down_teams[t][s] = d;
-            }
-        }
+        place_down_teams(p);
     }
 
     // ---- arena (per-role layout, 2 KB aligned) ----

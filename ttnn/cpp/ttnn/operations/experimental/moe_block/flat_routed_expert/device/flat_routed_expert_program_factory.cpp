@@ -409,7 +409,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     options["reduce_free_sem"] = REDUCE_FREE0;
     options["reduce_free_sem1"] = REDUCE_FREE1;
     options["reduce_relay_sem"] = REDUCE_RELAY;
-    options["reduce_depth"] = p.down_rs_depth;
+    options["reduce_depth"] = FlatRoutedExpertPlan::down_rs_depth;
     options["down_writes_y"] = 1;  // (the down kernels': their group's)
     options["down_writers"] = p.down_writers;
     options["team_arg_base"] = 0;         // (with the split: where a data-movement kernel's team args start)
@@ -717,6 +717,7 @@ FlatProgramHandles add_flat_routed_expert_program(
                        slot = kd * pw;
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * ow;
         std::vector<CoreCoord> cores;
+        cores.reserve(ds.size());
         for (uint32_t d : ds) {
             cores.push_back(p.down_cores[d]);
         }
@@ -923,6 +924,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         const uint32_t k_blocks = p.down_weight_blocks(pw);
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * k_blocks));
         std::vector<CoreCoord> cores;
+        cores.reserve(group.cores.size());
         for (uint32_t d : group.cores) {
             cores.push_back(p.down_cores[d]);
         }
@@ -932,7 +934,7 @@ FlatProgramHandles add_flat_routed_expert_program(
         out_cb(cores, packed, 2 * MT * packed * kBfp8TileBytes, !group.writes_y);
         if (KS > 1) {  // (the partials of the team's columns, the reduce's landing buffers)
             constexpr auto bf16 = tt::DataFormat::Float16_b;
-            const uint32_t depth = p.down_rs_depth;
+            const uint32_t depth = FlatRoutedExpertPlan::down_rs_depth;
             arena_cb(17, p.down_partial_offset, depth * MT * pw * kBf16TileBytes, cores, bf16, kBf16TileBytes);
             arena_cb(
                 18,
