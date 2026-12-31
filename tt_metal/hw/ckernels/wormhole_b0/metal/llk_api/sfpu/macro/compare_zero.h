@@ -70,7 +70,7 @@ private:
     // SFPIADD sets the flag of enabled lanes only, so two in a row AND. Eq / Ne store the answer for +-0 first and
     // enable |v| != 0: ttsim v1.15.1 rejects SFPLZ NOSGN|CC_EQ0.
     template <CompareZeroMode mode, std::size_t vectors, bool in_place>
-    [[gnu::always_inline]] static void compare_float_face([[maybe_unused]] const std::uint32_t input_rows) {
+    [[gnu::always_inline]] static void compare_float_rows([[maybe_unused]] const std::uint32_t input_rows) {
         using ckernel::InstrModLoadStore;
         using ckernel::p_sfpu;
         constexpr std::uint32_t V = p_sfpu::LREG0;
@@ -145,23 +145,32 @@ private:
         }
     }
 
-    /// Float formats: the hand-scheduled face kernel, once per face of @p shape.
+    /// The hand-scheduled kernel over @p shape: one run when the walk covers every vector of the tile, else per face.
+    template <CompareZeroMode mode, ckernel::TensorShape shape, bool in_place>
+    [[gnu::always_inline]] static void walk_float(const std::uint32_t output, const std::uint32_t input_rows) {
+        if constexpr (vector_count(shape) == DEST_TILE_SIZE_VECTORS) {
+            // A tile's faces are contiguous in Dest and the store advances Dest, so one run covers all of them: no
+            // per-face step, and the constant loads once.
+            CalculationScope scope(output);
+            compare_float_rows<mode, DEST_TILE_SIZE_VECTORS, in_place>(input_rows);
+        } else {
+            constexpr std::size_t vectors = vector_count(shape) / face_count(shape);
+            walk_faces<shape>(output, [input_rows]() __attribute__((always_inline)) {
+                compare_float_rows<mode, vectors, in_place>(input_rows);
+            });
+        }
+    }
+
+    /// Float formats: the hand-scheduled kernel.
     template <CompareZeroMode mode, ckernel::TensorShape shape>
     [[gnu::always_inline]] static void compare_float(const std::uint32_t output, const std::uint32_t input) {
-        constexpr std::size_t vectors = vector_count(shape) / face_count(shape);
-
         // The in-place call keeps its Dest address an immediate; only an out-of-place one builds its load at runtime.
         if (output == input) {
-            walk_faces<shape>(output, []() __attribute__((always_inline)) {
-                compare_float_face<mode, vectors, true>(0 /*input_rows*/);
-            });
+            walk_float<mode, shape, true>(output, 0 /*input_rows*/);
         } else {
             // As eltwise()'s input_offset in sfpu/eltwise.h, in Dest rows.
-            const std::uint32_t input_rows =
-                (input - output) * DEST_TILE_SIZE_VECTORS % DEST_SIZE_VECTORS * DEST_VECTOR_STRIDE;
-            walk_faces<shape>(output, [input_rows]() __attribute__((always_inline)) {
-                compare_float_face<mode, vectors, false>(input_rows);
-            });
+            walk_float<mode, shape, false>(
+                output, (input - output) * DEST_TILE_SIZE_VECTORS % DEST_SIZE_VECTORS * DEST_VECTOR_STRIDE);
         }
     }
 
