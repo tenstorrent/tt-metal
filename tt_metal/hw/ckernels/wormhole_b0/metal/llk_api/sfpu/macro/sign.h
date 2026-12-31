@@ -68,7 +68,10 @@ public:
         SAN_HOOK(unsupported());
 
         constexpr std::size_t vectors = vectors_per_step<shape>();
-        constexpr EltwiseOptions::Struct options = EltwiseOptions().span_size(vectors).create();
+        // Every face unrolled: a tile's faces are back to back in Dest, so sfpi records one step and replays it over
+        // the tile rather than recording it again for each face.
+        constexpr EltwiseOptions::Struct options =
+            EltwiseOptions().span_size(vectors).unroll_faces(face_count(shape)).create();
 
         eltwise_unary<shape, padding, options>(
             output,
