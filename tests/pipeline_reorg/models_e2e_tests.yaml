@@ -1775,9 +1775,12 @@
       ls -d "$hub"/models--MiniMaxAI--MiniMax-H3/snapshots/*/transformer 2>/dev/null && { export HF_HUB_CACHE="$hub"; break; }
     done
     export HF_HUB_CACHE="${HF_HUB_CACHE:-${PIPELINE_DIR}/hf}"
-    export MINIMAX_H3_MODEL_PATH=$(TT_DIT_ALLOW_HF_DOWNLOAD=1 python3 -c "from models.tt_dit.pipelines.minimax_h3.weights_minimax_h3 import resolve_weights_dir; print(resolve_weights_dir('transformer', 'text_encoder', 'vae', 'audio_vae'))" | tail -1) || exit $?
-    echo "MINIMAX_H3_MODEL_PATH=${MINIMAX_H3_MODEL_PATH}"
-    export H3_SCRATCH_CASES="${H3_SCRATCH_CASES:-16:9x124,16:9x141,576x1728@124,16:9x209,384x1536@362,640x1600@175}"
+    H3_PATH=$(TT_DIT_ALLOW_HF_DOWNLOAD=1 python3 -c "from models.tt_dit.pipelines.minimax_h3.weights_minimax_h3 import resolve_weights_dir; print(resolve_weights_dir('transformer', 'text_encoder', 'vae', 'audio_vae'))") || exit $?
+    H3_PATH=$(echo "${H3_PATH}" | tail -1)
+    echo "MINIMAX_H3_MODEL_PATH=${H3_PATH}"
+    H3_CASES="16:9x124,16:9x141,576x1728@124,16:9x209,384x1536@362,640x1600@175"
+    # tt-run passes only TT_, ARCH_, WH_, TTNN_, DEEPSEEK_ and MESH_ variables to the ranks, so the
+    # others go on each rank's command line through env.
     cd "${TTRUN_CWD}"
     python3 "${TTRUN_PY}" \
       --skip-executable-check \
@@ -1786,7 +1789,8 @@
       --hosts "${RESOLVED_HOSTS}" \
       --mpi-args "--bind-to none --tag-output --wdir ${TT_METAL_HOME} --output-filename ${PIPELINE_DIR}/ranklogs" \
       -- \
-      python3 -m pytest --timeout 9000 -q -s "${TEST}" -k 4x32 || exit $?
+      env NO_PROMPT=1 HF_HUB_CACHE="${HF_HUB_CACHE}" MINIMAX_H3_MODEL_PATH="${H3_PATH}" \
+      H3_SCRATCH_CASES="${H3_CASES}" python3 -m pytest --timeout 9000 -q -s "${TEST}" -k 4x32 || exit $?
   model: minimax-h3
   model_family: MiniMax
   skus:
