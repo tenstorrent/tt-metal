@@ -163,7 +163,8 @@ def configure_producer(monkeypatch, stage, checkpoint=None):
     if tail or width not in stage.slots:
         raise ValueError(f"Unexpected {stage.name} forward token budget")
     env = stage.env(width)
-    for name in ("PREFILL_CHUNK_SIZE", "PREFILL_SP", "PREFILL_TP", "PREFILL_MAX_SEQ_LEN", "PREFILL_LAYER_ACK_D2H"):
+    for suffix in ("CHUNK_SIZE", "SP", "TP", "MAX_SEQ_LEN", "LAYER_ACK_D2H", "NUM_USERS"):
+        name = f"PREFILL_{suffix}"
         if os.environ.get(name, env[name]) != env[name]:
             raise ValueError(f"{name} does not match the worker manifest")
         monkeypatch.setenv(name, env[name])

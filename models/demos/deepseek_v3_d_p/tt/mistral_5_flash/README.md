@@ -13,9 +13,10 @@ MoE combine token and the 4,096-byte router tile.
 
 The stage boundary carries three BF16 residual streams. A chunk has 2,560 positions.
 F1 processes one chunk. F4 runs attention in lane order and batches the MoE over up to
-four chunks, which can belong to the same or different users. Both widths allocate
-64 user slots of 1,048,576 logical tokens each, with storage aligned to 1,064,960 positions.
-F4 uses one additional token-cache slot for scratch. It never exports that slot to users.
+four chunks from one or more users. **F1 supports 78 users and F4 supports 77**,
+each with 1,048,576 logical tokens and storage aligned to 1,064,960 positions.
+By default, both modes allocate 78 KV slots. F4 reserves the last for inactive lanes.
+Only user slots have GDP state and [migration entries](blaze.md#worker-contract).
 
 ## Code map
 
@@ -94,13 +95,13 @@ The [integration guide](blaze.md) covers separate two-rank runs.
    and the [d-gen boundary](blaze.md). Require exact continuation before deployment.
 4. Check the block limits first. Record time per call, prior KV length, fabric and
    power class. Report end-to-end rates separately for F1 and F4 with real token counts,
-   user count, fill and drain, and per-bank memory at 64 slots.
+   user count, fill and drain, and [per-bank memory](blocks.md#roofline-and-capacity).
 
 ## Qualification
 
 The [SC1 performance gates](blaze.md#shared-launcher) measure one `code_debug`
-request with 64 slots allocated. After ten warm-up chunks, F1 runs 408 forwards
-and F4 runs 102. Both cover 1,044,480 tokens. Time to first token measures
+request with all user slots allocated. After ten warm-up chunks, F1 runs 408
+forwards and F4 runs 102. Both cover 1,044,480 tokens. Time to first token measures
 prefill through the last acknowledgment. Setup and decode are excluded.
 
 Test full capacity separately. A 1,048,576-token slot ends with a partial

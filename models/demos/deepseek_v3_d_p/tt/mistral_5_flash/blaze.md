@@ -8,8 +8,8 @@ and exports on private storage.
 ## Worker contract
 
 - The [F1 manifest](../runners/manifests/mistral_5_flash_4x4.json)
-  uses 2,560 tokens per forward. The [F4 manifest](../runners/manifests/mistral_5_flash_4x4_packed.json)
-  uses 10,240. Both have 64 slots, SP4, TP4 and two 26-layer ranks. The launcher
+  sets 78 users and 2,560 tokens per forward. The [F4 manifest](../runners/manifests/mistral_5_flash_4x4_packed.json)
+  sets 77 users and 10,240 tokens. Both use SP4, TP4 and two 26-layer ranks. The launcher
   resolves the host-specific chip binding. Use a 7,232-byte payload on both stages.
 - The worker advertises 1,064,960 allocated positions per slot. Enforce the
   1,048,576-token logical limit, 32-token records, zero MTP tokens and all 52
@@ -24,12 +24,11 @@ and exports on private storage.
   worker with a fresh service ID before admitting those ranges again.
 - [KV ownership](kv_layout.py) stripes the main and index caches across the
   16 chips. GDP stores one FP32 carry and three BF16 convolution samples per live head.
-  F4 has one private token scratch slot. [Migration](migration.py) exports
-  only the 64 users and validates the address ranges of both stages.
-- At 64 users, storage per bank includes 1,755 MiB of row-major scaled FP8 KV,
-  414.375 MiB of BFP8_B index KV, 15 MiB of FP32 carry and 1.934 MiB of BF16
-  history. F4 adds 33.896 MiB of KV scratch once. These totals include padding.
-  See [the per-bank capacity calculation](blocks.md#roofline-and-capacity) for other user counts.
+  With N configured users, the descriptor and [migration table](migration.py)
+  expose IDs 0 through N−1. F4 reserves KV slot N for inactive lanes, with no GDP
+  state. The defaults are N=78 for F1 and N=77 for F4. Set `PREFILL_NUM_USERS`
+  to reserve fewer slots. On reconnect, read `capacity.max_slots` from the worker
+  descriptor. See [memory per bank](blocks.md#roofline-and-capacity).
 - Check queued and active cancellation, replacement after retirement, reconnects,
   request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled
   request may complete. Compare returned bytes and the first decoded continuation.
@@ -57,7 +56,8 @@ Pass `mistral_5_flash` and the configuration as the two arguments. Append
 `--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
 The [14 kW baselines](../../../common/prefill/runners/ci/perf_baselines.json) gate each width
 at all six probes. Each target uses the median of three local Galaxy runs
-per width with 64 slots. F4 packs four consecutive chunks of one prompt.
+per width at 64 slots. The same limits apply at 78 F1 and 77 F4 slots.
+F4 packs four consecutive chunks of one prompt.
 
 | Probe | Tokens through probe | F1 tok/s | F1 TTFT (s) | F1 ms/chunk | F4 tok/s | F4 TTFT (s) | F4 ms/chunk |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -117,7 +117,7 @@ Start the worker in the first shell. Wait for both ranks to enter the request lo
 ```bash
 manifest="$pkg/tt/runners/manifests/mistral_5_flash_4x4.json"
 if [[ "$PREFILL_FORWARD_TOKENS_BUDGET" == 10240 ]]; then manifest="${manifest%.json}_packed.json"; fi
-worker_env=PREFILL_HF_MODEL,PREFILL_TTNN_CACHE,PREFILL_H2D_SERVICE_ID,PREFILL_LAYER_COMPLETION_RING
+worker_env=PREFILL_HF_MODEL,PREFILL_TTNN_CACHE,PREFILL_NUM_USERS,PREFILL_H2D_SERVICE_ID,PREFILL_LAYER_COMPLETION_RING
 worker_env+=,PREFILL_MIGRATION_EXPORT_TO_FILE,PREFILL_MIGRATION_TABLE_PATH,PREFILL_MIGRATION_DEVICE_MAP_PATH
 worker_env+=,PREFILL_MODEL_DESCRIPTOR_PATH,PREFILL_CHECK_OUTPUT_FINITE,TT_D_GEN_HOME
 bash "$launcher" --both "$manifest" --env "$worker_env" -- python -m models.demos.common.prefill.runners.prefill_runner
@@ -137,7 +137,9 @@ last prefill acknowledgment, including fill and drain. Record setup separately.
 ## Verify the d-gen boundary
 
 Use the [shared producer test](../../../common/prefill/tests/test_prefill_producer_forwards.py)
-with a fresh worker for each width. It sends shutdown after the last completion.
+with a fresh worker at the manifest slot count for each width. Unset
+`PREFILL_NUM_USERS` before starting that worker. The test sends shutdown after
+the last completion.
 
 ```bash
 PREFILL_LIVE_BOUNDARIES=1 python -m pytest \
@@ -146,6 +148,8 @@ PREFILL_LIVE_BOUNDARIES=1 python -m pytest \
 ```
 
 Verify cancellation and full-depth retirement with a native d-gen client.
-Wait for outstanding layer completions to drain before reusing a slot.
+At 410 chunks per user, F1 issues 31,980 forwards. F4 packs 31,570 chunks
+into 7,893 forwards, leaving two inactive lanes at the end. Only live chunks
+generate completions. Drain them before reusing a slot.
 Compare the new prefix with a fresh slot, then verify continuation with the
 decode consumer.

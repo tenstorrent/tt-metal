@@ -178,7 +178,7 @@ def test_worker_reconnect(tmp_path, monkeypatch, expect_error, stage):
         # The worker manifest is applied in another process. The producer cannot
         # assume its parent shell inherited SP4 or 2,560-token chunks.
         with monkeypatch.context() as env:
-            for key in ("CHUNK_SIZE", "SP", "TP", "MAX_SEQ_LEN", "LAYER_ACK_D2H"):
+            for key in ("CHUNK_SIZE", "SP", "TP", "MAX_SEQ_LEN", "LAYER_ACK_D2H", "NUM_USERS"):
                 env.delenv(f"PREFILL_{key}", raising=False)
             env.setenv("PREFILL_MODEL", stage.name)
             env.setenv("PREFILL_FORWARD_TOKENS_BUDGET", str(width * 2560))
@@ -194,6 +194,11 @@ def test_worker_reconnect(tmp_path, monkeypatch, expect_error, stage):
                 stale.setenv("PREFILL_H2D_SERVICE_ID", "replacement")
                 with expect_error(ValueError, "io.service_id"):
                     configure_producer(stale, stage)
+            with monkeypatch.context() as reduced:
+                reduced.delenv("PREFILL_MODEL_DESCRIPTOR_PATH")
+                reduced.setenv("PREFILL_NUM_USERS", str(stage.slots[width] - 1))
+                with expect_error(ValueError, "PREFILL_NUM_USERS"):
+                    configure_producer(reduced, stage)
             doc["capacity"]["max_slots"] = stage.slots[width] - 1
             path.write_text(json.dumps(doc))
             with expect_error(ValueError, "capacity.max_slots"):

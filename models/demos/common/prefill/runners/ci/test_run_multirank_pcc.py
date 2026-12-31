@@ -450,7 +450,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
         manifests = REPO / MANIFESTS
         serial = json.loads((manifests / "mistral_5_flash_4x4.json").read_text())["env"]
         packed_profile = json.loads((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
-        self.assertEqual(packed_profile, {**serial, "PREFILL_FORWARD_TOKENS_BUDGET": "10240"})
+        self.assertEqual(
+            packed_profile, {**serial, "PREFILL_NUM_USERS": "77", "PREFILL_FORWARD_TOKENS_BUDGET": "10240"}
+        )
         self.assertEqual(serial["PREFILL_CHUNK_SIZE"], "2560")
         self.assertEqual(serial["PREFILL_LAYER_ACK_D2H"], "1")
         self.assertEqual(serial["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"], "0")
@@ -458,8 +460,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(serial["PREFILL_PP_LAYER_COUNTS"], "26,26")
         for config in ("sc1_4x4", "sc1_4x4_perf"):
             perf = config.endswith("_perf")
-            for packed in (False, True):
-                with self.subTest(config=config, packed=packed):
+            for packed, users in ((False, None), (True, None), (True, "2")):
+                with self.subTest(config=config, packed=packed, users=users):
                     result, records = self.run_harness(
                         "mistral_5_flash",
                         config=config,
@@ -468,6 +470,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                         extra_env={
                             "TEST_TPS": "1000" if perf else "",
                             "TEST_READY_RANKS": "2",
+                            "PREFILL_NUM_USERS": users,
                             "PREFILL_REQUIRE_BASELINE": "0" if perf else None,
                         },
                     )
@@ -480,7 +483,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     self.assertEqual(producer["PREFILL_TRACE_DIR"], f"{self.root}/golden")
                     self.assertEqual(runner["PREFILL_TRACE_DIR"], producer["PREFILL_TRACE_DIR"])
                     self.assertEqual(producer["PREFILL_PRODUCER_MANIFEST"], runner["PREFILL_MANIFEST"])
-                    self.assertEqual((runner["PREFILL_MAX_SEQ_LEN"], runner["PREFILL_NUM_USERS"]), ("1064960", "64"))
+                    self.assertEqual(runner["PREFILL_MAX_SEQ_LEN"], "1064960")
+                    self.assertEqual(runner["PREFILL_NUM_USERS"], users or ("77" if packed else "78"))
+                    self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
                     self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408" if perf else "3")
                     self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0" if perf else "1")
                     if perf:
