@@ -1075,6 +1075,16 @@ FlatRoutedExpertPlan make_plan(
     };
     const uint32_t out_bytes = al(2 * out_tiles * kBfp8TileBytes);
     const uint32_t split_bytes = partial_bytes + reduce_bytes;  // (the K split's buffers, 0 without it)
+    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
+    p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
+    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
+                                     p.global_experts,
+                                     p.experts_per_chip,
+                                     tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
+    // what a role's own buffers may take: CBs 6 / 7 follow the largest role's on every arena core
+    const uint32_t shared_bytes = al(p.schedule_page_bytes) + al(p.dynamic_counts_bytes);
+    TT_FATAL(budget > shared_bytes, "flat_routed_expert: the arena's {} B a core hold only the schedule", budget);
+    const uint32_t role_budget = budget - shared_bytes;
     // where the ring does not fit beside two h buffers (I 6144 at H 6144), a smaller one, down to one
     // expert (the next expert's blocks then land as the current's last sub-block frees them)
     for (float experts : kDownRingExpertsFallback) {
@@ -1082,40 +1092,34 @@ FlatRoutedExpertPlan make_plan(
             al(down_ring_tiles(p.down_weight_ring_experts) * p.weight_tile_bytes) +
                     al(2 * p.down_h_buffer_tiles * p.h_tile_bytes) + split_bytes + al(pcd * kBf16TileBytes) +
                     kDownOutMarginBytes <=
-                budget) {
+                role_budget) {
             continue;
         }
         p.down_weight_ring_experts = experts;
     }
     p.down_h_offset = al(down_ring_tiles(p.down_weight_ring_experts) * p.weight_tile_bytes);
-    // (CBs 6 / 7, as the program factory sizes them: schedule_page_bytes, 4 x schedule_scratch_bytes)
-    p.schedule_page_bytes = flat_schedule_page_bytes(p.experts_per_chip);
-    p.dynamic_counts_bytes = 4 * flat_schedule_scratch_bytes(
-                                     p.global_experts,
-                                     p.experts_per_chip,
-                                     tt::tt_metal::experimental::get_device_properties(mesh_device).dram_alignment());
-    // (long sub-blocks: one more h buffer than hbuf_max)
-    p.down_h_buffers = hbuf_max + (long_blocks ? 1 : 0);
+    // (long sub-blocks only: a fourth h buffer)
+    p.down_h_buffers = long_blocks ? hbuf_max : std::min(hbuf_max, 3u);
     while (p.down_h_buffers > 2 && p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes) +
                                            split_bytes + out_bytes + kDownOutMarginBytes >
-                                       budget) {
+                                       role_budget) {
         --p.down_h_buffers;
     }
     p.down_partial_offset = p.down_h_offset + al(p.down_h_buffers * p.down_h_buffer_tiles * p.h_tile_bytes);
     p.down_reduce_offset = p.down_partial_offset + partial_bytes;
     p.down_output_offset = p.down_reduce_offset + reduce_bytes;
-    const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, budget);
+    const uint32_t dn_bytes = std::min(p.down_output_offset + out_bytes + kDownOutMarginBytes, role_budget);
     TT_FATAL(
         p.down_output_offset + al(std::max(pcd, p.down_relays() ? p.row_tiles_per_sub_block : 0u) * kBf16TileBytes) +
                 kDownOutMarginBytes <=
-            budget,
+            role_budget,
         "flat_routed_expert: down core arena does not fit");
     // gate/up: h_local (CB 3: hbuf x MT x hpc h tiles) and the pack CB (16: one bf16 tile) after the x ring
     p.pack_cb_offset =
         p.h_local_offset + al(p.down_h_buffers * p.row_tiles_per_sub_block * p.h_tiles_per_core * p.h_tile_bytes);
     const uint32_t gu_bytes = p.pack_cb_offset + al(kBf16TileBytes);
     p.static_l1_bytes = 0;  // (every CB is in the arena)
-    TT_FATAL(gu_bytes <= budget, "flat_routed_expert: gate/up core arena does not fit");
+    TT_FATAL(gu_bytes <= role_budget, "flat_routed_expert: gate/up core arena does not fit");
     for (uint32_t t : kSuperBlockTiles) {
         if (p.hidden_tiles % t == 0 && t % kKBlk == 0) {
             p.super_block_tiles = t;
@@ -1146,7 +1150,7 @@ FlatRoutedExpertPlan make_plan(
             n,
             (x1 - x0 + 1) * (y1 - y0 + 1));
     }
-    TT_FATAL(x_feeder_bytes <= budget, "flat_routed_expert: feeder arena does not fit");
+    TT_FATAL(x_feeder_bytes <= role_budget, "flat_routed_expert: feeder arena does not fit");
     // CBs 6 / 7 at one offset on every arena core, past every role's bytes (in arena_tiles: the caller's fit to the
     // budget counts them)
     p.schedule_page_offset = al(std::max({gu_bytes, dn_bytes, x_feeder_bytes}));
@@ -1317,14 +1321,15 @@ FlatRoutedExpertPlan make_plan(
 FlatRoutedExpertPlan make_flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& cfg) {
     // The arena's budget a core: the allocator's L1 bank, or less (layout.arena_bytes: the MoE block's combine arena).
-    // Start with the largest row block allowed by the layout. Try three H buffers and then two before
-    // reducing the row count. Half-sync row passes can cap the initial block at 64 rows in make_plan.
+    // Start with the largest row block allowed by the layout. Try fewer H buffers (from four with long sub-blocks, else
+    // three, down to two) before reducing the row count. Half-sync row passes can cap the initial block at 64 rows in
+    // make_plan.
     const uint32_t bank = static_cast<uint32_t>(mesh_device.allocator()->get_bank_size(tt::tt_metal::BufferType::L1));
     const int32_t want = cfg.layout.arena_bytes;
     const uint32_t budget = want > 0 ? std::min<uint32_t>(bank, static_cast<uint32_t>(want)) : bank;
     std::string tried;
     for (uint32_t mt = MT_MAX; mt >= 1; mt /= 2) {
-        for (uint32_t hbuf : {3u, 2u}) {
+        for (uint32_t hbuf = 4; hbuf >= 2; --hbuf) {
             try {
                 auto p = make_plan(mesh_device, cfg, budget, mt, hbuf);
                 if (p.arena_tiles * kArenaUnitBytes <= budget) {
@@ -1338,6 +1343,7 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
                     p.arena_tiles * kArenaUnitBytes);
                 // (fewer rows than mt: the rows a sub-block were already at their least)
                 mt = std::min(mt, p.row_tiles_per_sub_block);
+                hbuf = std::min(hbuf, p.down_h_buffers);
             } catch (const std::exception& e) {
                 tried += fmt::format(
                     "{}{} rows {} h buffers: {}",

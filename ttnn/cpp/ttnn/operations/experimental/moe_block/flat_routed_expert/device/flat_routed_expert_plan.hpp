@@ -135,8 +135,9 @@ struct FlatRoutedExpertPlan {
     uint32_t down_k_tiles = 0;                    // K tiles a down core multiplies
     static constexpr uint32_t down_rs_depth = 2;  // sub-blocks of partials in flight
     std::vector<uint32_t> down_k_first, down_member, down_team;
-    std::vector<uint32_t> down_out_columns, down_out_first;  // the y columns a writer writes
-    std::vector<std::vector<uint32_t>> down_teams;           // [team][member]: the down core
+    // the y columns a writer writes (a non-writer: its partner's)
+    std::vector<uint32_t> down_out_columns, down_out_first;
+    std::vector<std::vector<uint32_t>> down_teams;  // [team][member]: the down core
     uint32_t down_weight_blocks(uint32_t columns) const {
         return down_k_tiles / down_k_block_tiles(columns, down_k_tiles);
     }

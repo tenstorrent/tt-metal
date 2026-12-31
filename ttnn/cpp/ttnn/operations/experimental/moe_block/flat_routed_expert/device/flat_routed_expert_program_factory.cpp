@@ -925,7 +925,9 @@ FlatProgramHandles add_flat_routed_expert_program(
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes, !group.writes_y);
+        // (a non-writer's: the one column it relays)
+        const uint32_t packed = group.writes_y ? ow : 1;
+        out_cb(cores, packed, 2 * MT * packed * kBfp8TileBytes, !group.writes_y);
         if (KS > 1) {  // (the partials of the team's columns, the reduce's landing buffers)
             constexpr auto bf16 = tt::DataFormat::Float16_b;
             const uint32_t depth = p.down_rs_depth;

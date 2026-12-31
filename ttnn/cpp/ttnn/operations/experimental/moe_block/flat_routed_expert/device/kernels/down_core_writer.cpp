@@ -75,6 +75,7 @@ void kernel_main() {
     constexpr uint32_t pcd = flat_options::down_columns;
     constexpr uint32_t ht = flat_options::hidden_tiles;
     static_assert(hbuf <= 4);
+    static_assert(flat_options::down_projection_k_split == 1 || flat_options::y_row_major);
     const uint32_t gath_ids[4] = {
         flat_options::h_gather_sem_0,
         flat_options::h_gather_sem_1,

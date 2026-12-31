@@ -56,6 +56,7 @@ constexpr uint32_t dest_tiles = compute_kernel_lib::DEST_AUTO_LIMIT;
 constexpr bool reads_per_load = flat_options::down_weights_per_load;
 static_assert(columns <= 16 && k_tiles % k_tiles_per_block == 0 && k_tiles % in0_block_k_tiles == 0);
 static_assert(ring_blocks >= blocks_per_expert);
+static_assert(k_split == 1 || flat_options::y_row_major);
 static_assert(!reads_per_load || ring_blocks == flat_options::gate_up_ring_regions * blocks_per_expert);
 
 constexpr uint32_t largest_divisor(uint32_t value, uint32_t cap) {
