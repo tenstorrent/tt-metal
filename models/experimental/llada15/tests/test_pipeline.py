@@ -27,8 +27,6 @@ REFERENCE_FAILS = {
     (256, "two kids building a sandcastle at sunset"),
     (256, "a hummingbird drinking from a red flower, slow motion"),
 }
-# Lost by LOW_PRECISION alone: it ends this answer before writing any text, which the lossless model does not.
-LOW_PRECISION_FAILS = {(256, "a lighthouse in a storm, cinematic")}
 
 
 @pytest.mark.timeout(840)
@@ -65,7 +63,6 @@ def test_prompt_upsampling(mesh_device, precision):
     finally:
         pipeline.release()
 
-    known = REFERENCE_FAILS | (LOW_PRECISION_FAILS if precision == LOW_PRECISION else set())
-    defects = {key: found for key, found in results.items() if found and key not in known}
+    defects = {key: found for key, found in results.items() if found and key not in REFERENCE_FAILS}
     assert not defects
     assert not any(MASK_TOKEN_ID in tokens for tokens in answers.values())

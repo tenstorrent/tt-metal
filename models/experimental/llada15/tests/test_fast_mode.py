@@ -158,40 +158,76 @@ def write_answer(sampler, tokens):
     ttnn.copy_host_to_device_tensor(sampler._host_tensor(tokens), sampler.tokens)
 
 
+def predict(pipeline, ids, tokens, *, step, prompt_refresh):
+    """What step number ``step`` predicts for the masked positions of ``tokens``: threshold 0 writes all of it."""
+    pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=prompt_refresh))
+    write_answer(pipeline.fast_sampler, tokens)
+    pipeline.fast_step(step, prompt_refresh=prompt_refresh)
+    return torch.tensor(pipeline._read_ids(pipeline.fast_sampler))
+
+
 @pytest.mark.timeout(600)
 @on_a_ring
-def test_refresh_step_is_reference_step(mesh_device):
-    """The step that stores the prompt's keys and values gives reference mode's logits, bit for bit, and its token."""
+def test_step_without_reuse_is_reference_step(mesh_device):
+    """At refresh 1 a fast step's logits are reference mode's, bit for bit, and so is the token it writes."""
     pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
     ids = reference._encode_prompt(PROMPT)
-    total = pipeline.input_length + GEN_LENGTH
 
-    def logits(sampler, prompt_kv):
-        tokens = ttnn.reshape(ttnn.concat([pipeline._prompt, sampler.token_ids()], dim=-1), (1, total))
-        out = pipeline.transformer.forward(tokens, rope=pipeline._rope, mask=pipeline._mask, prompt_kv=prompt_kv)
-        return [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(out)]
+    class Recorder:
+        """Stands in for a sampler, to get the logits of a step."""
+
+        def __init__(self, sampler):
+            self.token_ids = sampler.token_ids
+
+        def step(self, logits):
+            self.logits = [ttnn.to_torch(shard) for shard in ttnn.get_device_tensors(logits)]
 
     try:
         pipeline.start(ids, block_length=GEN_LENGTH)
-        answers = {}
+        answers = [partly_masked([1000 + p for p in range(GEN_LENGTH)], n)[0] for n in (GEN_LENGTH, GEN_LENGTH // 2)]
         # Without traces first: a trace does not expect new buffers beside it.
-        for num_masked in (GEN_LENGTH, GEN_LENGTH // 2):
-            tokens, _ = partly_masked([1000 + p for p in range(GEN_LENGTH)], num_masked)
-            write_answer(pipeline.sampler, tokens)
-            plain, storing = logits(pipeline.sampler, None), logits(pipeline.sampler, pipeline._prompt_kv)
-            assert all(torch.equal(a, b) for a, b in zip(plain, storing, strict=True)), f"{num_masked} masked"
-            answers[num_masked] = tokens
+        for tokens in answers:
+            logits = []
+            for sampler in (pipeline.sampler, pipeline.fast_sampler):
+                write_answer(sampler, tokens)
+                recorder = Recorder(sampler)
+                pipeline._full_step(recorder)
+                logits.append(recorder.logits)
+            assert all(torch.equal(a, b) for a, b in zip(*logits, strict=True))
 
-        for num_masked, tokens in answers.items():
+        for tokens in answers:
             pipeline.start(ids, block_length=GEN_LENGTH)
             write_answer(pipeline.sampler, tokens)
             pipeline.step()
             expected = pipeline.generated_ids()
-            assert expected.count(MASK_TOKEN_ID) == num_masked - 1
-            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=2.0, prompt_refresh=2))
+            assert expected.count(MASK_TOKEN_ID) == (tokens == MASK_TOKEN_ID).sum() - 1
+            pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=2.0))
             write_answer(pipeline.fast_sampler, tokens)
-            pipeline.fast_step(0, prompt_refresh=2)
-            assert pipeline._read_ids(pipeline.fast_sampler) == expected, f"{num_masked} masked"
+            pipeline.fast_step()
+            assert pipeline._read_ids(pipeline.fast_sampler) == expected
+    finally:
+        pipeline.release()
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("num_masked", [GEN_LENGTH // 2, GEN_LENGTH], ids=["half_masked", "all_masked"])
+@on_a_ring
+def test_refresh_step_matches_reference_step(mesh_device, num_masked):
+    """The step that stores the prompt's keys and values predicts what a step without reuse does, for every spec prompt.
+    Not bit for bit: it runs the separate attention ops, not the fused program, which does not give out keys and values.
+    """
+    pipeline = LLaDAPipeline(mesh_device, reference.model_dir())
+    try:
+        same = []
+        for user in PROMPTS:
+            ids = reference._encode_prompt(user)
+            answer = pipeline.generate(ids, block_length=32) if num_masked < GEN_LENGTH else [0] * GEN_LENGTH
+            tokens, masked = partly_masked(answer, num_masked)
+            plain = predict(pipeline, ids, tokens, step=0, prompt_refresh=1)[masked]
+            storing = predict(pipeline, ids, tokens, step=0, prompt_refresh=2)[masked]
+            same.append((plain == storing).sum().item())
+        logger.info(f"refresh step against reference step, predictions equal of {num_masked}, per prompt: {same}")
+        assert min(same) >= 0.99 * num_masked, same  # the spec's top-1 bar for a forward
     finally:
         pipeline.release()
 
@@ -223,12 +259,8 @@ def test_short_step_matches_full_step(mesh_device, num_masked):
             ids = reference._encode_prompt(user)
             answer = pipeline.generate(ids, block_length=32) if num_masked < GEN_LENGTH else [0] * GEN_LENGTH
             tokens, masked = partly_masked(answer, num_masked)
-            predictions = []
-            for step in range(2):  # a full step that stores, then a short one; threshold 0 writes every prediction
-                pipeline.start(ids, block_length=GEN_LENGTH, fast=FastMode(threshold=0.0, prompt_refresh=2))
-                write_answer(pipeline.fast_sampler, tokens)
-                pipeline.fast_step(step, prompt_refresh=2)
-                predictions.append(torch.tensor(pipeline._read_ids(pipeline.fast_sampler))[masked])
+            # A full step that stores, then a short one.
+            predictions = [predict(pipeline, ids, tokens, step=step, prompt_refresh=2)[masked] for step in range(2)]
             same.append((predictions[0] == predictions[1]).sum().item())
         logger.info(f"short step against full step, predictions equal of {num_masked}, per prompt: {same}")
         assert min(same) >= 0.99 * num_masked, same  # the spec's top-1 bar for a forward

@@ -110,7 +110,10 @@ class LLaDAPipeline:
         self._fast_traces = {}
         # The generated positions' rows, and what a full step leaves for the short steps after it.
         start, end = input_length, input_length + gen_length
-        self._gen_rope = tuple(ttnn.slice(t, [0, 0, start, 0], [1, 1, end, config.head_dim]) for t in self._rope)
+        self._gen_rope = tuple(
+            ttnn.slice(t, [0, 0, start, 0], [1, 1, end, config.head_dim], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for t in self._rope
+        )
         self._prompt_kv = [
             PromptKV(
                 num_local_heads=config.n_heads // mesh_device.shape[1],
@@ -171,9 +174,12 @@ class LLaDAPipeline:
     def _full_step(self, sampler: LLaDASampler, prompt_kv: list[PromptKV] | None = None) -> None:
         total = self.input_length + self.gen_length
         ids = ttnn.reshape(ttnn.concat([self._prompt, sampler.token_ids()], dim=-1), (1, total))
+        mask = self._mask
+        if prompt_kv is not None:  # ttnn's attention takes its mask from DRAM only
+            mask = ttnn.to_memory_config(mask, ttnn.DRAM_MEMORY_CONFIG)
         sampler.step(
             self.transformer.forward(
-                ids, rope=self._rope, mask=self._mask, gen_length=self.gen_length, prompt_kv=prompt_kv
+                ids, rope=self._rope, mask=mask, gen_length=self.gen_length, prompt_kv=prompt_kv
             )
         )
 
@@ -183,7 +189,12 @@ class LLaDAPipeline:
             self.transformer.forward(
                 ttnn.reshape(sampler.token_ids(), (1, self.gen_length)),
                 rope=self._gen_rope,
-                mask=ttnn.slice(self._mask, [0, 0, self.input_length, 0], [1, 1, total, total]),
+                mask=ttnn.slice(
+                    self._mask,
+                    [0, 0, self.input_length, 0],
+                    [1, 1, total, total],
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,  # ttnn's attention takes its mask from there only
+                ),
                 gen_length=self.gen_length,
                 prompt_kv=self._prompt_kv,
             )
