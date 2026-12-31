@@ -51,6 +51,7 @@ struct SolComputeProf {
     uint32_t d_bias = 0;
     uint32_t d_apsm = 0;
     uint32_t d_npg = 0;
+    uint32_t d_kcw = 0;
 };
 static SolComputeProf g_sol_cprof{};
 ALWI uint32_t sol_cprof_clk() {
@@ -1783,7 +1784,13 @@ void sol_process_pooled_chunk(
     const uint32_t active_t = (active_blocks + 31u) / 32u;
 
     // ==================== STEPS 1 & 3 (Batched Step 1 + Step 3, sub-grouped by proxy_group_slots) ====================
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    const uint32_t t_kcw = sol_cprof_clk();
+#endif
     CircularBuffer(cb_kt_in).wait_front(kKvSlotTiles);
+#if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
+    g_sol_cprof.d_kcw += sol_cprof_clk() - t_kcw;
+#endif
     bool vc_waited = false;
     const volatile uint32_t* plan_l1 = nullptr;
 

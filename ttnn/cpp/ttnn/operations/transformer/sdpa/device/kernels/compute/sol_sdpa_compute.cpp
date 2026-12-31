@@ -286,6 +286,6 @@ void kernel_main() {
     DeviceTimestampedData("C_PLANW", sol_sdpa_compute::g_sol_cprof.d_planw);
     DeviceTimestampedData("C_BIAS", sol_sdpa_compute::g_sol_cprof.d_bias);
     DeviceTimestampedData("C_APSM", sol_sdpa_compute::g_sol_cprof.d_apsm);
-    DeviceTimestampedData("C_NPG", sol_sdpa_compute::g_sol_cprof.d_npg);
+    DeviceTimestampedData("C_KCW", sol_sdpa_compute::g_sol_cprof.d_kcw);
 #endif
 }
