@@ -49,8 +49,10 @@ std::mutex MetalEnvImpl::s_registry_mutex_;
 std::set<MetalEnvImpl*> MetalEnvImpl::s_registry_;
 std::once_flag MetalEnvImpl::s_atfork_registered_;
 
+// The registry lock and each cluster's release locks stay held from prefork_check_all() through fork(), so the child
+// inherits them unlocked and consistent. The postfork handlers release them.
 void MetalEnvImpl::prefork_check_all() {
-    std::lock_guard<std::mutex> lock(s_registry_mutex_);
+    s_registry_mutex_.lock();
     for (auto* impl : s_registry_) {
         impl->check_use_count_zero();
         // The release thread doesn't survive fork().
@@ -61,21 +63,21 @@ void MetalEnvImpl::prefork_check_all() {
 }
 
 void MetalEnvImpl::postfork_parent_all() {
-    std::lock_guard<std::mutex> lock(s_registry_mutex_);
     for (auto* impl : s_registry_) {
         if (impl->cluster_) {
             impl->cluster_->resume_device_power_release();
         }
     }
+    s_registry_mutex_.unlock();
 }
 
 void MetalEnvImpl::postfork_child_all() {
-    // No locks: another parent thread may have held them at the fork, and the child has only this thread.
     for (auto* impl : s_registry_) {
         if (impl->cluster_) {
             impl->cluster_->drop_device_power_release_in_fork_child();
         }
     }
+    s_registry_mutex_.unlock();
 }
 
 MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::move(descriptor)) {

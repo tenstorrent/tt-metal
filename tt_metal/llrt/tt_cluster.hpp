@@ -439,10 +439,10 @@ public:
     void schedule_device_power_release(uint32_t delay_ms, const void* owner, std::function<bool()> hook);
     // Cancels a pending release and waits for it.
     void cancel_device_power_release();
-    // For fork(): pause a pending release, then resume it.
+    // For fork(): suspend pauses a pending release and holds the release locks through the fork. In the parent, resume
+    // restarts it; in the child, drop forgets it. Both release the locks.
     void suspend_device_power_release();
     void resume_device_power_release();
-    // In a fork child: forgets the parent's pending release, without locking.
     void drop_device_power_release_in_fork_child();
     // Clears `owner`'s hook, and runs `while_held` with no release in progress. If it returns false, cancels a pending
     // release.

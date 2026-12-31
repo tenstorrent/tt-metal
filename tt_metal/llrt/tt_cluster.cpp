@@ -466,9 +466,9 @@ std::optional<std::chrono::steady_clock::time_point> Cluster::cancel_device_powe
 }
 
 void Cluster::suspend_device_power_release() {
-    std::lock_guard thread_lock(power_release_thread_mutex_);
+    power_release_thread_mutex_.lock();
     const auto deadline = cancel_device_power_release_locked();
-    std::lock_guard lock(power_release_mutex_);
+    power_release_mutex_.lock();
     power_release_deadline_ = deadline;
 }
 
@@ -476,19 +476,17 @@ void Cluster::drop_device_power_release_in_fork_child() {
     power_release_deadline_.reset();
     power_release_hook_owner_ = nullptr;
     power_release_hook_ = nullptr;
+    power_release_mutex_.unlock();
+    power_release_thread_mutex_.unlock();
 }
 
 void Cluster::resume_device_power_release() {
-    std::lock_guard thread_lock(power_release_thread_mutex_);
-    std::optional<std::chrono::steady_clock::time_point> deadline;
-    {
-        std::lock_guard lock(power_release_mutex_);
-        deadline = power_release_deadline_;
-    }
-    // A schedule during the fork started its own thread; a claim or cancel cleared the deadline.
-    if (deadline.has_value() && !power_release_thread_.joinable()) {
+    const auto deadline = power_release_deadline_;
+    power_release_mutex_.unlock();
+    if (deadline.has_value()) {
         start_power_release_thread_locked(*deadline);
     }
+    power_release_thread_mutex_.unlock();
 }
 
 void Cluster::clear_power_release_hook(const void* owner, const std::function<bool()>& while_held) {
