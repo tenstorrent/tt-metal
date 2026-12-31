@@ -2,20 +2,28 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chip-to-chip weight transport over the disaggregated transfer HTTP API.
+"""Chip-to-chip weight transport over a pluggable disaggregated transfer client.
 
 Trainer side (:class:`DisaggregatedWeightSender`):
   - Allocates 1 fixed-address DRAM publish pad (``slot 0``) on a single-device
     trainer mesh and exports ``train_weights.pb`` once at startup.
   - On each ``send_weights(weights, dst_slot=...)``:
-      1. Validates keys, tensor contracts, and shapes upfront, then on-chip
-         copies ``weights[k]`` -> ``send_pads[k]`` (handling dynamic views such
-         as fused ``kv_proj`` split into ``k_proj`` / ``v_proj``) and
-         synchronizes the trainer device.
-      2. Issues one HTTP ``POST /migrate`` moving ``layer [0, 1)``,
-         ``positions [0, 1)`` (expanded by ``KvChunkTensorType.Snapshot`` to
-         each tier's full chunk extent), ``src_slot=0 -> dst_slot``.
-  - ``close()`` deallocates the staging DRAM pads.
+      1. Validates keys, tensor contracts, device ownership, and shapes upfront,
+         then on-chip copies ``weights[k]`` -> ``send_pads[k]`` (handling
+         dynamic views such as fused ``kv_proj`` split into ``k_proj`` /
+         ``v_proj``) and synchronizes the trainer device.
+      2. Delegates the transfer RPC to the configured
+         :class:`TransferServiceClient` (defaulting to
+         :class:`HttpTransferServiceClient` when ``transfer_url`` is given,
+         which issues one HTTP ``POST /migrate`` moving ``layer [0, 1)``,
+         ``positions [0, 1)`` — expanded by ``KvChunkTensorType.Snapshot`` to
+         each tier's full chunk extent — ``src_slot=0 -> dst_slot``).
+      3. On any ambiguous/unsettled failure, engages a fail-closed fence so
+         pads are neither overwritten nor freed until :meth:`wait_settled` or
+         :meth:`abandon_unsettled_migration` clears it.
+  - ``close()`` deallocates the staging DRAM pads when settled, or retains
+    strong references in the process unsettled-pad registry without raising
+    when a migration may still be reading them.
 
 Rollout side (:class:`DisaggregatedWeightReceiver`):
   - Allocates fixed-address DRAM staging pads on a single-device rollout mesh
@@ -33,11 +41,13 @@ import errno
 import http.client
 import json
 import logging
+import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import ttnn
 
@@ -74,6 +84,82 @@ class WeightTransferStats:
     rpc_gbps: float
     effective_gbps: float
     response: Dict[str, Any]
+
+
+_TERMINAL_MIGRATION_STATUSES: Tuple[str, ...] = ("SUCCESSFUL", "FAILED", "CANCELLED")
+_TERMINAL_FAILURE_STATUSES: Tuple[str, ...] = ("FAILED", "CANCELLED")
+_PRE_DISPATCH_HTTP_STATUSES: Tuple[int, ...] = (400, 404, 405, 422)
+
+_RETAINED_UNSETTLED_PADS_LOCK = threading.Lock()
+_RETAINED_UNSETTLED_PADS: Dict[Tuple[int, int], Tuple[weakref.ref, Dict[str, "ttnn.Tensor"]]] = {}
+
+
+def retained_unsettled_migration_ids() -> Tuple[int, ...]:
+    """Return migration IDs whose staging DRAM pads are currently retained in the process registry."""
+    with _RETAINED_UNSETTLED_PADS_LOCK:
+        return tuple(mid for _, mid in _RETAINED_UNSETTLED_PADS)
+
+
+def release_retained_unsettled_pads(migration_id: Optional[int] = None, *, confirmed_stopped: bool = False) -> int:
+    """Deallocate retained unsettled staging pads after confirming out-of-band that transfers stopped.
+
+    Intended for process teardown (before closing TT devices) when a sender was
+    closed or dropped while a migration was still unsettled. Returns the number
+    of retained migrations released.
+    """
+    if confirmed_stopped is not True:
+        raise ValueError(
+            "release_retained_unsettled_pads requires confirmed_stopped=True after verifying "
+            "the transfer service is no longer reading staging DRAM pads"
+        )
+    with _RETAINED_UNSETTLED_PADS_LOCK:
+        keys = [k for k in _RETAINED_UNSETTLED_PADS if migration_id is None or k[1] == migration_id]
+        entries = [_RETAINED_UNSETTLED_PADS.pop(k) for k in keys]
+
+    for sender_ref, pads in entries:
+        sender = sender_ref()
+        if sender is not None:
+            sender.abandon_unsettled_migration(confirmed_stopped=True)
+            sender.close()
+        else:
+            for pad in pads.values():
+                ttnn.deallocate(pad)
+            pads.clear()
+    return len(entries)
+
+
+def _response_matches_migration_id(payload: Mapping[str, Any], migration_id: int) -> bool:
+    """Return False if ``payload`` carries a ``migrationId`` / ``migration_id`` disagreeing with ``migration_id``."""
+    for id_key in ("migrationId", "migration_id"):
+        if id_key in payload and payload[id_key] is not None:
+            raw = payload[id_key]
+            if isinstance(raw, bool):
+                return False
+            try:
+                if int(raw) != migration_id:
+                    return False
+            except (TypeError, ValueError):
+                return False
+    return True
+
+
+def _is_terminal_settled_response(
+    payload: Any,
+    *,
+    migration_id: int,
+    terminal_statuses: Tuple[str, ...] = _TERMINAL_MIGRATION_STATUSES,
+) -> bool:
+    """Return True only when ``payload`` proves ``migration_id`` has stopped reading staging pads."""
+    if not isinstance(payload, dict):
+        return False
+    if not _response_matches_migration_id(payload, migration_id):
+        return False
+    settled = payload.get("settled")
+    if settled is True:
+        return True
+    if settled is False:
+        return False
+    return payload.get("status") in terminal_statuses
 
 
 def _direct_opener() -> urllib.request.OpenerDirector:
@@ -142,14 +228,16 @@ class TransferMigrationError(RuntimeError):
     """Raised by a :class:`TransferServiceClient` when a weight migration fails.
 
     ``settled=True`` means the transport guarantees the staging DRAM pads are no
-    longer being read (e.g. connection refused before reaching the service, or a
-    synchronous error response without ``settled=False``). ``settled=False``
-    instructs :class:`DisaggregatedWeightSender` to keep its unsettled migration
-    fence engaged so staging pads are neither overwritten nor deallocated while
-    an active device transfer may still be reading them.
+    longer being read (e.g. connection refused before reaching the service, a
+    pre-dispatch 4xx rejection, explicit ``settled=True``, or a terminal
+    ``"FAILED"``/``"CANCELLED"`` response without ``settled=False``).
+    ``settled=False`` (the fail-closed default for ambiguous failures) instructs
+    :class:`DisaggregatedWeightSender` to keep its unsettled migration fence
+    engaged so staging pads are neither overwritten nor deallocated while an
+    active device transfer may still be reading them.
     """
 
-    def __init__(self, message: str, *, settled: bool) -> None:
+    def __init__(self, message: str, *, settled: bool = False) -> None:
         super().__init__(message)
         self.settled = bool(settled)
 
@@ -222,12 +310,17 @@ class HttpTransferServiceClient:
         used by :meth:`wait_settled` to clear an unsettled fence after a timeout
         or ``settled: false`` response.
 
-    Fence / settled semantics:
-      - Connection-refused errors raise ``TransferMigrationError(settled=True)``
-        because the request never reached the transfer service.
-      - Timeouts, broken connections, and ``settled: false`` responses raise
-        ``TransferMigrationError(settled=False)`` so the sender fences pad
-        overwrites and deallocation until :meth:`wait_settled` confirms completion.
+    Fence / settled semantics (fail-closed by default):
+      - Errors default to ``TransferMigrationError(settled=False)`` so the
+        sender fences pad overwrites and deallocation until :meth:`wait_settled`
+        or :meth:`DisaggregatedWeightSender.abandon_unsettled_migration` clears
+        the fence.
+      - ``settled=True`` is only set when the response proves pads are idle:
+        ``ECONNREFUSED`` (or malformed URL) before dispatch, pre-dispatch 4xx
+        (``400``/``404``/``405``/``422``) without ``settled: false`` or a
+        mismatched ``migrationId``, explicit ``settled: true``, or terminal
+        ``"FAILED"``/``"CANCELLED"`` with ``settled`` not ``False`` and a
+        matching (or absent) ``migrationId``.
     """
 
     def __init__(self, transfer_url: str, *, http_timeout_s: float = 120.0) -> None:
@@ -280,18 +373,27 @@ class HttpTransferServiceClient:
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
             try:
-                err_json = json.loads(err_body) if err_body.strip() else {}
+                err_json: Any = json.loads(err_body) if err_body.strip() else None
             except json.JSONDecodeError:
-                err_json = {}
-            is_settled = not (isinstance(err_json, dict) and err_json.get("settled") is False)
+                err_json = None
+            is_settled = _is_terminal_settled_response(
+                err_json,
+                migration_id=migration_id,
+                terminal_statuses=_TERMINAL_FAILURE_STATUSES,
+            )
+            if not is_settled and exc.code in _PRE_DISPATCH_HTTP_STATUSES:
+                explicit_unsettled = isinstance(err_json, dict) and err_json.get("settled") is False
+                id_mismatch = isinstance(err_json, dict) and not _response_matches_migration_id(err_json, migration_id)
+                is_settled = not explicit_unsettled and not id_mismatch
             raise TransferMigrationError(
-                f"POST {self.transfer_url}/migrate (migration_id={migration_id}) failed with HTTP {exc.code}: {err_body}",
+                f"POST {self.transfer_url}/migrate (migration_id={migration_id}) "
+                f"failed with HTTP {exc.code}: {err_body}",
                 settled=is_settled,
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
             raise TransferMigrationError(
                 f"POST {self.transfer_url}/migrate (migration_id={migration_id}) transport error: {exc}",
-                settled=_is_connection_refused(exc),
+                settled=_is_connection_refused(exc) or isinstance(exc, http.client.InvalidURL),
             ) from exc
 
         if not resp_text.strip():
@@ -303,14 +405,19 @@ class HttpTransferServiceClient:
                 raise TransferMigrationError(
                     f"POST {self.transfer_url}/migrate (migration_id={migration_id}) returned invalid JSON "
                     f"(HTTP {http_status}): {resp_text[:200]!r}",
-                    settled=True,
+                    settled=False,
                 ) from exc
 
         if not isinstance(resp_json, dict):
             raise TransferMigrationError(
                 f"POST {self.transfer_url}/migrate (migration_id={migration_id}) returned non-object JSON "
                 f"(HTTP {http_status}): {resp_json!r}",
-                settled=True,
+                settled=False,
+            )
+        if not _response_matches_migration_id(resp_json, migration_id):
+            raise TransferMigrationError(
+                f"Weight migration {migration_id} response migrationId mismatch: {resp_json}",
+                settled=False,
             )
         if resp_json.get("settled") is False:
             raise TransferMigrationError(
@@ -318,17 +425,15 @@ class HttpTransferServiceClient:
                 settled=False,
             )
         if http_status != 200 or resp_json.get("status") != "SUCCESSFUL":
+            is_settled = _is_terminal_settled_response(
+                resp_json,
+                migration_id=migration_id,
+                terminal_statuses=_TERMINAL_FAILURE_STATUSES,
+            )
             raise TransferMigrationError(
                 f"Weight migration {migration_id} failed at {self.transfer_url} (HTTP {http_status}): {resp_json}",
-                settled=True,
+                settled=is_settled,
             )
-        for id_key in ("migrationId", "migration_id"):
-            if id_key in resp_json and resp_json[id_key] is not None:
-                if isinstance(resp_json[id_key], bool) or int(resp_json[id_key]) != migration_id:
-                    raise TransferMigrationError(
-                        f"Weight migration {migration_id} response {id_key}={resp_json[id_key]!r} mismatch: {resp_json}",
-                        settled=True,
-                    )
         return resp_json
 
     def wait_settled(
@@ -356,13 +461,10 @@ class HttpTransferServiceClient:
                     body = resp.read().decode("utf-8", errors="replace")
                     if resp.status == 200:
                         parsed = json.loads(body) if body.strip() else {}
-                        if isinstance(parsed, dict):
-                            settled = parsed.get("settled")
-                            status = parsed.get("status")
-                            if settled is True or (
-                                settled is not False and status in ("SUCCESSFUL", "FAILED", "CANCELLED")
-                            ):
-                                return True
+                        if _is_terminal_settled_response(parsed, migration_id=migration_id):
+                            return True
+            except http.client.InvalidURL:
+                raise
             except urllib.error.HTTPError as exc:
                 if exc.code in (404, 405):
                     raise RuntimeError(
@@ -407,28 +509,33 @@ class DisaggregatedWeightSender:
         mesh_id_override: Optional[int] = None,
         max_chunk_bytes: int = DEFAULT_MAX_CHUNK_BYTES,
         pb_path: str,
-        http_timeout_s: float = 120.0,
+        http_timeout_s: Optional[float] = None,
     ) -> None:
         if mesh_device.get_num_devices() != 1:
             raise NotImplementedError(
                 f"DisaggregatedWeightSender currently supports a single-device mesh "
                 f"(got {mesh_device.get_num_devices()} devices); multi-device meshes are tracked in #70992."
             )
-        if transfer_client is None:
+        if transfer_client is not None:
+            if transfer_url is not None:
+                raise ValueError("DisaggregatedWeightSender accepts either transfer_client or transfer_url, not both")
+            if http_timeout_s is not None:
+                raise ValueError(
+                    "DisaggregatedWeightSender does not accept http_timeout_s when transfer_client is provided; "
+                    "configure timeouts on transfer_client instead"
+                )
+        else:
             if not transfer_url:
                 raise ValueError("DisaggregatedWeightSender requires either transfer_client or transfer_url")
-            transfer_client = HttpTransferServiceClient(transfer_url, http_timeout_s=http_timeout_s)
-        elif float(http_timeout_s) <= 0:
-            raise ValueError(f"http_timeout_s must be > 0, got {http_timeout_s!r}")
+            resolved_timeout = 120.0 if http_timeout_s is None else float(http_timeout_s)
+            transfer_client = HttpTransferServiceClient(transfer_url, http_timeout_s=resolved_timeout)
 
         self.mesh_device = mesh_device
         self.transfer_client: TransferServiceClient = transfer_client
-        self.transfer_url: str = (
-            transfer_url.rstrip("/") if transfer_url else getattr(transfer_client, "transfer_url", "")
-        )
+        self.transfer_url: Optional[str] = getattr(transfer_client, "transfer_url", None)
         self.host_name = host_name
         self.receiver_id = receiver_id
-        self.http_timeout_s = float(http_timeout_s)
+        self.http_timeout_s: Optional[float] = getattr(transfer_client, "http_timeout_s", None)
         self._session_id: int = int(time.time_ns())
         self._seq: int = 0
         self._unsettled_migration_id: Optional[int] = None
@@ -475,6 +582,20 @@ class DisaggregatedWeightSender:
             context="DisaggregatedWeightSender",
         )
 
+    def _retain_unsettled_pads(self) -> None:
+        if self._unsettled_migration_id is None or not self.send_pads:
+            return
+        key = (self._session_id, self._unsettled_migration_id)
+        with _RETAINED_UNSETTLED_PADS_LOCK:
+            _RETAINED_UNSETTLED_PADS[key] = (weakref.ref(self), dict(self.send_pads))
+
+    def _release_retained_pad_refs(self, migration_id: Optional[int]) -> None:
+        if migration_id is None:
+            return
+        key = (self._session_id, migration_id)
+        with _RETAINED_UNSETTLED_PADS_LOCK:
+            _RETAINED_UNSETTLED_PADS.pop(key, None)
+
     def abandon_unsettled_migration(self, *, confirmed_stopped: bool = False) -> None:
         """Clear the unsettled migration fence after confirming out-of-band that transfers stopped."""
         if confirmed_stopped is not True:
@@ -483,31 +604,44 @@ class DisaggregatedWeightSender:
                 "the transfer service is no longer reading staging DRAM pads"
             )
         if self._unsettled_migration_id is not None:
+            mid = self._unsettled_migration_id
             logger.warning(
                 "Clearing unsettled migration fence for migration_id=%d (caller confirmed transfer stopped).",
-                self._unsettled_migration_id,
+                mid,
             )
+            self._release_retained_pad_refs(mid)
             self._unsettled_migration_id = None
 
     def wait_settled(self, *, timeout_s: float = 30.0, poll_interval_s: float = 0.25) -> bool:
         """Poll the configured :attr:`transfer_client` until the unsettled migration settles."""
         if self._unsettled_migration_id is None:
             return True
+        mid = self._unsettled_migration_id
         if self.transfer_client.wait_settled(
-            self._unsettled_migration_id,
+            mid,
             timeout_s=timeout_s,
             poll_interval_s=poll_interval_s,
         ):
+            self._release_retained_pad_refs(mid)
             self._unsettled_migration_id = None
             return True
         return False
 
     def close(self) -> None:
-        """Deallocate the staging DRAM pads unless a migration may still be reading them."""
+        """Deallocate the staging DRAM pads unless a migration may still be reading them.
+
+        When an unsettled migration is active, strong references to the staging
+        pads are retained in the module-level unsettled-pad registry so
+        unwinding out of ``finally: sender.close()`` cannot destroy live DRAM
+        buffers while a transfer is still reading them. Does not raise so
+        ``finally:`` blocks do not mask the original error.
+        """
         if self._unsettled_migration_id is not None:
+            self._retain_unsettled_pads()
             logger.error(
                 "DisaggregatedWeightSender.close(): migration %d has not settled; "
-                "retaining staging DRAM pads so an active transfer is not freed out from under the device.",
+                "retaining strong references to staging DRAM pads so an active transfer "
+                "is not freed out from under the device.",
                 self._unsettled_migration_id,
             )
             return
@@ -533,6 +667,12 @@ class DisaggregatedWeightSender:
         for key in self.summary.keys:
             src = weights[key]
             validate_weight_tensor(key, src)
+            src_dev = src.device()
+            if src_dev is None or src_dev.id() != self.mesh_device.id():
+                raise ValueError(
+                    f"Weight '{key}' resides on device {None if src_dev is None else src_dev.id()}, "
+                    f"expected {self.mesh_device.id()}"
+                )
             dst = self.send_pads[key]
             src_shape = (tuple(int(d) for d in src.shape), tuple(int(d) for d in src.padded_shape))
             dst_shape = (tuple(int(d) for d in dst.shape), tuple(int(d) for d in dst.padded_shape))
@@ -582,9 +722,12 @@ class DisaggregatedWeightSender:
         except TransferMigrationError as exc:
             if exc.settled:
                 self._unsettled_migration_id = None
+            else:
+                self._retain_unsettled_pads()
             raise
         except BaseException:
-            # Unknown transport exception: conservatively keep fence engaged.
+            # Unknown transport exception: conservatively keep fence engaged and retain pad refs.
+            self._retain_unsettled_pads()
             raise
         self._unsettled_migration_id = None
         migrate_rpc_s = time.perf_counter() - t_mig
