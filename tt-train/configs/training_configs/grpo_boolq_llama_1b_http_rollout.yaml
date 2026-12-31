@@ -48,6 +48,7 @@ device_config:
 http_rollout_config:
   worker_url: "http://127.0.0.1:30000"
   protocol: "auto"
+  model_name: "meta-llama/Llama-3.2-1B-Instruct"
   ready_timeout_s: 180.0
   weight_sync:
     type: "disaggregated"

@@ -17,6 +17,7 @@ import math
 import random
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 
@@ -94,10 +95,12 @@ class RolloutSampler(ABC):
 
     @property
     @abstractmethod
-    def weight_version(self) -> int: ...
+    def weight_version(self) -> int:
+        ...
 
     @abstractmethod
-    def update_weights(self, weights: Any, version: int) -> None: ...
+    def update_weights(self, weights: Any, version: int) -> None:
+        ...
 
     def close(self) -> None:
         pass
@@ -230,6 +233,14 @@ class MultiTurnConfig:
             )
 
 
+def _validate_http_url(url: Any, *, section: str, field_name: str) -> None:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError(f"{section}: '{field_name}' must be a non-empty string, got {url!r}")
+    parsed = urllib.parse.urlsplit(url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"{section}: '{field_name}' must be an http:// or https:// URL with a host, got {url!r}")
+
+
 @dataclass
 class DisaggregatedWeightSyncConfig:
     """Disaggregated DRAM weight-transfer settings under ``http_rollout_config.weight_sync``."""
@@ -248,7 +259,8 @@ class DisaggregatedWeightSyncConfig:
 
         if self.type != "disaggregated":
             raise ValueError(f"http_rollout_config.weight_sync: 'type' must be 'disaggregated', got {self.type!r}")
-        for field_name in ("transfer_url", "weight_table_path", "sender_id"):
+        _validate_http_url(self.transfer_url, section="http_rollout_config.weight_sync", field_name="transfer_url")
+        for field_name in ("weight_table_path", "sender_id"):
             val = getattr(self, field_name)
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(
@@ -260,8 +272,12 @@ class DisaggregatedWeightSyncConfig:
                 raise ValueError(
                     f"http_rollout_config.weight_sync: '{opt_field}' must be a non-empty string when set, got {val!r}"
                 )
-        if self.mesh_id is not None and (isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int)):
-            raise ValueError(f"http_rollout_config.weight_sync: 'mesh_id' must be an int or None, got {self.mesh_id!r}")
+        if self.mesh_id is not None and (
+            isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int) or self.mesh_id < 0
+        ):
+            raise ValueError(
+                f"http_rollout_config.weight_sync: 'mesh_id' must be a non-negative int or None, got {self.mesh_id!r}"
+            )
         if (
             isinstance(self.max_chunk_bytes, bool)
             or not isinstance(self.max_chunk_bytes, int)
@@ -300,14 +316,15 @@ class HttpRolloutConfig:
     ready_timeout_s: float = 180.0
 
     def __post_init__(self) -> None:
-        from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS
+        from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS, resolve_protocol
 
-        if not isinstance(self.worker_url, str) or not self.worker_url.strip():
-            raise ValueError(f"http_rollout_config: 'worker_url' must be a non-empty string, got {self.worker_url!r}")
-        for opt_field in ("control_url", "model_name"):
-            val = getattr(self, opt_field)
-            if val is not None and (not isinstance(val, str) or not val.strip()):
-                raise ValueError(f"http_rollout_config: '{opt_field}' must be a non-empty string when set, got {val!r}")
+        _validate_http_url(self.worker_url, section="http_rollout_config", field_name="worker_url")
+        if self.control_url is not None:
+            _validate_http_url(self.control_url, section="http_rollout_config", field_name="control_url")
+        if self.model_name is not None and (not isinstance(self.model_name, str) or not self.model_name.strip()):
+            raise ValueError(
+                f"http_rollout_config: 'model_name' must be a non-empty string when set, got {self.model_name!r}"
+            )
         if (
             isinstance(self.ready_timeout_s, bool)
             or not isinstance(self.ready_timeout_s, (int, float))
@@ -319,6 +336,7 @@ class HttpRolloutConfig:
             )
         if str(self.protocol).lower().strip() not in VALID_PROTOCOLS:
             raise ValueError(f"http_rollout_config: 'protocol' must be one of {VALID_PROTOCOLS}, got {self.protocol!r}")
+        resolve_protocol(self.worker_url.strip(), self.protocol)
         self.weight_sync = _parse_weight_sync_config(self.weight_sync)
 
 

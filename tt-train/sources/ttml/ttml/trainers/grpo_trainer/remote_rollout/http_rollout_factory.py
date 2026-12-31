@@ -69,6 +69,7 @@ def validate_http_worker_info(
     max_completion_length: Optional[int] = None,
     max_sequence_length: Optional[int] = None,
     expected_model_name: Optional[str] = None,
+    worker_url: Optional[str] = None,
 ) -> str:
     """Validate worker metadata via ``GET /get_server_info`` (with OpenAI ``GET /v1/models`` fallback).
 
@@ -127,43 +128,61 @@ def validate_http_worker_info(
         worker_model = info.get("model_path") or info.get("model")
         if isinstance(worker_model, str):
             _check_worker_model_match(url, worker_model, expected_model)
+            if expected_model_name is None and _is_local_checkpoint_dir(expected_model) and worker_model.strip():
+                return worker_model.strip()
         return expected_model
 
-    # OpenAI-compatible fallback: check GET /v1/models for model identity.
-    models_url = f"{base}/v1/models"
+    # OpenAI-compatible fallback: check GET /v1/models on the generation worker for model identity.
+    models_target = worker_url or url
+    models_url = f"{service_root_url(models_target)}/v1/models"
     try:
         models_resp = http_json(models_url, method="GET", timeout_s=req_timeout, strict_json=True)
     except RuntimeError as exc:
         if _is_http_unsupported(exc):
             if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
                 raise ValueError(
-                    f"Rollout worker at {url} did not expose /v1/models and model_source={expected_model!r} is a "
+                    f"Rollout worker at {models_target} did not expose /v1/models and model_source={expected_model!r} is a "
                     "local checkpoint directory; set http_rollout_config.model_name explicitly."
                 ) from exc
             return expected_model
         raise
 
     data = models_resp.get("data")
-    if isinstance(data, list) and data:
-        model_ids = [item.get("id") for item in data if isinstance(item, dict) and isinstance(item.get("id"), str)]
-        if model_ids and all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
-            if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
-                if len(model_ids) == 1:
-                    logger.info(
-                        "Resuming from local checkpoint %s against OpenAI worker at %s; using served model id %r.",
-                        expected_model,
-                        url,
-                        model_ids[0],
-                    )
-                    return model_ids[0]
-                raise ValueError(
-                    f"Resuming from local checkpoint {expected_model!r} against OpenAI worker at {url} serving "
-                    f"multiple models {model_ids!r}; set http_rollout_config.model_name explicitly."
-                )
+    model_ids = (
+        [
+            item["id"].strip()
+            for item in data
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip()
+        ]
+        if isinstance(data, list)
+        else []
+    )
+    if not model_ids:
+        if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
             raise ValueError(
-                f"Rollout worker model mismatch at {url}: /v1/models reports {model_ids!r}, "
-                f"trainer expects {expected_model!r}."
+                f"Rollout worker at {models_target} returned no string model id from /v1/models and "
+                f"model_source={expected_model!r} is a local checkpoint directory; "
+                "set http_rollout_config.model_name explicitly."
             )
+        return expected_model
+    if all(_normalize_model_ref(mid) != _normalize_model_ref(expected_model) for mid in model_ids):
+        if expected_model_name is None and _is_local_checkpoint_dir(expected_model):
+            if len(model_ids) == 1:
+                logger.info(
+                    "Resuming from local checkpoint %s against OpenAI worker at %s; using served model id %r.",
+                    expected_model,
+                    models_target,
+                    model_ids[0],
+                )
+                return model_ids[0]
+            raise ValueError(
+                f"Resuming from local checkpoint {expected_model!r} against OpenAI worker at {models_target} serving "
+                f"multiple models {model_ids!r}; set http_rollout_config.model_name explicitly."
+            )
+        raise ValueError(
+            f"Rollout worker model mismatch at {models_target}: /v1/models reports {model_ids!r}, "
+            f"trainer expects {expected_model!r}."
+        )
     return expected_model
 
 
@@ -241,6 +260,7 @@ def build_http_rollout_client(
             wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
         resolved_model_name = validate_http_worker_info(
             hc.control_url or hc.worker_url,
+            worker_url=hc.worker_url,
             sender=sender,
             model_source=model_source,
             timeout_s=hc.ready_timeout_s,

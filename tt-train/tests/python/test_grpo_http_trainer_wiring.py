@@ -22,10 +22,8 @@ from ttml.models.nanogpt import WeightTyingType
 from ttml.trainers.grpo_trainer import (
     ROLLOUT_BACKENDS,
     DisaggregatedWeightSyncConfig,
-    GRPOConfig,
     GRPOTrainer,
     HttpRolloutConfig,
-    RemoteRolloutConfig,
     RolloutBackend,
     build_rollout_batch_source,
     get_grpo_config,
@@ -35,18 +33,14 @@ from ttml.trainers.grpo_trainer.grpo_trainer import (
     CHECKPOINT_FILE,
     _validate_remote_inputs,
 )
-from ttml.trainers.grpo_trainer.grpo_ttml_model import weights_ref_hf_dict
 from ttml.trainers.grpo_trainer.remote_rollout import disaggregated_weight_bridge as bridge
 from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import HttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_factory import (
-    build_http_rollout_client,
     validate_http_worker_info,
 )
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import (
     SyncRemoteRolloutBatchSource,
 )
-
-pytestmark = pytest.mark.requires_device
 
 
 def _device() -> ttnn.MeshDevice:
@@ -114,8 +108,21 @@ def test_rollout_backend_properties_and_http_config_validation(expect_error):
     # HttpRolloutConfig + nested DisaggregatedWeightSyncConfig upfront validation.
     with expect_error(ValueError, "worker_url"):
         HttpRolloutConfig(worker_url="  ", weight_sync=valid_ws)
+    with expect_error(ValueError, "http:// or https://"):
+        HttpRolloutConfig(worker_url="ftp://x", weight_sync=valid_ws)
+    with expect_error(ValueError, "http:// or https://"):
+        HttpRolloutConfig(worker_url="127.0.0.1:30000", weight_sync=valid_ws)
+    with expect_error(ValueError, "http:// or https://"):
+        HttpRolloutConfig(worker_url="http://x", control_url="ws://ctrl", weight_sync=valid_ws)
+    with expect_error(ValueError, "/v1/chat/completions"):
+        HttpRolloutConfig(worker_url="http://x/v1/chat/completions", weight_sync=valid_ws)
     with expect_error(ValueError, "transfer_url"):
         DisaggregatedWeightSyncConfig(transfer_url="", weight_table_path="/tmp/a.pb")
+    with expect_error(ValueError, "http:// or https://"):
+        DisaggregatedWeightSyncConfig(transfer_url="tcp://y:18080", weight_table_path="/tmp/a.pb")
+    with expect_error(ValueError, "mesh_id"):
+        DisaggregatedWeightSyncConfig(transfer_url="http://y", weight_table_path="/tmp/a.pb", mesh_id=-1)
+    assert DisaggregatedWeightSyncConfig(transfer_url="http://y", weight_table_path="/tmp/a.pb", mesh_id=0).mesh_id == 0
     with expect_error(ValueError, "max_chunk_bytes"):
         DisaggregatedWeightSyncConfig(transfer_url="http://y", weight_table_path="/tmp/a.pb", max_chunk_bytes=1024)
     with expect_error(ValueError, "unsupported 'type'"):
@@ -342,6 +349,8 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                     "openai_fallback_mismatch",
                     "openai_local_single",
                     "openai_local_multi",
+                    "openai_empty_data",
+                    "openai_non_string_ids",
                 ):
                     raw = b"not found"
                     code = 404
@@ -360,6 +369,12 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                     code = 200
                 elif m == "openai_local_multi":
                     raw = json.dumps({"data": [{"id": "model-a"}, {"id": "model-b"}]}).encode("utf-8")
+                    code = 200
+                elif m == "openai_empty_data":
+                    raw = json.dumps({"data": []}).encode("utf-8")
+                    code = 200
+                elif m == "openai_non_string_ids":
+                    raw = json.dumps({"data": [{"id": 123}, {"id": "  "}, {}]}).encode("utf-8")
                     code = 200
                 else:
                     raw = b"not found"
@@ -389,9 +404,12 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
         mode["val"] = "model_key_fallback"
         validate_http_worker_info(base_url, sender=sender, model_source=str(local_model_dir), timeout_s=5.0)
 
-        # Local checkpoint resume tolerates base HF model ID on worker.
+        # Local checkpoint resume tolerates base HF model ID on worker and returns the worker's served model ID.
         mode["val"] = "ok"
-        validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+        assert (
+            validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+            == "meta-llama/Llama-3.2-1B-Instruct"
+        )
 
         # Missing or mismatched layout_digest fails closed before any write.
         mode["val"] = "missing_digest"
@@ -496,7 +514,8 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
                 base_url, sender=sender, model_source="meta-llama/Llama-3.2-1B-Instruct", timeout_s=5.0
             )
 
-        # OpenAI local checkpoint dir with model_name=None resolves single served ID, rejects ambiguous multi-model.
+        # OpenAI local checkpoint dir with model_name=None resolves single served ID, rejects ambiguous multi-model,
+        # missing /v1/models (404), and /v1/models with empty/non-string IDs.
         mode["val"] = "openai_local_single"
         assert (
             validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
@@ -505,19 +524,88 @@ def test_validate_http_worker_info_all_paths(tmp_path, expect_error):
         mode["val"] = "openai_local_multi"
         with expect_error(ValueError, "set http_rollout_config.model_name explicitly"):
             validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+        mode["val"] = "http_404"
+        with expect_error(ValueError, "did not expose /v1/models"):
+            validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
+        for empty_mode in ("openai_empty_data", "openai_non_string_ids"):
+            mode["val"] = empty_mode
+            with expect_error(ValueError, "no string model id"):
+                validate_http_worker_info(base_url, sender=sender, model_source=str(ckpt_dir), timeout_s=5.0)
     finally:
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
 
+    # Distinct control_url (404 on /get_server_info and /v1/models) falls back to worker_url for /v1/models.
+    split_calls: List[Tuple[str, str]] = []
 
+    class _SidecarControlHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            split_calls.append(("control", self.path))
+            raw = b"not found"
+            self.send_response(404)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    class _WorkerModelsHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            split_calls.append(("worker", self.path))
+            if self.path == "/v1/models":
+                raw = json.dumps({"data": [{"id": "worker-served-model"}]}).encode("utf-8")
+                self.send_response(200)
+            else:
+                raw = b"not found"
+                self.send_response(404)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    ctrl_srv, ctrl_thr, ctrl_url = _serve_http(_SidecarControlHandler)
+    wrk_srv, wrk_thr, wrk_url = _serve_http(_WorkerModelsHandler)
+    try:
+        assert (
+            validate_http_worker_info(
+                ctrl_url,
+                worker_url=f"{wrk_url}/v1/completions",
+                sender=sender,
+                model_source=str(ckpt_dir),
+                timeout_s=5.0,
+            )
+            == "worker-served-model"
+        )
+        assert split_calls == [("control", "/get_server_info"), ("worker", "/v1/models")]
+        with expect_error(ValueError, "model mismatch"):
+            validate_http_worker_info(
+                ctrl_url,
+                worker_url=f"{wrk_url}/v1/completions",
+                sender=sender,
+                model_source="wrong/model",
+                timeout_s=5.0,
+            )
+    finally:
+        for s, t in ((ctrl_srv, ctrl_thr), (wrk_srv, wrk_thr)):
+            s.shutdown()
+            s.server_close()
+            t.join(timeout=5.0)
+
+
+@pytest.mark.requires_device
 def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, tmp_path, expect_error):
     device = _device()
     model = None
     client = None
     src = None
+    trainer = None
     calls: List[Tuple[str, str]] = []
-    fail_info = {"val": False}
+    info_mode = {"val": "ok"}
+    transfer_health: Dict[str, Any] = {"status": "ok"}
 
     def _make_srv(tag: str):
         class _H(BaseHTTPRequestHandler):
@@ -527,10 +615,18 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
             def do_GET(self) -> None:  # noqa: N802
                 calls.append((tag, self.path))
                 if self.path == "/get_server_info":
-                    if fail_info["val"]:
-                        raw = json.dumps({"model_path": "wrong/model"}).encode("utf-8")
+                    if info_mode["val"] == "bad_model":
+                        raw = json.dumps({"model_path": "wrong/model", "max_seq_len": 128}).encode("utf-8")
+                    elif info_mode["val"] == "bad_seq_len":
+                        raw = json.dumps({"model_path": "meta-llama/Llama-3.2-1B-Instruct", "max_seq_len": 64}).encode(
+                            "utf-8"
+                        )
                     else:
-                        raw = json.dumps({"model_path": "meta-llama/Llama-3.2-1B-Instruct"}).encode("utf-8")
+                        raw = json.dumps({"model_path": "meta-llama/Llama-3.2-1B-Instruct", "max_seq_len": 128}).encode(
+                            "utf-8"
+                        )
+                elif tag == "transfer" and self.path == "/health":
+                    raw = json.dumps(transfer_health).encode("utf-8")
                 else:
                     raw = json.dumps({"status": "ok"}).encode("utf-8")
                 self.send_response(200)
@@ -567,14 +663,23 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
 
         trainer = GRPOTrainer.__new__(GRPOTrainer)
         trainer.config = cfg
+        trainer.transformer_config = types.SimpleNamespace(max_sequence_length=128)
         trainer.model = model
         trainer.model_source = "meta-llama/Llama-3.2-1B-Instruct"
+        trainer._rollout_client = None
 
         client = trainer._build_rollout_client(device)
         assert isinstance(client, HttpRolloutClient)
+        assert client._top_k == 16
+        assert client._top_p == pytest.approx(0.9)
+        assert client.model_name == "meta-llama/Llama-3.2-1B-Instruct"
+        assert client.worker_url == worker_url
+        assert client.control_url == control_url
+        assert client.protocol == "sglang"
         assert os.path.exists(nested_pb)
         assert os.path.exists(nested_manifest)
-        manifest_data = json.loads(open(nested_manifest, encoding="utf-8").read())
+        with open(nested_manifest, encoding="utf-8") as mf:
+            manifest_data = json.load(mf)
         assert isinstance(manifest_data, list) and len(manifest_data) > 0
         # Readiness polled on transfer, worker, distinct control, and /get_server_info targeted control_url.
         assert ("transfer", "/health") in calls
@@ -622,8 +727,8 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
         client.shutdown()
         client = None
 
-        # Rollback: if /get_server_info mismatches, sender.close() runs and no pads leak.
-        fail_info["val"] = True
+        # Rollback: if /get_server_info mismatches model or max_sequence_length, or transfer /health reports
+        # a stale weight_table_sha256 / train_weight_table_sha256, sender.close() runs and no pads leak.
         closed_senders: List[Any] = []
         orig_close = bridge.DisaggregatedWeightSender.close
 
@@ -632,13 +737,30 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
             return orig_close(self_sender)
 
         monkeypatch.setattr(bridge.DisaggregatedWeightSender, "close", _track_close)
+        info_mode["val"] = "bad_model"
         with expect_error(ValueError, "model mismatch"):
             trainer._build_rollout_client(device)
         assert len(closed_senders) == 1
-        assert closed_senders[0].send_pads == {}
+        assert closed_senders[-1].send_pads == {}
+
+        info_mode["val"] = "bad_seq_len"
+        with expect_error(ValueError, "max_sequence_length=128"):
+            trainer._build_rollout_client(device)
+        assert len(closed_senders) == 2
+        assert closed_senders[-1].send_pads == {}
+
+        info_mode["val"] = "ok"
+        for sha_key in ("weight_table_sha256", "train_weight_table_sha256"):
+            transfer_health.clear()
+            transfer_health.update({"status": "ok", sha_key: "0" * 64})
+            with expect_error(RuntimeError, "stale weight table"):
+                trainer._build_rollout_client(device)
+            assert closed_senders[-1].send_pads == {}
+        assert len(closed_senders) == 4
+        transfer_health.clear()
+        transfer_health["status"] = "ok"
 
         # _build_policy skips initialize_distributed_context and exit_on_error for transport="http".
-        fail_info["val"] = False
         mpi_called = {"init": False, "exit_on_error": False}
         real_autograd_ctx = ttml.autograd.AutoContext.get_instance()
 
@@ -655,12 +777,13 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
 
         monkeypatch.setattr(gt_mod.ttml.autograd, "AutoContext", _ProxyAutoContext)
         monkeypatch.setattr(gt_mod, "exit_on_error", lambda: mpi_called.__setitem__("exit_on_error", True))
-        monkeypatch.setattr(gt_mod, "setup_ttml_model", lambda *a, **k: (model, None))
+        monkeypatch.setattr(gt_mod, "setup_ttml_model", lambda *a, _m=model, **k: (_m, None))
         monkeypatch.setattr(gt_mod, "resolve_batch_layout", lambda: None)
 
         setup_called = {"val": False}
         trainer.callbacks = []
         trainer._setup = lambda ds: setup_called.__setitem__("val", True)
+        trainer._rollout_client = None
         trainer._build_policy(
             types.SimpleNamespace(model_type="llama"),
             types.SimpleNamespace(total_devices=lambda: 1),
@@ -669,12 +792,16 @@ def test_grpo_trainer_build_rollout_client_policy_and_batch_source(monkeypatch, 
         assert setup_called["val"] is True
         assert mpi_called == {"init": False, "exit_on_error": False}
         trainer._rollout_client.shutdown()
+        trainer._rollout_client = None
     finally:
+        policy_client = getattr(trainer, "_rollout_client", None) if trainer is not None else None
+        if policy_client is not None and policy_client is not client:
+            policy_client.shutdown()
         if src is not None:
             src.close()
         elif client is not None:
             client.shutdown()
-        del model
+        model = None
         for srv, thr in ((worker_srv, worker_thr), (control_srv, control_thr), (transfer_srv, transfer_thr)):
             srv.shutdown()
             srv.server_close()
@@ -697,6 +824,8 @@ def test_http_worker_info_strips_openai_endpoint_and_validates_boolq_yaml(expect
     parsed = get_grpo_config(cfg_dict)
     assert parsed.rollout_backend == "http_remote_sync"
     assert parsed.per_device_train_batch_size % parsed.num_generations == 0
+    assert parsed.http_rollout is not None
+    assert parsed.http_rollout.model_name == "meta-llama/Llama-3.2-1B-Instruct"
 
     seen_paths: List[str] = []
 
