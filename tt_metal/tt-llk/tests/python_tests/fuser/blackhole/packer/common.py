@@ -4,24 +4,32 @@
 
 from typing import TYPE_CHECKING
 
-from fuser.operand import Operand
+from fuser.golden.pack.common import relu_threshold_format
 from fuser.wormhole.packer.common import (  # noqa: F401
-    configure_pack,
     l1_accumulation_config,
     pack_reduce_mask_clear,
     pack_reduce_mask_config,
     packer_dest_section_done,
     packer_sync_with_unpacker,
     packer_wait_for_math,
-    relu_config,
     untilize_l1_address,
 )
-from helpers.format_config import DataFormat
+from helpers.golden_generators import PackGolden
+from helpers.tile_shape import cpp_tensor_shape
 
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
     from fuser.l1_operation import L1Operation
     from fuser.pack_node import PackNode
+
+
+def relu_config(
+    config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
+) -> str:
+    relu_config_val = PackGolden.generate_relu_config(
+        node.pack_relu, node.relu_threshold, relu_threshold_format(config, node)
+    )
+    return f"_llk_pack_relu_config_(ReluConfig::from_packed({relu_config_val}));\n"
 
 
 def pack_dest_init(
@@ -35,14 +43,27 @@ def pack_dest_init(
 
 
 def hw_configure_pack(
-    output: Operand,
-    dest_acc: str,
-    pack_src: DataFormat,
-    pack_dst: DataFormat,
-    pack_mode: str = "PackMode::Default",
+    config: "GlobalConfig", operation: "L1Operation", node: "PackNode"
 ) -> str:
+    output, pack_src, pack_dst = node.output, node.pack_src_format, node.pack_dst_format
+    dest_acc = config.dest_acc.cpp_enum_value
+    pack_mode = operation.bh_tilize.pack_mode_value
     return (
         f"_llk_pack_hw_configure_<{dest_acc}, {pack_mode}>(\n"
-        f"    {pack_src.cpp_underlying_value}, {pack_dst.cpp_underlying_value}, {output.tile_size}, {output.tile_shape.face_r_dim}, {output.tile_shape.total_col_dim()}, {output.tile_shape.total_num_faces()}\n"
+        f"    {pack_src.cpp_underlying_value}, {pack_dst.cpp_underlying_value}, {output.tile_size}, {cpp_tensor_shape(output.tile_shape)}\n"
+        f");\n"
+    )
+
+
+def configure_pack(
+    config: "GlobalConfig", node: "PackNode", previous: "PackNode"
+) -> str:
+    if not node.pack_changed(previous):
+        return ""
+    output, pack_src, pack_dst = node.output, node.pack_src_format, node.pack_dst_format
+    dest_acc = config.dest_acc.cpp_enum_value
+    return (
+        f"_llk_pack_reconfig_data_format_<{dest_acc}>(\n"
+        f"    {pack_src.cpp_underlying_value}, {pack_dst.cpp_underlying_value}, {output.tile_size}, {cpp_tensor_shape(output.tile_shape)}\n"
         f");\n"
     )

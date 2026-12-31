@@ -81,49 +81,49 @@ inline void _llk_unpack_AB_custom_mm_compressed_mop_config_() {
 
             load_replay_buf(0, replay_buf_prog_len, [] {
                 t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 0, 1);
-                TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-                TTI_UNPACR_COMMON(SrcB, 0b00110100, 1);
+                TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 0, 1);
+                TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+                TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, 1);
                 t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                 if (ct_dim % 2 == 1) {
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
-                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-                    TTI_UNPACR_COMMON(SrcB, 0b00110100, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
                 } else {
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 0, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 0, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
                 }
 
                 for (std::uint32_t i = 0; i < 3; i++) {
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 0, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 0, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
                 }
             });
 
-            const std::uint32_t ctx0_full = lltt::replay_insn(0, full_len);
-            const std::uint32_t ctx1_full = lltt::replay_insn(full_len, full_len);
-            const std::uint32_t ct_dim_2 = lltt::replay_insn(0, full_len + reuse_len);
-            const std::uint32_t ctx1_r_tail = lltt::replay_insn(full_len + reuse_len + 1, (ct_dim - 1) * reuse_len);
-            const std::uint32_t ctx0_r_tail = lltt::replay_insn(full_len + reuse_len - 2, (ct_dim - 1) * reuse_len);
-            const std::uint32_t first_half = lltt::replay_insn(0, 2 + (ct_dim / 2) * reuse_len);
-            const std::uint32_t second_half = lltt::replay_insn(full_len + reuse_len, (ct_dim / 2) * reuse_len);
+            const std::uint32_t ctx0_full = TT_OP_REPLAY(0, full_len, 0, 0);
+            const std::uint32_t ctx1_full = TT_OP_REPLAY(full_len, full_len, 0, 0);
+            const std::uint32_t ct_dim_2 = TT_OP_REPLAY(0, full_len + reuse_len, 0, 0);
+            const std::uint32_t ctx1_r_tail = TT_OP_REPLAY(full_len + reuse_len + 1, (ct_dim - 1) * reuse_len, 0, 0);
+            const std::uint32_t ctx0_r_tail = TT_OP_REPLAY(full_len + reuse_len - 2, (ct_dim - 1) * reuse_len, 0, 0);
+            const std::uint32_t first_half = TT_OP_REPLAY(0, 2 + (ct_dim / 2) * reuse_len, 0, 0);
+            const std::uint32_t second_half = TT_OP_REPLAY(full_len + reuse_len, (ct_dim / 2) * reuse_len, 0, 0);
             const std::uint32_t even_A0 = ct_dim == 2 ? ct_dim_2 : first_half;
 
             ckernel_unpack_template tmp = ckernel_unpack_template(
@@ -151,44 +151,44 @@ inline void _llk_unpack_AB_custom_mm_compressed_mop_config_() {
 
             load_replay_buf(0, replay_buf_prog_len, [] {
                 t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 0, 1);
-                TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
-                TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-                TTI_UNPACR_COMMON(SrcB, 0b00110100, 1);
+                TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 0, 1);
+                TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+                TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+                TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, 1);
                 t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                 if (ct_dim == 1) {
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
-                    TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
-                    TTI_UNPACR_COMMON(SrcB, 0b00010001, 0);
-                    TTI_UNPACR_COMMON(SrcB, 0b00110100, 1);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00010001, 0);
+                    TTI_UNPACR_COMMON(p_srcs::SrcB, 0b00110100, 1);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
                 } else {
                     t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
-                    TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+                    TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
+                    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
                     t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                     for (uint32_t i = 0; i < ct_dim / 4; i++) {
                         t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                        TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 0, 1);
-                        TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+                        TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 0, 1);
+                        TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
                         t6_semaphore_get(semaphore::UNPACK_SYNC);
 
                         t6_semaphore_wait_on_zero<p_stall::STALL_UNPACK>(semaphore::UNPACK_SYNC);
-                        TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(SrcA, 0b00000000, 1, 1);
-                        TTI_UNPACR_NOP(SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
+                        TTI_UNPACR_COMMON_EXPLICIT_CONTEXT(p_srcs::SrcA, 0b00000000, 1, 1);
+                        TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1, 0, 0, p_unpacr_nop::CLR_SRC);
                         t6_semaphore_get(semaphore::UNPACK_SYNC);
                     }
                 }
             });
 
-            const uint32_t ctx0_full = lltt::replay_insn(0, full_len);
-            const uint32_t ctx1_full = lltt::replay_insn(full_len, full_len);
-            const uint32_t ct_dim_2 = lltt::replay_insn(0, full_len + reuse_len);
-            const uint32_t first_half = lltt::replay_insn(0, full_len - reuse_len + (ct_dim / 2) * reuse_len);
-            const uint32_t second_half = lltt::replay_insn(full_len + reuse_len, (ct_dim / 2) * reuse_len);
+            const uint32_t ctx0_full = TT_OP_REPLAY(0, full_len, 0, 0);
+            const uint32_t ctx1_full = TT_OP_REPLAY(full_len, full_len, 0, 0);
+            const uint32_t ct_dim_2 = TT_OP_REPLAY(0, full_len + reuse_len, 0, 0);
+            const uint32_t first_half = TT_OP_REPLAY(0, full_len - reuse_len + (ct_dim / 2) * reuse_len, 0, 0);
+            const uint32_t second_half = TT_OP_REPLAY(full_len + reuse_len, (ct_dim / 2) * reuse_len, 0, 0);
             const uint32_t even_A0 = ct_dim == 2 ? ct_dim_2 : first_half;
 
             ckernel_unpack_template tmp = ckernel_unpack_template(
@@ -264,7 +264,8 @@ template <
 inline void custom_mm_compressed_block_init_short(
     const uint32_t in0_cb_id, const uint32_t in1_cb_id, const uint32_t out_cb_id) {
     llk_unpack_AB_custom_mm_compressed_init<use_barrier, ct_dim>(in0_cb_id, in1_cb_id);
-    MATH((llk_math_custom_mm_init<false, dest_layout>(in0_cb_id, in1_cb_id, ct_dim)));
+    // The unpack init above does not clear SrcB, so math has no cleared bank to give back.
+    MATH((llk_math_custom_mm_init<false, dest_layout, false /* clear_src */>(in0_cb_id, in1_cb_id, ct_dim)));
     PACK((ckernel::_llk_pack_custom_mm_init_<dest_layout>(pack_src_format[get_output_id(out_cb_id)])));
 }
 

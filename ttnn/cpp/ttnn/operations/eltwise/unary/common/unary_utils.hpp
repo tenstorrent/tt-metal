@@ -6,7 +6,7 @@
 
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
-#include <tt-metalium/buffer_distribution_spec.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include <optional>
 #include <vector>
@@ -24,7 +24,17 @@ struct UnaryShardSpecs {
 };
 
 std::optional<UnaryShardSpecs> get_shard_specs(
-    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec);
+    const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec, uint32_t l1_alignment);
+
+struct RmPageUnits {
+    uint32_t input_units_per_page = 1;
+    uint32_t output_units_per_page = 1;
+    uint32_t input_unit_bytes = 0;
+    uint32_t output_unit_bytes = 0;
+    bool aligned = true;
+};
+
+RmPageUnits get_rm_page_units(const tt::tt_metal::TensorSpec& input_spec, const tt::tt_metal::TensorSpec& output_spec);
 
 const std::optional<tt::tt_metal::ShardSpec>& get_shard_spec(const tt::tt_metal::TensorSpec& tensor_spec);
 
@@ -70,6 +80,13 @@ DramReadPlan get_dram_read_plan(
 
 // The same, for an op on input over worker_grid.
 DramReadPlan get_dram_read_plan(
+    const std::vector<EltwiseUnaryWithParam>& op_chain,
+    const Tensor& input,
+    const tt::tt_metal::TensorSpec& output_spec,
+    const tt::tt_metal::CoreRangeSet& worker_grid);
+
+// True when a Quasar hardswish has so few tiles per core that more threads cost more than they save, or gain little.
+bool keeps_one_thread(
     const std::vector<EltwiseUnaryWithParam>& op_chain,
     const Tensor& input,
     const tt::tt_metal::TensorSpec& output_spec,

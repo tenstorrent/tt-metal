@@ -14,6 +14,7 @@ from typing import NamedTuple
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.runners.stage_layout import StageLayout, collapse_to_stages
 
 _DEFAULT_DEVICE_MAP_FILE = "/tmp/prefill_device_map.txt"
 
@@ -263,7 +264,8 @@ def _enumerate_devices(mesh_device) -> list[tuple[int, int, int]]:
     return out
 
 
-def _build_device_map(mesh_device, mesh_shape) -> list[tuple[int, int, int]]:
+def _build_device_map(mesh_device, mesh_shape, host_rows: tuple[int, int]) -> list[tuple[int, int, int]]:
+    """(mesh, chip, unique id) of the chips in the mesh rows this host drives."""
     raw = _enumerate_devices(mesh_device)
     expected = int(mesh_shape[0]) * int(mesh_shape[1])
     if len(raw) != expected:
@@ -278,7 +280,8 @@ def _build_device_map(mesh_device, mesh_shape) -> list[tuple[int, int, int]]:
             f"[migration] fabric-node collision inside the mesh: {len(device_map)} entries but only "
             f"{len(unique_fnids)} unique (mesh_id, chip_id) pairs. Device map: {device_map}."
         )
-    return device_map
+    first, end = (row * int(mesh_shape[1]) for row in host_rows)
+    return device_map[first:end]
 
 
 def rank_scoped_device_map_path(path: str, rank: int, num_ranks: int) -> str:
@@ -406,9 +409,11 @@ def merge_device_map_rank_sidecars(path: str, host_ranks, rank: int) -> int:
     return len(merged)
 
 
-def export_device_map_file_and_gather_stage_layouts(mesh_device, stages, mesh_shape, device_map_path: str):
+def export_device_map_file_and_gather_stage_layouts(
+    mesh_device, stages, mesh_shape, device_map_path: str, host_rows: tuple[int, int]
+):
     rank = int(ttnn.distributed_context_get_rank())
-    write_device_map_rank_sidecar(_build_device_map(mesh_device, mesh_shape), device_map_path, rank)
+    write_device_map_rank_sidecar(_build_device_map(mesh_device, mesh_shape, host_rows), device_map_path, rank)
     # A collective: past it, every rank's sidecar exists.
     stage_layouts = allgather_kv_stage_layouts(mesh_device, stages, mesh_shape)
     host_tag = _host_tag_int()
@@ -418,8 +423,8 @@ def export_device_map_file_and_gather_stage_layouts(mesh_device, stages, mesh_sh
     return stage_layouts
 
 
-def deliver_device_map_and_gather_stage_layouts(mesh_device, stages, mesh_shape, rank):
-    device_map = _build_device_map(mesh_device, mesh_shape)
+def deliver_device_map_and_gather_stage_layouts(mesh_device, stages, mesh_shape, rank, host_rows: tuple[int, int]):
+    device_map = _build_device_map(mesh_device, mesh_shape, host_rows)
     _deliver_local_device_map(device_map, rank)
     return allgather_kv_stage_layouts(mesh_device, stages, mesh_shape)
 
@@ -500,9 +505,21 @@ def get_num_dram_banks(mesh_device):
 
 
 def setup_kv_chunk_table(
-    runtime, kv_caches, mesh_device, mesh_shape, *, rank: int, num_ranks: int, first_layer_idx: int, num_my_layers: int
+    runtime,
+    kv_caches,
+    mesh_device,
+    mesh_shape,
+    *,
+    rank: int,
+    num_ranks: int,
+    first_layer_idx: int,
+    num_my_layers: int,
+    stage_layout: StageLayout | None = None,
 ):
     """Gather every rank's KV stage layouts, have rank 0 build the merged chunk table, and hand it on.
+
+    ``stage_layout`` maps ranks to pipeline stages (None: every rank is its own stage); the gathered layouts are
+    collapsed to one entry per stage that records which host owns each chip.
 
     ``PREFILL_MIGRATION_EXPORT_TO_FILE=1`` writes the device-map file and leaves the table on disk;
     otherwise ``PREFILL_ENABLE_MIGRATION=1`` delivers the device map and publishes the table to the
@@ -535,8 +552,25 @@ def setup_kv_chunk_table(
         logger.warning(f"[migration] removing stale KV chunk table {table_path} from a prior run")
         os.remove(table_path)
 
-    if not file_export:
+    # Under the offset no collective follows to keep the ranks in step, so a slower rank's sweep of every
+    # rank's sidecar would delete a map a faster rank already wrote (DSpark probe job 169163). Each rank
+    # overwrites only its own map below instead.
+    if not file_export and os.environ.get("PREFILL_PP_LAYER_OFFSET") is None:
         remove_stale_device_map_sidecars(device_map_json_path)
+
+    if os.environ.get("PREFILL_PP_LAYER_OFFSET") is not None:
+        # A capacity probe's stages start mid-model, but every table check (merged_num_layers,
+        # validate_stage_layout_contiguous) and the producer's PCC need stages that tile the model from layer 0.
+        # Publish the device map only. A probe's producer runs without PCC and reads no table.
+        if publish or file_export:
+            raise RuntimeError("PREFILL_PP_LAYER_OFFSET builds no KV chunk table; run without migration")
+        device_map_path = rank_scoped_device_map_path(device_map_json_path, rank, num_ranks)
+        serialize_device_map(mesh_device, device_map_path)
+        logger.info(
+            f"[migration] rank {rank}: PREFILL_PP_LAYER_OFFSET set, no KV chunk table; local device map -> "
+            f"{device_map_path}"
+        )
+        return None
 
     if not hasattr(runtime, "kv_migration_stages"):
         raise RuntimeError(
@@ -559,19 +593,25 @@ def setup_kv_chunk_table(
         )
         return None
 
+    # A stage on two hosts has one mesh, and each host's KV Manager accepts only the chips it holds.
+    host_rows = (0, mesh_shape[0]) if stage_layout is None else stage_layout.host_rows(rank, mesh_shape[0])
     if file_export:
         stage_layouts = export_device_map_file_and_gather_stage_layouts(
-            mesh_device, kv_stages, mesh_shape, migration_device_map_file_path()
+            mesh_device, kv_stages, mesh_shape, migration_device_map_file_path(), host_rows
         )
         logger.info(f"[migration] rank {rank}: exported local device map -> {migration_device_map_file_path()}")
     else:
         if publish:
-            stage_layouts = deliver_device_map_and_gather_stage_layouts(mesh_device, kv_stages, mesh_shape, rank)
+            stage_layouts = deliver_device_map_and_gather_stage_layouts(
+                mesh_device, kv_stages, mesh_shape, rank, host_rows
+            )
         else:
             stage_layouts = allgather_kv_stage_layouts(mesh_device, kv_stages, mesh_shape)
         device_map_path = rank_scoped_device_map_path(device_map_json_path, rank, num_ranks)
         serialize_device_map(mesh_device, device_map_path)
         logger.info(f"[migration] rank {rank}: local device map -> {device_map_path}")
+
+    stage_layouts = collapse_to_stages(stage_layouts, stage_layout, mesh_shape[0])
 
     if rank != 0:
         logger.info(

@@ -112,9 +112,17 @@ inline void program_for_test(const Program& program) {
     for (std::uint32_t i = 0; i < program.mask_count; ++i) {
         program_mask_entry(program.masks[i]);
     }
-    for (std::uint32_t i = 0; i < program.endpoint_count; ++i) {
-        const auto& endpoint = program.endpoints[i];
-        write_register(endpoint_register_address(endpoint.index), NOC_XY_COORD(endpoint.x, endpoint.y));
+    // The endpoint rows are written from the configuration's endpoint-word
+    // tables (ATT_WORKER_ENDPOINT_WORDS, ATT_FULL_TILE_ENDPOINT_WORDS,
+    // ATT_DRAM_ENDPOINT_WORDS), which the firmware already carries for address
+    // resolution. The program holds no table of coordinates of its own: a
+    // second copy does not fit the DM firmware's data region on a large map.
+    for (std::uint32_t i = 0; i < program.endpoint_run_count; ++i) {
+        const auto& run = program.endpoint_runs[i];
+        for (std::uint32_t row = 0; row < run.count; ++row) {
+            // An endpoint word is the register's value: NOC_XY_COORD(x, y).
+            write_register(endpoint_register_address(run.first_index + row), run.words[row]);
+        }
     }
 
     const std::uint32_t node_id = read_register(NOC_NODE_ID);

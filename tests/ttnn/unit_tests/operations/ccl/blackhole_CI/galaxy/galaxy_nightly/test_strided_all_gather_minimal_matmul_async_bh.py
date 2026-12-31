@@ -3,13 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
+import torch
 import ttnn
 from loguru import logger
 
 from tests.nightly.t3000.ccl.test_strided_all_gather_minimal_matmul_async import (
+    create_global_semaphores,
     run_strided_all_gather_minimal_matmul_impl,
 )
 from tt_py_test_utils_common.utility_functions import (
+    comp_pcc,
     skip_for_wormhole_b0,
     skip_for_n_or_less_dev,
 )
@@ -407,3 +410,163 @@ def test_strided_all_gather_minimal_matmul_ltx_configs(
         read_local_slice_from_input=True,
         mm_signal_aggregator_mode=ttnn.MMSignalAggregatorMode.On,
     )
+
+
+def _run_gather_in1(mesh_device, *, M, K, N, transpose_b, M_block=16, subblock_h=2, subblock_w=2, **op_arguments):
+    """in0 [M, K], whole on every device, times in1 [K, N] gathered along K over the TP ring of 4 (gather_in1). in1 is
+    held as it is, [K / 4, N], or with transpose_b as its transpose, [N, K / 4]. Returns how many programs the calls
+    added."""
+    mm_core_grid = ttnn.CoreCoord(12, 8)
+    ag_offset = (0, 8)
+    grid = mesh_device.compute_with_storage_grid_size()
+    if grid.x < mm_core_grid.x or grid.y < ag_offset[1] + 1:
+        pytest.skip(f"Requires worker grid >= {mm_core_grid.x}x{ag_offset[1] + 1}, got {grid.x}x{grid.y}")
+    all_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    dram = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    num_calls, num_links, num_workers_per_link, cluster_axis = 2, 2, 3, 1
+
+    def to_device(tensor, mapper):
+        return ttnn.from_torch(
+            tensor,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=dram,
+            mesh_mapper=mapper,
+        )
+
+    torch.manual_seed(0)
+    torch_inputs = [torch.randn(1, 1, M, K) for _ in range(num_calls)]
+    torch_in1 = torch.randn(1, 1, K, N)
+    tt_inputs = [to_device(x, ttnn.ReplicateTensorToMesh(mesh_device)) for x in torch_inputs]
+    # Every call has its own gather buffer, [N, K], and semaphores. All of them stay allocated, so the second call takes
+    # the program from the cache with new addresses.
+    buffers = [
+        ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, N, K]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, dram)
+        for _ in range(num_calls)
+    ]
+    semaphores = [
+        create_global_semaphores(
+            mesh_device, mesh_device.get_num_devices(), all_cores, 0, num_extra=2 * num_links * num_workers_per_link
+        )
+        for _ in range(num_calls)
+    ]
+    arguments = dict(
+        weight_tensor=to_device(
+            torch_in1.transpose(2, 3).contiguous() if transpose_b else torch_in1,
+            ttnn.ShardTensor2dMesh(
+                mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(None, 3 if transpose_b else 2)
+            ),
+        ),
+        dim=3,
+        strided_all_gather_core_grid_offset=ag_offset,
+        num_links=num_links,
+        memory_config_ag=dram,
+        topology=ttnn.Topology.Ring,
+        cluster_axis=cluster_axis,
+        config=ttnn.MinimalMatmulConfig(
+            M_block_size=M_block,
+            K_block_size=8,
+            N_block_size=4,
+            subblock_h=subblock_h,
+            subblock_w=subblock_w,
+            compute_with_storage_grid_size=mm_core_grid,
+        ),
+        memory_config_mm=dram,
+        compute_kernel_config=ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        ),
+        num_workers_per_link=num_workers_per_link,
+        num_buffers_per_channel=8,
+        read_local_slice_from_input=True,
+        mm_signal_aggregator_mode=ttnn.MMSignalAggregatorMode.On,
+        gather_in1=True,
+        transpose_b=transpose_b,
+    )
+    arguments.update(op_arguments)
+    programs_before = mesh_device.num_program_cache_entries()
+    outputs = []
+    for tt_input, buffer, call_semaphores in zip(tt_inputs, buffers, semaphores):
+        outputs.append(
+            ttnn.experimental.strided_all_gather_minimal_matmul_async(
+                tt_input,
+                persistent_output_buffer=buffer,
+                multi_device_global_semaphore=call_semaphores,
+                **arguments,
+            )[1]
+        )
+        ttnn.synchronize_device(mesh_device)
+
+    for call, (torch_input, tt_output) in enumerate(zip(torch_inputs, outputs)):
+        expected = torch_input.to(torch.bfloat16).float() @ torch_in1.to(torch.bfloat16).float()
+        for index, device_output in enumerate(ttnn.get_device_tensors(tt_output)):
+            actual = ttnn.to_torch(device_output).float()
+            assert actual.shape == expected.shape, (call, index, actual.shape, expected.shape)
+            passed, pcc = comp_pcc(expected, actual, 0.9999)
+            assert passed, f"call {call}, device {index}: {pcc}"
+    return mesh_device.num_program_cache_entries() - programs_before
+
+
+_GATHER_IN1_DEVICE_PARAMS = {
+    "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
+    "fabric_router_config": create_fabric_router_config(8192),
+}
+
+
+# gather_in1 runs the transposed product: the program's M is N and its N is M. N of 38 tiles against M of 32 takes the
+# transposed matmul grid (the program's M over the 12 columns), 32 against 48 the untransposed one.
+@skip_for_wormhole_b0()
+@skip_for_n_or_less_dev(1)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [_GATHER_IN1_DEVICE_PARAMS], indirect=True, ids=["fabric_ring"])
+@pytest.mark.parametrize("M, N", [(1024, 1216), (1536, 1024)], ids=["transposed_grid", "untransposed_grid"])
+@pytest.mark.parametrize("transpose_b", [False, True], ids=["in1", "in1_transposed"])
+def test_strided_all_gather_minimal_matmul_gather_in1(mesh_device, M, N, transpose_b):
+    # One program: the second call, on another in0, takes it from the cache.
+    assert _run_gather_in1(mesh_device, M=M, K=4096, N=N, transpose_b=transpose_b) == 1
+
+
+@skip_for_wormhole_b0()
+@skip_for_n_or_less_dev(1)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [_GATHER_IN1_DEVICE_PARAMS], indirect=True, ids=["fabric_ring"])
+@pytest.mark.parametrize(
+    "case, transpose_b",
+    [
+        # 5 tile rows of N per core: M blocks of 4 rows and of 1.
+        pytest.param(dict(M=1536, N=1280, M_block=4), True, id="in1_transposed-short_last_m_block"),
+        pytest.param(dict(M=1024, N=1216, subblock_h=1, subblock_w=4), False, id="in1-subblock_1x4"),
+    ],
+)
+def test_strided_all_gather_minimal_matmul_gather_in1_blocks(mesh_device, case, transpose_b):
+    assert _run_gather_in1(mesh_device, K=4096, **case, transpose_b=transpose_b) == 1
+
+
+@skip_for_wormhole_b0()
+@skip_for_n_or_less_dev(1)
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize("device_params", [_GATHER_IN1_DEVICE_PARAMS], indirect=True, ids=["fabric_ring"])
+def test_strided_all_gather_minimal_matmul_gather_in1_rejections(mesh_device, expect_error):
+    case = dict(M=64, K=4 * 256, N=64)
+    with expect_error(RuntimeError, "transpose_b needs gather_in1"):
+        _run_gather_in1(mesh_device, **case, transpose_b=True, gather_in1=False)
+    with expect_error(RuntimeError, "gather_in1 does not support"):
+        _run_gather_in1(mesh_device, **case, transpose_b=False, chunks=2)
+    with expect_error(RuntimeError, "gather_in1 requires read_local_slice_from_input"):
+        _run_gather_in1(mesh_device, **case, transpose_b=False, read_local_slice_from_input=False)
+    with expect_error(RuntimeError, "gather_in1 requires subblock_h"):
+        _run_gather_in1(mesh_device, **case, transpose_b=False, subblock_h=2, subblock_w=4)
+    # 48 of K per device: every shard ends inside a tile.
+    for transpose_b in (False, True):
+        with expect_error(RuntimeError, "gather_in1 requires K per device"):
+            _run_gather_in1(mesh_device, **dict(case, K=4 * 48), transpose_b=transpose_b)
+    # 4 K tiles per device against K blocks of 8.
+    with expect_error(RuntimeError, "gather_in1 requires K_block_size"):
+        _run_gather_in1(mesh_device, **dict(case, K=4 * 128), transpose_b=False)
+    # One M block and two N blocks per core.
+    with expect_error(RuntimeError, "gather_in1 with one M block per core"):
+        _run_gather_in1(mesh_device, M=2048, K=4096, N=1024, transpose_b=False)

@@ -14,19 +14,6 @@
 #include "api/tensor/local_tensor_accessor.h"
 #include "experimental/kernel_args.h"
 
-#ifdef ARCH_QUASAR
-// Quasar emulator self-loopback workaround: a NoC transfer whose source and destination are both this
-// core's L1 (a write-back whose storage core is this core) is done with the shared RISC copy helper, which also issues
-// the fence that orders the uncached-alias stores ahead of the semaphore / credit that publishes them. The helper takes
-// uncached-alias addresses (what the DFB getters hand out on Quasar DM); a LocalTensorAccessor base is the
-// plain (cached) L1 address, so normalise both operands first.
-#include "ttnn/operations/kernel_helper_functions/local_l1_copy.hpp"
-#include "internal/local_mem/address_access.h"
-FORCE_INLINE uint32_t l1_uncached(uint32_t addr) {
-    return addr >= MEM_L1_UNCACHED_BASE ? addr : MEM_L1_UNCACHED_BASE + (addr - MEM_L1_BASE);
-}
-#endif
-
 void kernel_main() {
     // RUNTIME ARGS
     const bool is_worker_core = get_arg(args::is_worker_core) == 1;
@@ -35,7 +22,8 @@ void kernel_main() {
         return;
     }
 
-    // in1 / bias are DRAM-sharded: read by bank (this reader's dram_bank_id) at offsets into each tensor.
+    // in1 is DRAM-sharded: read by bank (this reader's dram_bank_id) at offsets into the tensor. The bias is read the
+    // same way when it is sharded like in1, and by page id otherwise (BIAS_READ_BY_PAGE_ID).
     const auto in1_accessor = TensorAccessor(tensor::in1);
 #ifdef FUSE_BIAS
     const auto bias_accessor = TensorAccessor(tensor::bias);
@@ -197,6 +185,32 @@ void kernel_main() {
 #ifdef FUSE_BIAS
     // Operand 1
     dfb_in3.reserve_back(in1_block_w);
+#ifdef BIAS_READ_BY_PAGE_ID
+    // The bias is not DRAM-sharded like in1 (e.g. DRAM interleaved, the ttnn.from_torch default), so in1's bank does
+    // not hold the bias tiles of this reader's columns. Read them by page id through the bias TensorAccessor, as the
+    // batched DRAM-sharded reader does. This reader's columns start at its bank's shard of in1 plus, with
+    // SPLIT_DRAM_BANK, its slice of that shard; columns past the bias width (padding of the last bank) are not read.
+    constexpr auto bias_width_tiles = get_arg(args::bias_width_tiles);
+    const uint32_t bias_entry_bytes = dfb_in3.get_entry_size();
+    // A page is read at the size its own buffer holds it at; in L1 that can be less than a buffer entry.
+    const uint32_t bias_page_bytes = bias_accessor.get_aligned_page_size();
+    const uint32_t bias_start_tile = dram_bank_id * bank_row_stride_tiles + dram_reader_index * reader_width_tiles;
+    uint32_t bias_num_tiles = 0;
+    if (bias_start_tile < bias_width_tiles) {
+        bias_num_tiles = bias_width_tiles - bias_start_tile;
+        if (bias_num_tiles > reader_width_tiles) {
+            bias_num_tiles = reader_width_tiles;
+        }
+    }
+    for (uint32_t t = 0; t < bias_num_tiles; ++t) {
+        noc.async_read(
+            bias_accessor,
+            dfb_in3,
+            bias_page_bytes,
+            {.page_id = bias_start_tile + t},
+            {.offset_bytes = t * bias_entry_bytes});
+    }
+#else
     uint32_t l1_write_addr_in3 = dfb_in3.get_write_ptr();
     uint32_t l1_read_addr_in3 = 0;
 #ifdef SPLIT_DRAM_BANK
@@ -218,6 +232,7 @@ void kernel_main() {
         l1_read_addr_in3 += in3_page_size;
         l1_write_addr_in3 += in3_page_size;
     }
+#endif  // BIAS_READ_BY_PAGE_ID
     // Barrier! make sure the reads are done
     noc.async_read_barrier();
     dfb_in3.push_back(in1_block_w);
@@ -233,7 +248,7 @@ void kernel_main() {
     for (uint32_t i = 0; i < num_shard_to_write_back; ++i) {
         uint32_t l1_read_addr_out = dfb_out.get_read_ptr() + l1_read_addr_out_offset;
         // Raw address needed: the shard sits at the same L1 address on every core, so this core's base is the
-        // remote write address on the storage core (and a local_l1_copy operand on Quasar).
+        // remote write address on the storage core.
         uint32_t l1_write_addr_out_reshard =
             static_cast<uint32_t>(local_mem::detail::AddressAccess::address(out_shard.local_mem()));
 
@@ -248,10 +263,6 @@ void kernel_main() {
 
         const UnicastEndpoint dst_ep;
         uint32_t reshard_dest_local_addr = l1_write_addr_out_reshard;
-#ifdef ARCH_QUASAR
-        // The storage core for this shard is this core: copy with the RISC (see local_l1_copy).
-        const bool reshard_is_local = noc.is_local_bank(in0_mcast_sender_noc_x, in0_mcast_sender_noc_y);
-#endif
 
         for (uint32_t h = 0; h < per_core_M; ++h) {
             // Compute packs subblocks, while tensor shards store complete tile rows.
@@ -272,21 +283,14 @@ void kernel_main() {
                     const uint32_t remaining = per_core_N_reshard_bytes - written;
                     bytes = subblock_bytes < remaining ? subblock_bytes : remaining;
                 }
-#ifdef ARCH_QUASAR
-                if (reshard_is_local) {
-                    local_l1_copy(l1_uncached(reshard_dest_local_addr + written), l1_uncached(source), bytes);
-                } else
-#endif
-                {
-                    noc.async_write(
-                        CoreLocalMem<uint32_t>(source),
-                        dst_ep,
-                        bytes,
-                        {},
-                        {.noc_x = in0_mcast_sender_noc_x,
-                         .noc_y = in0_mcast_sender_noc_y,
-                         .addr = reshard_dest_local_addr + written});
-                }
+                noc.async_write(
+                    CoreLocalMem<uint32_t>(source),
+                    dst_ep,
+                    bytes,
+                    {},
+                    {.noc_x = in0_mcast_sender_noc_x,
+                     .noc_y = in0_mcast_sender_noc_y,
+                     .addr = reshard_dest_local_addr + written});
                 written += bytes;
             }
             l1_read_addr_out += out_tensor_stride_w_bytes;
@@ -306,7 +310,7 @@ void kernel_main() {
     // RoCC buffer), so restore the firmware-default VC (1) through the NOC API. Unlike the path below, this also
     // rewrites the read address/length state; the NOC API has no VC-only restore yet.
     noc.set_async_read_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
-        dram_bank, in1_page_size, {.bank_id = dram_bank_id, .addr = in1_tensor_addr}, NocOptVals{.vc = 1});
+        dram_bank, in1_page_size, {.bank_id = dram_bank_id, .offset_bytes = 0}, NocOptVals{.vc = 1});
 #else
     // Restore only NCRISC read_cmd_buf NOC_CTRL VC to firmware default (VC=1, set in noc_init); a full
     // set_async_read_state would also clobber NOC_TARG_ADDR_* / NOC_AT_LEN_BE sticky regs that the next kernel's

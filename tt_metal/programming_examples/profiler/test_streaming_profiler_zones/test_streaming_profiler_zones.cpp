@@ -7,6 +7,8 @@
 // the mutually exclusive TT_METAL_DEVICE_PROFILER); add TT_METAL_STREAMING_PROFILER_TRACY=1 to check against a
 // connected tracy-capture. Grid and iterations via argv.
 //
+// Hardware: Wormhole or Blackhole; the streaming profiler isn't supported on Quasar.
+//
 // --bench K prices one marker kind on the device instead: K = 0 spin only, 1 empty DeviceZoneScopedN,
 // 2 DeviceRecordEvent, 3 DeviceTimestampedData, 4 / 5 DeviceZoneScopedNIf with an opaque runtime true / false.
 // Each RISC times bursts against its wall clock and the host prints cycles per marker; the K = 0 run with the
@@ -24,13 +26,13 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/experimental/streaming_profiler.hpp>
 #include <internal/mesh_device.hpp>
 
@@ -171,7 +173,7 @@ int main(int argc, char** argv) {
     // Producer-side wall clock, independent of the receiver's decoded-marker zone window.
     const auto t_launch = std::chrono::steady_clock::now();
     {
-        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
         distributed::MeshWorkload workload;
         distributed::MeshCoordinateRange device_range(mesh_device->shape());
         workload.add_program(device_range, std::move(program));

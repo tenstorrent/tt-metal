@@ -221,7 +221,8 @@ def _decode_images(b64_list):
     for b in b64_list or []:
         if "," in b[:64] and b.lstrip().startswith("data:"):
             b = b.split(",", 1)[1]
-        image = Image.open(io.BytesIO(base64.b64decode(b, validate=True))).convert("RGBA")
+        # The API takes PNG/JPEG; restricting the decoders keeps request bytes away from Pillow's other formats
+        image = Image.open(io.BytesIO(base64.b64decode(b, validate=True)), formats=["PNG", "JPEG"]).convert("RGBA")
         condition_size(image, STATE["info"]["size"])
         out.append(image)
     return out or None

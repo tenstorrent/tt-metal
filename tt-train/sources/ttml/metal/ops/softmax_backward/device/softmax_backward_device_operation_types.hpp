@@ -6,7 +6,7 @@
 
 #include <cstdint>
 #include <optional>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
 namespace ttml::metal::ops::softmax_backward::device {
@@ -19,6 +19,7 @@ struct SoftmaxBackwardParams {
 struct SoftmaxBackwardInputs {
     ttnn::Tensor softmax_output;
     ttnn::Tensor upstream_grad;
+    std::optional<ttnn::Tensor> preallocated_output = std::nullopt;
 };
 
 using spec_return_value_t = tt::tt_metal::TensorSpec;

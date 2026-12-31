@@ -9,8 +9,8 @@
 #include <optional>
 #include <string>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 #include <cstdint>
 #include "ttnn/operation.hpp"
 #include "ttnn/operations/data_movement/bcast/bcast_types.hpp"
@@ -20,7 +20,6 @@
 namespace ttnn::prim {
 
 using namespace tt::tt_metal;
-using namespace tt::tt_metal::experimental;
 using namespace tt::constants;
 
 ttnn::device_operation::ProgramArtifacts BcastMultiCoreHWProgramFactory::create_program_artifacts(
@@ -214,7 +213,7 @@ ttnn::device_operation::ProgramArtifacts BcastMultiCoreHWProgramFactory::create_
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    ComputeHardwareConfig compute_hw = ComputeHardwareConfig{};  // legacy ComputeConfigDescriptor{} defaults
+    ComputeHardwareConfig compute_hw = make_bcast_compute_hw_config(a, b, output, IN0, IN1);
     KernelSpec compute{
         .unique_id = COMPUTE,
         // Rung-2 fork of the lent bcast_hw.cpp compute kernel (rotate_half still binds the legacy original).

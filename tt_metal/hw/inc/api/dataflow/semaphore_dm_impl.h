@@ -70,7 +70,7 @@ inline std::uint32_t external_lock_l1_offset(std::uintptr_t l1_offset) {
 inline std::uint32_t cas_ret_slot() {
     std::uint64_t hart;
     asm volatile("csrr %0, mhartid" : "=r"(hart));
-    ASSERT(static_cast<std::uint32_t>(hart) * 4 < MEM_SEM_CAS_RET_SIZE);
+    ASSERT(static_cast<std::uint32_t>(hart) * 4 < MEM_WATCHER_CAS_RET_BASE - MEM_SEM_CAS_RET_BASE);
     return MEM_SEM_CAS_RET_BASE + static_cast<std::uint32_t>(hart) * 4;
 }
 #endif
@@ -100,16 +100,22 @@ __attribute__((always_inline)) inline void down(std::uintptr_t l1_offset, SemSco
     if (scope == SemScope::DM_LOCAL_CACHED) {
 #ifdef ARCH_QUASAR
         auto* word = reinterpret_cast<std::uint32_t*>(l1_offset);
-        std::uint32_t observed = __atomic_load_n(word, __ATOMIC_RELAXED);
-        {
-            SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
-            do {
-                while (observed < value) {
-                    observed = __atomic_load_n(word, __ATOMIC_RELAXED);
-                }
+        const auto sem_id = (l1_offset - MEM_SEM_CACHED_POOL_BASE) / MEM_SEM_CACHED_POOL_ROW;
+        auto* lock_word =
+            reinterpret_cast<std::uint32_t*>(MEM_SEM_CACHED_LOCK_BASE + sem_id * MEM_SEM_CACHED_LOCK_ROW);
+        SYNC_WAIT("SYNC-SEM-WAIT", l1_offset);
+        for (;;) {
+            while (__atomic_load_n(word, __ATOMIC_RELAXED) < value) {
+            }
+            while (__atomic_exchange_n(lock_word, 1u, __ATOMIC_ACQUIRE) != 0) {
+            }
+            if (__atomic_load_n(word, __ATOMIC_RELAXED) >= value) {
                 WAYPOINT("NSDD");
-            } while (!__atomic_compare_exchange_n(
-                word, &observed, observed - value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST));
+                __atomic_fetch_add(word, static_cast<std::uint32_t>(0u - value), __ATOMIC_RELEASE);
+                __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);
+                break;
+            }
+            __atomic_store_n(lock_word, 0u, __ATOMIC_RELEASE);
         }
         SYNC_SIGNAL("SYNC-SEM-SET", l1_offset);
 #else

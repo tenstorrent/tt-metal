@@ -29,14 +29,15 @@ from helpers.llk_params import (
     format_dict,
 )
 from helpers.param_config import parametrize
+from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DEST_SYNC,
     SDPA_EXP_SCALE,
     SDPA_OP,
     SDPA_SOFTPLUS_PARAMS,
+    TILE_COUNT,
     fp32_bits,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -45,7 +46,18 @@ from helpers.utils import passed_test, result_tensor
 TILE_DIMENSIONS = [TILE_DIM, TILE_DIM]
 
 RECIP_OPS = (SdpaOp.RecipIter,)
-EXP_OPS = (SdpaOp.ExpAccurate, SdpaOp.ExpPoly)
+# The calculate_exponential_first_column bodies, which pick their own polynomial degree.
+FIRST_COLUMN_EXP_OPS = (SdpaOp.ExpAccurate, SdpaOp.ExpPoly)
+
+# calculate_exponential_polynomial supports degrees 1 to 4. The first-column wrapper only picks
+# 2 (bf16 Dest) or 4 (fp32 Dest); test_sfpu_sdpa_exp_polynomial drives every degree directly.
+EXP_POLY_DEGREE_OPS = {
+    1: SdpaOp.ExpPolyDeg1,
+    2: SdpaOp.ExpPolyDeg2,
+    3: SdpaOp.ExpPolyDeg3,
+    4: SdpaOp.ExpPolyDeg4,
+}
+EXP_OPS = FIRST_COLUMN_EXP_OPS + tuple(EXP_POLY_DEGREE_OPS.values())
 
 # The exp bodies take their scale as a uint16_t bf16 pattern, so only bf16-exact values
 # keep the golden aligned with the kernel. 0xBF80 is -1.0, which ttnn's sigmoid_sub passes;
@@ -122,6 +134,11 @@ _TOLERANCES = {
     (SdpaOp.Correction, None): ((1.5e-4, 2.5e-2), (1.0e-6, 2.5e-7)),
     (SdpaOp.ExpAccurate, None): ((4.0e-6, 1.2e-2), (1.2e-7, 2.5e-7)),
     (SdpaOp.ExpPoly, None): ((4.0e-6, 1.2e-2), (4.0e-6, 8.0e-6)),
+    # calculate_exponential_polynomial by degree. Degree 1 is ~4.3% off even before packing.
+    (SdpaOp.ExpPolyDeg1, None): ((4.0e-6, 8.6e-2), (4.0e-6, 8.6e-2)),
+    (SdpaOp.ExpPolyDeg2, None): ((4.0e-6, 1.2e-2), (4.0e-6, 4.8e-3)),
+    (SdpaOp.ExpPolyDeg3, None): ((4.0e-6, 1.2e-2), (4.0e-6, 2.0e-4)),
+    (SdpaOp.ExpPolyDeg4, None): ((4.0e-6, 1.2e-2), (4.0e-6, 8.0e-6)),
     (SdpaOp.Softplus, None): ((3.0e-8, 1.0e-2), (3.0e-8, 3.2e-4)),
     (SdpaOp.RecipIter, False): ((2.5e-3, 1.2e-2), (1.2e-7, 2.5e-7)),
     (SdpaOp.RecipIter, True): ((2.5e-3, 1.2e-2), (2.5e-3, 1.2e-2)),
@@ -229,12 +246,14 @@ def _variants():
     ]
     variants += [
         Variant(op, exp_scale_bf16=scale)
-        for op in EXP_OPS
+        for op in FIRST_COLUMN_EXP_OPS
         for scale in EXP_SCALE_BF16_VALUES
     ]
     variants += [Variant(SdpaOp.Softplus, softplus=cfg) for cfg in SOFTPLUS_CONFIGS]
     variants += [
-        Variant(op, dest_sync=DestSync.Full) for op in SdpaOp if op != SdpaOp.Correction
+        Variant(op, dest_sync=DestSync.Full)
+        for op in SdpaOp
+        if op != SdpaOp.Correction and op not in EXP_POLY_DEGREE_OPS.values()
     ]
     return variants
 
@@ -244,6 +263,18 @@ def _variants():
     precision=list(Precision),
 )
 def test_sfpu_sdpa(variant, precision):
+    _run_sfpu_sdpa(variant, precision)
+
+
+def _run_sfpu_sdpa(
+    variant,
+    precision,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
     op = variant.op
 
     formats = InputOutputFormat(precision.data_format, precision.data_format)
@@ -264,26 +295,35 @@ def test_sfpu_sdpa(variant, precision):
         src_A, TILE_DIMENSIONS, stimuli_format=formats.input_format
     ).flatten()
 
-    configuration = TestConfig(
-        "sources/sfpu_sdpa_test.cpp",
-        formats,
-        templates=_templates(variant),
-        variant_stimuli=StimuliConfig(
-            src_A_tilized,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=1,
-            tile_count_B=1,
-            tile_count_res=1,
-        ),
-        dest_acc=precision.dest_acc,
-        unpack_to_dest=precision.unpack_to_dest,
-        disable_format_inference=True,
-        compile_time_formats=True,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        test_config_kwargs={
+            "test_name": "sources/sfpu_sdpa_test.cpp",
+            "formats": formats,
+            "templates": _templates(variant),
+            "runtimes": [TILE_COUNT(1)],
+            "variant_stimuli": StimuliConfig(
+                src_A_tilized,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=1,
+                tile_count_B=1,
+                tile_count_res=1,
+            ),
+            "dest_acc": precision.dest_acc,
+            "unpack_to_dest": precision.unpack_to_dest,
+            "disable_format_inference": True,
+            "compile_time_formats": True,
+        },
     )
-    res_from_L1 = configuration.run().result
+    if is_perf:
+        return
+    res_from_L1 = outcome.result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
     res_tensor = untilize_block(res_tensor, formats.output_format, TILE_DIMENSIONS)
@@ -304,6 +344,23 @@ def test_sfpu_sdpa(variant, precision):
     ), (
         f"column-vector SFPU result does not match golden "
         f"(atol={atol:g}, rtol={rtol:g} for {variant}/{precision.label})"
+    )
+
+
+@parametrize(
+    poly_degree=list(EXP_POLY_DEGREE_OPS),
+    exp_scale_bf16=list(EXP_SCALE_BF16_VALUES),
+    precision=list(Precision),
+)
+def test_sfpu_sdpa_exp_polynomial(poly_degree, exp_scale_bf16, precision):
+    """calculate_exponential_polynomial at every degree it supports, called directly.
+
+    Degrees 1 and 2 preload ln2 into LREG3/LREG4 on Blackhole and 3 and 4 reload it every
+    iteration, so between them they cover both sides of sdpa_can_preload_ln2_constants.
+    """
+    _run_sfpu_sdpa(
+        Variant(EXP_POLY_DEGREE_OPS[poly_degree], exp_scale_bf16=exp_scale_bf16),
+        precision,
     )
 
 
@@ -332,26 +389,30 @@ def _correction_stimulus_tiles(torch_format):
     return [tiles[name].to(torch_format) for name in CORRECTION_TILE_NAMES]
 
 
-def _dest_configurations():
-    """Cover both the four-tile FP32 half-sync layout and the five-tile layout."""
-    return [
-        (Precision.Bf16Dest, DestSync.Half),
-        (Precision.Bf16Dest, DestSync.Full),
-        (Precision.Fp32Dest, DestSync.Half),
-        (Precision.Fp32Dest, DestSync.Full),
-        (Precision.Fp32E2E, DestSync.Half),
-        (Precision.Fp32E2E, DestSync.Full),
-    ]
+# Precision x DestSync covers both the four-tile FP32 half-sync layout and the five-tile layout.
+CORRECTION_DEST_SYNCS = (DestSync.Half, DestSync.Full)
 
 
 # The correction body reads no APPROX, so it takes the Variant default rather than sweeping.
 @parametrize(
-    dest_config=_dest_configurations(),
+    precision=list(Precision),
+    dest_sync=list(CORRECTION_DEST_SYNCS),
     scale_bf16=list(CORRECTION_SCALE_BF16_VALUES),
 )
-def test_sfpu_sdpa_correction(dest_config, scale_bf16):
-    precision, dest_sync = dest_config
+def test_sfpu_sdpa_correction(precision, dest_sync, scale_bf16):
+    _run_sfpu_sdpa_correction(precision, dest_sync, scale_bf16)
 
+
+def _run_sfpu_sdpa_correction(
+    precision,
+    dest_sync,
+    scale_bf16,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+):
     formats = InputOutputFormat(precision.data_format, precision.data_format)
     torch_format = format_dict[formats.input_format]
 
@@ -377,28 +438,41 @@ def test_sfpu_sdpa_correction(dest_config, scale_bf16):
         ]
     )
 
-    configuration = TestConfig(
-        "sources/sfpu_sdpa_test.cpp",
-        formats,
-        templates=_templates(
-            Variant(SdpaOp.Correction, exp_scale_bf16=scale_bf16, dest_sync=dest_sync)
-        ),
-        variant_stimuli=StimuliConfig(
-            src_A_tilized,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=num_tiles,
-            tile_count_B=1,
-            tile_count_res=num_tiles,
-        ),
-        dest_acc=precision.dest_acc,
-        unpack_to_dest=precision.unpack_to_dest,
-        disable_format_inference=True,
-        compile_time_formats=True,
+    outcome = execute_llk(
+        is_perf=is_perf,
+        perf_report=perf_report,
+        run_types=run_types,
+        loop_factor=loop_factor,
+        test_config_kwargs={
+            "test_name": "sources/sfpu_sdpa_test.cpp",
+            "formats": formats,
+            "templates": _templates(
+                Variant(
+                    SdpaOp.Correction,
+                    exp_scale_bf16=scale_bf16,
+                    dest_sync=dest_sync,
+                )
+            ),
+            "runtimes": [TILE_COUNT(num_tiles)],
+            "variant_stimuli": StimuliConfig(
+                src_A_tilized,
+                formats.input_format,
+                src_B,
+                formats.input_format,
+                formats.output_format,
+                tile_count_A=num_tiles,
+                tile_count_B=1,
+                tile_count_res=num_tiles,
+            ),
+            "dest_acc": precision.dest_acc,
+            "unpack_to_dest": precision.unpack_to_dest,
+            "disable_format_inference": True,
+            "compile_time_formats": True,
+        },
     )
-    res_from_L1 = configuration.run().result
+    if is_perf:
+        return
+    res_from_L1 = outcome.result
 
     res_flat = result_tensor(res_from_L1, formats.output_format)
     res_tiles = [

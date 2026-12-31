@@ -7,6 +7,7 @@ from enum import Enum
 from typing import List, Optional, Tuple
 
 import torch
+from helpers.constraints import quasar_sfpu_hardware_format
 from helpers.llk_params import DataFormat, PartialFace, format_dict, format_tile_sizes
 from helpers.pack import (
     pack_bfp8_b,
@@ -51,10 +52,10 @@ L1_PACKERS = {
 }
 
 
-class BfdResource(Enum):
-    UNP0 = "ckernel::trisc::BfdResource::Unp0"
-    UNP1 = "ckernel::trisc::BfdResource::Unp1"
-    PACK0 = "ckernel::trisc::BfdResource::Pack0"
+class BfdId(Enum):
+    UNP0 = "ckernel::trisc::BFD_ID_UNP0"
+    UNP1 = "ckernel::trisc::BFD_ID_UNP1"
+    PACK0 = "ckernel::trisc::BFD_ID_PACK0"
 
 
 class L1AccessMode(Enum):
@@ -136,10 +137,15 @@ class Operand:
         raw_data = torch.tensor(faces_data[: height * width], dtype=dtype).view(
             height, width
         )
+        if self.data_format == DataFormat.Fp8_e4m3:
+            # L1 holds e4m3 (pack_fp8_e4m3); the unpacker reads an e4m3 subnormal as zero
+            raw_data = (
+                raw_data.to(torch.float32).to(torch.float8_e4m3fn).to(torch.float32)
+            )
+            raw_data = torch.where(
+                raw_data.abs() < 2.0**-6, torch.zeros_like(raw_data), raw_data
+            ).to(dtype)
 
-        self._raw_data = raw_data
-
-    def set_data(self, raw_data: torch.Tensor):
         self._raw_data = raw_data
 
     @property
@@ -225,25 +231,23 @@ class Operand:
         )
         return f"[[maybe_unused]] const Operand {self.cpp_name}({hex(self.l1_address)}, {buffer_size});\n"
 
-    def bfd_alloc_and_program(
+    def program_bfd(
         self,
-        engine: BfdResource,
+        engine: BfdId,
         mode: L1AccessMode = L1AccessMode.CONTINUOUS,
         *,
         result_name: Optional[str] = None,
     ) -> str:
-        assignment = f"const auto {result_name} = " if result_name else ""
-        data_format = (
-            DataFormat.Int16
-            if self.data_format == DataFormat.UInt16
-            else self.data_format
-        )
-        return (
-            f"{assignment}ckernel::trisc::bfd_alloc_and_program<{engine.value}, {mode.value}>("
+        data_format = quasar_sfpu_hardware_format(self.data_format)
+        code = (
+            f"ckernel::trisc::program_bfd<{engine.value}, {mode.value}>("
             f"{self.tile_shape.cpp_value}, "
             f"{hex(self.l1_address)} / 16, "
             f"{data_format.cpp_underlying_value});\n"
         )
+        if result_name:
+            code += f"constexpr std::uint8_t {result_name} = {engine.value};\n"
+        return code
 
 
 class OperandRegistry:

@@ -5,6 +5,7 @@
 #pragma once
 #include <cstdint>
 
+#include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/pack.h"
 #include "api/compute/reconfig_data_format.h"
@@ -203,11 +204,11 @@ inline void pack_and_push_two_blocks(
 }
 
 /**
- * Copy tiles from source CB to output CB (reconfig data format for both; copy_tile per tile, then pack).
- * Useful for transferring intermediate results to output buffers or between compute stages.
+ * Copy tiles [tile_base, tile_base + num_tiles) of the fronted source CB to the output CB (reconfig data format for
+ * both; copy_tile per tile, then pack). Reserves and pushes the output; the caller waits for and pops the source.
  */
-inline void pack_tiles_to_output(const uint32_t cb_source, const uint32_t cb_output, const uint32_t num_tiles) {
-    cb_wait_front(cb_source, num_tiles);
+inline void copy_tiles_to_output(
+    const uint32_t cb_source, const uint32_t cb_output, const uint32_t tile_base, const uint32_t num_tiles) {
     cb_reserve_back(cb_output, num_tiles);
 
     pack_reconfig_data_format(cb_output);
@@ -216,12 +217,26 @@ inline void pack_tiles_to_output(const uint32_t cb_source, const uint32_t cb_out
     copy_init(cb_source);
     for (uint32_t tile_idx = 0; tile_idx < num_tiles; ++tile_idx) {
         tile_regs_acquire();
-        copy_tile(cb_source, tile_idx, /* register idx */ 0);
+        copy_tile(cb_source, tile_base + tile_idx, /* register idx */ 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(/* register idx */ 0, cb_output);
         tile_regs_release();
     }
     cb_push_back(cb_output, num_tiles);
-    cb_pop_front(cb_source, num_tiles);
+}
+
+// DEST[reg] = the sum of the first num_tiles tiles of cb_in, with DEST[reg + 1] as scratch. Leaves SrcA on cb_in, so
+// the caller reconfigures it for its next copy.
+inline void sum_tiles_to_dest(const uint32_t cb_in, const uint32_t num_tiles, const uint32_t reg) {
+    const uint32_t scratch_reg = reg + 1U;
+    reconfig_data_format_srca(cb_in);
+    copy_init(cb_in);
+    copy_tile(cb_in, /* tile_idx */ 0, reg);
+    for (uint32_t tile = 1; tile < num_tiles; ++tile) {
+        copy_init(cb_in);
+        copy_tile(cb_in, tile, scratch_reg);
+        add_binary_tile_init();
+        add_binary_tile(reg, scratch_reg, reg);
+    }
 }

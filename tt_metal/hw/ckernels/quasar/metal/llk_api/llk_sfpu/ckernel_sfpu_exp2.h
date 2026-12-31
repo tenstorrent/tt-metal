@@ -7,10 +7,13 @@
 
 #include <cstdint>
 #include <limits>
+#include <type_traits>
 
 #include "ckernel_sfpu_exp.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_dest.h"
+#include "ckernel_sfpu_operand.h"
 
 namespace ckernel::sfpu {
 
@@ -36,10 +39,8 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
     r = 0x1.41cp-13f;
     r = r * f + 0x1.5f4p-10f;
     r = r * f + 0x1.3b4p-7f;
-    // Quasar: the Blackhole abs + copysgn pair relies on Blackhole's sign-magnitude integer behaviour (see
-    // _sfpu_exp_fp32_accurate_ in ckernel_sfpu_exp.h), and SFPCAST SM32_TO_INT32 maps the sign-magnitude -0
-    // that x in (-0.5, 0) rounds to onto INT_MIN (sfpi_constants.h). j is an integer-valued float in
-    // [-32767, 32767], so take i from j instead.
+    // Quasar: the Blackhole abs + copysgn pair relies on Blackhole's sign-magnitude integer behaviour.
+    // j is an integer-valued float in [-32767, 32767], so take i from j instead.
     _sfpu_round_to_nearest_int32_(j, i);
     y = r * f + sfpi::vConstFloatPrgm2;
     r = y * f + sfpi::vConstFloatPrgm1;
@@ -60,11 +61,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
                 // Underflow, including subnormals.
                 y = 0.0f;
             }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -114,7 +115,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // SFPSTORE truncates fp32→bf16; round explicitly so the bf16 result matches
     // a faithful nearest-even rounding of the fp32 mathematical value, and so
@@ -126,6 +127,38 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
 sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x) {
     return _sfpu_exp2_bf16_(x, EXP_21F_BF16_C0, EXP_21F_BF16_C1, EXP_21F_BF16_C2);
 }
+
+// Whether BF16 DEST runs the generated exp2 kernel as one call over the whole tile.
+inline constexpr bool exp2_bf16_whole_tile = false;
+
+/** @brief Exp2 (2^x) math policy, shared by Dest and SrcS. IS_FP32: 32-bit register; false rounds to bfloat16. */
+template <bool IS_FP32>
+struct Exp2Math {
+    using value_type = sfpi::vFloat;
+
+    static void init_op() {
+        if constexpr (IS_FP32) {
+            // Coefficients for minimax polynomial.
+            sfpi::vConstFloatPrgm0 = 0x1.62e42ep-1f;
+            sfpi::vConstFloatPrgm1 = 0x1.ebfba0p-3f;
+            sfpi::vConstFloatPrgm2 = 0x1.c6afd8p-5f;
+        }
+    }
+
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat v) {
+        if constexpr (IS_FP32) {
+            return _sfpu_exp2_fp32_accurate_(v);
+        } else {
+            return _sfpu_exp2_bf16_(v);
+        }
+    }
+};
+
+/** @brief Math of op::Exp2 on Dest and SrcS: fp32-accurate on F32, the bf16 kernel on a 16-bit layout. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Exp2, LAYOUT> {
+    using type = Exp2Math<LAYOUT == sfpi::DataLayout::F32>;
+};
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_exp2() {
@@ -141,6 +174,30 @@ inline void calculate_exp2() {
         sfpi::dst_reg++;
     }
 }
+
+/** @brief Dest exp2 op type: its own row loop, which is not unrolled. */
+template <bool IS_FP32, sfpi::DataLayout LAYOUT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
+struct SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>
+    : SfpuDestOpBase<SfpuDestOp<Exp2Math<IS_FP32>, LAYOUT, ITERATIONS, TILE_SHAPE>, 1 /*ARITY*/> {
+    static_assert(
+        std::is_same_v<sfpi::vFloat, layout_value_t<LAYOUT>>, "this SFPU op does not take tiles of this Dest layout");
+
+    static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
+
+    static void init_op() { Exp2Math<IS_FP32>::init_op(); }
+    static void calculate() { row_loop(); }
+
+    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
+    // holds the loop is also emitted out of line.
+    static void row_loop() {
+        using Math = Exp2Math<IS_FP32>;
+        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
+        for (int d = 0; d < ITERATIONS; d++) {
+            calculate_operands<Math, 1 /*ITERATIONS*/>(math_setup<Math>(), Operand{}, Operand{});
+            sfpi::dst_reg++;
+        }
+    }
+};
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
 inline void exp2_init() {

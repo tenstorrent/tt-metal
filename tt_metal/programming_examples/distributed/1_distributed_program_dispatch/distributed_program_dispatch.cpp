@@ -2,10 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/mesh_workload.hpp>
-#include <tt-metalium/mesh_coord.hpp>
+// Hardware: needs a 2x4 mesh (8 devices, for example a T3K). On other systems it exits with code 77 (skipped).
+
+#include "hardware_requirements.hpp"
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 // Stand-alone example demonstrating usage of native multi-device TT-Metalium APIs
 // for issuing a program dispatch across a mesh of devices.
@@ -13,8 +16,10 @@ int main() {
     using namespace tt::tt_metal;
     using namespace tt::tt_metal::distributed;
 
-    auto mesh_device = MeshDevice::create(MeshDeviceConfig(MeshShape(2, 4)));
-    auto& cq = mesh_device->mesh_command_queue();
+    const MeshShape mesh_shape(2, 4);
+    examples::require_hardware(mesh_shape);
+    auto mesh_device = MeshDevice::create(MeshDeviceConfig(mesh_shape));
+    auto& cq = mesh_device->mesh_command_queue(0);
 
     // In a typical single-device fashion, instantiate a program with
     // an example compute kernel targeting a 2x2 core range.

@@ -4,10 +4,16 @@
 
 #include "ttnn/operations/data_movement/non_zero_indices/device/non_zero_indices_program_factory.hpp"
 
+#include <string>
+#include <utility>
+
 #include <ttnn/tensor/types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::prim {
 
@@ -19,11 +25,14 @@ constexpr uint32_t TILE_H = 32;
 constexpr uint32_t TILE_W = 32;
 
 // Compute geometry parameters for the given input tensor.
-// Returns the input CB page size and fills:
-//   - geom_args: the non-buffer runtime args starting at arg[3] (after the three Buffer* args)
+// Returns the input scratchpad size (one page) and fills:
+//   - geom_args: the reader's named runtime args (name, value); the set depends on the input layout
 //   - aligned_output_bytes: aligned byte size of the output indices buffer page
 uint32_t compute_geometry(
-    const Tensor& input, const Tensor& out_indices, std::vector<uint32_t>& geom_args, uint32_t& aligned_output_bytes) {
+    const MeshTensor& input,
+    const MeshTensor& out_indices,
+    std::vector<std::pair<std::string, uint32_t>>& geom_args,
+    uint32_t& aligned_output_bytes) {
     const bool is_tile = (input.layout() == Layout::TILE);
     const auto& lshape = input.logical_shape();
     const auto& pshape = input.padded_shape();
@@ -51,13 +60,14 @@ uint32_t compute_geometry(
         const uint32_t num_rows = lshape[0] * lshape[1] * lshape[2];
 
         geom_args = {
-            aligned_output_bytes,
-            num_rows,
-            elements_per_page,
-            aligned_page_size,
-            shards_per_row,
-            lshape[1],   // logical_N: N-dimension for (b,n,h,c) index decomposition
-            lshape[2]};  // logical_H: H-dimension for (b,n,h,c) index decomposition
+            {"aligned_output_bytes", aligned_output_bytes},
+            {"total_rows", num_rows},
+            {"elements_per_page", elements_per_page},
+            {"aligned_page_size", aligned_page_size},
+            {"shards_per_row", shards_per_row},
+            {"logical_N", lshape[1]},  // N-dimension for (b,n,h,c) index decomposition
+            {"logical_H", lshape[2]},  // H-dimension for (b,n,h,c) index decomposition
+        };
         return aligned_page_size;
     }
     const uint32_t tile_page_size = input.mesh_buffer().aligned_page_size();
@@ -69,113 +79,128 @@ uint32_t compute_geometry(
     const uint32_t num_tile_rows = pshape[2] / TILE_H;
     const uint32_t num_tile_cols = pshape[3] / TILE_W;
 
-    geom_args = {aligned_output_bytes, B, N, logical_H, logical_C, num_tile_rows, num_tile_cols, tile_page_size};
+    geom_args = {
+        {"aligned_output_bytes", aligned_output_bytes},
+        {"B", B},
+        {"N", N},
+        {"logical_H", logical_H},
+        {"logical_C", logical_C},
+        {"num_tile_rows", num_tile_rows},
+        {"num_tile_cols", num_tile_cols},
+        {"tile_page_size", tile_page_size},
+    };
     return tile_page_size;
 }
 
 }  // namespace
 
-ProgramDescriptor NonZeroIndicesProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts NonZeroIndicesProgramFactory::create_program_artifacts(
     const NonzeroParams& /*operation_attributes*/, const NonzeroInputs& tensor_args, NonzeroResult& output_tensors) {
-    const auto& input = tensor_args.input;
-    const auto& out_num_indices = std::get<0>(output_tensors);
-    const auto& out_indices = std::get<1>(output_tensors);
+    const auto& input_mesh_tensor = tensor_args.input.mesh_tensor();
+    const auto& out_num_indices_mesh_tensor = std::get<0>(output_tensors).mesh_tensor();
+    const auto& out_indices_mesh_tensor = std::get<1>(output_tensors).mesh_tensor();
 
-    const bool is_tile = (input.layout() == Layout::TILE);
+    const bool is_tile = (input_mesh_tensor.layout() == Layout::TILE);
 
-    std::vector<uint32_t> geom_args;
+    std::vector<std::pair<std::string, uint32_t>> geom_args;
     uint32_t aligned_output_bytes = 0;
-    const uint32_t input_page_size = compute_geometry(input, out_indices, geom_args, aligned_output_bytes);
+    const uint32_t input_page_size =
+        compute_geometry(input_mesh_tensor, out_indices_mesh_tensor, geom_args, aligned_output_bytes);
 
-    const CoreCoord core = {0, 0};
-    const CoreRangeSet core_ranges{CoreRange{core, core}};
+    const NodeCoord node = {0, 0};
 
-    constexpr uint32_t input_cb_index = 0;
-    constexpr uint32_t output_cb_index_0 = 1;
-    constexpr uint32_t output_cb_index_1 = 2;
+    // Resource names
+    const KernelSpecName READER{"reader"};
+    const ScratchpadSpecName INPUT_SP{"input"};
+    const ScratchpadSpecName COUNT_SP{"count"};
+    const ScratchpadSpecName INDICES_SP{"indices"};
+    const TensorParamName INPUT{"input"};
+    const TensorParamName OUT_NUM_INDICES{"out_num_indices"};
+    const TensorParamName OUT_INDICES{"out_indices"};
 
-    const tt::DataFormat input_cb_data_format = datatype_to_dataformat_converter(input.dtype());
-    const tt::DataFormat output_cb_data_format = datatype_to_dataformat_converter(DataType::UINT32);
+    // The reader is the only kernel that touches these buffers, and none of them passes data between kernels:
+    // the NoC fills `input` and the CPU scans it; the CPU fills `count` and `indices` and the NoC copies them
+    // out. So each is a scratchpad rather than a dataflow buffer (Quasar rejects a data-movement kernel that
+    // both fills and drains the same dataflow buffer). No data format is set: no compute kernel reads them.
 
-    ProgramDescriptor desc;
+    // One input page (row-major page or tile). A barrier follows each read, so one page is enough.
+    ScratchpadSpec input_sp{.unique_id = INPUT_SP, .size_per_node = input_page_size};
+    // The count tensor's single 32-byte page.
+    ScratchpadSpec count_sp{.unique_id = COUNT_SP, .size_per_node = 32};
+    // Every index tuple, staged before one NoC write (worst case: all elements non-zero, volume x 4 x 4 bytes).
+    ScratchpadSpec indices_sp{.unique_id = INDICES_SP, .size_per_node = aligned_output_bytes};
 
-    // Input CB: single-buffered (barrier is issued after each read, no overlap benefit from double-buffering)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = input_page_size,
-        .core_ranges = core_ranges,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = input_cb_index,
-            .data_format = input_cb_data_format,
-            .page_size = input_page_size,
-        }}},
-    });
-
-    // Output CB 0: count tensor (32 bytes fixed)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * 32,
-        .core_ranges = core_ranges,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index_0,
-            .data_format = output_cb_data_format,
-            .page_size = 32,
-        }}},
-    });
-
-    // Output CB 1: indices staging buffer (worst case: all elements non-zero → volume × 4 × 4 bytes)
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = 2 * aligned_output_bytes,
-        .core_ranges = core_ranges,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_index_1,
-            .data_format = output_cb_data_format,
-            .page_size = aligned_output_bytes,
-        }}},
-    });
-
-    KernelDescriptor::Defines defines = {{"NUM_BYTES", std::to_string(input.element_size())}};
+    KernelSpec::CompilerOptions::Defines defines = {{"NUM_BYTES", std::to_string(input_mesh_tensor.element_size())}};
     if (is_tile) {
-        defines.push_back({"INPUT_IS_TILE", "1"});
+        defines.insert({"INPUT_IS_TILE", "1"});
     }
     // IS_FLOAT: -0.0 has a non-zero bit pattern (sign bit set, all others clear).
     // The kernel must mask the sign bit before the != 0 check so that -0.0 is
     // treated as zero, matching torch.nonzero() semantics.
-    if (is_floating_point(input.dtype())) {
-        defines.push_back({"IS_FLOAT", "1"});
+    if (is_floating_point(input_mesh_tensor.dtype())) {
+        defines.insert({"IS_FLOAT", "1"});
     }
 
-    std::vector<uint32_t> compile_time_args = {
-        static_cast<uint32_t>(input_cb_index),
-        static_cast<uint32_t>(output_cb_index_0),
-        static_cast<uint32_t>(output_cb_index_1),
+    // The runtime-arg set follows the INPUT_IS_TILE define: the ROW_MAJOR and TILE kernel paths read
+    // different geometry args.
+    // Geometry args are fixed by the tensor spec (part of the program cache key).
+    KernelSpec::RuntimeArgSchema runtime_arg_schema;
+    KernelRunArgs reader_run_args{.kernel = READER};
+    for (const auto& [name, value] : geom_args) {
+        runtime_arg_schema.runtime_arg_names.push_back(name);
+        reader_run_args.runtime_arg_values[name][node] = value;
+    }
+
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/data_movement/non_zero_indices/device/kernels/dataflow/"
+            "non_zero_indices_sc_reader.cpp",
+        .compiler_options =
+            {
+                .defines = std::move(defines),
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = INPUT_SP, .accessor_name = "input"},
+                ScratchpadBinding{.scratchpad_spec_name = COUNT_SP, .accessor_name = "count"},
+                ScratchpadBinding{.scratchpad_spec_name = INDICES_SP, .accessor_name = "indices"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = OUT_NUM_INDICES, .accessor_name = "out_num_indices"},
+                TensorBinding{.tensor_parameter_name = OUT_INDICES, .accessor_name = "out_indices"},
+            },
+        .runtime_arg_schema = std::move(runtime_arg_schema),
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    TensorAccessorArgs(*input.buffer()).append_to(compile_time_args);
-    TensorAccessorArgs(*out_num_indices.buffer()).append_to(compile_time_args);
-    TensorAccessorArgs(*out_indices.buffer()).append_to(compile_time_args);
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/data_movement/non_zero_indices/device/kernels/dataflow/"
-        "non_zero_indices_sc_reader.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = core_ranges;
-    reader_desc.compile_time_args = std::move(compile_time_args);
-    reader_desc.defines = std::move(defines);
-    reader_desc.config = ReaderConfigDescriptor{};
+    ProgramSpec spec{
+        .name = "non_zero_indices",
+        .kernels = {std::move(reader)},
+        .scratchpads = {input_sp, count_sp, indices_sp},
+        .tensor_parameters =
+            {
+                TensorParameter{.unique_id = INPUT, .spec = input_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUT_NUM_INDICES, .spec = out_num_indices_mesh_tensor.tensor_spec()},
+                TensorParameter{.unique_id = OUT_INDICES, .spec = out_indices_mesh_tensor.tensor_spec()},
+            },
+        .work_units =
+            {
+                WorkUnitSpec{.name = "main", .kernels = {READER}, .target_nodes = node},
+            },
+    };
 
-    // Buffer* slots are auto-patched by the framework on program cache hits.
-    // Geometry uint32_t args are fixed by the tensor spec (part of the program cache key).
-    std::vector<std::variant<uint32_t, Buffer*>> runtime_args_list;
-    runtime_args_list.reserve(3 + geom_args.size());
-    runtime_args_list.push_back(input.buffer());
-    runtime_args_list.push_back(out_num_indices.buffer());
-    runtime_args_list.push_back(out_indices.buffer());
-    for (uint32_t v : geom_args) {
-        runtime_args_list.push_back(v);
-    }
-    reader_desc.emplace_runtime_args(core, runtime_args_list);
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args)};
+    run_args.tensor_args = {
+        {INPUT, input_mesh_tensor},
+        {OUT_NUM_INDICES, out_num_indices_mesh_tensor},
+        {OUT_INDICES, out_indices_mesh_tensor},
+    };
 
-    desc.kernels.push_back(std::move(reader_desc));
-    return desc;
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::prim

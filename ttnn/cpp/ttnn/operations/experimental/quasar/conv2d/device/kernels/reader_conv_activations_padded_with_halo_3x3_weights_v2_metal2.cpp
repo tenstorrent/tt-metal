@@ -15,6 +15,7 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/tensor_accessor.h"
 #include "experimental/kernel_args.h"
+#include "api/scratchpad.h"
 #include "conv_reader_common.hpp"
 
 void kernel_main() {
@@ -44,18 +45,22 @@ void kernel_main() {
 
     // Reader-indices base. On the resident (L1) path the config slice already lives in L1, so it is
     // reached by base address from a local TensorAccessor (tensor::reader_indices) — no borrowed CB.
-    // On the DRAM-config path the slice is DMA'd into a fresh L1 DFB (dfb::reader_indices) first.
+    // On the DRAM-config path the slice is DMA'd into a private L1 scratchpad (scratch::reader_indices_scratch)
+    // first.
     volatile tt_l1_ptr uint32_t* packed_reader_indices_ptr;
 #ifdef CONFIG_TENSOR_IN_DRAM
-    DataflowBuffer cb_reader_idx(dfb::reader_indices);
-    packed_reader_indices_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_reader_idx.get_write_ptr());
+    Scratchpad<uint32_t> reader_idx_scratch(scratch::reader_indices_scratch);
     {
         const auto config_accessor = TensorAccessor(tensor::reader_indices);
         constexpr uint32_t config_page_size = get_arg(args::config_page_size);
-        Noc().async_read(config_accessor, cb_reader_idx, config_page_size, {.page_id = core_index}, {});
+        Noc().async_read(
+            config_accessor, reader_idx_scratch, config_page_size, {.page_id = core_index}, {.offset_bytes = 0});
         Noc().async_read_barrier();
-        cb_reader_idx.push_back(1);
     }
+    // The indices were written by the NoC, so the CPU must not read them from its caches. The lock drops the
+    // cached lines when taken and lasts until kernel_main returns; the indices are read-only.
+    const auto reader_idx_lock = reader_idx_scratch.scoped_lock(0, reader_idx_scratch.size());
+    packed_reader_indices_ptr = &reader_idx_scratch[0];
 #else
     packed_reader_indices_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
         noc_address_backend::extract_local_address(TensorAccessor(tensor::reader_indices).get_noc_addr(0)));
@@ -86,18 +91,17 @@ void kernel_main() {
 
     uint32_t reader_idx = 0;
 
-    // TODO: need to make the read coalescing optimization cleaner
-    // pass coalesce_window_inner_reads as a compile time arg and num_coalesced_reads so we can constexpr the if
-    // currently works for the case of num_coalesced_reads == weight_size_w since these reads are contiguous on both
-    // src/dst side we check if window_inner == weight_size_w to make sure coalescing is legal along full window_inner
-    // so the loop can be removed
-    constexpr uint32_t num_coalesced_reads = weight_size_w;
-    constexpr uint32_t coalesced_read_bytes =
-        ((dilation_w == 1) ? num_coalesced_reads * conv_act_c_read_bytes : conv_act_c_read_bytes);
+    // Coalesce the weight_size_w sticks of a kernel row into a single read when they are contiguous on both src/dst
+    // side and fit in one NoC burst; otherwise fall back to one read per stick.
     // the conditional selecting between coalescing and no-colescing must be constexpr to that compiler can optimized
     // the other path away this has shown to be a big perf win
+    constexpr bool coalesce_reads = coalesce_kernel_w_reads<dilation_w, weight_size_w, conv_act_c_read_bytes>();
+    constexpr uint32_t num_coalesced_reads = coalesce_reads ? weight_size_w : 1;
+    constexpr uint32_t coalesced_read_bytes = num_coalesced_reads * conv_act_c_read_bytes;
+    // Activation reuse lays out full kernel rows; split them into per-stick reads when they cannot be coalesced.
+    constexpr uint32_t kernel_w_num_reads = (dilation_w == 1) ? weight_size_w / num_coalesced_reads : 1;
 
-    // coalesce reads along weight_size_w. The resident activation shard is reached by L1 base address
+    // The resident activation shard is reached by L1 base address
     // from a local TensorAccessor (tensor::act_sharded), not a borrowed self-loop CB.
     uint32_t act_l1_read_addr = noc_address_backend::extract_local_address(TensorAccessor(tensor::act_sharded).get_noc_addr(0));
 
@@ -155,7 +159,7 @@ void kernel_main() {
                 // by window_outer_offset internally.
                 read_activation_data<
                     sliced_inner_dim,
-                    dilation_w,
+                    coalesce_reads,
                     coalesced_read_bytes,
                     conv_act_c_read_bytes,
                     act_block_w_extra_align_bytes,
@@ -175,7 +179,9 @@ void kernel_main() {
                 cb_act.push_back(act_block_num_tiles);
             } else {
                 read_sticks_activation_reuse<
+                    dilation_w,
                     coalesced_read_bytes,
+                    kernel_w_num_reads,
                     conv_act_c_read_bytes,
                     act_block_w_extra_align_bytes,
                     window_outer_offset,

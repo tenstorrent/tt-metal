@@ -27,7 +27,6 @@ Examples:
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 import time
 from pathlib import Path
@@ -276,12 +275,6 @@ def _validate_args(args: argparse.Namespace, cache_root: Path) -> None:
     cache_root.mkdir(parents=True, exist_ok=True)
 
 
-def _ensure_fabric_env() -> None:
-    if not os.environ.get("TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"):
-        os.environ["TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS"] = "30000"
-        logger.info("Set TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=30000")
-
-
 def _warm(
     *,
     model_path: Path,
@@ -296,7 +289,6 @@ def _warm(
     bspm_budget: float = 3.5,
     fold_rmsnorm_weights: bool = False,
 ) -> None:
-    _ensure_fabric_env()
     device_params = {"fabric_config": ttnn.FabricConfig.FABRIC_2D}
     with LazyStateDict(model_path) as state_dict:
         with bh_2d_mesh_device_context(device_params) as mesh_device:
@@ -390,7 +382,6 @@ def _verify(
     if not cache_root.is_dir():
         logger.error("cache-root must exist for --verify: {}", cache_root)
         return False
-    _ensure_fabric_env()
     device_params = {"fabric_config": ttnn.FabricConfig.FABRIC_2D}
     try:
         provider = CacheWeightProvider(

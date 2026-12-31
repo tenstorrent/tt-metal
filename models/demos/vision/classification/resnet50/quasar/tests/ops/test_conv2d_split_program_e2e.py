@@ -25,8 +25,7 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 PCC = 0.99
 
@@ -47,20 +46,6 @@ def _run(
 ):
     device = mesh_device
     torch.manual_seed(0)
-
-    # WH split-path hang guard (centralized for every _run caller: e2e_pure, e2e_bias_relu, e2e_shapes, and the
-    # gap tests). On WH the split path's Program A (conv_tilize_only) drives the regular datacopy tilize_block,
-    # whose MATH<->PACK DEST-sync deadlocks on the 4x4 stem-like geometry -- MATH frozen in
-    # _llk_math_dest_section_done_, PACK in the pack MOP, drain_out waiting (watcher CWFW/UPTD/MWDD/K).
-    # Confirmed genuine with TT_METAL_LLK_ASSERTS=1 (no assert fires). It's a WH LLK/HW tilize stall
-    # (transpose_wh_rm first-tilize family), NOT the WH model path -- Quasar takes the ARCH_QUASAR tilize
-    # branch these tests validate. Imperative xfail so the WH sweep never runs the deadlock. Scoped to 4x4
-    # (every confirmed hang); 3x3 split cases (deep_k) are left to run -- widen this if they hang too.
-    if is_wormhole_b0() and use_split and tuple(kernel_size) == (4, 4):
-        pytest.xfail(
-            "WH split-path Program A (conv_tilize_only) regular tilize_block MATH<->PACK DEST-sync deadlock on "
-            "the 4x4 stem-like geometry (LLK/HW, confirmed with llk asserts on). Not the WH model path."
-        )
 
     batch_size = 1
     # stride 1: out = in + 2*pad - kernel + 1  ->  in = out + kernel - 1 - 2*pad
@@ -176,7 +161,12 @@ def test_quasar_conv2d_split_program_e2e_bias_relu(mesh_device):
 # Quasar emulator (read_activation_data mis-reads beyond ~4 M-tiles in one gather). Harmless on WH/BH.
 _LARGER_SHAPES = [
     dict(in_channels=32, out_channels=128, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),  # N=4t
-    dict(in_channels=32, out_channels=256, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),  # N=8t
+    # N=8t. With bias_relu this row (shapes[bias_relu-N256_k4x4]) is the wide-N fused-bias case. History, kept in case
+    # it shows again on the emulator: the fused-bias matmul program hung at program completion for wide N
+    # (out_channels >= 256; pure wide N and bias with N <= 4 tiles passed). out_block_h=1 avoided the hang but
+    # transposed the output. Fix direction: the wide-N epilogue of bmm_large_block_zm_fused_bias_activation_metal2,
+    # and / or the output order when out_block_h < per_core_M, so that N can be blocked.
+    dict(in_channels=32, out_channels=256, kernel_size=(4, 4), out_h=16, out_w=32, act_block_h_override=128),
     dict(in_channels=32, out_channels=64, kernel_size=(3, 3), out_h=16, out_w=32, act_block_h_override=128),  # 3x3 K=9t
     dict(in_channels=64, out_channels=64, kernel_size=(3, 3), out_h=16, out_w=32, act_block_h_override=128),  # K=18t
     dict(in_channels=32, out_channels=64, kernel_size=(4, 4), out_h=32, out_w=32, act_block_h_override=128),  # M=1024
@@ -234,28 +224,6 @@ def test_quasar_gap_deep_k_over_32(mesh_device, in_channels, cid):
         out_h=8,
         out_w=16,  # small spatial to minimize L1 (act CB = act_block_h*full_K, weights = full_K*N)
         act_block_h_override=32,  # 1 tile -> <=4 M-tiles/gather (isolate the K gap from the reader gap)
-    )
-
-
-@pytest.mark.timeout(1200)
-@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_quasar_gap_wide_n_fused_bias(mesh_device):
-    """GAP 2 — wide N (out_channels >= 256, N >= 8 tiles) + FUSED bias.
-
-    Program B's fused-bias matmul HANGS at program completion for wide N (pure wide-N and bias N<=4 pass).
-    Shrinking the M block (out_block_h=1) avoids the hang but TRANSPOSES the output on Quasar
-    (a multi-M-block output-order bug). FIX DIRECTION: the fused-bias wide-N epilogue in
-    bmm_large_block_zm_fused_bias_activation_metal2 (compute-kernel DPRINT is no-op'd there), and/or the
-    out_block_h<per_core_M transpose so N can be blocked.
-    """
-    _run(
-        mesh_device,
-        with_bias_relu=True,
-        out_channels=256,  # N = 8 tiles
-        kernel_size=(4, 4),
-        out_h=16,
-        out_w=32,
-        act_block_h_override=128,
     )
 
 

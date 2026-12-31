@@ -113,6 +113,7 @@ void bind_normalization_softmax_operation(nb::module_& mod) {
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration for the output tensor. If not provided, inherits from input tensor.
                 compute_kernel_config (DeviceComputeKernelConfig, optional): Compute kernel configuration for the operation.
                 numeric_stable (bool, optional): Whether to use numerically stable softmax computation. Defaults to True.
+                fast_and_approximate_mode (bool, optional): FLOAT32 only. `False` runs every step on the SFPU in full float32 and requires `fp32_dest_acc_en=True`. `True` keeps the scale, mask and max subtraction on the SFPU and runs the row sum and the final multiply on the FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow with the logit size; with `fp32_dest_acc_en=False` it runs the FPU path throughout. Softmax over another dimension uses the same split and requires `fp32_dest_acc_en=True`. No effect for other data types. On Quasar `ttnn.softmax` always takes the FPU path; `ttnn.experimental.quasar.softmax` computes FLOAT32 on the SFPU. Defaults to False.
 
             Returns:
                 ttnn.Tensor: Output tensor with softmax applied along the specified dimension.
@@ -147,13 +148,15 @@ void bind_normalization_softmax_operation(nb::module_& mod) {
             int,
             const std::optional<ttnn::MemoryConfig>&,
             std::optional<const DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::softmax),
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim") = -1,
         nb::kw_only(),
         nb::arg("memory_config") = nb::none(),
         nb::arg("compute_kernel_config").noconvert() = nb::none(),
-        nb::arg("numeric_stable").noconvert() = true);
+        nb::arg("numeric_stable").noconvert() = true,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 // Softmax with scale and mask
@@ -180,6 +183,7 @@ void bind_normalization_softmax_scale_mask_operation(nb::module_& mod) {
                 is_causal_mask (bool, optional): Whether the mask is a causal mask. Defaults to False.
                 compute_kernel_config (DeviceComputeKernelConfig, optional): Compute kernel configuration for the operation.
                 numeric_stable (bool, optional): Whether to use numerically stable softmax computation. Defaults to True.
+                fast_and_approximate_mode (bool, optional): FLOAT32 only. `False` runs every step on the SFPU in full float32 and requires `fp32_dest_acc_en=True`. `True` keeps the scale, mask and max subtraction on the SFPU and runs the row sum and the final multiply on the FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow with the logit size; with `fp32_dest_acc_en=False` it runs the FPU path throughout. No effect for other data types. On Quasar `ttnn.softmax` always takes the FPU path; `ttnn.experimental.quasar.softmax` computes FLOAT32 on the SFPU. Defaults to False.
 
             Returns:
                 ttnn.Tensor: Output tensor with the fused scale-mask-softmax operation applied.
@@ -220,6 +224,7 @@ void bind_normalization_softmax_scale_mask_operation(nb::module_& mod) {
             const std::optional<ttnn::MemoryConfig>&,
             bool,
             std::optional<const DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::scale_mask_softmax),
         nb::arg("input_tensor").noconvert(),
         nb::arg("scale") = nb::none(),
@@ -228,7 +233,8 @@ void bind_normalization_softmax_scale_mask_operation(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("is_causal_mask") = false,
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("numeric_stable") = true);
+        nb::arg("numeric_stable") = true,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 // Softmax in-place operation
@@ -250,6 +256,7 @@ void bind_normalization_softmax_inplace_operation(nb::module_& mod) {
                 program_config (SoftmaxProgramConfig, optional): Program configuration for the operation. Defaults to SoftmaxDefaultProgramConfig().
                 compute_kernel_config (DeviceComputeKernelConfig, optional): Compute kernel configuration for the operation.
                 numeric_stable (bool, optional): Whether to use numerically stable softmax computation. Defaults to True.
+                fast_and_approximate_mode (bool, optional): FLOAT32 only. `False` runs every step on the SFPU in full float32 and requires `fp32_dest_acc_en=True`. `True` keeps the scale, mask and max subtraction on the SFPU and runs the row sum and the final multiply on the FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow with the logit size; with `fp32_dest_acc_en=False` it runs the FPU path throughout. No effect for other data types. On Quasar `ttnn.softmax` always takes the FPU path; `ttnn.experimental.quasar.softmax` computes FLOAT32 on the SFPU. Defaults to False.
 
             Returns:
                 ttnn.Tensor: The same tensor as input with softmax applied in-place.
@@ -281,13 +288,15 @@ void bind_normalization_softmax_inplace_operation(nb::module_& mod) {
             int,
             const SoftmaxProgramConfig&,
             std::optional<const DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::softmax_in_place),
         nb::arg("input_tensor").noconvert(),
         nb::arg("dim") = -1,
         nb::kw_only(),
         nb::arg("program_config") = nb::cast(SoftmaxDefaultProgramConfig{}),
         nb::arg("compute_kernel_config") = nb::none(),
-        nb::arg("numeric_stable") = true);
+        nb::arg("numeric_stable") = true,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 // Softmax with scale and mask in-place operation
@@ -314,6 +323,7 @@ void bind_normalization_softmax_scale_mask_inplace_operation(nb::module_& mod) {
                 is_causal_mask (bool, optional): Whether the mask is a causal mask. Defaults to False.
                 compute_kernel_config (DeviceComputeKernelConfig, optional): Compute kernel configuration for the operation.
                 numeric_stable (bool, optional): Whether to use numerically stable softmax computation. Defaults to False.
+                fast_and_approximate_mode (bool, optional): FLOAT32 only. `False` runs every step on the SFPU in full float32 and requires `fp32_dest_acc_en=True`. `True` keeps the scale, mask and max subtraction on the SFPU and runs the row sum and the final multiply on the FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow with the logit size; with `fp32_dest_acc_en=False` it runs the FPU path throughout. No effect for other data types. On Quasar `ttnn.softmax` always takes the FPU path; `ttnn.experimental.quasar.softmax` computes FLOAT32 on the SFPU. Defaults to False.
 
             Returns:
                 ttnn.Tensor: The same tensor as input with the fused scale-mask-softmax operation applied in-place.
@@ -358,6 +368,7 @@ void bind_normalization_softmax_scale_mask_inplace_operation(nb::module_& mod) {
             const SoftmaxProgramConfig&,
             bool,
             std::optional<const DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::scale_mask_softmax_in_place),
         nb::arg("input_tensor").noconvert(),
         nb::arg("scale") = nb::none(),
@@ -368,7 +379,8 @@ void bind_normalization_softmax_scale_mask_inplace_operation(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         // TODO: switch the default value to 'true' once model accuracy is fixed
         // See issue #28531
-        nb::arg("numeric_stable") = false);
+        nb::arg("numeric_stable") = false,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 // Softmax with scale and causal mask in-place operation
@@ -395,6 +407,7 @@ void bind_normalization_softmax_scale_casual_mask_HW_inplace_operation(nb::modul
                 program_config (SoftmaxProgramConfig, optional): Program configuration for the operation. Defaults to SoftmaxDefaultProgramConfig().
                 compute_kernel_config (DeviceComputeKernelConfig, optional): Compute kernel configuration for the operation.
                 numeric_stable (bool, optional): Whether to use numerically stable softmax computation. Defaults to False.
+                fast_and_approximate_mode (bool, optional): FLOAT32 only. `False` runs every step on the SFPU in full float32 and requires `fp32_dest_acc_en=True`. `True` keeps the scale, mask and max subtraction on the SFPU and runs the row sum and the final multiply on the FPU, which truncates their operands to TF32: faster, with a fixed error floor that does not grow with the logit size; with `fp32_dest_acc_en=False` it runs the FPU path throughout. No effect for other data types. On Quasar `ttnn.softmax` always takes the FPU path; `ttnn.experimental.quasar.softmax` computes FLOAT32 on the SFPU. Defaults to False.
 
             Returns:
                 ttnn.Tensor: The same tensor as input with the specialized causal scale-mask-softmax operation applied in-place.
@@ -438,6 +451,7 @@ void bind_normalization_softmax_scale_casual_mask_HW_inplace_operation(nb::modul
             const std::optional<const Tensor>&,
             const SoftmaxProgramConfig&,
             std::optional<const DeviceComputeKernelConfig>,
+            bool,
             bool>(&ttnn::scale_causal_mask_hw_dims_softmax_in_place),
         nb::arg("input_tensor").noconvert(),
         nb::arg("scale") = nb::none(),
@@ -447,7 +461,8 @@ void bind_normalization_softmax_scale_casual_mask_HW_inplace_operation(nb::modul
         nb::arg("compute_kernel_config") = nb::none(),
         // TODO: switch the default value to 'true' once model accuracy is fixed
         // See issue #28531
-        nb::arg("numeric_stable") = false);
+        nb::arg("numeric_stable") = false,
+        nb::arg("fast_and_approximate_mode") = false);
 }
 
 void bind_normalization_softmax(nb::module_& mod) {

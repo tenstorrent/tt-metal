@@ -177,7 +177,8 @@ void kernel_main() {
     // [md_block (32B aligned)] [plan_stage(e_local * PLAN_CHUNK)] [fill(e_local)]
     //
     // stage must hold the largest DMA we issue from it: the offsets write of
-    // off_page_bytes, which the TensorAccessor sized to round_up((e_local+1)*4, L1).
+    // off_page_bytes, the offsets tensor's aligned page. offsets is a DRAM tensor,
+    // so that is round_up((e_local+1)*4, DRAM alignment), 64 B steps on BH.
     // Pin a 32-uint32 (128B) minimum so leids_buf stays at a stable offset for
     // small e_local; for larger e_local, scale the staging area to off_page_bytes
     // so writes never spill into leids_buf.
@@ -195,6 +196,13 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* counts = leids_buf + LEIDS_BUF_U32;
     volatile tt_l1_ptr uint32_t* offsets = counts + e_local;
     volatile tt_l1_ptr uint32_t* cursors = offsets + (e_local + 1U);
+    // The host computes shared_tables_offset from its own copy of this layout. The private header
+    // [stage, leids_buf, counts, offsets, cursors] must end at or before it, or the lead's cursors
+    // would share memory with shared_local_counts.
+    static_assert(
+        (STAGE_U32 + LEIDS_BUF_U32 + 3U * e_local + 1U) * sizeof(uint32_t) <= shared_tables_offset,
+        "moe_group_combined_kernel: the private header ends past shared_tables_offset, so the host's "
+        "cb_scan layout does not match this kernel's");
     // Shared tables — identical CB allocation on every core, so local address
     // is the same across cores. Cross-core NOC uses (lead_core_x/y, local_addr).
     volatile tt_l1_ptr uint32_t* shared_local_counts =
@@ -586,12 +594,19 @@ void kernel_main() {
                 } else {
                     uint64_t row_noc = dispatched_addrgen.get_noc_addr(src, chunk_off_bytes);
                     noc_async_read(row_noc, dst + row_off, read_bytes);
-                    if (pad_bytes > 0U) {
-                        noc.async_write_zeros(src0_cb, pad_bytes, {.offset_bytes = row_off + read_bytes});
-                    }
                 }
             }
             noc_async_read_barrier();
+            // The tail of a row that ends inside its chunk starts where the row's bytes end, which is not a
+            // NoC-aligned address unless the row holds a multiple of 8 values. It is zeroed once the reads are in:
+            // a read that lands past its length must not overwrite the zeros.
+            if (pad_bytes > 0U) {
+                for (uint32_t r = 0; r < tt::constants::TILE_HEIGHT; ++r) {
+                    if (plan_l1_buf[r] != SENTINEL) {
+                        fill_zeros_from_any_offset(noc, cb_src0, pad_bytes, r * hidden_chunk_bytes + read_bytes);
+                    }
+                }
+            }
             noc.write_zeros_l1_barrier();
             cb_push_back(cb_src0, tiles_per_chunk);
         }

@@ -16,7 +16,7 @@ import pytest
 import ttnn
 import ttml
 from ttml.models.deepseek import DeepSeekConfig
-from ttml.models.deepseek.autograd_ops import autograd_concat, autograd_slice, split_heads
+from ttml.models.deepseek.autograd_ops import split_heads
 from ttml.models.deepseek.mla import MultiHeadLatentAttention
 
 
@@ -67,23 +67,23 @@ def _old_composite_forward(module: MultiHeadLatentAttention, x: ttml.autograd.Te
         q = module.wq_b(module.q_norm(module.wq_a(x)))
     q = split_heads(q, n_heads)
 
-    q_nope = autograd_slice(q, [0, 0, 0, 0], [B, n_heads, S, qk_nope])
-    q_pe = autograd_slice(q, [0, 0, 0, qk_nope], [B, n_heads, S, qk_head])
+    q_nope = ttml.ops.reshape.slice(q, 3, 0, qk_nope)
+    q_pe = ttml.ops.reshape.slice(q, 3, qk_nope, qk_head)
     q_pe = ttml.ops.rope.rope(q_pe, module.rope_params)
 
     kv_full = module.wkv_a(x)
-    kv = autograd_slice(kv_full, [0, 0, 0, 0], [B, 1, S, kv_lora])
-    k_pe = autograd_slice(kv_full, [0, 0, 0, kv_lora], [B, 1, S, kv_lora + module.qk_rope_head_dim])
+    kv = ttml.ops.reshape.slice(kv_full, 3, 0, kv_lora)
+    k_pe = ttml.ops.reshape.slice(kv_full, 3, kv_lora, kv_lora + module.qk_rope_head_dim)
     k_pe = ttml.ops.rope.rope(k_pe, module.rope_params)
-    k_pe = autograd_concat([k_pe] * n_heads, dim=1)
+    k_pe = ttml.ops.reshape.concat([k_pe] * n_heads, 1)
 
     kv_up = module.wkv_b(module.kv_norm(kv))
     kv_up = split_heads(kv_up, n_heads)
-    k_nope = autograd_slice(kv_up, [0, 0, 0, 0], [B, n_heads, S, qk_nope])
-    v = autograd_slice(kv_up, [0, 0, 0, qk_nope], [B, n_heads, S, qk_nope + module.v_head_dim])
+    k_nope = ttml.ops.reshape.slice(kv_up, 3, 0, qk_nope)
+    v = ttml.ops.reshape.slice(kv_up, 3, qk_nope, qk_nope + module.v_head_dim)
 
-    q_full = autograd_concat([q_nope, q_pe], dim=3)
-    k_full = autograd_concat([k_nope, k_pe], dim=3)
+    q_full = ttml.ops.reshape.concat([q_nope, q_pe], 3)
+    k_full = ttml.ops.reshape.concat([k_nope, k_pe], 3)
     attn = ttml.ops.attention.scaled_dot_product_attention_composite(q_full, k_full, v, mask)
     attn = ttml.ops.multi_head_utils.heads_fusion(attn)
     return module.wo(attn)

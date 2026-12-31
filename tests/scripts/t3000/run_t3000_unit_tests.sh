@@ -9,6 +9,18 @@ if [ -z "${ARCH_NAME}" ]; then
   exit 1
 fi
 
+# Runs a programming example. Exit code 77 means the example found the wrong hardware. A T3K is always a 2x4 mesh,
+# so on this runner that is a failure (a missing chip), not a skip.
+run_programming_example() {
+  local rc=0
+  "$@" || rc=$?
+  if [[ $rc -eq 77 ]]; then
+    echo "LOG_METAL: FAILED $1: it skipped for missing hardware, but a T3K should be a 2x4 mesh" >&2
+    return 1
+  fi
+  return $rc
+}
+
 run_t3000_ttmetal_tests() {
   # Record the start time
   fail=0
@@ -32,10 +44,10 @@ run_t3000_ttmetal_tests() {
   ./build/test/tt_metal/unit_tests_debug_tools --gtest_filter="DPrintMeshFixture.*:MeshWatcherFixture.*-MeshWatcherFixture.TensixTestWatcherSanitizeMulticastSemaphoreInc:DPrintMeshFixture.TensixTestPrintPrependDeviceCoreRisc:DPrintMeshFixture.TensixTestDprintMeshCoordsAllDevicesMapping:DPrintMeshFixture.ActiveEthTestPrint:DPrintMeshFixture.TensixTestPrintMuting:DPrintMeshFixture.TensixTestPrintBuffering" ; fail+=$?
 
   # Programming examples
-  ./build/programming_examples/distributed/distributed_program_dispatch
-  ./build/programming_examples/distributed/distributed_buffer_rw
-  ./build/programming_examples/distributed/distributed_eltwise_add
-  ./build/programming_examples/distributed/distributed_trace_and_events
+  run_programming_example ./build/programming_examples/distributed/distributed_program_dispatch
+  run_programming_example ./build/programming_examples/distributed/distributed_buffer_rw
+  run_programming_example ./build/programming_examples/distributed/distributed_eltwise_add
+  run_programming_example ./build/programming_examples/distributed/distributed_trace_and_events
 
   # Record the end time
   end_time=$(date +%s)
@@ -120,6 +132,8 @@ run_t3000_ttnn_tests() {
   # Multi-device graph-report coverage: the 2x4 cases skip on smaller machines, so this leg is
   # the only one that exercises program-execution fan-out and submesh device-id normalization.
   pytest tests/ttnn/unit_tests/base_functionality/test_graph_report.py ; fail+=$?
+  # ResNet capture runs the demo, so it lives with the integration tests.
+  pytest tests/ttnn/integration_tests/resnet50/test_graph_report_resnet50.py ; fail+=$?
   # Regression test for async cpu() use-after-free (issue #43638)
   pytest tests/ttnn/unit_tests/base_functionality/test_device_synchronize.py::test_cpu_blocking_false_discarded_return_no_uaf -xv --count=3 ; fail+=$?
   # Record the end time
@@ -253,6 +267,10 @@ run_t3000_ccl_tests() {
   pytest tests/nightly/t3000/ccl/test_minimal_all_gather_matmul_async.py::test_all_gather_matmul_async_fp32_reload_precision \
     tests/nightly/t3000/ccl/test_minimal_all_gather_matmul_async.py::test_all_gather_matmul_async_1d_fp32_reload_precision \
     tests/nightly/t3000/ccl/test_minimal_all_gather_matmul_async.py::test_all_gather_matmul_async_1d_sharded_decode
+
+  # matmul output labels with K split on a mesh axis (#35362): all_reduce / reduce_scatter of a row-parallel matmul
+  # composes by label alone
+  pytest tests/nightly/t3000/ccl/test_matmul_contracted_split_labels.py
 
   # Record the end time
   end_time=$(date +%s)

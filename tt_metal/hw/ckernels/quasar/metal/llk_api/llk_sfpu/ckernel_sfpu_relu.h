@@ -9,6 +9,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -21,11 +23,23 @@ namespace sfpu {
 sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshold) {
     sfpi::vFloat result = val;
     v_if(result > threshold) { result = threshold; }
-    v_endif;
+    v_endif
     v_if(result < 0.0f) { result = 0.0f; }
-    v_endif;
+    v_endif
     return result;
 }
+
+/** @brief ReLU math policy, out = max(0, x) through SFPNONLINEAR's RELU mode; shared by Dest and SrcS. */
+struct ReluMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::rectified_linear_unit(in); }
+};
+
+/** @brief Math of op::Relu on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Relu, LAYOUT> {
+    using type = ReluMath;
+};
 
 // Calculates RELU for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_sfp_rows_() {
@@ -73,6 +87,33 @@ inline std::uint32_t _relu_threshold_bits_(T threshold) {
     }
 }
 
+/** @brief Leaky ReLU math policy, out = x where the sign bit is clear, else x * slope; shared by Dest and SrcS. */
+struct LeakyReluMath {
+    using value_type = sfpi::vFloat;
+
+    // The slope, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat slope;
+    };
+
+    // slope: the slope as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t slope) { return {Converter::as_float(slope)}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        // nearby(): a plain sign-bit test (SFPSETCC), so -0.0 and a negative NaN take the multiply too.
+        // The + 0.0f keeps the product in one SFPMAD (x * slope + 0).
+        v_if(sfpi::nearby(sfpi::as<sfpi::vInt>(in) < 0)) { in = in * setup.slope + 0.0f; }
+        v_endif;
+        return in;
+    }
+};
+
+/** @brief Math of op::LeakyRelu on Dest and SrcS; value: the slope as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LeakyRelu, LAYOUT> {
+    using type = LeakyReluMath;
+};
+
 // Calculates Leaky RELU for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_lrelu_sfp_rows_() {
     TTI_SFPLOAD(
@@ -109,6 +150,44 @@ inline void _calculate_lrelu_(const std::uint32_t slope) {
     }
 }
 
+/**
+ * @brief Leaky relu: x for x >= 0, x * slope otherwise.
+ *
+ * @tparam APPROXIMATION_MODE: unused; keeps the compute API's (APPROX) template list.
+ * @param slope: fp32 bit pattern of the negative slope.
+ */
+template <bool APPROXIMATION_MODE, int ITERATIONS = SFPU_ITERATIONS>
+inline void calculate_lrelu(const std::uint32_t slope) {
+    _calculate_lrelu_<ITERATIONS>(slope);
+}
+
+/**
+ * @brief Int32 relu clamp on two's-complement Dest: max(x, t) or max(min(x, t), 0).
+ *
+ * Blackhole splits each compare on the sign of the threshold because its signed compare subtracts and
+ * overflows for operands 2^31 or more apart. On Quasar sfpi::max/min on vInt lower to SFPSWAP with a
+ * true two's-complement compare (see ckernel_sfpu_unary_max_min.h), so the full int32 range needs no
+ * split.
+ *
+ * @tparam IS_LOWER_BOUND: true for relu_min (max(x, t)), false for relu_max (max(min(x, t), 0)).
+ * @param threshold: two's-complement int32 threshold.
+ * @note No SFPNOP after SFPSWAP: SFPSWAP always stalls the next SFPU instruction.
+ */
+template <bool APPROXIMATION_MODE, bool IS_LOWER_BOUND, int ITERATIONS = SFPU_ITERATIONS>
+inline void relu_clamp_int(const std::uint32_t threshold) {
+    const sfpi::vInt t = static_cast<std::int32_t>(threshold);
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
+        if constexpr (IS_LOWER_BOUND) {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::max(x, t);
+        } else {
+            sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = sfpi::max(sfpi::min(x, t), sfpi::vInt(0));
+        }
+        sfpi::dst_reg++;
+    }
+}
+
 // Calculates RELU MIN for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_min_sfp_rows_() {
     TTI_SFPLOAD(
@@ -126,18 +205,52 @@ inline void _calculate_relu_min_sfp_rows_() {
     TTI_SFPSTORE(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0, 0);
 }
 
+// VectorType = sfpi::vInt is relu_tile_int32's two's-complement path (relu_clamp_int); vFloat runs
+// the SFPGT kernel above.
 template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_min_(T threshold) {
     static_assert(ITERATIONS == SFPU_ITERATIONS);
-    static_assert(std::is_same_v<VectorType, sfpi::vFloat>, "Quasar relu_min is float-only");
-    _relu_load_threshold_(_relu_threshold_bits_(threshold));
+    static_assert(
+        std::is_same_v<VectorType, sfpi::vFloat> || std::is_same_v<VectorType, sfpi::vInt>,
+        "VectorType must be sfpi::vFloat or sfpi::vInt");
+    if constexpr (std::is_same_v<VectorType, sfpi::vInt>) {
+        static_assert(std::is_same_v<T, std::uint32_t>, "An int32 relu_min takes a uint32_t threshold");
+        relu_clamp_int<APPROXIMATION_MODE, true /*IS_LOWER_BOUND*/, ITERATIONS>(threshold);
+    } else {
+        _relu_load_threshold_(_relu_threshold_bits_(threshold));
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        _calculate_relu_min_sfp_rows_();
-        ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++ (increments by
-                                                                                   // 2 rows)
+        for (int d = 0; d < ITERATIONS; d++) {
+            _calculate_relu_min_sfp_rows_();
+            ckernel::math::_incr_counters_<0x0, 0x0, ckernel::math::SFP_ROWS, 0x0>();  // does the dest_reg++
+                                                                                       // (increments by 2 rows)
+        }
     }
 }
+
+/** @brief ReLU-max math policy, out = max(0, min(x, threshold)); shared by Dest and SrcS. */
+struct ReluMaxMath {
+    using value_type = sfpi::vFloat;
+
+    // The threshold, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat threshold;
+    };
+
+    // threshold: the upper bound as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t threshold) { return {Converter::as_float(threshold)}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        v_if(in > setup.threshold) { in = setup.threshold; }
+        v_endif;
+        return sfpi::rectified_linear_unit(in);
+    }
+};
+
+/** @brief Math of op::ReluMax on Dest and SrcS; value: the upper bound as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::ReluMax, LAYOUT> {
+    using type = ReluMaxMath;
+};
 
 // Calculates RELU MAX for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_max_sfp_rows_() {

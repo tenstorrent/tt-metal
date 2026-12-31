@@ -4,15 +4,18 @@
 
 #include "upsample.hpp"
 #include <algorithm>
-#include "tt-metalium/shape.hpp"
+#include <cmath>
+#include <limits>
+#include "tt-metalium/vocabulary/shape.hpp"
+#include "ttnn/operations/pool/upsample/device/upsample_common.hpp"
 #include "ttnn/operations/pool/upsample/device/upsample_device_operation.hpp"
-#include "tt-metalium/buffer_types.hpp"
-#include "tt-metalium/work_split.hpp"
+#include "tt-metalium/memory/buffer/buffer_types.hpp"
+#include "tt-metalium/utils/work_split.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/sliding_window/sliding_window.hpp"
 #include "ttnn/operations/sliding_window/halo/halo.hpp"
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/utils/math.hpp>
 
 namespace ttnn::operations::upsample {
 
@@ -114,7 +117,15 @@ ttnn::Tensor upsample(
         },
         scale_factor);
 
-    // Validation is handled by the device operation's validate_on_program_cache_miss
+    // The device operation validates the rest, but bilinear mode builds the halo from these scales first.
+    TT_FATAL(std::isfinite(scale_h) && scale_h > 0.0f, "scale_factor_h must be positive and finite, got {}", scale_h);
+    TT_FATAL(std::isfinite(scale_w) && scale_w > 0.0f, "scale_factor_w must be positive and finite, got {}", scale_w);
+    TT_FATAL(
+        mode != "bilinear" || (operations::pool::upsample::is_integer_scale(scale_h) &&
+                               operations::pool::upsample::is_integer_scale(scale_w)),
+        "bilinear mode requires integer scale factors, got ({}, {})",
+        scale_h,
+        scale_w);
 
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "upsample expects an allocated device tensor as input");
@@ -123,6 +134,19 @@ ttnn::Tensor upsample(
 
     // For bilinear mode, call halo preprocessing step before the upsample operation
     if (mode == "bilinear") {
+        // The halo config holds the scales as int, and its trace has one entry per output pixel, counted in 32 bits.
+        const auto& input_shape = input_tensor.padded_shape();
+        const double output_pixels =
+            static_cast<double>(input_shape[0]) * input_shape[1] * scale_h * input_shape[2] * scale_w;
+        TT_FATAL(
+            std::max({static_cast<double>(scale_h), static_cast<double>(scale_w), output_pixels}) <=
+                std::numeric_limits<int32_t>::max(),
+            "bilinear upsample: the output is too large, {} pixels for input shape {} with scale ({}, {})",
+            output_pixels,
+            input_shape,
+            scale_h,
+            scale_w);
+
         // Autoshard if needed
         ttnn::Tensor input_for_halo = input_tensor;
         tt::tt_metal::MemoryConfig output_mem_config_to_use = mem_config;

@@ -10,7 +10,7 @@
 // the three TRISCs, rendezvouses T0/T1/T2 through hardware mailboxes
 // (Unpack/Pack -> READY; Math grants CONFIGURE in T0->T1->T2 order; then
 // CONFIGURED -> CLEANUP_DONE, see llk_hw_cleanup.h start()/finish()), and
-// reprograms both cfg banks to a canonical Float16_b 32x32 / four-face / 2048B
+// reprograms cfg bank 0 to a canonical Float16_b 32x32 / four-face / 2048B
 // tile geometry, leaving cfg bank 0 selected. It deliberately poisons pack MOP /
 // strides / PAC X, so a following op must re-init pack before packing.
 //
@@ -64,10 +64,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         formats.unpack_B_src,
         formats.unpack_A_dst,
         formats.unpack_B_dst,
-        FACE_R_DIM,
-        FACE_R_DIM,
-        HW_CLEANUP_NUM_FACES,
-        HW_CLEANUP_NUM_FACES);
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, HW_CLEANUP_NUM_FACES),
+        ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, HW_CLEANUP_NUM_FACES));
     _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
         0 /* transpose_of_faces */,
         0 /* within_face_16x16_transpose */,
@@ -80,7 +78,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     // Hardware teardown: unpack thread's canonical cleanup. Rendezvouses with
     // math/pack through the T0/T1/T2 mailboxes (see llk_hw_cleanup.h) and
-    // restores both cfg banks to canonical Float16_b geometry.
+    // restores cfg bank 0 to canonical Float16_b geometry.
     _llk_unpack_hw_cleanup_canonical_<is_fp32_dest_acc_en>();
 }
 
@@ -135,11 +133,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
     const FormatConfig& formats = params.formats;
 #endif
+    const ckernel::TensorShape tensor_shape = ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES);
 
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-        formats.pack_src, formats.pack_dst, 16 * 16 * HW_CLEANUP_NUM_FACES /* tile_size */, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES);
-    _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
-        formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+        formats.pack_src, formats.pack_dst, 16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/, tensor_shape);
+    _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(formats.pack_dst, tensor_shape, 1 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);
     _llk_pack_dest_init_<HW_CLEANUP_DST_SYNC, is_fp32_dest_acc_en>();
 
     // Hardware teardown: pack thread's canonical cleanup runs BEFORE the pack so
@@ -151,9 +149,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // Re-init pack after the poisoning cleanup (what a real following MicroOp
     // must do), then pack the identity-datacopied tile out to L1.
     _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(
-        formats.pack_src, formats.pack_dst, 16 * 16 * HW_CLEANUP_NUM_FACES /* tile_size */, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES);
-    _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(
-        formats.pack_dst, FACE_R_DIM, ckernel::TILE_C_DIM, HW_CLEANUP_NUM_FACES, 1 /* num_tiles */, false /* skip_bh_tilize_workaround */);
+        formats.pack_src, formats.pack_dst, 16 * 16 * HW_CLEANUP_NUM_FACES /*tile_size*/, tensor_shape);
+    _llk_pack_init_<ckernel::PackMode::Default, false /* zero_output */>(formats.pack_dst, tensor_shape, 1 /*num_tiles*/, false /*skip_bh_tilize_workaround*/);
     _llk_pack_dest_init_<HW_CLEANUP_DST_SYNC, is_fp32_dest_acc_en>();
 
     _llk_packer_wait_for_math_done_();

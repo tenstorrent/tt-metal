@@ -5,8 +5,8 @@
 #include "binary_ng_utils.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_utils.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 // log_info / log_warning in native_tuning(). Included explicitly rather than left to arrive
 // transitively: this target is a unity build, so a missing include here still compiles.
@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <numeric>
 #include <string_view>
+#include <type_traits>
 
 #include <fmt/core.h>
 #include <fmt/format.h>
@@ -458,6 +459,44 @@ std::pair<std::string, std::string> get_sfpu_init_fn(OpConfig::SfpuBinaryOp sfpu
     }
 }
 
+// The Quasar SFPU op tag (ckernel::op) of a binary op on tiles of `dtype`, or none: the op then keeps its *_tile call.
+std::optional<std::string> get_sfpu_op_tag(OpConfig::SfpuBinaryOp sfpu_binary_op, DataType dtype) {
+    using enum OpConfig::SfpuBinaryOp;
+
+    if (dtype == DataType::INT32) {
+        return sfpu_binary_op == ADD ? std::optional<std::string>{"op::Add<>"} : std::nullopt;
+    }
+    if (dtype != DataType::FLOAT32 && dtype != DataType::BFLOAT16 && !is_mx(dtype)) {
+        return std::nullopt;
+    }
+    switch (sfpu_binary_op) {
+        case ADD: return "op::Add<>";
+        case SUB: return "op::Sub";
+        case MUL: return "op::Mul";
+        case DIV: return "op::Div";
+        case RSUB: return "op::Rsub";
+        case POWER: return "op::BinaryPow";
+        case REMAINDER: return "op::BinaryRemainder";
+        case MAXIMUM: return "op::BinaryMax";
+        case MINIMUM: return "op::BinaryMin";
+        case ATAN2: return "op::Atan2<APPROX>";
+        case LT: return "op::CompFloat<SfpuType::lt>";
+        case GT: return "op::CompFloat<SfpuType::gt>";
+        case LE: return "op::CompFloat<SfpuType::le>";
+        case GE: return "op::CompFloat<SfpuType::ge>";
+        case EQ: return "op::CompFloat<SfpuType::eq>";
+        case NE: return "op::CompFloat<SfpuType::ne>";
+        default: return std::nullopt;
+    }
+}
+
+// in0 OP in1 == in1 OP in0.
+bool is_commutative(OpConfig::SfpuBinaryOp sfpu_binary_op) {
+    using enum OpConfig::SfpuBinaryOp;
+    return sfpu_binary_op == ADD || sfpu_binary_op == MUL || sfpu_binary_op == MAXIMUM || sfpu_binary_op == MINIMUM ||
+           sfpu_binary_op == EQ || sfpu_binary_op == NE;
+}
+
 std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     std::map<std::string, std::string> defines;
 
@@ -471,6 +510,12 @@ std::map<std::string, std::string> OpConfig::as_defines(DataType dtype) const {
     auto&& [tile_init, tile_fn] = get_sfpu_init_fn(std::get<SfpuBinaryOp>(binary_op), dtype);
     defines["BINARY_SFPU_INIT"] = std::move(tile_init);
     defines["BINARY_SFPU_OP"] = std::move(tile_fn);
+    if (auto tag = get_sfpu_op_tag(std::get<SfpuBinaryOp>(binary_op), dtype)) {
+        defines["BINARY_SFPU_OP_TAG"] = std::move(*tag);
+        if (is_commutative(std::get<SfpuBinaryOp>(binary_op))) {
+            defines["BINARY_SFPU_COMMUTATIVE"] = "1";
+        }
+    }
     return defines;
 }
 
@@ -479,17 +524,24 @@ void add_activation_defines(
     ttsl::Span<const unary::EltwiseUnaryWithParam> activations,
     std::string_view operand,
     std::optional<DataType> dtype) {
+    // As in unary::utils::get_block_defines, the ops after a TYPECAST are generated for its target dtype.
+    std::optional<DataType> op_dtype = dtype;
     defines[fmt::format("PROCESS_{}_ACTIVATIONS(i)", operand)] = std::accumulate(
         activations.begin(),
         activations.end(),
         std::string{},
         [&](std::string&& process, const unary::EltwiseUnaryWithParam& a) {
             const auto& [op_init, op_func] = std::visit(
-                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", dtype); },
+                [&](auto params) { return unary::utils::get_op_init_and_func(a.type(), params, "i", op_dtype); },
                 a.get_params());
             process += op_init;
             process += op_func;
             unary::utils::update_macro_defines(a.type(), defines);
+            if (a.type() == unary::UnaryOpType::TYPECAST) {
+                if (const auto target_dtype = unary::utils::typecast_target_dtype(a)) {
+                    op_dtype = target_dtype;
+                }
+            }
             return std::move(process);
         });
 }
@@ -592,7 +644,16 @@ uint32_t pack_scalar_runtime_arg(const unary::ScalarVariant scalar, const DataTy
                 return static_cast<uint32_t>(v);
             }
             if (dtype == DataType::UINT16) {
-                auto val = static_cast<uint16_t>(static_cast<float>(v));
+                // Integer scalars convert modulo 2^16. Going through float would round values above 2^24 and make
+                // the narrowing conversion undefined for anything outside [0, 65535].
+                uint16_t val;
+                if constexpr (std::is_integral_v<decltype(v)>) {
+                    val = static_cast<uint16_t>(v);
+                } else {
+                    val = static_cast<uint16_t>(static_cast<float>(v));
+                }
+                // The low 16 bits are packed into both halves of the word
+                // e.g. 0x12345 -> 0x2345 -> 0x23452345; -1 -> 0xFFFF -> 0xFFFFFFFF; 0x1000001 -> 0x0001 -> 0x00010001
                 return (static_cast<uint32_t>(val) << 16) | val;
             }
             auto scalar_bf16 = bfloat16(static_cast<float>(v));
@@ -730,6 +791,7 @@ bool is_native_L1_sharding(
             case SubtileBroadcastType::ROW_A_COL_B:
             case SubtileBroadcastType::ROW_B_COL_A:
             case SubtileBroadcastType::NONE: break;
+            default: TT_THROW("Unsupported subtile broadcast type");
         }
     }
 
@@ -885,16 +947,17 @@ uint32_t native_compute_threads(const NativeTuning& tuning) {
     return tuning.compute_threads.env.value_or(kRuleComputeThreads);
 }
 
-uint32_t native_max_tiles_per_cycle(bool sfpu, bool dst_32bit) {
+uint32_t native_max_tiles_per_cycle(uint32_t dst_slots_per_tile, bool dst_32bit) {
+    TT_FATAL(dst_slots_per_tile > 0, "binary_ng Quasar-native: a tile takes at least one DST slot");
     // The factory's compute config runs half sync, the default, so a section is half of the DST.
-    return ttnn::get_dest_reg_count(ttnn::ComputeKernelConfig{.fp32_dest_acc_en = dst_32bit}) / (sfpu ? 2u : 1u);
+    return ttnn::get_dest_reg_count(ttnn::ComputeKernelConfig{.fp32_dest_acc_en = dst_32bit}) / dst_slots_per_tile;
 }
 
 NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves) {
     // The rule: a reader thread per compute thread where an input moves, a writer thread per compute thread where the
     // output moves, within the 6 user DM cores that the readers leave; a role that moves nothing runs one thread. The
     // batch size is one DST section's tiles; the compute batches only where a compute thread owns one counter per ring.
-    const uint32_t max_batch = native_max_tiles_per_cycle(moves.sfpu, moves.dst_32bit);
+    const uint32_t max_batch = native_max_tiles_per_cycle(moves.dst_slots_per_tile, moves.dst_32bit);
     NativeConfig config;
     config.compute_threads = native_compute_threads(tuning);
     config.reader_threads = moves.inputs ? tuning.reader_threads.env.value_or(config.compute_threads) : 1u;
@@ -907,10 +970,11 @@ NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves
     config.dm_batch = tuning.dm_batch.env.value_or(max_batch);
     // A compute thread beside more reader or writer threads owns several tile counters of that ring, and a
     // batch reads or fills one counter, not the thread's own tile sequence. So the rule batches only where
-    // each compute thread owns one counter of each ring.
+    // each compute thread owns one counter of each ring. On SrcS the batch is 1, whatever is set.
     const bool one_counter_per_compute_thread =
         config.reader_threads <= config.compute_threads && config.writer_threads <= config.compute_threads;
-    config.tiles_per_cycle = tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
+    config.tiles_per_cycle =
+        moves.srcs ? 1u : tuning.tiles_per_cycle.env.value_or(one_counter_per_compute_thread ? max_batch : 1u);
     // Two batches of either kind per thread, so a batch is double-buffered, and a multiple of each, so no batch
     // straddles the ring end: twice the rule's batch size, so 16, 8 or 4 entries.
     const uint32_t batch_lcm = std::lcm(config.dm_batch, config.tiles_per_cycle);
@@ -1017,9 +1081,13 @@ const NativeTuning& native_tuning() {
         const NativeConfig output_borrowed = resolve_native_config(t, {.inputs = true, .output = false});
         const NativeConfig inputs_borrowed = resolve_native_config(t, {.inputs = false, .output = true});
         const NativeConfig all_borrowed = resolve_native_config(t, {});
-        const NativeConfig noc_sfpu = resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true});
-        const NativeConfig noc_sfpu_32bit =
-            resolve_native_config(t, {.inputs = true, .output = true, .sfpu = true, .dst_32bit = true});
+        const NativeConfig noc_sfpu =
+            resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots});
+        const NativeConfig noc_sfpu_32bit = resolve_native_config(
+            t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeSfpuDstSlots, .dst_32bit = true});
+        // where runs bf16 operands only, so its DST is 16-bit.
+        const NativeConfig noc_where =
+            resolve_native_config(t, {.inputs = true, .output = true, .dst_slots_per_tile = kNativeWhereDstSlots});
         log_info(
             tt::LogOp,
             "binary_ng Quasar-native ENABLED. Where the operands move over the NoC: R={} C={} W={} "
@@ -1027,7 +1095,8 @@ const NativeTuning& native_tuning() {
             "R={} W=1 tiles_per_cycle={}. Where the inputs are borrowed and the output moves: R=1 W={} "
             "tiles_per_cycle={}. Where all of them are borrowed: R=1 W=1 tiles_per_cycle={}. Where the SFPU kernel "
             "runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 16-bit DST, "
-            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Sync is EXPLICIT.",
+            "entries_per_thread={} dm_batch={} tiles_per_cycle={} in a 32-bit DST. Where the where branch of the SFPU "
+            "kernel runs over the NoC: entries_per_thread={} dm_batch={} tiles_per_cycle={}. Sync is EXPLICIT.",
             describe_native_value(t.reader_threads, noc.reader_threads),
             describe_native_value(t.compute_threads, noc.compute_threads),
             describe_native_value(t.writer_threads, noc.writer_threads),
@@ -1044,7 +1113,10 @@ const NativeTuning& native_tuning() {
             describe_native_value(t.tiles_per_cycle, noc_sfpu.tiles_per_cycle),
             describe_native_value(t.entries_per_thread, noc_sfpu_32bit.entries_per_thread),
             describe_native_value(t.dm_batch, noc_sfpu_32bit.dm_batch),
-            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle));
+            describe_native_value(t.tiles_per_cycle, noc_sfpu_32bit.tiles_per_cycle),
+            describe_native_value(t.entries_per_thread, noc_where.entries_per_thread),
+            describe_native_value(t.dm_batch, noc_where.dm_batch),
+            describe_native_value(t.tiles_per_cycle, noc_where.tiles_per_cycle));
         return t;
     }();
     return tuning;

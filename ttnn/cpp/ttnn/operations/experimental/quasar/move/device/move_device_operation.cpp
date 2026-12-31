@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "move_device_operation.hpp"
+
 #include "ttnn/device_operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
@@ -115,25 +116,31 @@ ttnn::prim::qsr::MoveDeviceOperation::tensor_return_value_t move(
     const Tensor& input_tensor,
     const Tensor& output_tensor,
     const tt::tt_metal::MemoryConfig& output_mem_config,
-    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy) {
+    const ttnn::prim::qsr::MoveOpParallelizationStrategy& move_op_parallelization_strategy,
+    bool src_and_dst_overlap) {
     using OperationType = ttnn::prim::qsr::MoveDeviceOperation;
     bool backwards = false;
     if (move_op_parallelization_strategy == ttnn::prim::qsr::MoveOpParallelizationStrategy::MULTI_CORE) {
         const auto* src_buffer = &input_tensor.mesh_buffer();
         const auto* dst_buffer = &output_tensor.mesh_buffer();
-        const bool src_and_dst_in_l1 = src_buffer->device_local_config().buffer_type == tt::tt_metal::BufferType::L1 &&
-                                       dst_buffer->device_local_config().buffer_type == tt::tt_metal::BufferType::L1;
+        // Walk pages backwards whenever dst sits above an overlapping src in the same memory (L1 or DRAM), so each
+        // src page is read before a dst write can reach it.
+        const bool src_and_dst_same_memory =
+            src_buffer->device_local_config().buffer_type == dst_buffer->device_local_config().buffer_type;
         const uint32_t src_base = src_buffer->address();
         const uint32_t dst_base = dst_buffer->address();
         const uint32_t copy_size_bytes = dst_buffer->device_local_size();
         const bool ranges_overlap = (src_base < dst_base + copy_size_bytes) && (dst_base < src_base + copy_size_bytes);
-        backwards = src_and_dst_in_l1 && ranges_overlap && (dst_base > src_base);
+        backwards = src_and_dst_same_memory && ranges_overlap && (dst_base > src_base);
     }
     return ttnn::device_operation::launch<OperationType>(
         OperationType::operation_attributes_t{
             .output_mem_config = output_mem_config,
             .move_op_parallelization_strategy = move_op_parallelization_strategy,
-            .backwards = backwards},
+            .backwards = backwards,
+            .single_core =
+                move_op_parallelization_strategy == ttnn::prim::qsr::MoveOpParallelizationStrategy::MULTI_CORE &&
+                src_and_dst_overlap},
         OperationType::tensor_args_t{.input_tensor = input_tensor, .output_tensor = output_tensor});
 }
 }  // namespace ttnn::prim::qsr
