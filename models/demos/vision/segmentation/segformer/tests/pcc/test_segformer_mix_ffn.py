@@ -9,7 +9,7 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import load_torch_model, stage_side
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_dwconv import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_dwconv,
 )
@@ -17,6 +17,7 @@ from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mix_ffn import TtSegformerMixFFN
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -54,46 +55,31 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize(
-    "in_features, hidden_features, out_features, batch_size, seq_len, height, width, block_i, mixffn_i",
-    [
-        (32, 128, 32, 1, 16384, 128, 128, 0, 0),
-        (32, 128, 32, 1, 16384, 128, 128, 0, 1),
-        (64, 256, 64, 1, 4096, 64, 64, 1, 0),
-        (64, 256, 64, 1, 4096, 64, 64, 1, 1),
-        (160, 640, 160, 1, 1024, 32, 32, 2, 0),
-        (160, 640, 160, 1, 1024, 32, 32, 2, 1),
-        (256, 1024, 256, 1, 256, 16, 16, 3, 0),
-        (256, 1024, 256, 1, 256, 16, 16, 3, 1),
-    ],
-)
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
+@pytest.mark.parametrize("block", [0, 1])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_segformer_mix_ffn(
-    device,
-    in_features,
-    hidden_features,
-    out_features,
-    batch_size,
-    seq_len,
-    height,
-    width,
-    block_i,
-    mixffn_i,
-    model_location_generator,
-):
+def test_segformer_mix_ffn(device, stage, block, model_location_generator):
+    # Block `block` of stage `stage` of the SEGFORMER_VARIANT model; its shapes come from the model's config.
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
+    )
+    config = torch_model.config
+    dram_plan = uses_dram_plan(device, config)
+    batch_size = 1
+    in_features = config.hidden_sizes[stage]
+    hidden_features = in_features * config.mlp_ratios[stage]
+    height = width = stage_side(config, stage)
+    seq_len = height * width
     torch_input_tensor = torch.randn(batch_size, seq_len, in_features)
     ttnn_input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat16,
-        memory_config=activation_memory_config(device),
+        memory_config=activation_memory_config(dram_plan),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )
 
-    torch_model = load_torch_model(
-        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
-    )
-    reference_model = torch_model.segformer.stages[block_i].blocks[mixffn_i].mlp
+    reference_model = torch_model.segformer.stages[stage].blocks[block].mlp
 
     torch_output = reference_model(torch_input_tensor, height, width)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -107,7 +93,7 @@ def test_segformer_mix_ffn(
     parameters["dense2"]["weight"] = ttnn.to_device(parameters["dense2"]["weight"], device=device)
     parameters["dense2"]["bias"] = ttnn.to_device(parameters["dense2"]["bias"], device=device)
 
-    ttnn_model = TtSegformerMixFFN(parameters, hidden_features)
+    ttnn_model = TtSegformerMixFFN(parameters, hidden_features, dram_plan=dram_plan)
 
     ttnn_output = ttnn_model(device, ttnn_input_tensor, height=height, width=width, parameters=parameters)
     ttnn_output = ttnn.from_device(ttnn_output)

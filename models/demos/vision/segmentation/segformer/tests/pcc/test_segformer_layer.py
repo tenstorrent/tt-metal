@@ -9,7 +9,7 @@ from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_mo
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import load_torch_model, stage_side
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_attention import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_attention,
 )
@@ -19,6 +19,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_mix_ffn
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_layernorm_parameter,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_layer import TtSegformerLayer
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -76,48 +77,33 @@ def move_to_device(object, device):
         return object
 
 
-@pytest.mark.parametrize(
-    "batch_size, seq_len, hidden_size, height, width, num_attention_heads, drop_path, sequence_reduction_ratio, mlp_ratio, block_i, segformer_i",
-    [
-        (1, 16384, 32, 128, 128, 1, 0, 8, 4, 0, 0),
-        (1, 16384, 32, 128, 128, 1, 0, 8, 4, 0, 1),
-        (1, 4096, 64, 64, 64, 2, 0, 4, 4, 1, 0),
-        (1, 4096, 64, 64, 64, 2, 0, 4, 4, 1, 1),
-        (1, 1024, 160, 32, 32, 5, 0, 2, 4, 2, 0),
-        (1, 1024, 160, 32, 32, 5, 0, 2, 4, 2, 1),
-        (1, 256, 256, 16, 16, 8, 0, 1, 4, 3, 0),
-        (1, 256, 256, 16, 16, 8, 0, 1, 4, 3, 1),
-    ],
-)
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
+@pytest.mark.parametrize("block", [0, 1])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_segformer_layer(
-    batch_size,
-    seq_len,
-    hidden_size,
-    height,
-    width,
-    num_attention_heads,
-    drop_path,
-    sequence_reduction_ratio,
-    mlp_ratio,
-    block_i,
-    segformer_i,
-    device,
-    model_location_generator,
-):
+def test_segformer_layer(device, stage, block, model_location_generator):
+    # Block `block` of stage `stage` of the SEGFORMER_VARIANT model; its shapes come from the model's config.
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
+    )
+    config = torch_model.config
+    dram_plan = uses_dram_plan(device, config)
+    batch_size = 1
+    hidden_size = config.hidden_sizes[stage]
+    num_attention_heads = config.num_attention_heads[stage]
+    sequence_reduction_ratio = config.sr_ratios[stage]
+    mlp_ratio = config.mlp_ratios[stage]
+    height = width = stage_side(config, stage)
+    seq_len = height * width
     torch_input_tensor = torch.randn(batch_size, 1, seq_len, hidden_size)
     ttnn_input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat16,
         device=device,
-        memory_config=activation_memory_config(device),
+        memory_config=activation_memory_config(dram_plan),
         layout=ttnn.TILE_LAYOUT,
     )
 
-    torch_model = load_torch_model(
-        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
-    )
-    reference_model = torch_model.segformer.stages[block_i].blocks[segformer_i]
+    reference_model = torch_model.segformer.stages[stage].blocks[block]
 
     torch_input_tensor = torch.reshape(torch_input_tensor, (batch_size, seq_len, hidden_size))
     torch_output = reference_model(torch_input_tensor, height=height, width=width)
@@ -130,7 +116,9 @@ def test_segformer_layer(
 
     parameters = move_to_device(parameters, device)
 
-    ttnn_model = TtSegformerLayer(hidden_size, num_attention_heads, sequence_reduction_ratio, parameters, mlp_ratio)
+    ttnn_model = TtSegformerLayer(
+        hidden_size, num_attention_heads, sequence_reduction_ratio, parameters, mlp_ratio, dram_plan=dram_plan
+    )
 
     ttnn_output = ttnn_model(
         device,

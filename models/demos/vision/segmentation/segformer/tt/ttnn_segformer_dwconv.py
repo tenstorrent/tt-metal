@@ -3,25 +3,28 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
-from models.demos.vision.segmentation.segformer.tt.common import TILE_SIZE, Conv, reduced_grid, replica_to_torch
+from models.demos.vision.segmentation.segformer.tt.common import TILE_SIZE, Conv, replica_to_torch
 
 # Depthwise convs with at least this many channels are block-sharded; narrower ones are height-sharded.
 BLOCK_SHARD_MIN_CHANNELS = 512
 # Block-sharded depthwise convs with at least this many channels take 32-row activation blocks, to fit in L1.
 SMALL_ACT_BLOCK_MIN_CHANNELS = 1024
-# On a reduced grid a depthwise conv runs on pieces of at most this many channels: its weights for all of its
-# channels would not fit on the few cores.
-REDUCED_GRID_MAX_CHANNELS = 256
+# In the DRAM plan a depthwise conv runs on pieces of at most this many channels: on a reduced grid its weights for
+# all of its channels would not fit on the few cores, and B5's 160x160 map at 640x640 needs pieces of 128 there. On
+# the full grid pieces of 128 are faster than pieces of 256 too.
+REDUCED_GRID_MAX_CHANNELS = 128
 
 
 class TtSegformerDWConv:
-    def __init__(self, parameters, dim, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU)):
+    def __init__(self, parameters, dim, *, dram_plan, activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.GELU)):
         super().__init__()
         self.parameters = parameters["dwconv"]
         self.activation = activation
+        self.dram_plan = dram_plan
         self.dwconv = Conv(
             [1, 1, 1, 1],
             parameters=self.parameters,
+            dram_plan=dram_plan,
             groups=dim,
             height_sharding=dim < BLOCK_SHARD_MIN_CHANNELS,
             act_block_h=32 if dim >= SMALL_ACT_BLOCK_MIN_CHANNELS else None,
@@ -52,6 +55,7 @@ class TtSegformerDWConv:
                         "weight": ttnn.from_torch(weight[start : start + piece], dtype=ttnn.bfloat16),
                         "bias": ttnn.from_torch(bias[..., start : start + piece], dtype=ttnn.bfloat16),
                     },
+                    dram_plan=self.dram_plan,
                     groups=piece,
                     dtype=ttnn.bfloat8_b,
                     activation=self.activation,
@@ -74,7 +78,7 @@ class TtSegformerDWConv:
             hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
         hidden_states = ttnn.reshape(hidden_states, (batch_size, height, width, num_channels))
 
-        if not reduced_grid(device) or num_channels <= REDUCED_GRID_MAX_CHANNELS:
+        if not self.dram_plan or num_channels <= REDUCED_GRID_MAX_CHANNELS:
             return self.dwconv(device, hidden_states)
 
         if self.piece_convs is None:

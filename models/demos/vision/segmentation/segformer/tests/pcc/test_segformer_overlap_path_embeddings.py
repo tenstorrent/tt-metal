@@ -9,10 +9,11 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import input_size, load_torch_model, stage_side
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_layernorm_parameter,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_overlap_patch_embeddings import (
     TtSegformerOverlapPatchEmbeddings,
@@ -48,32 +49,22 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize(
-    "patch_size, stride, num_channels, hidden_size, batch_size, height, width, patch_emb_i",
-    [
-        (7, 4, 3, 32, 1, 512, 512, 0),
-        (3, 2, 32, 64, 1, 128, 128, 1),
-        (3, 2, 64, 160, 1, 64, 64, 2),
-        (3, 2, 160, 256, 1, 32, 32, 3),
-    ],
-)
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_segformer_overlap_patch_embeddings(
-    patch_size,
-    stride,
-    num_channels,
-    hidden_size,
-    batch_size,
-    height,
-    width,
-    patch_emb_i,
-    device,
-    model_location_generator,
-):
+def test_segformer_overlap_patch_embeddings(stage, device, model_location_generator):
+    # The patch embedding of stage `stage` of the SEGFORMER_VARIANT model, which takes the image or the previous
+    # stage's map.
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    config = torch_model.config
+    dram_plan = uses_dram_plan(device, config)
+    batch_size = 1
+    patch_size = config.patch_sizes[stage]
+    stride = config.strides[stage]
+    num_channels = config.num_channels if stage == 0 else config.hidden_sizes[stage - 1]
+    height = width = input_size() if stage == 0 else stage_side(config, stage - 1)
     torch_input_tensor = torch.randn(batch_size, num_channels, height, width)
 
-    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
-    reference_model = torch_model.segformer.stages[patch_emb_i].patch_embeddings
+    reference_model = torch_model.segformer.stages[stage].patch_embeddings
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -90,6 +81,7 @@ def test_segformer_overlap_patch_embeddings(
         parameters,
         patch_size=patch_size,
         stride=stride,
+        dram_plan=dram_plan,
     )
 
     torch_input_tensor = torch.permute(torch_input_tensor, (0, 2, 3, 1))
@@ -110,7 +102,9 @@ def test_segformer_overlap_patch_embeddings(
             ttnn_input_tensor, [batch_size, height, width, (num_channels + 31) // 32 * 32], [0, 0, 0, 0], 0
         )
 
-    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=activation_memory_config(device))
+    ttnn_input_tensor = ttnn.to_device(
+        ttnn_input_tensor, device=device, memory_config=activation_memory_config(dram_plan)
+    )
 
     ttnn_output, height, width = ttnn_model(
         device,

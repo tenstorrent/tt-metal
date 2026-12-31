@@ -19,10 +19,10 @@ class TtSemanticSegmenterOutput:
 
 
 class TtSegformerForSemanticSegmentation:
-    def __init__(self, config, parameters):
+    def __init__(self, config, parameters, *, dram_plan):
         super().__init__()
-        self.segformer = TtSegformerModel(config, parameters=parameters.segformer)
-        self.decode_head = TtSegformerDecodeHead(config, parameters=parameters.decode_head)
+        self.segformer = TtSegformerModel(config, parameters=parameters.segformer, dram_plan=dram_plan)
+        self.decode_head = TtSegformerDecodeHead(config, parameters=parameters.decode_head, dram_plan=dram_plan)
         self.config = config
 
     def __call__(

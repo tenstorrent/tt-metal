@@ -12,12 +12,13 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import load_torch_model, stage_side
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_layernorm_parameter,
     preprocess_linear_bias,
     preprocess_linear_weight,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_efficient_selfattention import (
     TtSegformerEfficientSelfAttention,
@@ -82,46 +83,31 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize(
-    "batch_size, seq_len, hidden_size, height, width, num_attention_heads, sequence_reduction_ratio, block_i, efficient_self_attention_i",
-    [
-        (1, 16384, 32, 128, 128, 1, 8, 0, 0),
-        (1, 16384, 32, 128, 128, 1, 8, 0, 1),
-        (1, 4096, 64, 64, 64, 2, 4, 1, 0),
-        (1, 4096, 64, 64, 64, 2, 4, 1, 1),
-        (1, 1024, 160, 32, 32, 5, 2, 2, 0),
-        (1, 1024, 160, 32, 32, 5, 2, 2, 1),
-        (1, 256, 256, 16, 16, 8, 1, 3, 0),
-        (1, 256, 256, 16, 16, 8, 1, 3, 1),
-    ],
-)
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
+@pytest.mark.parametrize("block", [0, 1])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_segformer_efficient_selfattention(
-    device,
-    batch_size,
-    seq_len,
-    hidden_size,
-    height,
-    width,
-    num_attention_heads,
-    sequence_reduction_ratio,
-    block_i,
-    efficient_self_attention_i,
-    model_location_generator,
-):
+def test_segformer_efficient_selfattention(device, stage, block, model_location_generator):
+    # Block `block` of stage `stage` of the SEGFORMER_VARIANT model; its shapes come from the model's config.
+    torch_model = load_torch_model(
+        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
+    )
+    config = torch_model.config
+    dram_plan = uses_dram_plan(device, config)
+    batch_size = 1
+    hidden_size = config.hidden_sizes[stage]
+    num_attention_heads = config.num_attention_heads[stage]
+    height = width = stage_side(config, stage)
+    seq_len = height * width
     torch_input_tensor = torch.randn(batch_size, 1, seq_len, hidden_size)
     ttnn_input_tensor = ttnn.from_torch(
         torch_input_tensor,
         dtype=ttnn.bfloat8_b,
         device=device,
-        memory_config=activation_memory_config(device),
+        memory_config=activation_memory_config(dram_plan),
         layout=ttnn.TILE_LAYOUT,
     )
 
-    torch_model = load_torch_model(
-        module="semantic_sub", model_location_generator=model_location_generator, full_depth=True
-    )
-    reference_model = torch_model.segformer.stages[block_i].blocks[efficient_self_attention_i].attention
+    reference_model = torch_model.segformer.stages[stage].blocks[block].attention
     # TtSegformerEfficientSelfAttention stops before the output projection.
     attention_without_output = copy.deepcopy(reference_model)
     attention_without_output.o_proj = nn.Identity()
@@ -143,6 +129,7 @@ def test_segformer_efficient_selfattention(
         num_attention_heads=num_attention_heads,
         parameters=parameters,
         sequence_reduction_ratio=reference_model.sequence_reduction_ratio,
+        dram_plan=dram_plan,
     )
     ttnn_output = ttnn_model(device, ttnn_input_tensor, height, width, parameters=parameters)
     ttnn_final_output = ttnn.to_torch(ttnn_output[0])

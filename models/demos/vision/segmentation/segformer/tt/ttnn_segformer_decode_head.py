@@ -12,7 +12,6 @@ from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     fits_in_l1,
     largest_divisor_at_most,
-    reduced_grid,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mlp import TtSegformerMLP
 from tt_py_test_utils_common.ttnn_utility_functions import get_shard_grid_from_num_cores
@@ -36,18 +35,20 @@ def ttnn_to_torch(input):
 
 
 class TtSegformerDecodeHead:
-    def __init__(self, config, parameters):
+    def __init__(self, config, parameters, *, dram_plan):
         super().__init__()
+        self.dram_plan = dram_plan
         # linear layers which will unify the channel dimension of each of the encoder blocks to the same config.decoder_hidden_size
         mlps = []
         for i in range(config.num_encoder_blocks):
-            mlp = TtSegformerMLP()
+            mlp = TtSegformerMLP(dram_plan=dram_plan)
             mlps.append(mlp)
         self.linear_c = mlps
 
         self.linear_fuse = Conv(
             [1, 1, 0, 0],
             parameters=parameters["linear_fuse"],
+            dram_plan=dram_plan,
             activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU),
             deallocate=False,
         )
@@ -55,6 +56,7 @@ class TtSegformerDecodeHead:
         self.classifier = Conv(
             [1, 1, 0, 0],
             parameters=parameters["classifier"],
+            dram_plan=dram_plan,
         )
 
         self.config = config
@@ -97,7 +99,7 @@ class TtSegformerDecodeHead:
         batch_size = encoder_hidden_states[-1].shape[0]
         # Every stage's map is upsampled to the first stage's size.
         out_size = int(math.sqrt(encoder_hidden_states[0].shape[-2]))
-        memory_config = activation_memory_config(device)
+        memory_config = activation_memory_config(self.dram_plan)
 
         stage_maps = []
         for index, (encoder_hidden_state, mlp) in enumerate(zip(encoder_hidden_states, self.linear_c)):
@@ -109,7 +111,7 @@ class TtSegformerDecodeHead:
             encoder_hidden_state = ttnn.reshape(encoder_hidden_state, (batch_size, height, width, -1))
             encoder_hidden_state = ttnn.to_layout(encoder_hidden_state, layout=ttnn.ROW_MAJOR_LAYOUT)
             scale = out_size // width
-            if reduced_grid(device):
+            if self.dram_plan:
                 stage_maps.append(self._upsample_from_dram(device, encoder_hidden_state, scale, out_size))
                 continue
 

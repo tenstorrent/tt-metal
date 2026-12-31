@@ -31,13 +31,10 @@ class TtBaseModelOutput:
 
 
 class TtSegformerEncoder:
-    def __init__(
-        self,
-        config,
-        parameters,
-    ):
+    def __init__(self, config, parameters, *, dram_plan):
         super().__init__()
         self.config = config
+        self.dram_plan = dram_plan
 
         # patch embeddings
         embeddings = []
@@ -47,6 +44,7 @@ class TtSegformerEncoder:
                     parameters=parameters["patch_embeddings"][i],
                     stride=config.strides[i],
                     patch_size=config.patch_sizes[i],
+                    dram_plan=dram_plan,
                 )
             )
         self.patch_embeddings = embeddings  # self.patch_embeddings = nn.ModuleList(embeddings)
@@ -67,6 +65,7 @@ class TtSegformerEncoder:
                         sequence_reduction_ratio=config.sr_ratios[i],
                         parameters=parameters["block"][i][j],
                         mlp_ratio=config.mlp_ratios[i],
+                        dram_plan=dram_plan,
                     )
                 )
             blocks.append(layers)  # blocks.append(nn.ModuleList(layers))
@@ -116,7 +115,7 @@ class TtSegformerEncoder:
                 hidden_states,
                 weight=parameters["layer_norm"][idx]["weight"],
                 bias=parameters["layer_norm"][idx]["bias"],
-                memory_config=activation_memory_config(device),
+                memory_config=activation_memory_config(self.dram_plan),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),

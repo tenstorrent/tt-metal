@@ -37,8 +37,9 @@ def split_heads(tensor, num_heads, memory_config, transpose=False):
 
 
 class TtSegformerEfficientSelfAttention:
-    def __init__(self, hidden_size, num_attention_heads, parameters, sequence_reduction_ratio):
+    def __init__(self, hidden_size, num_attention_heads, parameters, sequence_reduction_ratio, *, dram_plan):
         self.hidden_size = hidden_size
+        self.dram_plan = dram_plan
         self.num_attention_heads = num_attention_heads
 
         if self.hidden_size % self.num_attention_heads != 0:
@@ -52,7 +53,9 @@ class TtSegformerEfficientSelfAttention:
 
         self.sr_ratio = sequence_reduction_ratio
         if sequence_reduction_ratio > 1:
-            self.sr = Conv([sequence_reduction_ratio, sequence_reduction_ratio, 0, 0], parameters["sr"])
+            self.sr = Conv(
+                [sequence_reduction_ratio, sequence_reduction_ratio, 0, 0], parameters["sr"], dram_plan=dram_plan
+            )
 
     def __call__(
         self,
@@ -65,15 +68,15 @@ class TtSegformerEfficientSelfAttention:
     ):
         block = hidden_states.shape[-1] >= ATTENTION_BLOCK_SHARD_MIN_CHANNELS
         query_grid = activation_core_grid(device, hidden_states.shape, block)
-        memory_config = activation_memory_config(device)
+        memory_config = activation_memory_config(self.dram_plan)
 
         hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
-        hidden_states = to_sharded(device, hidden_states, query_grid, block, dtype=ttnn.bfloat16)
+        hidden_states = to_sharded(hidden_states, query_grid, block, self.dram_plan, dtype=ttnn.bfloat16)
         query = ttnn.linear(
             hidden_states,
             parameters.query.weight,
             bias=parameters.query.bias,
-            memory_config=sharded_output_memory_config(device, block),
+            memory_config=sharded_output_memory_config(block, self.dram_plan),
             core_grid=query_grid,
             dtype=ttnn.bfloat16,
         )
@@ -102,12 +105,12 @@ class TtSegformerEfficientSelfAttention:
             )
 
         key_value_grid = activation_core_grid(device, hidden_states.shape, block)
-        hidden_states = to_sharded(device, hidden_states, key_value_grid, block, dtype=ttnn.bfloat8_b)
+        hidden_states = to_sharded(hidden_states, key_value_grid, block, self.dram_plan, dtype=ttnn.bfloat8_b)
         key = ttnn.linear(
             hidden_states,
             parameters.key.weight,
             bias=parameters.key.bias,
-            memory_config=sharded_output_memory_config(device, block),
+            memory_config=sharded_output_memory_config(block, self.dram_plan),
             core_grid=key_value_grid,
             dtype=ttnn.bfloat8_b,
         )
@@ -122,7 +125,7 @@ class TtSegformerEfficientSelfAttention:
             hidden_states,
             parameters.value.weight,
             bias=parameters.value.bias,
-            memory_config=sharded_output_memory_config(device, block),
+            memory_config=sharded_output_memory_config(block, self.dram_plan),
             core_grid=key_value_grid,
             dtype=ttnn.bfloat8_b,
         )
@@ -136,11 +139,11 @@ class TtSegformerEfficientSelfAttention:
 
         query_row_tiles, __ = row_and_column_tiles(query_layer.shape)
         scores_grid = rectangle_core_grid(device, query_row_tiles, query_row_tiles // SCORES_ROW_TILES_PER_CORE)
-        query_layer = to_sharded(device, query_layer, scores_grid, block=False, dtype=ttnn.bfloat8_b)
+        query_layer = to_sharded(query_layer, scores_grid, False, self.dram_plan, dtype=ttnn.bfloat8_b)
         attention_scores = ttnn.matmul(
             query_layer,
             key_layer,
-            memory_config=sharded_output_memory_config(device, block=False),
+            memory_config=sharded_output_memory_config(False, self.dram_plan),
             dtype=ttnn.bfloat8_b,
         )
 
@@ -155,11 +158,11 @@ class TtSegformerEfficientSelfAttention:
         ttnn.deallocate(attention_scores)
         attention_probs = ttnn.to_layout(attention_probs, ttnn.TILE_LAYOUT)
 
-        attention_probs = to_sharded(device, attention_probs, scores_grid, block=False, dtype=ttnn.bfloat8_b)
+        attention_probs = to_sharded(attention_probs, scores_grid, False, self.dram_plan, dtype=ttnn.bfloat8_b)
         context_layer = ttnn.matmul(
             attention_probs,
             value_layer,
-            memory_config=sharded_output_memory_config(device, block=False),
+            memory_config=sharded_output_memory_config(False, self.dram_plan),
             dtype=ttnn.bfloat8_b,
         )
         if self.num_attention_heads == 1:

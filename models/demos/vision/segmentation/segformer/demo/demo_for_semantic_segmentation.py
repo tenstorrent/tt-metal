@@ -15,7 +15,12 @@ from torch.utils.data import DataLoader, Dataset
 from transformers import AutoImageProcessor
 
 import ttnn
-from models.demos.vision.segmentation.segformer.common import download_and_unzip_dataset, load_torch_model
+from models.demos.vision.segmentation.segformer.common import (
+    TRACE_REGION_SIZE,
+    download_and_unzip_dataset,
+    hf_model_name,
+    load_torch_model,
+)
 from models.demos.vision.segmentation.segformer.runner.performant_runner import SegformerTrace2CQ
 
 
@@ -54,7 +59,7 @@ def custom_collate_fn(batch):
 def run_demo_semantic_segmentation(device, model_location_generator, device_batch_size):
     batch_size = device_batch_size * device.get_num_devices()
     reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
-    image_processor = AutoImageProcessor.from_pretrained("nvidia/segformer-b0-finetuned-ade-512-512")
+    image_processor = AutoImageProcessor.from_pretrained(hf_model_name())
     dataset_path = "segformer-segmentation"
     dataset_name = "validation_data_ade20k"
     weights_path = download_and_unzip_dataset(model_location_generator, dataset_path, dataset_name)
@@ -110,7 +115,9 @@ def run_demo_semantic_segmentation(device, model_location_generator, device_batc
 
 
 @pytest.mark.parametrize(
-    "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
+    "device_params",
+    [{"l1_small_size": 79104, "trace_region_size": TRACE_REGION_SIZE, "num_command_queues": 2}],
+    indirect=True,
 )
 @pytest.mark.parametrize(
     "batch_size",
@@ -121,7 +128,9 @@ def test_demo_semantic_segmentation(device, model_location_generator, batch_size
 
 
 @pytest.mark.parametrize(
-    "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
+    "device_params",
+    [{"l1_small_size": 79104, "trace_region_size": TRACE_REGION_SIZE, "num_command_queues": 2}],
+    indirect=True,
 )
 @pytest.mark.parametrize(
     "device_batch_size",

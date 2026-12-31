@@ -8,9 +8,9 @@ from models.demos.vision.segmentation.segformer.tt.common import (
     TILE_SIZE,
     activation_core_grid,
     activation_memory_config,
+    interleaved_linear_compute_config,
     largest_divisor_at_most,
     plan_core_grid,
-    reduced_grid,
     row_and_column_tiles,
     sharded_output_memory_config,
     to_sharded,
@@ -52,8 +52,9 @@ def program_config(core_grid, shape, out_features, block):
 
 
 class TtSegformerMLP:
-    def __init__(self):
+    def __init__(self, *, dram_plan):
         super().__init__()
+        self.dram_plan = dram_plan
 
     def __call__(self, device, hidden_states: ttnn.Tensor, parameters):
         channels = hidden_states.shape[-1]
@@ -63,28 +64,26 @@ class TtSegformerMLP:
         hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
 
         # A block-sharded linear needs its input and output tiles to split evenly over the core columns.
-        if reduced_grid(device) or (
+        if self.dram_plan or (
             block and ((channels // TILE_SIZE) % MLP_GRID_COLUMNS or (out_features // TILE_SIZE) % MLP_GRID_COLUMNS)
         ):
             return ttnn.linear(
                 hidden_states,
                 parameters.proj.weight,
                 bias=parameters.proj.bias,
-                memory_config=activation_memory_config(device),
+                memory_config=activation_memory_config(self.dram_plan),
                 core_grid=plan_core_grid(device),
-                compute_kernel_config=ttnn.WormholeComputeKernelConfig(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                ),
+                compute_kernel_config=interleaved_linear_compute_config(device),
             )
 
         core_grid = activation_core_grid(device, hidden_states.shape, block, max_x=MLP_GRID_COLUMNS)
         mm_prog_config = program_config(core_grid, hidden_states.shape, out_features, block)
-        hidden_states = to_sharded(device, hidden_states, core_grid, block, dtype=ttnn.bfloat8_b)
+        hidden_states = to_sharded(hidden_states, core_grid, block, self.dram_plan, dtype=ttnn.bfloat8_b)
         return ttnn.linear(
             hidden_states,
             parameters.proj.weight,
             bias=parameters.proj.bias,
-            memory_config=sharded_output_memory_config(device, block),
+            memory_config=sharded_output_memory_config(block, self.dram_plan),
             program_config=mm_prog_config,
             dtype=ttnn.bfloat8_b,
         )

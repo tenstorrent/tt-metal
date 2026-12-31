@@ -19,10 +19,11 @@ class TtSegFormerImageClassifierOutput:
 
 
 class TtSegformerForImageClassification:
-    def __init__(self, config, parameters):
+    def __init__(self, config, parameters, *, dram_plan):
         self.config = config
         self.num_labels = config.num_labels
-        self.segformer = TtSegformerModel(config, parameters=parameters.segformer)
+        self.dram_plan = dram_plan
+        self.segformer = TtSegformerModel(config, parameters=parameters.segformer, dram_plan=dram_plan)
 
     def __call__(
         self,
@@ -53,7 +54,7 @@ class TtSegformerForImageClassification:
             sequence_output,
             parameters.classifier.weight,
             bias=parameters.classifier.bias,
-            memory_config=activation_memory_config(device),
+            memory_config=activation_memory_config(self.dram_plan),
             core_grid=plan_core_grid(device),
             dtype=ttnn.bfloat8_b,
         )

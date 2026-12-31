@@ -9,7 +9,7 @@ from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_mo
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import input_size, load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_layer import (
     create_custom_mesh_preprocessor as create_customer_preprocessor_layer,
 )
@@ -19,6 +19,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_overlap
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_layernorm_parameter,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_encoder import TtSegformerEncoder
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -84,7 +85,7 @@ def move_to_device(object, device):
 @pytest.mark.parametrize(
     "batch_size, num_channels, height, width",
     [
-        (1, 3, 512, 512),
+        (1, 3, input_size(), input_size()),
     ],
 )
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
@@ -94,6 +95,7 @@ def test_segformer_encoder(batch_size, num_channels, height, width, device, mode
     torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
     reference_model = torch_model.segformer
     config = reference_model.config
+    dram_plan = uses_dram_plan(device, config)
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -104,7 +106,7 @@ def test_segformer_encoder(batch_size, num_channels, height, width, device, mode
     )
     parameters = move_to_device(parameters, device)
 
-    ttnn_model = TtSegformerEncoder(config, parameters)
+    ttnn_model = TtSegformerEncoder(config, parameters, dram_plan=dram_plan)
 
     sharded_input_enabled = 0
 
@@ -113,7 +115,7 @@ def test_segformer_encoder(batch_size, num_channels, height, width, device, mode
         ttnn_input_tensor = ttnn.from_torch(
             torch_input_tensor_permuted,
             dtype=ttnn.bfloat16,
-            memory_config=activation_memory_config(device),
+            memory_config=activation_memory_config(dram_plan),
             device=device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )

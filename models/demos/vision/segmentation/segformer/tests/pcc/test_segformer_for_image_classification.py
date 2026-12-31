@@ -9,12 +9,12 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import hf_model_name, load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as custom_preprocessor_main_model,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import move_to_device
-from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config, uses_dram_plan
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_classification import (
     TtSegformerForImageClassification,
 )
@@ -58,7 +58,7 @@ def test_segformer_image_classificaton(device, model_location_generator):
     dataset = load_dataset("huggingface/cats-image")
     image = dataset["test"]["image"][0]
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
-    image_processor = AutoImageProcessor.from_pretrained("nvidia/mit-b0")
+    image_processor = AutoImageProcessor.from_pretrained(hf_model_name("image_classification"))
     inputs = image_processor(image, return_tensors="pt")
     torch_input_tensor = inputs.pixel_values
     ttnn_input_tensor = ttnn.from_torch(
@@ -84,10 +84,12 @@ def test_segformer_image_classificaton(device, model_location_generator):
             (ttnn_input_tensor.shape[3] + 31) // 32 * 32,
         ]
         ttnn_input_tensor = ttnn.pad(ttnn_input_tensor, padded_shape, [0, 0, 0, 0], 0)
-    ttnn_input_tensor = ttnn.to_device(ttnn_input_tensor, device=device, memory_config=activation_memory_config(device))
-
     reference_model = load_torch_model(module="image_classification", model_location_generator=model_location_generator)
     config = reference_model.config
+    dram_plan = uses_dram_plan(device, config)
+    ttnn_input_tensor = ttnn.to_device(
+        ttnn_input_tensor, device=device, memory_config=activation_memory_config(dram_plan)
+    )
 
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,
@@ -97,7 +99,7 @@ def test_segformer_image_classificaton(device, model_location_generator):
     parameters = move_to_device(parameters, device)
     torch_output = reference_model(torch_input_tensor)
 
-    ttnn_model = TtSegformerForImageClassification(config, parameters)
+    ttnn_model = TtSegformerForImageClassification(config, parameters, dram_plan=dram_plan)
     ttnn_output = ttnn_model(
         ttnn_input_tensor,
         output_attentions=None,

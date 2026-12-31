@@ -9,11 +9,12 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_torch_model
+from models.demos.vision.segmentation.segformer.common import load_torch_model, stage_side
 from models.demos.vision.segmentation.segformer.tt.common import (
     activation_memory_config,
     preprocess_linear_bias,
     preprocess_linear_weight,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mlp import TtSegformerMLP
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -39,25 +40,16 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     return custom_mesh_preprocessor
 
 
-@pytest.mark.parametrize(
-    "input_dim, mlp_id, batch_size, height, width,",
-    [
-        (32, 0, 1, 128, 128),
-        (64, 1, 1, 64, 64),
-        (160, 2, 1, 32, 32),
-        (256, 3, 1, 16, 16),
-    ],
-)
+@pytest.mark.parametrize("stage", [0, 1, 2, 3])
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
-def test_segformer_mlp(
-    device,
-    input_dim,
-    batch_size,
-    height,
-    width,
-    mlp_id,
-    model_location_generator,
-):
+def test_segformer_mlp(device, stage, model_location_generator):
+    # The decode head's projection of stage `stage` of the SEGFORMER_VARIANT model.
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    config = torch_model.config
+    dram_plan = uses_dram_plan(device, config)
+    batch_size = 1
+    input_dim = config.hidden_sizes[stage]
+    height = width = stage_side(config, stage)
     torch_input_tensor = torch.randn(batch_size, input_dim, height, width)
 
     torch_input_tensor_folded = torch.reshape(torch_input_tensor, (batch_size, input_dim, height * width))
@@ -66,13 +58,12 @@ def test_segformer_mlp(
     ttnn_input_tensor = ttnn.from_torch(
         torch_input_tensor_folded,
         dtype=ttnn.bfloat16,
-        memory_config=activation_memory_config(device),
+        memory_config=activation_memory_config(dram_plan),
         device=device,
         layout=ttnn.TILE_LAYOUT,
     )
 
-    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
-    reference_model = torch_model.decode_head.linear_projections[mlp_id]
+    reference_model = torch_model.decode_head.linear_projections[stage]
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -82,7 +73,7 @@ def test_segformer_mlp(
         device=device,
     )
 
-    ttnn_model = TtSegformerMLP()
+    ttnn_model = TtSegformerMLP(dram_plan=dram_plan)
     ttnn_output = ttnn_model(device, ttnn_input_tensor, parameters=parameters)
 
     ttnn_output = ttnn.from_device(ttnn_output)
