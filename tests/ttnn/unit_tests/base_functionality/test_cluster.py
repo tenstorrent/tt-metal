@@ -36,17 +36,30 @@ def test_cluster_get_cluster_type(default_context_process):
     )
 
 
-# ttnn.cluster.serialize_cluster_descriptor() still reads the process-default context until
-# MetalEnv.serialize_cluster_descriptor() lands in follow-up branch vlad/metalenv-serialize-cluster-descriptor.
-def test_cluster_serialize_descriptor(default_context_process):
-    """Test cluster descriptor serialization"""
+def test_cluster_serialize_descriptor(metal_env, tmp_path, monkeypatch):
+    """Test cluster descriptor serialization on MetalEnv."""
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    descriptor_path = metal_env.serialize_cluster_descriptor()
+    assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
+    assert len(descriptor_path) > 0, "Expected non-empty path"
+    assert os.path.isfile(descriptor_path), f"Expected serialized file at {descriptor_path}"
+    assert os.path.commonpath([str(tmp_path), descriptor_path]) == str(tmp_path)
+    print(f"Cluster descriptor saved to: {descriptor_path}")
+
+
+def test_cluster_serialize_descriptor_deprecated(default_context_process, tmp_path, monkeypatch):
+    """Test deprecated ttnn.cluster.serialize_cluster_descriptor warns and still returns a path."""
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     print(
         default_context_process(
             """
             import os
+            import pytest
             import ttnn
 
-            descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
+            with pytest.warns(FutureWarning, match="ttnn.cluster.serialize_cluster_descriptor is deprecated"):
+                descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
+
             assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
             assert len(descriptor_path) > 0, "Expected non-empty path"
             assert os.path.isfile(descriptor_path), f"Expected serialized file at {descriptor_path}"

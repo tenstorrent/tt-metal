@@ -2954,12 +2954,9 @@ def main() -> int:
                 report["mesh_closed"] = True
             except BaseException as error:  # noqa: BLE001
                 cleanup_errors.append(f"mesh_close:{type(error).__name__}:{error}")
-        if fabric_enabled:
-            try:
-                ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
-                report["fabric_disabled"] = True
-            except BaseException as error:  # noqa: BLE001
-                cleanup_errors.append(f"fabric_disable:{type(error).__name__}:{error}")
+        if fabric_enabled and report["mesh_closed"]:
+            # Closing a MetalEnv-scoped mesh tears down its fabric automatically.
+            report["fabric_disabled"] = True
         if cleanup_errors:
             report["status"] = "fail"
         report.update(

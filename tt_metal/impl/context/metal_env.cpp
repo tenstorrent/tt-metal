@@ -997,6 +997,9 @@ const FabricSettings& MetalEnv::get_fabric_settings() const { return impl_->get_
 uint32_t MetalEnv::get_num_pcie_devices() const { return impl_->get_cluster().number_of_pci_devices(); }
 uint32_t MetalEnv::get_num_available_devices() const { return impl_->get_cluster().number_of_user_devices(); }
 ClusterType MetalEnv::get_cluster_type() const { return impl_->get_cluster().get_cluster_type(); }
+std::string MetalEnv::serialize_cluster_descriptor() const {
+    return impl_->get_cluster().get_cluster_desc()->serialize_to_file().string();
+}
 MetalDeviceProperties MetalEnv::get_device_properties() const { return MetalDeviceProperties(*impl_); }
 
 tt::ARCH MetalDeviceProperties::arch() const { return impl_->get_cluster().arch(); }

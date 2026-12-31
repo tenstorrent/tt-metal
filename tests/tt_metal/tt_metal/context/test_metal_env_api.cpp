@@ -62,10 +62,55 @@ TEST(MetalEnv, OnePhysicalMultipleMock) {
     EXPECT_EQ(MetalEnvAccessor(env_mock_2).impl().get_cluster().arch(), tt::ARCH::WORMHOLE_B0);
 }
 
+namespace {
+
+class ScopedTmpDir {
+public:
+    ScopedTmpDir() {
+        const char* prev = std::getenv("TMPDIR");
+        if (prev != nullptr) {
+            previous_tmpdir_ = prev;
+        }
+        std::string dir_template = (std::filesystem::temp_directory_path() / "metal_env_test_XXXXXX").string();
+        char* created = mkdtemp(dir_template.data());
+        if (created == nullptr) {
+            throw std::runtime_error("mkdtemp failed");
+        }
+        path_ = created;
+        setenv("TMPDIR", path_.c_str(), 1);
+    }
+
+    ~ScopedTmpDir() {
+        if (previous_tmpdir_.has_value()) {
+            setenv("TMPDIR", previous_tmpdir_->c_str(), 1);
+        } else {
+            unsetenv("TMPDIR");
+        }
+        std::error_code ec;
+        std::filesystem::remove_all(path_, ec);
+    }
+
+    ScopedTmpDir(const ScopedTmpDir&) = delete;
+    ScopedTmpDir& operator=(const ScopedTmpDir&) = delete;
+
+    const std::filesystem::path& path() const { return path_; }
+
+private:
+    std::optional<std::string> previous_tmpdir_;
+    std::filesystem::path path_;
+};
+
+}  // namespace
+
 TEST(MetalEnv, EnvQueries) {
+    ScopedTmpDir tmp_dir;
     MetalEnv env;
     EXPECT_NO_THROW(env.get_num_pcie_devices());
     EXPECT_NE(env.get_cluster_type(), ClusterType::INVALID);
+    const std::filesystem::path desc_path = env.serialize_cluster_descriptor();
+    EXPECT_TRUE(std::filesystem::is_regular_file(desc_path));
+    EXPECT_GT(std::filesystem::file_size(desc_path), 0u);
+    EXPECT_EQ(desc_path.parent_path().parent_path(), tmp_dir.path());
     const auto props = env.get_device_properties();
     EXPECT_NO_THROW(props.arch());
     EXPECT_NO_THROW(props.arch_name());
@@ -80,9 +125,14 @@ TEST(MetalEnv, EnvQueries) {
 }
 
 TEST(MetalEnv, EnvQueriesMock) {
+    ScopedTmpDir tmp_dir;
     MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)});
     EXPECT_EQ(env.get_num_pcie_devices(), 2);
     EXPECT_NE(env.get_cluster_type(), ClusterType::INVALID);
+    const std::filesystem::path desc_path = env.serialize_cluster_descriptor();
+    EXPECT_TRUE(std::filesystem::is_regular_file(desc_path));
+    EXPECT_GT(std::filesystem::file_size(desc_path), 0u);
+    EXPECT_EQ(desc_path.parent_path().parent_path(), tmp_dir.path());
     const auto props = env.get_device_properties();
     EXPECT_EQ(props.arch(), tt::ARCH::BLACKHOLE);
     EXPECT_NO_THROW(props.node_local_mem_size());
@@ -93,6 +143,30 @@ TEST(MetalEnv, EnvQueriesMock) {
     EXPECT_NO_THROW(props.sfpu_eps());
     EXPECT_NO_THROW(props.sfpu_nan());
     EXPECT_NO_THROW(props.sfpu_inf());
+}
+
+TEST(MetalEnv, SerializeClusterDescriptorMatchesEnv) {
+    ScopedTmpDir tmp_dir;
+    MetalEnv env_wh({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+    MetalEnv env_bh({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)});
+
+    const std::filesystem::path wh_path = env_wh.serialize_cluster_descriptor();
+    const std::filesystem::path bh_path = env_bh.serialize_cluster_descriptor();
+    EXPECT_NE(wh_path, bh_path);
+    EXPECT_EQ(wh_path.parent_path().parent_path(), tmp_dir.path());
+    EXPECT_EQ(bh_path.parent_path().parent_path(), tmp_dir.path());
+    ASSERT_TRUE(std::filesystem::is_regular_file(wh_path));
+    ASSERT_TRUE(std::filesystem::is_regular_file(bh_path));
+
+    const auto wh_desc = tt::umd::ClusterDescriptor::create_from_yaml(wh_path.string());
+    const auto bh_desc = tt::umd::ClusterDescriptor::create_from_yaml(bh_path.string());
+    EXPECT_EQ(wh_desc->get_all_chips().size(), 1u);
+    EXPECT_EQ(wh_desc->get_arch(), tt::ARCH::WORMHOLE_B0);
+    EXPECT_EQ(wh_desc->get_board_type(0), BoardType::N150);
+
+    EXPECT_EQ(bh_desc->get_all_chips().size(), 2u);
+    EXPECT_EQ(bh_desc->get_arch(), tt::ARCH::BLACKHOLE);
+    EXPECT_EQ(bh_desc->get_board_type(0), BoardType::P300);
 }
 
 TEST(MetalEnv, DevicePropertiesAlignmentByBufferType) {

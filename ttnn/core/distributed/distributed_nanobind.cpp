@@ -887,6 +887,11 @@ void py_module(nb::module_& mod) {
             &MetalEnv::get_cluster_type,
             "Return the type of the cluster in this environment, as a ttnn.cluster.ClusterType.")
         .def(
+            "serialize_cluster_descriptor",
+            &MetalEnv::serialize_cluster_descriptor,
+            "Serialize the cluster descriptor for this environment to a newly written temporary file and return its "
+            "path. The caller owns the returned file and is responsible for removing it when no longer needed.")
+        .def(
             "get_device_properties",
             &MetalEnv::get_device_properties,
             nb::keep_alive<0, 1>(),

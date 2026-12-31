@@ -217,7 +217,7 @@ def mesh_graph_descriptor_path(profile: ResidentHardwareProfile) -> Path | None:
     return None if profile.mesh_graph_descriptor is None else Path(__file__).with_name(profile.mesh_graph_descriptor)
 
 
-def system_mesh_chip_id(fabric_chip_id: int) -> int:
+def system_mesh_chip_id(fabric_chip_id: int, *, env: Any = None) -> int:
     """The local chip ID of fabric chip ``fabric_chip_id`` of a ring profile's 1x4 mesh, read with no mesh open.
 
     The system mesh gives its coordinate (0, k) fabric chip k and the chip the control plane maps that node to; the
@@ -225,7 +225,11 @@ def system_mesh_chip_id(fabric_chip_id: int) -> int:
     without comparing the two mappings, so ``live_mapping`` checks the open mesh again.
     """
 
-    system_mesh = ttnn._ttnn.multi_device.SystemMeshDescriptor()
+    system_mesh = (
+        ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
+        if env is not None
+        else ttnn._ttnn.multi_device.SystemMeshDescriptor()
+    )
     shape = tuple(int(value) for value in system_mesh.shape())
     if shape != (1, 4):
         raise HardwareProfileError(

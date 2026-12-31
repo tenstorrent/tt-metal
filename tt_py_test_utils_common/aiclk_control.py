@@ -56,10 +56,12 @@ def metal_id_to_pci_index():
     ttnn.GetPCIeDeviceID does not give the /dev/tenstorrent index on a Galaxy (it returned 22 for a chip on
     /dev/tenstorrent/30), so read the descriptor instead.
     """
-    path = ttnn.cluster.serialize_cluster_descriptor()
-    with open(path) as f:
-        # BaseLoader keeps every scalar a string; the default loader turns BDFs like 0000:01:00.0 into numbers.
-        desc = yaml.load(f, Loader=yaml.BaseLoader)
+    from tt_py_test_utils_common.metal_env_provider import serialized_cluster_descriptor, shared_provider
+
+    with serialized_cluster_descriptor(shared_provider().active_env) as path:
+        with open(path) as f:
+            # BaseLoader keeps every scalar a string; the default loader turns BDFs like 0000:01:00.0 into numbers.
+            desc = yaml.load(f, Loader=yaml.BaseLoader)
     mapping = {}
     for entry in desc.get("chips_with_mmio", []):
         for chip, pci in entry.items():

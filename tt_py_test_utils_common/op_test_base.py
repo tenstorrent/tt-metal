@@ -454,8 +454,11 @@ class OpTestBase:
             try:
                 import tt_umd
 
-                with open(ttnn.cluster.serialize_cluster_descriptor()) as f:
-                    cluster_yaml = f.read()
+                from tt_py_test_utils_common.metal_env_provider import serialized_cluster_descriptor, shared_provider
+
+                with serialized_cluster_descriptor(shared_provider().active_env, ttnn_module=ttnn) as path:
+                    with open(path) as f:
+                        cluster_yaml = f.read()
                 cd = tt_umd.ClusterDescriptor.create_from_yaml_content(cluster_yaml)
                 pci, bdfs = cd.get_chips_with_mmio(), cd.get_chip_pci_bdfs()
                 for chip in cd.get_all_chips():

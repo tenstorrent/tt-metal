@@ -20,6 +20,8 @@ Adjacent positions in bus_id order (1-2, 3-4, 5-6, 7-8) are Ethernet-connected.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from typing import Any
 
 import yaml
@@ -173,11 +175,18 @@ def get_tp2_device_pairs(
 
 
 def main():
-    # Get cluster descriptor YAML path
-    yaml_path = ttnn.cluster.serialize_cluster_descriptor()
-
-    # Parse cluster descriptor
-    arch, chips_with_mmio, chip_to_bus_id, chip_to_boardtype = parse_cluster_descriptor(yaml_path)
+    # Serialize and parse cluster descriptor inside an isolated temp dir so the temporary file is cleaned up.
+    prev_tmpdir = os.environ.get("TMPDIR")
+    with tempfile.TemporaryDirectory(prefix="tt_cluster_desc_") as tmp_dir:
+        os.environ["TMPDIR"] = tmp_dir
+        try:
+            yaml_path = ttnn.MetalEnv().serialize_cluster_descriptor()
+        finally:
+            if prev_tmpdir is None:
+                os.environ.pop("TMPDIR", None)
+            else:
+                os.environ["TMPDIR"] = prev_tmpdir
+        arch, chips_with_mmio, chip_to_bus_id, chip_to_boardtype = parse_cluster_descriptor(yaml_path)
 
     # Compute tray mapping and TP2 pairs
     device_mapping = get_pcie_devices_per_tray(arch, chips_with_mmio, chip_to_bus_id, chip_to_boardtype)
