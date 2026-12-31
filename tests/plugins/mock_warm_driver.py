@@ -25,7 +25,7 @@ Options:
   --mock-warm-descriptor=<path>  use this descriptor (its .snapshot.yaml beside it) instead of a capture
   --mock-warm-dir=<dir>          the warm directory (default: generated/mock_warm/<time>_<pid> under the rootdir)
   --mock-warm-timeout=<s>        limit of capture and the warm's tests (default 1200 s); its batched build runs to its end,
-                                 unless the tests do not stop within STOP_GRACE_S
+                                 unless it is stuck; tests that do not stop within STOP_GRACE_S are killed
   --mock-warm-job-timeout=<min>  the CI job's own timeout: without --mock-warm-timeout the limit is a third of it
 Inert in a process that already runs on a mock, on a simulator or Emule, in a pytest-xdist worker, and with --collect-only.
 """
@@ -43,18 +43,21 @@ from xml.etree import ElementTree
 import pytest
 
 CAPTURE_TOOL = Path(__file__).with_name("capture_board_snapshot.py")
+DEFAULT_TEST_LIMIT_S = 30
 # --assert=plain: a failed assert on the mock's zeros does not build a difflib report (test_to_list took 30 s each).
 WARM_ARGS = [
     *("-p", "tests.plugins.mock_warm_driver", "-p", "tests.plugins.mock_warm", "-p", "no:cacheprovider"),
-    *("--timeout=30", "--timeout-method=signal", "--assert=plain"),
+    *(f"--timeout={DEFAULT_TEST_LIMIT_S}", "--timeout-method=signal", "--assert=plain"),
 ]
 OPEN_FILES = 65536
 # The warm's limit when neither --mock-warm-timeout nor --mock-warm-job-timeout is given.
 DEFAULT_LIMIT_S = 1200
-DEFAULT_TEST_LIMIT_S = 30
 # After the warm's limit: how long its tests may take to stop (the plugin then starts the batched build, which is let
 # run to its end: the real run would build those kernels itself). A warm whose tests do not stop is killed.
 STOP_GRACE_S = 120
+# A batched build is stuck, and killed, when no kernel ends for this long (pytest.ini gives a test the same). Its total
+# time has no limit: a healthy one took 1848 s for 17058 kernels.
+STUCK_BUILD_S = 300
 # How many of a failed warm's errors the job log names.
 ERRORS_SHOWN = 20
 
@@ -137,12 +140,26 @@ def _warm_limit(config):
 
 def _build_started(process, marker, seconds):
     """Whether, within `seconds`, the warm process starts its batched build (the plugin touches `marker`) or ends."""
-    deadline = time.time() + seconds
-    while time.time() < deadline:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
         if marker.exists() or process.poll() is not None:
             return True
         time.sleep(1)
     return marker.exists() or process.poll() is not None
+
+
+def _build_ended(process, marker):
+    """Waits for the batched build and the end of its process. False when it is stuck: the plugin touches `marker`
+    whenever kernels ended, and that did not happen for STUCK_BUILD_S."""
+    progress, since = None, time.monotonic()
+    while process.poll() is None:
+        latest = marker.stat().st_mtime_ns if marker.exists() else None
+        if latest != progress:
+            progress, since = latest, time.monotonic()
+        elif time.monotonic() - since > STUCK_BUILD_S:
+            return False
+        time.sleep(1)
+    return True
 
 
 def _raise_open_file_limit():
@@ -151,6 +168,11 @@ def _raise_open_file_limit():
     if soft == resource.RLIM_INFINITY or soft >= wanted:
         return
     resource.setrlimit(resource.RLIMIT_NOFILE, (wanted, hard))
+
+
+def pytest_configure(config):
+    if config.getoption("mock_warm_node_ids"):  # only in the warm process
+        _raise_open_file_limit()
 
 
 def _run_warm(config, warm_dir, ids_file, descriptor, limit):
@@ -181,25 +203,28 @@ def _run_warm(config, warm_dir, ids_file, descriptor, limit):
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
-            preexec_fn=_raise_open_file_limit,
         )
         try:
             rc = process.wait(timeout=limit)
             ended = f"ended with rc {rc}" + ("" if rc in (0, 1) else " (crash or usage error)")
         except subprocess.TimeoutExpired:
             # Interrupt the tests, not the compilers: the plugin stops after the current test and builds what the
-            # tests so far queued, however long that takes.
+            # tests so far queued.
             process.send_signal(signal.SIGINT)
             if _build_started(process, build_started, STOP_GRACE_S):
-                process.wait()
-                ended = f"interrupted after {limit:.0f} s, then built what it had queued"
+                if _build_ended(process, build_started):
+                    ended = f"interrupted after {limit:.0f} s, then built what it had queued"
+                else:
+                    ended = f"interrupted after {limit:.0f} s; its build ended no kernel for {STUCK_BUILD_S} s: killed"
             else:
                 ended = f"interrupted after {limit:.0f} s; its tests did not stop within {STOP_GRACE_S} s: killed"
         finally:
-            # The whole warm process group, also on a timeout or an interrupt of this process.
-            if process.poll() is None:
+            # The whole warm process group, always: its compilers can outlive a warm that crashed.
+            try:
                 os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+            except ProcessLookupError:
+                pass
+            process.wait()
     summary = ""
     try:
         times = json.loads((warm_dir / "mock_warm.json").read_text())
@@ -255,7 +280,8 @@ def pytest_collection_modifyitems(session, config, items):
     wanted = set(Path(ids_file).read_text().splitlines())
     collected = [item for item in items if item.nodeid in wanted]
     selected = [item for item in collected if not _warm_mark(item).get("skip", False)]
-    deselected = [item for item in items if item not in selected]
+    selected_set = set(selected)
+    deselected = [item for item in items if item not in selected_set]
     if deselected:
         config.hook.pytest_deselected(items=deselected)
     items[:] = selected

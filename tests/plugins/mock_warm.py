@@ -18,7 +18,8 @@ On a MOCK cluster it turns the run into a cache warm:
                    device memory is freed for the next test
   SIGINT           sets session.shouldstop: the tests stop after the current one (a second SIGINT stops at once)
   sessionfinish    FinishQueuedBuilds(drop_queued=False): every queued kernel build, in one batch on all CPUs (it
-                   touches <report>.build_started first, so the driver lets it finish); then
+                   touches <report>.build_started first and whenever kernels ended, so the driver lets it finish and
+                   can tell a stuck build); then
                    QueuedBuildsReport, EndDryRun, and the caught counts, so that a warm's "passed" is never read as a
                    real pass
 Without a mock every hook returns at once (one line says the plugin is inert), so a failing test still fails.
@@ -32,6 +33,7 @@ import gc
 import json
 import os
 import signal
+import threading
 import time
 import traceback
 import warnings
@@ -196,6 +198,19 @@ def pytest_pyfunc_call(pyfuncitem):
     return True
 
 
+def _touch_on_progress(device, marker, done, interval=5):
+    """Until `done` is set: touches `marker` whenever queued kernel builds ended since the last look. With the remote
+    compile server on, builds are counted only when their whole batch is back, so there it is touched every time."""
+    remote = os.environ.get("TT_METAL_JIT_SERVER_ENABLE") == "1"
+    ended = 0
+    while not done.wait(interval):
+        report = device.QueuedBuildsReport()
+        now = report["built"] + report["present"] + report["failed"]
+        if remote or now != ended:
+            ended = now
+            marker.touch()
+
+
 def pytest_sessionfinish(session, exitstatus):
     if not MOCK:
         return
@@ -204,12 +219,16 @@ def pytest_sessionfinish(session, exitstatus):
     device = ttnn._ttnn.device
     out = session.config.getoption("mock_warm_report")
     _say(f"batched build starts: {device.QueuedBuildsReport().get('listed')} kernel builds queued")
+    done = threading.Event()
     if out:
-        # Tells the driver the tests are over: it lets the build run to its end.
-        Path(out + ".build_started").touch()
+        # Tells the driver the tests are over: it lets the build run to its end, as long as kernels keep ending.
+        marker = Path(out + ".build_started")
+        marker.touch()
+        threading.Thread(target=_touch_on_progress, args=(device, marker, done), daemon=True).start()
     t0 = time.time()
     built = device.FinishQueuedBuilds(drop_queued=False)
     wall = time.time() - t0
+    done.set()
     report = device.QueuedBuildsReport()
     device.EndDryRun()
     _say(
