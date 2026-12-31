@@ -139,18 +139,18 @@ def check_flat_experts(device, request, chunk, wsets, calls, *, act, down_projec
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 0}], indirect=True)
-@pytest.mark.parametrize("bf16", [False, True], ids=["split8-bfp8", "columns-bf16"])
+@pytest.mark.parametrize("bf16", [False, True], ids=["k_split8-bfp8", "columns-bf16"])
 def test_relu2_softcap_activation(device, bf16):
     """Keep W1 and W2 exact in BFP4_B so only the activation and intermediate formats contribute."""
     _skip_unless_supported(device)
     rows, hidden = 2560, 1536
-    # Split-K requires BFP8_B X and H. A narrower column plan fits both BF16 buffers
-    # in L1 and runs the same four up tiles per worker. Only the first 1536 lanes are live.
+    # The production shape takes teams of eight. Without a K split a narrower intermediate fits both BF16 buffers in L1
+    # and runs the same four up tiles per worker. Only the first 1536 lanes are live.
     intermediate = 5120 if bf16 else 7168
     up = torch.zeros((hidden, intermediate), dtype=torch.bfloat16)
     up[:, :hidden].fill_diagonal_(1)
     pair = up, up.T.contiguous()
-    layout = dict(split_down_k=not bf16, x_bf16=bf16, h_bf16=bf16)
+    layout = dict(down_projection_k_split=1 if bf16 else 0, x_bf16=bf16, h_bf16=bf16)
     op = weights_py.FlatRoutedExpert(
         device,
         [[pair] * 32],
@@ -164,7 +164,7 @@ def test_relu2_softcap_activation(device, bf16):
     )
     try:
         assert op.lay["gate_up_pairs_per_core"] == 4
-        assert op.lay["down_ksplit"] == (1 if bf16 else 8)
+        assert op.lay["down_projection_k_split"] == (1 if bf16 else 8)
         # Test small signals independently so saturated rows cannot hide their error.
         x = torch.randn(rows, hidden, generator=torch.Generator().manual_seed(4444))
         for part, scale in zip(x.chunk(5), (32.0, 4.0, 0.125, 0.008, 1.0), strict=True):

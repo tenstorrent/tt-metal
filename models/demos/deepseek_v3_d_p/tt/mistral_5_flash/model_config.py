@@ -20,7 +20,6 @@ class FlashConfig:
     L1_SMALL_SIZE = 12288
     MOE_INTERMEDIATE_SIZE = 7168
     ROUTED_EXPERT_HIDDEN_SIZE = 1536
-    ROUTED_EXPERT_SPLIT_DOWN_K = True
     LATENT_MOE_USE_NORM = True
     SCORE_FUNC = "sigmoid_logit_bias"
     ROUTE_SCALE = 3.16

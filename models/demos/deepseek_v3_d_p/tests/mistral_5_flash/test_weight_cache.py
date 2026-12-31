@@ -119,7 +119,7 @@ def test_versioned_tensorbins_survive_a_missing_matrix(inputs, tmp_path, monkeyp
     warm = block()
     reads.clear()
     assert all(a is b for a, b in zip(saved, warm._host_sources([0], nongated=True), strict=True))
-    assert not reads and "direction" not in vars(warm.host_sd["routed_expert_weights"][0].source)
+    assert not reads and "direction" not in vars(warm._host_experts[0].source)
     with monkeypatch.context() as shared:
         shared.setattr("models.demos.deepseek_v3_d_p.tt.mistral_5_flash.weight_cache.SHARED_ROOT", tmp_path)
         published = block()
@@ -157,4 +157,4 @@ def test_checkpoint_router_and_flat_sources_share_one_order(inputs, tmp_path, la
     gate = op.host_sd["gate_weights"]
     assert torch.equal(gate["weight"], w["gate.weight"][checkpoint])
     assert torch.equal(gate["e_score_correction_bias"], w["router_biases"][checkpoint])
-    assert all(e.source.source is w["experts"] for e in op.host_sd["routed_expert_weights"])
+    assert all(e.source.source is w["experts"] for e in op._host_experts)

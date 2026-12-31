@@ -502,7 +502,7 @@ MODELS = {
             pin_chunk_sub_blocks=1,
             down_weights_per_load=True,
             down_weight_ring_experts=2,
-            down_ksplit=8,
+            down_projection_k_split=8,
             down_k_tiles=28,
             down_columns_per_core=[8] * 48,
         ),

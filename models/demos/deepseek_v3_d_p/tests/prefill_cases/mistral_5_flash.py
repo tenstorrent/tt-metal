@@ -320,7 +320,7 @@ def moe_perf_cases(case):
 def gather_case(mesh, tmp_path, request):
     from models.demos.deepseek_v3_d_p.tests.mistral_5_flash.moe_reference import gather_weights
 
-    return gather_weights(mesh, tmp_path, request), dict(total=512, chunk=2560, activation=4, split_down_k=True)
+    return gather_weights(mesh, tmp_path, request), dict(total=512, chunk=2560, activation=4)
 
 
 def moe_weights(chips):

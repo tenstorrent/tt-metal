@@ -428,7 +428,7 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
 
     def fake_block(mesh, resources, **options):
         spec = SimpleNamespace(memory_config=SimpleNamespace(shard_spec=SimpleNamespace(shape=(1,))))
-        return SimpleNamespace(arena_spec=spec, expert_kw=options, accumulators=16)
+        return SimpleNamespace(arena_spec=spec, expert_kw=dict(layout=None, **options), accumulators=16)
 
     monkeypatch.setattr(mbf, "MoEBlock", fake_block)
     monkeypatch.setattr(
@@ -451,7 +451,6 @@ def test_program_cache_separates_models_but_shares_layers(monkeypatch):
             args = (width * 2560, width)
             blocks = [first._block(*args) for first, _ in pairs]
             assert blocks[0] is not blocks[1]
-            assert [block.expert_kw["layout"].split_down_k for block in blocks] == [False, True]
             for block, (first, second) in zip(blocks, pairs, strict=True):
                 assert second._block(*args) is block
     finally:
