@@ -24,6 +24,7 @@ REFERENCE_FAILS = {
     (256, "a cat sleeping on a windowsill"),
     (256, "a busy night market in the rain"),
     (256, "two kids building a sandcastle at sunset"),
+    (256, "a hummingbird drinking from a red flower, slow motion"),
 }
 
 
