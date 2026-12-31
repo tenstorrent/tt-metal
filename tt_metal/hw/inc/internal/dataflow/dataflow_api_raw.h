@@ -181,17 +181,12 @@ FORCE_INLINE void noc_async_write_multicast_one_packet_impl(
     std::uint32_t size,
     std::uint32_t num_dests,
     bool linked = false,
-    uint8_t noc = noc_index) {
+    uint8_t noc = noc_index,
+    uint8_t vc = NOC_MULTICAST_WRITE_VC) {
     if constexpr (enable_noc_tracing) {
         NOC_TRACE_QUICK_PUSH_IF_LINKED(write_cmd_buf, linked);
         RECORD_NOC_EVENT_WITH_ADDR(
-            NocEventType::WRITE_MULTICAST,
-            src_local_l1_addr,
-            dst_noc_addr_multicast,
-            size,
-            NOC_MULTICAST_WRITE_VC,
-            false,
-            noc);
+            NocEventType::WRITE_MULTICAST, src_local_l1_addr, dst_noc_addr_multicast, size, vc, false, noc);
     }
     DEBUG_SANITIZE_NOC_MULTI_WRITE_TRANSACTION(noc, dst_noc_addr_multicast, src_local_l1_addr, size);
     while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
@@ -204,7 +199,7 @@ FORCE_INLINE void noc_async_write_multicast_one_packet_impl(
         src_local_l1_addr,
         dst_noc_addr_multicast,
         size,
-        NOC_MULTICAST_WRITE_VC,
+        vc,
         true /* mcast */,
         linked,
         num_dests,
@@ -225,7 +220,7 @@ inline void noc_async_write_multicast_impl(
 
     if constexpr (max_page_size <= NOC_MAX_BURST_SIZE) {
         noc_async_write_multicast_one_packet_impl<false>(
-            src_local_l1_addr, dst_noc_addr_multicast, size, num_dests, linked, noc);
+            src_local_l1_addr, dst_noc_addr_multicast, size, num_dests, linked, noc, vc);
     } else {
         WAYPOINT("NMWW");
         NOC_TRACE_QUICK_PUSH_IF_LINKED(write_cmd_buf, linked);
