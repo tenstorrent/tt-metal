@@ -32,13 +32,16 @@ _SCALED_FP8_NUM_SCALES = _SCALED_FP8_LATENT_DIM // _SCALED_FP8_SCALE_BLOCK
 _SCALED_FP8_ROPE_DIM = 64
 _SCALED_FP8_SCALE_OFFSET = _SCALED_FP8_LATENT_DIM
 _SCALED_FP8_ROPE_OFFSET = _SCALED_FP8_SCALE_OFFSET + _SCALED_FP8_NUM_SCALES * 4
-SCALED_FP8_ROW_BYTES = _SCALED_FP8_ROPE_OFFSET + _SCALED_FP8_ROPE_DIM * 2
+SCALED_FP8_ROW_BYTES = {
+    _SCALED_FP8_LATENT_DIM: _SCALED_FP8_ROPE_OFFSET,
+    _SCALED_FP8_LATENT_DIM + _SCALED_FP8_ROPE_DIM: _SCALED_FP8_ROPE_OFFSET + _SCALED_FP8_ROPE_DIM * 2,
+}
 
 
 def decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tensor:
-    """Decode the scaled latent and BF16 RoPE tail of row-major FP8 KV."""
-    if head_dim != _SCALED_FP8_LATENT_DIM + _SCALED_FP8_ROPE_DIM:
-        raise ValueError(f"packed scaled-FP8 KV requires head_dim 576, got {head_dim}")
+    """Decode a scaled FP8 latent with optional BF16 RoPE, ignoring DRAM alignment padding."""
+    if head_dim not in SCALED_FP8_ROW_BYTES or rows.shape[-1] < SCALED_FP8_ROW_BYTES[head_dim]:
+        raise ValueError(f"Invalid packed scaled-FP8 KV width {rows.shape[-1]} for head_dim {head_dim}")
 
     latent = rows[:, :_SCALED_FP8_SCALE_OFFSET].contiguous().view(torch.float8_e4m3fn).float()
     scales = (
@@ -47,12 +50,14 @@ def decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tensor
         .view(torch.float32)
         .reshape(-1, _SCALED_FP8_NUM_SCALES)
     )
+    latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)
+    if head_dim == _SCALED_FP8_LATENT_DIM:
+        return latent
     rope = (
-        rows[:, _SCALED_FP8_ROPE_OFFSET:SCALED_FP8_ROW_BYTES]
+        rows[:, _SCALED_FP8_ROPE_OFFSET : SCALED_FP8_ROW_BYTES[head_dim]]
         .contiguous()
         .view(torch.bfloat16)
         .reshape(-1, _SCALED_FP8_ROPE_DIM)
         .float()
     )
-    latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)
     return torch.cat((latent, rope), dim=-1)

@@ -15,6 +15,8 @@ from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 
+KV_PACKED_BYTES = 656
+KV_RECORD_BYTES = 32 * 704
 STAGE = StageProfile(
     "mistral_large_4",
     (35, 37),
@@ -56,7 +58,7 @@ def stage_cache_layout(adapter, hf, p, state):
     start, end = p.first_layer_idx, p.first_layer_idx + p.num_layers
     kv = p.num_users * p.num_layers
     index = p.num_users * (full_indexer_rank(hf, end) - full_indexer_rank(hf, start))
-    return kv, index, (kv * 704 + index * 4 * 1088 // 32) * (p.max_seq_len // 16 // 8), (), (), []
+    return kv, index, ((kv * KV_RECORD_BYTES + index * 4 * 1088) // 32) * (p.max_seq_len // 16 // 8), (), (), []
 
 
 def build_runtime(adapter, params, monkeypatch):

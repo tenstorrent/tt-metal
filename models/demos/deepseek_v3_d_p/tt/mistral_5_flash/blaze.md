@@ -26,9 +26,9 @@ and exports on private storage.
   16 chips. GDP stores one FP32 carry and three BF16 convolution samples per live head.
   F4 has one private token scratch slot. [Migration](migration.py) exports
   only the 64 users and validates the address ranges of both stages.
-- At 64 users, storage per bank includes 2,145 MiB of row-major scaled FP8 KV,
+- At 64 users, storage per bank includes 1,755 MiB of row-major scaled FP8 KV,
   414.375 MiB of BFP8_B index KV, 15 MiB of FP32 carry and 1.934 MiB of BF16
-  history. F4 adds 39.990 MiB of KV scratch once. These totals include padding.
+  history. F4 adds 33.896 MiB of KV scratch once. These totals include padding.
   See [the per-bank capacity calculation](blocks.md#roofline-and-capacity) for other user counts.
 - Check queued and active cancellation, replacement after retirement, reconnects,
   request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled

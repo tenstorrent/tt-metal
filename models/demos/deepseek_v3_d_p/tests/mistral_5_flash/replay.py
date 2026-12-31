@@ -242,8 +242,8 @@ def trace_stage(mesh, request, *, profile, scenario):
             "dispatch planners": ({id(b._dispatch) for b in sparse}, {id(sparse[0]._dispatch)} - {id(None)}),
             "gather buffers": ({id(b._sparse_kv_gather_buffer) for b in sparse}, {id(scratch)}),
             "gather reallocation": (len(sparse[0].tt_ccl.mla_sparse_kv_gather_outgrown), 0),
-            "gather shape": (tuple(scratch.shape), (1, 1, 160 * 2048, 656)),
-            "gather bytes": (scratch.shape[2] * scratch.buffer_aligned_page_size(), 220 << 20),
+            "gather shape": (tuple(scratch.shape), (1, 1, 160 * 2048, 528)),
+            "gather bytes": (scratch.shape[2] * scratch.buffer_aligned_page_size(), 180 << 20),
         }
 
         def snapshot(slot, start, end):

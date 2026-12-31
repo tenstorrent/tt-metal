@@ -279,16 +279,21 @@ path uses dispatch. Changing the gather buffer size alone leaves that path uncha
 
 The last 32-aligned gather can end at 176,608, rounded to 176,640 rows. Dispatch can
 need 160 × 2,048 distinct rows per chip. One shared scratch buffer holds the larger
-count for either width. Each scratch row occupies 704 aligned bytes, or 220 MiB per
+count for either width. Each scratch row occupies 576 aligned bytes, or 180 MiB per
 chip for 327,680 rows. This excludes persistent state and indexer scores.
 
 Flash uses [sparse MQA](../../reference/mistral_5_flash/model.py) with independent K and V projections.
-The [direct-MQA block](../mla/direct_mqa.py) stores the scaled-FP8 latent
-as 256 values followed by 256 keys, four FP32 scales and an unused 128-byte RoPE field.
+The [direct-MQA block](../mla/direct_mqa.py) uses the standard row-major scaled-FP8
+format with zero RoPE channels. Each 528-byte row holds 256 E4M3 values, 256 E4M3 keys
+and four FP32 power-of-two scales, one per 128 channels. Blackhole rounds the row
+stride to 576 bytes. Gather and dispatch both transfer aligned pages. A 7,232-byte
+fabric payload holds 12 rows, including room for the 128-byte dispatch header and
+row descriptors. Migration copies 32 aligned rows per 18,432-byte record. The
+receiving cache must use the same stride. The index cache remains tiled BFP8_B.
+
 The [standard sparse SDPA](../../../../../ttnn/cpp/ttnn/operations/transformer/sdpa/sparse_sdpa.hpp)
-accepts a query padded to \`[0, Q, 0]\`, so only the keys contribute to the
-attention scores. Keep the scale at 1/16 and use the first 256 channels of
-the weighted sum for V. Both transports carry the full 656-byte row.
+accepts the query `[0, Q]`, so only the keys contribute to attention scores.
+Keep the scale at 1/16 and use the first 256 channels of the weighted sum for V.
 
 ### Capture format
 
@@ -302,13 +307,13 @@ following private artifacts from `M5_DSA_TRACE` for all 12 DSA layers.
 
 ## Roofline and capacity
 
-Each stage owns six DSA and 20 GDP layers. Two 1M slots cost 80.51 MiB
-per bank including padding. F4 adds 39.99 MiB once for token scratch. The
+Each stage owns six DSA and 20 GDP layers. Two 1M slots cost 68.32 MiB
+per bank including padding. F4 adds 33.90 MiB once for token scratch. The
 [per-bank calculation](kv_layout.py) rounds each state type to whole pages.
 
 For each stage, add allocated state back to free space after trace capture and
 subtract the desired reserve. Use the tighter stage budget. At 64 slots the layout requires
-2,576.31 MiB per bank in F1 and 2,616.30 MiB in F4 for user state and scratch.
+2,186.31 MiB per bank in F1 and 2,220.21 MiB in F4 for user state and scratch.
 These figures exclude weights, shared workspaces and traces. Verify allocation,
 last-slot retirement and reuse on both stages before increasing the slot limit.
 

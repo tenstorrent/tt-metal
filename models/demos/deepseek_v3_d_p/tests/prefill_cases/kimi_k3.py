@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import packed_schedule
 
+KV_HEAD_DIM = 576
 KV_RECORD_BYTES = 18 * 1088
 STATE_WINDOW = 36_864
 INDEXED = False

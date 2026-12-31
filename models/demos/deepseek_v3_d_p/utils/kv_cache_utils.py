@@ -97,8 +97,8 @@ class MlaKvCacheGeometry:
         return cls(latent_dim=config.kv_lora_rank, rope_dim=config.qk_rope_head_dim)
 
     def __post_init__(self) -> None:
-        if self.latent_dim <= 0 or self.rope_dim <= 0:
-            raise ValueError("MLA KV cache dimensions must be positive")
+        if self.latent_dim <= 0 or self.rope_dim < 0:
+            raise ValueError("MLA KV cache requires positive latent width and nonnegative RoPE width")
 
     @property
     def logical_width(self) -> int:
@@ -136,7 +136,7 @@ class MlaKvCache:
     """Persistent storage paired with the encoding of its physical rows.
 
     Logical MLA values are ``[latent || RoPE]``. Homogeneous formats store that
-    row directly; scaled FP8 stores latent bytes, FP32 scales, and BF16 RoPE in
+    row directly; scaled FP8 stores latent bytes, FP32 scales, and optional BF16 RoPE in
     one mixed-format row. Physical operations use ``storage`` as a bare tensor.
     """
 
@@ -160,19 +160,20 @@ class MlaKvCache:
     def pack(
         self,
         latent: ttnn.Tensor,
-        rope: ttnn.Tensor,
+        rope: ttnn.Tensor | None = None,
         *,
         intermediates: dict[str, ttnn.Tensor] | None = None,
     ) -> ttnn.Tensor:
         """Encode logical values for a physical cache write without mutating storage."""
-        if latent.shape[-1] != self.geometry.latent_dim or rope.shape[-1] != self.geometry.rope_dim:
+        rope_dim = rope.shape[-1] if rope is not None else 0
+        if latent.shape[-1] != self.geometry.latent_dim or rope_dim != self.geometry.rope_dim:
             raise ValueError(
                 f"MLA KV inputs must be latent width {self.geometry.latent_dim} and RoPE width "
-                f"{self.geometry.rope_dim}, got {latent.shape[-1]} and {rope.shape[-1]}"
+                f"{self.geometry.rope_dim}, got {latent.shape[-1]} and {rope_dim}"
             )
         if self.format == MlaKvCacheFormat.SCALED_FP8:
             return self._pack_scaled_fp8(latent, rope, intermediates=intermediates)
-        packed = ttnn.concat([latent, rope], dim=-1)
+        packed = ttnn.concat([latent, rope], dim=-1) if rope is not None else ttnn.clone(latent)
         if packed.layout != self.storage.layout:
             converted = ttnn.to_layout(packed, self.storage.layout)
             ttnn.deallocate(packed)
@@ -186,22 +187,25 @@ class MlaKvCache:
         return packed
 
     def _pack_scaled_fp8(
-        self, latent: ttnn.Tensor, rope: ttnn.Tensor, *, intermediates: dict[str, ttnn.Tensor] | None
+        self, latent: ttnn.Tensor, rope: ttnn.Tensor | None, *, intermediates: dict[str, ttnn.Tensor] | None
     ) -> ttnn.Tensor:
         latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             latent, round_scale_to_power_of_two=True
         )
-        rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
+        rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT) if rope is not None else None
         packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent_fp8, scales, rope_rm)
         if intermediates is not None:
             reconstructed = ttnn.experimental.deepseek_prefill.per_token_cast_back(
                 latent_fp8, scales, output_dtype=ttnn.bfloat16
             )
-            intermediates["tt_kvpe"] = ttnn.concat([reconstructed, rope_rm], dim=-1)
-            ttnn.deallocate(reconstructed)
+            if rope_rm is None:
+                intermediates["tt_kvpe"] = reconstructed
+            else:
+                intermediates["tt_kvpe"] = ttnn.concat([reconstructed, rope_rm], dim=-1)
+                intermediates["tt_kvpe_rope"] = ttnn.clone(rope_rm)
+                ttnn.deallocate(reconstructed)
             intermediates["tt_kvpe_latent"] = ttnn.clone(latent_fp8)
             intermediates["tt_kvpe_scales"] = ttnn.clone(scales)
-            intermediates["tt_kvpe_rope"] = ttnn.clone(rope_rm)
             intermediates["tt_kvpe_packed"] = ttnn.clone(packed)
         ttnn.deallocate(latent_fp8)
         ttnn.deallocate(scales)

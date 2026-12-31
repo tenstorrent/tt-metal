@@ -17,9 +17,10 @@ from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import count_wor
 def test_layout_geometry(cfg, depth):
     """Independent pins for the physical map used to verify every published address."""
     lay = KvLayout(cfg, range(52), depth, 1)
+    assert (lay.geometry.logical_width, lay.geometry.packed_row_bytes) == (512, 528)
     assert [lay.tokens(i) for i in range(4)] == [32, 32, 352, 64]
     assert [lay.extent(i) for i in range(4)] == [depth, depth, 28160, 28160]
-    assert [lay.record_bytes(i) for i in range(4)] == [32 * 704, 4 * 1088, 16384, 384]
+    assert [lay.record_bytes(i) for i in range(4)] == [32 * 576, 4 * 1088, 16384, 384]
     assert [lay.segments(i) for i in (2, 3)] == [80, 440]
     if depth == 1048576:
         assert sum(len(lay.config_layers(i)) * lay.segments(i) for i in range(4)) == 807_232
@@ -37,7 +38,7 @@ def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
     # layers store six FP32 bands and 33 BF16 history pages per chip, with no F4 scratch.
     records = token_slots * 6 * 52 * 5
     assert sizes == [
-        records * 32 * 704,
+        records * 32 * 576,
         records * 4 * 1088,
         users * 20 * 6 // 8 * 16384,
         (users * 20 * 33 + 7) // 8 * 384,
@@ -168,8 +169,10 @@ def test_incomplete_migration_window(expect_error):
     for offset, length in ((0, 0), (-32, 1), (1, 32)):
         with expect_error(ValueError, "record-aligned"):
             decode_layer(3, length, None, None, start=offset)
-    with expect_error(ValueError, "missing or malformed page"):
+    with expect_error(ValueError, "malformed page for config 0"):
         decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 704)])
+    with expect_error(ValueError, "malformed page for config 1"):
+        decode_layer(3, 32, None, lambda cid, positions: [bytes(32 * 576)])
 
 
 def test_worker_rejects_invalid_extents(monkeypatch, expect_error):

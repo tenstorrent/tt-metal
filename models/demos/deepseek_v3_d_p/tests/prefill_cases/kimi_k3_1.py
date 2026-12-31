@@ -6,6 +6,7 @@
 from models.demos.deepseek_v3_d_p.tests.prefill_cases import kimi_k3
 from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import packed_schedule
 
+KV_HEAD_DIM = 576
 KV_RECORD_BYTES = 32 * 704
 STATE_WINDOW = kimi_k3.STATE_WINDOW
 table_cases = kimi_k3.table_cases

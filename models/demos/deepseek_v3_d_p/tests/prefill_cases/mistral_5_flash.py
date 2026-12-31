@@ -188,7 +188,7 @@ def worker_probe(monkeypatch, field, extents):
         seen.append((len(ids), cid, layer, slot, positions[0], len(positions)))
         page = pages[cid].copy()
         if cid == 0 and len(positions) == 1:
-            page[704] = 0x7F  # Stale NaN just after the last live V row must not count.
+            page[KV_RECORD_BYTES // 32] = 0x7F  # Stale NaN just after the last live V row must not count.
         return [page] + [bytes(len(page))] * (len(positions) - 1)
 
     monkeypatch.setattr(prefill_producer, "read_chunks", read)
@@ -206,7 +206,9 @@ def worker_probe(monkeypatch, field, extents):
     return state, STAGE.slots + 1, seen, expected, messages
 
 
-KV_RECORD_BYTES = 32 * 704
+KV_HEAD_DIM = 512
+KV_PACKED_BYTES = 528
+KV_RECORD_BYTES = 32 * 576
 STATE_WINDOW = 28_160
 INDEXED = True
 TABLE_LAYERS = STAGE.layers[0]

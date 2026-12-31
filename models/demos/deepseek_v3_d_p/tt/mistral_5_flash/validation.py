@@ -14,7 +14,7 @@ from models.demos.common.prefill.runners.kv_decode import decode_bfp8_chunk, dec
 from models.demos.common.prefill.runners.kv_error_bars import HalfBar, HalfErrors
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_chunk_n_tokens
 
-from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_PITCH, RECORD, KvLayout
+from .kv_layout import BFP8_TILE_BYTES, CONFIGS, KINDS, KV_DIM, KV_PITCH, RECORD, KvLayout
 from .model_config import FlashConfig
 
 
@@ -41,10 +41,8 @@ def decode_layer(layer, length, geo, read, *, start=0):
                 values = decode_bfp8_chunk(b"".join(raw), width, pages=len(raw))
             return values[:length]
 
-        packed = decode(0, 576, RECORD * KV_PITCH)
-        if packed[:, 512:].count_nonzero():
-            raise ValueError(f"Unexpected rotary data in Flash layer {layer}")
-        return {"value": packed[:, :256], "key": packed[:, 256:512], "index_key": decode(1, 128, 4 * BFP8_TILE_BYTES)}
+        value, key = decode(0, KV_DIM, RECORD * KV_PITCH).chunk(2, dim=-1)
+        return {"value": value, "key": key, "index_key": decode(1, 128, 4 * BFP8_TILE_BYTES)}
 
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
         assemble_convolution,

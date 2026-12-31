@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import load_config
-from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KvLayout
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.kv_layout import CONFIGS, KINDS, KV_DIM, KvLayout
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import CHUNK, DEPTH, LAYERS_PER_STAGE, FlashStage
 from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.validation import FlashStateChecks, check_slot
@@ -76,7 +76,7 @@ class FlashAdapter(MLAPrefillAdapter):
         return {i: i for i in range(num_layers) if (i in FlashConfig.DSA_LAYERS) == token}
 
     def cache_head_dim(self, config_id):
-        return {"kvpe": 576, "index": 128}.get(self.cache_kind(config_id))
+        return {"kvpe": KV_DIM, "index": 128}.get(self.cache_kind(config_id))
 
     def layer_position_range(self, layer_idx, real_len):
         from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_window

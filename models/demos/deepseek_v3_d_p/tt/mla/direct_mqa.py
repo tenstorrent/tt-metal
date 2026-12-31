@@ -86,7 +86,11 @@ class TtDirectMQA(SparseKvTransport):
         self.qkv_program_config = qkv_program_config
         if cfg["num_key_value_heads"] != 1 or cfg["v_head_dim"] != self.head_dim:
             raise ValueError("Direct MQA requires one KV head with equal key and value widths")
-        if layout.cache_format != MlaKvCacheFormat.SCALED_FP8 or layout.geometry.latent_dim != self.head_dim * 2:
+        if (
+            layout.cache_format != MlaKvCacheFormat.SCALED_FP8
+            or layout.geometry.latent_dim != self.head_dim * 2
+            or layout.geometry.rope_dim
+        ):
             raise ValueError("Direct MQA stores one scaled value and one scaled key per row")
         if (
             tuple(mesh.shape) != (layout.sp, layout.tp)
@@ -147,22 +151,6 @@ class TtDirectMQA(SparseKvTransport):
         self.qkv = matrix("qvk", "wq", "wv", "wk")
         self.o = ttnn.reshape(matrix("out", "wo"), (self.q_width // self.tp_factor, self.hidden_size))
 
-        # Reuse the scaled-FP8 writer, dispatch and migration row. The unused RoPE field is zero.
-        def zero_rope(rows):
-            shape = (1, 1, rows, self.geometry.rope_dim)
-            return self.tt_ccl.get_layer_shared(
-                ("direct_mqa_pad", shape),
-                lambda: ttnn.from_torch(
-                    torch.zeros(shape, dtype=torch.bfloat16),
-                    device=mesh,
-                    layout=ttnn.TILE_LAYOUT,
-                    mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                ),
-            )
-
-        self.zero_rope = zero_rope(self.local_rows)
-        self.local_zero_rope = zero_rope(self.stripe)
-
     def indexer_indices_shape(self):
         return (1, 1, self.stripe, self.topk)
 
@@ -195,7 +183,7 @@ class TtDirectMQA(SparseKvTransport):
         rows = kv if direct else ttnn.all_gather(kv, dim=2, cluster_axis=self.tp_axis)
         self._update_kv_cache(
             cache.kvpe,
-            (rows, self.local_zero_rope if direct else self.zero_rope),
+            rows,
             cache_user_id=slot,
             cache_layer_idx=self.local,
             kv_actual_isl=start,
@@ -284,7 +272,7 @@ class TtDirectMQA(SparseKvTransport):
         # Use the standard MLA latent [V | K]. Only K participates in the dot
         # product and only V is needed from the weighted sum.
         q = ttnn.to_layout(q, ttnn.ROW_MAJOR_LAYOUT)
-        q = ttnn.pad(q, [(0, 0)] * 3 + [(self.head_dim, self.geometry.rope_dim)], 0.0)
+        q = ttnn.pad(q, [(0, 0)] * 3 + [(self.head_dim, 0)], 0.0)
         att = self._sparse_attention(
             q,
             prefix,

@@ -526,7 +526,7 @@ def _decode_kv_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
         raise ValueError(f"unsupported KV chunk size {len(raw)} for head_dim {head_dim}")
     row_size_bytes = len(raw) // _KV_CHUNK_TOKENS
     rows = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(_KV_CHUNK_TOKENS, row_size_bytes)
-    if head_dim == 576 and SCALED_FP8_ROW_BYTES <= row_size_bytes < 2 * head_dim:
+    if head_dim in SCALED_FP8_ROW_BYTES and SCALED_FP8_ROW_BYTES[head_dim] <= row_size_bytes < 2 * head_dim:
         return decode_scaled_fp8_kv_rows(rows, head_dim)
     fp8_fits = row_size_bytes >= head_dim
     bf16_fits = row_size_bytes >= 2 * head_dim
