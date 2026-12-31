@@ -1660,7 +1660,6 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
     SolStepState<kDst, kMaxGroupSlots> st{};
     st.W = W;
     st.off = off;
-    st.sub_init_done = true;
     if constexpr (kSolFuseExact) {
         if (fused) {
             cb_push_back_hold_wr_ptr(cb_qkt_im, kQkCap);
@@ -1695,18 +1694,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                     if (st.uu == 0) {
                         tile_regs_acquire();
                     }
-                    if (kSolFuseExact && !st.sub_init_done) {
-                        // A P@V ran since the last QK^T: restore the transposed QK^T unpack/addrmod state (the HiFi
-                        // no-MOP replay image is shared by both matmuls).
-                        if (st.mm_fmt) {
-                            sdpa_maybe_reconfig_data_format<cb_v_in, cb_kt_in, cb_qkt_im, cb_q_in>();
-                            st.mm_fmt = false;
-                        }
-                        sol_pv_mm_reinit_no_replay(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
-                        st.sub_init_done = true;
-                        st.pv_stride = 0;
-                        mm_cw = cw;
-                    } else if (cw != mm_cw) {
+                    if (cw != mm_cw) {
                         if constexpr (
                             (sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) ||
                             sdpa_compute_lofi) {
@@ -1753,11 +1741,18 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 }
                 col += rw;
             }
-            st.cbatch[g] = static_cast<uint8_t>(st.batch_idx);
-            st.batch_completes = true;
-            st.n_done = g + 1;
         }
         if (fused) {
+            // P@V is deferred until every member's P is packed: K is released here (as early as the unfused S1)
+            // so the Reader prefetches the next batch's K while the PV phase runs, and one PACK_DONE covers all.
+            if (is_last_group) {
+                CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+            }
+            for (uint32_t g = 0; g < n_slots; ++g) {
+                st.cbatch[g] = static_cast<uint8_t>(st.batch_idx);
+            }
+            st.batch_completes = true;
+            st.n_done = n_slots;
             s5_flush(st, true);
         } else {
             sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);
@@ -1773,7 +1768,6 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
             }
             if (is_last_group) {
-                CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
                 CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
             }
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_sum_in>();
