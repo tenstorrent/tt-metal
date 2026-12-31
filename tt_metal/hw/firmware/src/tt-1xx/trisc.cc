@@ -189,7 +189,9 @@ int main(int argc, char* argv[]) {
             // parks only after TRISC0_IDLE_POLLS idle polls (parking between launches cost +30 ns per launch).
             // No lost wakeup: TRISC0 sets trisc0_parked, then checks for a message; BRISC stores the message, then
             // checks the flag (for INIT, only at the next launch: run_triscs). Each waits for its store to land
-            // first, so at least one sees the other's. An extra push only makes a later park return at once.
+            // first, so at least one sees the other's. Where both do, BRISC's push is extra; TRISC0's next park pops
+            // it and parks again. Filling the 16-entry FIFO would take 16 such races in a row, each with a message
+            // landing inside TRISC0's few-cycle check window, with no park in between.
             constexpr uint32_t TRISC0_IDLE_POLLS = 32768;
             uint32_t idle_polls = 0;
             while (true) {
