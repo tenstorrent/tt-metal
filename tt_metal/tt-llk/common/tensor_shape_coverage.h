@@ -53,31 +53,6 @@ constexpr TensorShape TENSOR_SHAPE_FR2_NF2x2 = {2, MAX_FACE_C_DIM, 2, 2}; ///<  
 constexpr TensorShape TENSOR_SHAPE_FR4_NF2x2 = {4, MAX_FACE_C_DIM, 2, 2}; ///<  8x32
 constexpr TensorShape TENSOR_SHAPE_FR8_NF2x2 = {8, MAX_FACE_C_DIM, 2, 2}; ///< 16x32
 
-// Not tiles: the regions the SFPU op classes walk for the legacy ITERATIONS and VectorMode arguments, see
-// llk::sfpu::detail::legacy_shape. Each face is 1 to 4 bands of 4 rows, and one column wide for an odd ITERATIONS.
-constexpr TensorShape TENSOR_SHAPE_FR12_NF1x1     = {12, MAX_FACE_C_DIM, 1, 1};
-constexpr TensorShape TENSOR_SHAPE_FR12_NF1x2     = {12, MAX_FACE_C_DIM, 1, 2};
-constexpr TensorShape TENSOR_SHAPE_FR4_NF2x1      = {4, MAX_FACE_C_DIM, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR8_NF2x1      = {8, MAX_FACE_C_DIM, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR12_NF2x1     = {12, MAX_FACE_C_DIM, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR12_NF2x2     = {12, MAX_FACE_C_DIM, 2, 2};
-constexpr TensorShape TENSOR_SHAPE_FR4_FC1_NF1x1  = {4, 1, 1, 1};
-constexpr TensorShape TENSOR_SHAPE_FR8_FC1_NF1x1  = {8, 1, 1, 1};
-constexpr TensorShape TENSOR_SHAPE_FR12_FC1_NF1x1 = {12, 1, 1, 1};
-constexpr TensorShape TENSOR_SHAPE_FR16_FC1_NF1x1 = {16, 1, 1, 1};
-constexpr TensorShape TENSOR_SHAPE_FR4_FC1_NF1x2  = {4, 1, 1, 2};
-constexpr TensorShape TENSOR_SHAPE_FR8_FC1_NF1x2  = {8, 1, 1, 2};
-constexpr TensorShape TENSOR_SHAPE_FR12_FC1_NF1x2 = {12, 1, 1, 2};
-constexpr TensorShape TENSOR_SHAPE_FR16_FC1_NF1x2 = {16, 1, 1, 2};
-constexpr TensorShape TENSOR_SHAPE_FR4_FC1_NF2x1  = {4, 1, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR8_FC1_NF2x1  = {8, 1, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR12_FC1_NF2x1 = {12, 1, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR16_FC1_NF2x1 = {16, 1, 2, 1};
-constexpr TensorShape TENSOR_SHAPE_FR4_FC1_NF2x2  = {4, 1, 2, 2};
-constexpr TensorShape TENSOR_SHAPE_FR8_FC1_NF2x2  = {8, 1, 2, 2};
-constexpr TensorShape TENSOR_SHAPE_FR12_FC1_NF2x2 = {12, 1, 2, 2};
-constexpr TensorShape TENSOR_SHAPE_FR16_FC1_NF2x2 = {16, 1, 2, 2};
-
 constexpr bool tensor_shape_eq(const TensorShape& lhs, const TensorShape& rhs)
 {
     return lhs == rhs;

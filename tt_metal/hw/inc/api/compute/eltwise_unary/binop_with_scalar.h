@@ -318,6 +318,8 @@ ALWI void mul_unary_int32_tile_init() {
  * This call is blocking and is only available on the compute engine. Wormhole and Blackhole only.
  * Requires binop_with_scalar_tile_init, or mul_unary_int32_tile_init for Mul on Int32 or UInt32. Call it again after an
  * op that changes the SFPU config or the Dest counters.
+ * Each face is processed in whole groups of 4 rows and 16 columns; one column wide skips the last group's odd columns.
+ * PaddingAgnostic::No therefore needs faces 16 columns wide and a multiple of 4 rows high.
  *
  * Return value: None
  *

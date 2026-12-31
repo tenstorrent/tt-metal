@@ -54,22 +54,19 @@ DEFAULT_UNPACK_HEADER = COMMON_DIR / "tensor_shape_coverage_unpack.h"
 DEFAULT_PACK_HEADER = COMMON_DIR / "tensor_shape_coverage_pack.h"
 
 DPRINT_RE = re.compile(
-    r"\[(?P<fn>[A-Za-z_][A-Za-z0-9_:]*)\] tensor_shape: "
+    r"\[(?P<fn>[A-Za-z_][A-Za-z0-9_]*)\] tensor_shape: "
     r"face_r_dim=(?P<fr>\d+) face_c_dim=(?P<fc>\d+) "
     r"num_faces_r_dim=(?P<nfr>\d+) num_faces_c_dim=(?P<nfc>\d+)"
 )
 
-SHAPE_CONST_RE = re.compile(
-    r"TENSOR_SHAPE_FR(?P<fr>\d+)(?:_FC(?P<fc>\d+))?_NF(?P<nfr>\d+)x(?P<nfc>\d+)"
-)
+SHAPE_CONST_RE = re.compile(r"TENSOR_SHAPE_FR(?P<fr>\d+)_NF(?P<nfr>\d+)x(?P<nfc>\d+)")
 PREDICATE_BODY_RE = re.compile(
     r"(?:constexpr|inline) bool (?P<name>\w+)\(const TensorShape& tensor_shape\)\s*\{(?P<body>.*?)^\}",
     re.MULTILINE | re.DOTALL,
 )
 
 # (fr, nfr, nfc) -> constexpr name for shapes defined in tensor_shape_coverage.h.
-# face_c_dim is always FACE_C_DIM by HW. Keep in sync with the named constants there, as
-# SFPU_REGION_NAMES.
+# face_c_dim is always FACE_C_DIM by HW. Keep in sync with the named constants there.
 SHAPE_NAMES = {
     (1, 1, 1): "TENSOR_SHAPE_FR1_NF1x1",
     (1, 1, 2): "TENSOR_SHAPE_FR1_NF1x2",
@@ -87,17 +84,6 @@ SHAPE_NAMES = {
     (4, 2, 2): "TENSOR_SHAPE_FR4_NF2x2",
     (8, 2, 2): "TENSOR_SHAPE_FR8_NF2x2",
     (16, 2, 2): "TENSOR_SHAPE_FR16_NF2x2",
-}
-
-# (fr, fc, nfr, nfc) -> constexpr name for the regions the SFPU op classes walk that are not tiles:
-# faces of 1 to 4 bands of 4 rows, 16 columns wide or one.
-SFPU_REGION_NAMES = {
-    (fr, fc, nfr, nfc): f"TENSOR_SHAPE_FR{fr}{'_FC1' if fc == 1 else ''}_NF{nfr}x{nfc}"
-    for fr in (4, 8, 12, 16)
-    for fc in (1, FACE_C_DIM)
-    for nfr in (1, 2)
-    for nfc in (1, 2)
-    if fc == 1 or (fr, nfr, nfc) not in SHAPE_NAMES
 }
 
 # DPRINT function-name prefixes that contribute to each TRISC coverage table.
@@ -118,7 +104,6 @@ MATH_FUNCTIONS = (
     "eltwise_unary_configure_mop",
     "_llk_math_eltwise_unary_broadcast_init_",
     "_llk_math_matmul_init_",
-    "llk::sfpu::BinopScalar::execute",
 )
 
 UNPACK_FUNCTIONS = (
@@ -186,9 +171,9 @@ def _log_paths(log_dir: Path) -> list[Path]:
 
 
 def _shape_name(fr: int, fc: int, nfr: int, nfc: int) -> str | None:
-    if fc == FACE_C_DIM and (fr, nfr, nfc) in SHAPE_NAMES:
-        return SHAPE_NAMES[(fr, nfr, nfc)]
-    return SFPU_REGION_NAMES.get((fr, fc, nfr, nfc))
+    if fc != FACE_C_DIM:
+        return None
+    return SHAPE_NAMES.get((fr, nfr, nfc))
 
 
 def _union_shapes_for_fns(
@@ -274,8 +259,7 @@ def _shapes_from_predicate_body(body: str) -> list[tuple[int, int, int, int]]:
         fr = int(match.group("fr"))
         nfr = int(match.group("nfr"))
         nfc = int(match.group("nfc"))
-        fc = int(match.group("fc") or FACE_C_DIM)
-        shapes.add((fr, fc, nfr, nfc))
+        shapes.add((fr, FACE_C_DIM, nfr, nfc))
     return sorted(shapes)
 
 

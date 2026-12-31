@@ -239,13 +239,14 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
      {{"SFPU_OP_CHAIN_0",
        "binop_with_scalar_tile_init(); rsub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
     // The out-of-place form: DEST 1 holds -x and DEST 0 gets 1 + (-x), rsub_unary's golden, over the same rows as
-    // <op>_r2. The second call sees a different input if the first one wrote DEST 1.
+    // <op>_r2, since 3 rows take a whole group of 4. The second call sees a different input if the first one wrote
+    // DEST 1.
     {"binop_with_scalar_out_of_place_r2",
      {{"SFPU_OP_CHAIN_0",
        "copy_tile(in0_id, 0, 1); negative_tile_init(); negative_tile(1); binop_with_scalar_tile_init(); "
-       "binop_with_scalar_tile<ckernel::make_tensor_shape(4, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(3, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
        "(0, 1, 0x3F800000u); "
-       "binop_with_scalar_tile<ckernel::make_tensor_shape(4, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(3, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
        "(0, 1, 0x3F800000u);"}}},
     // The rows forms of the binary and copy DEST ops (ITERATIONS and vector_mode, see eltwise_binary_sfpu.h): the
     // second operand is a copy of the input (add, mul) or its negation (sub, copy_dest) at DEST 1, the result goes
