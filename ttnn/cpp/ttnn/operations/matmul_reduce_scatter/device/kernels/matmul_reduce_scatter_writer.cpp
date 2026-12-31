@@ -109,7 +109,7 @@ void kernel_main() {
     constexpr auto mc = McastArgs<
         get_named_compile_time_arg_val("shared_ct_offset"),
         get_named_compile_time_arg_val("shared_rt_offset")>();
-    constexpr uint32_t T0 = mrs_args::writer_common::TABLE;  // piece table base in the common args
+    constexpr uint32_t T0 = mrs::table_base(mrs_args::writer_common::TABLE);  // piece table base
     constexpr uint32_t win = sd_m2 ? kb * CN : CM * kb;
     constexpr uint32_t win_bytes = win * t_shared;
 

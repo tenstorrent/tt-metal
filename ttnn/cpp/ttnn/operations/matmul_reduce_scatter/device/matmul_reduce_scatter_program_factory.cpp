@@ -12,6 +12,7 @@
 #include <utility>
 #include <vector>
 
+#include <fmt/ranges.h>
 #include <tt_stl/indestructible.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/discovery/hal.hpp>
@@ -632,7 +633,16 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
     for (const uint32_t h : live) {
         const auto& half = plan.halves[h];
         const auto& pieces = sched[h];
-        const std::vector<uint32_t> table = mrs_table(pieces, half);
+        std::vector<uint32_t> table = mrs_table(pieces, half);
+        // The same table on every chip (a ring) is compiled into the kernels: common args are sent again on every call,
+        // once per rectangle of a kernel group's cores, and a diagonal of stream senders makes many rectangles.
+        KernelDescriptor::Defines table_defines;
+        if (std::all_of(plan.chips.begin(), plan.chips.end(), [&](const auto& chip) {
+                return mrs_table(chip[h], half) == table;
+            })) {
+            table_defines.emplace_back("MRS_TABLE", fmt::format("{}", fmt::join(table, ",")));
+            table.clear();
+        }
         // Compile-time args hold only what every chip shares: a value that follows the chip's position (the arrivals of
         // a line's end and middle chips differ) belongs in the piece table, or the chips cannot run one merged program
         // and the host dispatches one program per chip on every call.
@@ -693,6 +703,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 {"narrow", plan.narrow},
                 {"merge", plan.merge},
             });
+            reader.defines = table_defines;
             if (plan.ms > 1) {
                 reader.defines.emplace_back("MRS_MS", std::to_string(plan.ms));
             }
@@ -718,6 +729,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
             KernelDescriptor writer;
             writer.kernel_source = mrs_kernel("matmul_reduce_scatter_writer.cpp");
             writer.core_ranges = grp_crs;
+            writer.defines = table_defines;
             TensorAccessorArgs(*shared_t.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
             TensorAccessorArgs(*out_hi.buffer()).append_to(writer.compile_time_args);
@@ -810,6 +822,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
         KernelDescriptor compute;
         compute.kernel_source = mrs_kernel("matmul_reduce_scatter_compute.cpp");
         compute.core_ranges = half_crs[h];
+        compute.defines = table_defines;
         compute.named_compile_time_args = named({
             {"cb_shared_res", cb::SHARED_RES},
             {"cb_shared_str", cb::SHARED_STR},

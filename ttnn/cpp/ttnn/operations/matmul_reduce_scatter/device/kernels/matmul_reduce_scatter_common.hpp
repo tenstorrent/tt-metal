@@ -3,7 +3,9 @@
 
 // matmul_reduce_scatter — the host-built piece table, decoded the same way by every matmul-core kernel.
 //
-// Common runtime args, from a kernel-specific base T0:
+// The words are compiled in (define MRS_TABLE) where every chip has the same table, as on a ring: the host sends the
+// common args on every call, once per rectangle of a kernel group. Otherwise (a line) they are common runtime args, from
+// a kernel-specific base T0:
 //   T0 + 2p     piece p word 0: owner | chunk_m << 8 | chunk_n << 16 | act << 24 | fill << 26 | rot << 27
 //                 act: 0 = send East, 1 = send West, 2 = store (owner piece); fill = first piece of its
 //                 shared-operand region (the resident K-prefix is multicast there, re-credited later); rot
@@ -29,9 +31,18 @@ struct Range {
     uint32_t off, n;
 };
 
+#ifdef MRS_TABLE
+constexpr uint32_t TABLE_WORDS[] = {MRS_TABLE};
+constexpr uint32_t table_base(uint32_t) { return 0; }
+inline uint32_t table_word(uint32_t idx) { return TABLE_WORDS[idx]; }
+#else
+constexpr uint32_t table_base(uint32_t common_arg) { return common_arg; }
+inline uint32_t table_word(uint32_t idx) { return get_common_arg_val<uint32_t>(idx); }
+#endif
+
 inline Piece read_piece(uint32_t t0, uint32_t p) {
-    const uint32_t w0 = get_common_arg_val<uint32_t>(t0 + 2 * p);
-    const uint32_t w1 = get_common_arg_val<uint32_t>(t0 + 2 * p + 1);
+    const uint32_t w0 = table_word(t0 + 2 * p);
+    const uint32_t w1 = table_word(t0 + 2 * p + 1);
     return Piece{
         w0 & 0xFF,
         (w0 >> 8) & 0xFF,
@@ -53,7 +64,7 @@ inline Range split(uint32_t n, uint32_t k, uint32_t i) {
 }
 
 inline Range chunk_entry(uint32_t idx) {
-    const uint32_t w = get_common_arg_val<uint32_t>(idx);
+    const uint32_t w = table_word(idx);
     return Range{w & 0xFFFF, w >> 16};
 }
 

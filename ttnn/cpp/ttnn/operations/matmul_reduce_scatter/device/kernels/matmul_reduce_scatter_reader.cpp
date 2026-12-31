@@ -65,7 +65,7 @@ void kernel_main() {
         get_named_compile_time_arg_val("stream_ct_offset"),
         get_named_compile_time_arg_val("stream_rt_offset")>();
     constexpr bool dyn_noc = get_named_compile_time_arg_val("dyn_noc") != 0;  // dynamic NoC mode (split shared reads)
-    constexpr uint32_t T0 = mrs_args::reader_common::TABLE;                   // piece table base in the common args
+    constexpr uint32_t T0 = mrs::table_base(mrs_args::reader_common::TABLE);  // piece table base
     constexpr uint32_t trid_land = 9;  // landing read-back (window reads use 1..4; the writer's split reads 5..8)
     constexpr uint32_t win = sd_m2 ? CM * kb : kb * CN;
     constexpr uint32_t win_bytes = win * t_stream;

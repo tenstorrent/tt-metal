@@ -49,7 +49,7 @@ constexpr uint32_t W_INDEX_SHIFT = 16;  // + 8 d
 
 namespace reader_common {
 // LANDED0 / LANDED1: the cores' arrival counter of stream 0 / 1 (global semaphore addresses, per-mesh state)
-// TABLE: piece table + chunk table follow
+// TABLE: piece table + chunk table follow, unless they are compiled in (MRS_TABLE)
 enum : uint32_t { STREAM_ADDR, SCRATCH_ADDR, LANDED0, LANDED1, TABLE, COUNT_FIXED = TABLE };
 }  // namespace reader_common
 namespace reader_rt {
@@ -76,7 +76,7 @@ namespace writer_rt {
 enum : uint32_t { CORE, COUNT };  // core_word (W_ fields)
 }  // namespace writer_rt
 
-// Matmul-core compute. Common args: the piece table + chunk table from slot TABLE (0).
+// Matmul-core compute. Common args: the piece table + chunk table from slot TABLE (0), unless compiled in.
 namespace compute_common {
 enum : uint32_t { TABLE, COUNT_FIXED = TABLE };
 }  // namespace compute_common
