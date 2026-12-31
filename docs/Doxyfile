@@ -1000,6 +1000,7 @@ INPUT                  = tt_metal/hw/inc/api/compile_time_args.h \
                          tt_metal/hw/inc/api/compute/binary_bitwise_sfpu.h \
                          tt_metal/hw/inc/api/compute/sub_int_sfpu.h \
                          tt_metal/hw/inc/api/compute/mul_int_sfpu.h \
+                         tt_metal/hw/inc/api/compute/sigmoid_bw.h \
                          tt_metal/hw/inc/api/compute/compute_kernel_api.h \
                          tt_metal/jit_build/kernel_args.hpp \
                          tt_metal/api/tt-metalium/memory/cross_program/global_circular_buffer.hpp
