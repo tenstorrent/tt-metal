@@ -1598,6 +1598,21 @@ class MiniMaxH3Vae:
         self._profile["stitch"] += time.perf_counter() - mark
         return out
 
+    def decode_warm_chunks(self, latent_height: int, latent_width: int, output_type: str = "yuv420") -> int:
+        """How many temporal chunks a decode at this canvas needs to reach every wave layout its stitch uses.
+
+        One chunk reaches them all, except under the dense strip stitch: a grid one column narrower than the
+        mesh packs every `grid_cols + 1`-th chunk into the spare column of the waves before it, and only a
+        video with at least that many chunks runs those waves.
+        """
+        if not self.device_stitch or self.stitch_exchange != "strips":
+            return 1
+        if self._strips_unserved(latent_height, latent_width, output_type) is not None:
+            return 1
+        _, (_, x_lengths, _) = self._decode_tile_grid(latent_height, latent_width)
+        grid_cols, mesh_cols = len(x_lengths), tuple(self.mesh_device.shape)[1]
+        return grid_cols + 1 if mesh_cols // grid_cols == 1 and mesh_cols == grid_cols + 1 else 1
+
     def decode_tile_grid(self, latent_height: int, latent_width: int):
         """Public alias for :meth:`_decode_tile_grid`, for callers that need the seam positions.
 

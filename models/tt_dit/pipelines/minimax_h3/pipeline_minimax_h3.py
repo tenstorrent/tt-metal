@@ -3082,8 +3082,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ):
             height, width = canvas
             num_latents = chunk_latents
+            chunks = self._vae.decode_warm_chunks(height // ratio, width // ratio)
             if canvas == full_canvas:
-                num_latents = config.tokens_chunk_size * (wave_size // full + 1) - config.token_drop
+                chunks = max(chunks, wave_size // full)
+            if chunks > 1:
+                # `chunks` temporal chunks, as `MiniMaxH3Vae._decode` splits a latent of this length.
+                num_latents = config.tokens_chunk_size * (chunks + 1) - config.token_drop
             latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
             self._vae.decode(latents, output_type="yuv420")
         self._host_log(f"VAE decode warmed: +{self.mesh_device.num_program_cache_entries() - before} programs")
