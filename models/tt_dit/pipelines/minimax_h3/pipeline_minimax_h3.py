@@ -3065,9 +3065,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             (_, y_lengths, _), (_, x_lengths, _) = self._vae.decode_tile_grid(height // ratio, width // ratio)
             return len(y_lengths) * len(x_lengths)
 
-        # A chunk wider than the wave asserts in the gather stitch (the 33-tile 4:1 and 1:4 canvases
-        # on 4x8); those stay unwarmed until the stitch splits a chunk across waves.
-        canvases = [canvas for canvas in canvases if tiles_per_chunk(*canvas) <= wave_size]
         tiles = [tiles_per_chunk(*canvas) for canvas in canvases]
         full = max(count for count in tiles if wave_size % count == 0)
         full_canvas = canvases[tiles.index(full)]

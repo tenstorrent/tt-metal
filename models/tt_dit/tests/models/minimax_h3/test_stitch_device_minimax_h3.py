@@ -317,6 +317,49 @@ def test_strip_stitch_matches_gather_stitch_bitwise(mesh_device):
     assert differing == 0, f"{differing} of {g_planar.size} planar bytes differ"
 
 
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8_RING_L1, indirect=["mesh_device", "device_params"])
+def test_gather_stitch_spreads_a_wide_chunk_over_waves(mesh_device):
+    """A 4:1 canvas (512x2016, a 3x11 grid) has 33 tiles against 32 devices, so its chunk decodes over two
+    waves. The stitched canvas must match the host stitch of the same tiles, the 33rd one included."""
+    vae, _ = _stub_decoder_vae(mesh_device)
+    config = vae.config
+    num_frames, height, width = vae.decoder.latent_shape
+    ratio = config.spatial_compression_ratio
+    canvas_h, canvas_w = 512, 2016
+    chunk = torch.randn(1, config.latent_channels, num_frames, canvas_h // ratio, canvas_w // ratio)
+    (_, y_lengths, y_overlaps), (_, x_lengths, x_overlaps) = vae._decode_tile_grid(*chunk.shape[-2:])
+    assert len(y_lengths) * len(x_lengths) > mesh_device.get_num_devices(), "the canvas must not fit one wave"
+
+    vae._profile = vae._empty_profile()
+    canvas = vae._decode_clips_device_stitched([chunk], "float")[0]
+    assert vae._profile["waves"] == 2, f"{vae._profile['waves']} waves"
+
+    projection = ttnn.to_torch(ttnn.get_device_tensors(vae.decoder._projection)[0]).float()
+    pixels = []
+    for unit in vae._latent_tiles(chunk):
+        tokens = unit.permute(0, 2, 3, 4, 1).reshape(1, num_frames * height * width, -1).bfloat16().float()
+        pixels.append(
+            unpatchify(
+                tokens @ projection,
+                num_frames=num_frames,
+                height=height,
+                width=width,
+                out_channels=config.out_channels,
+                patch_size=ratio,
+                patch_size_t=config.temporal_compression_ratio,
+            )
+        )
+    rows = [pixels[i * len(x_lengths) : (i + 1) * len(x_lengths)] for i in range(len(y_lengths))]
+    expected = stitch_tiles(rows, y_overlaps, x_overlaps)
+
+    assert tuple(canvas.shape) == tuple(expected.shape), f"{tuple(canvas.shape)} != {tuple(expected.shape)}"
+    assert_quality(expected, canvas, pcc=0.9999)
+    # The bottom-right corner is covered by the 33rd tile alone, which the second wave decodes.
+    corner = (..., slice(canvas_h - 128, canvas_h), slice(canvas_w - 128, canvas_w))
+    assert_quality(expected[corner], canvas[corner], pcc=0.9999)
+
+
 def test_pixel_denorm_fold_is_exact_and_commutes_with_the_blend():
     """Folding the de-normalization into ``proj_out`` must be exact, not merely close.
 
