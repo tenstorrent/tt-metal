@@ -1042,7 +1042,7 @@ TEST_F(HostRdmaClientLinks, SingleWritesTakeTurns) {
 
 TEST_F(HostRdmaClientLinks, BatchUsesEveryLink) {
     attach({{far, {1, 4, 6}}});
-    client->write_batch(std::vector<WriteRequest>(9, write(far, 1024)));
+    client->write_batch(std::vector<WriteRequest>(9, write(far, 16384)));
     for (const uint32_t channel : {1u, 4u, 6u}) {
         EXPECT_EQ(posted(channel).size(), 3u) << "channel " << channel;
     }
@@ -1052,16 +1052,15 @@ TEST_F(HostRdmaClientLinks, BatchUsesEveryLink) {
 TEST_F(HostRdmaClientLinks, WritesKeepTheirLink) {
     std::vector<WriteRequest> batch;
     for (const std::optional<uint32_t> link : {std::optional(1u), std::optional(3u), std::optional(1u)}) {
-        batch.push_back(write(far, 1024, link));
+        batch.push_back(write(far, 16384, link));
     }
     client->write_batch(batch);
     EXPECT_TRUE(posted(2).empty());
     EXPECT_EQ(posted(5).size(), 3u);
 
-    batch.push_back(write(far, 1024));
-    batch.push_back(write(far, 1024));
+    batch.insert(batch.end(), 3, write(far, 16384));
     client->write_batch(batch);
-    EXPECT_EQ(posted(2).size(), 2u);
+    EXPECT_EQ(posted(2).size(), 3u);
     EXPECT_EQ(posted(5).size(), 6u);
 }
 
@@ -1090,15 +1089,26 @@ TEST_F(HostRdmaClientLinks, TryPostsWhatFits) {
     EXPECT_EQ(client->try_write_batch(on_each), 2u);
 }
 
-// Every queue, a fence, then every count: a queue write right behind a count costs the host more than its own time.
-TEST_F(HostRdmaClientLinks, PublishesAllQueuesTogether) {
-    const std::vector<WriteRequest> writes(8, write(far, 1024));
-    memory->order.clear();
-    client->write_batch(writes);
-    EXPECT_EQ(memory->order, "ww|cc|");
-    memory->order.clear();
-    EXPECT_EQ(client->try_write_batch(writes), writes.size());
-    EXPECT_EQ(memory->order, "ww|cc|");
+// Up to 32 KiB go over one link with one queue update, even with writes to another chip between them. The next call
+// takes the other link.
+TEST_F(HostRdmaClientLinks, SmallBatchStaysOnOneLink) {
+    std::vector<WriteRequest> batch(8, write(far, 4096));
+    client->write_batch(batch);
+    EXPECT_EQ(memory->order, "w|c|") << "the requests, then their count";
+    EXPECT_EQ(posted(2).size(), 8u);
+    EXPECT_EQ(client->try_write_batch(batch), batch.size());
+    EXPECT_EQ(posted(5).size(), 8u);
+
+    batch.push_back(write(far, 4096));
+    client->write_batch(batch);
+    EXPECT_EQ(posted(2).size(), 16u);
+    EXPECT_EQ(posted(5).size(), 9u);
+
+    client->write_batch(std::vector<WriteRequest>{
+        write(far, 1024), write(near, 1024), write(far, 1024), write(near, 1024), write(far, 1024)});
+    EXPECT_EQ(posted(2).size(), 19u);
+    EXPECT_EQ(posted(5).size(), 9u);
+    EXPECT_EQ(posted(3).size(), 2u);
 }
 
 TEST_F(HostRdmaClientLinks, ShareWrapsAroundTheQueue) {

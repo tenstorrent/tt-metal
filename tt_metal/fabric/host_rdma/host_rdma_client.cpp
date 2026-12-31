@@ -242,6 +242,10 @@ void HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
     l1_->read(channel_addr(entry) + offsetof(sabi::ChannelEntry, consumed), &ch.consumed, sizeof(ch.consumed));
 }
 
+// A call gives a link this many bytes before it uses another. Each link it uses costs the host a queue update, which a
+// second link does not win back on less.
+constexpr uint64_t kFillFirstBytes = 32 * 1024;
+
 size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_with_room, Shares& shares) {
     std::array<uint64_t, sabi::MAX_CHANNELS> bytes{};
     // At most one PCIe read per queue and call.
@@ -256,6 +260,11 @@ size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_w
             read_consumed(entry, ch);
         }
         return shares[entry].size() < ch.room();
+    };
+    // Lower goes first: a link that this call has begun to fill, then the one with the fewest bytes.
+    const auto rank = [&](uint32_t entry) {
+        const bool begun = bytes[entry] != 0 && bytes[entry] < kFillFirstBytes;
+        return begun ? int64_t{-1} : static_cast<int64_t>(bytes[entry]);
     };
     // Looked up when the destination changes.
     const std::vector<uint32_t>* toward = nullptr;
@@ -276,7 +285,7 @@ size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_w
             for (size_t i = 0; i < entries.size(); ++i) {
                 const uint32_t candidate = entries[link];
                 link = link + 1 < entries.size() ? link + 1 : 0;
-                if ((!entry || bytes[candidate] < bytes[*entry]) && has_room(candidate)) {
+                if ((!entry || rank(candidate) < rank(*entry)) && has_room(candidate)) {
                     entry = candidate;
                     *next_link = link;
                 }
@@ -292,7 +301,7 @@ size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_w
     return taken;
 }
 
-void HostRdmaClient::enqueue(uint32_t entry, std::span<const sabi::Request> requests) {
+void HostRdmaClient::post(uint32_t entry, std::span<const sabi::Request> requests) {
     Channel& ch = channel(entry);
     const uint32_t base = channel_addr(entry);
     while (!requests.empty()) {
@@ -306,33 +315,20 @@ void HostRdmaClient::enqueue(uint32_t entry, std::span<const sabi::Request> requ
         ch.produced += static_cast<uint32_t>(chunk.size());
         requests = requests.subspan(chunk.size());
     }
-}
-
-void HostRdmaClient::publish(uint32_t entries) {
-    if (entries == 0) {
-        return;
-    }
-    l1_->fence();  // the requests before their counts
-    for (uint32_t entry = 0; entry < sabi::MAX_CHANNELS; ++entry) {
-        if ((entries >> entry & 1u) != 0) {
-            const auto posted = static_cast<uint8_t>(channel(entry).produced);
-            l1_->write(posted_addr(entry), &posted, sizeof(posted));
-        }
-    }
+    l1_->fence();
+    const auto posted = static_cast<uint8_t>(ch.produced);
+    l1_->write(posted_addr(entry), &posted, sizeof(posted));
     l1_->fence();
 }
 
 void HostRdmaClient::post(Shares& shares) {
-    uint32_t enqueued = 0;
     for (uint32_t entry = 0; entry < shares.size(); ++entry) {
         if (!shares[entry].empty()) {
             // Per call, so that a caller that stops part way leaves no write uncounted.
             count_runs_once(shares[entry]);
-            enqueue(entry, shares[entry]);
-            enqueued |= 1u << entry;
+            post(entry, shares[entry]);
         }
     }
-    publish(enqueued);
 }
 
 void HostRdmaClient::post_all(Shares& shares) {
@@ -347,7 +343,6 @@ void HostRdmaClient::post_all(Shares& shares) {
     auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
     while (left != 0) {
         size_t posted = 0;
-        uint32_t enqueued = 0;
         for (uint32_t entry = 0; entry < rest.size(); ++entry) {
             if (rest[entry].empty()) {
                 continue;
@@ -358,13 +353,11 @@ void HostRdmaClient::post_all(Shares& shares) {
             }
             const size_t count = std::min<size_t>(rest[entry].size(), ch.room());
             if (count != 0) {
-                enqueue(entry, rest[entry].first(count));
-                enqueued |= 1u << entry;
+                post(entry, rest[entry].first(count));
                 rest[entry] = rest[entry].subspan(count);
                 posted += count;
             }
         }
-        publish(enqueued);
         left -= posted;
         const auto now = std::chrono::steady_clock::now();
         if (posted != 0) {

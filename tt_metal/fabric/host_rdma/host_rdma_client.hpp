@@ -135,8 +135,9 @@ public:
     HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info);
 
     // Posts requests up to the first that finds no link with room, without waiting; returns how many. Each goes whole
-    // over WriteRequest::link, or else over the link with room that has the fewest bytes of this call; there is no
-    // order between links. Every posted write counts, even when the call stops part way.
+    // over WriteRequest::link, or else over the link with room that has the fewest bytes of this call, except that a
+    // call gives a link 32 KiB before it uses another: a small batch takes one link, and the next one the other. There
+    // is no order between links. Every posted write counts, even when the call stops part way.
     size_t try_write_batch(std::span<const WriteRequest> requests);
     // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow). Throws after 10 s in
     // which the service took nothing, and writes it had posted may then never count: a caller that must account for
@@ -179,10 +180,8 @@ private:
     // post() needs room for all of `shares`; post_all() waits for it.
     void post(Shares& shares);
     void post_all(Shares& shares);
-    // Posting: enqueue() what the queues have room for, then publish() the posted counts of those channels, a bit each.
-    // All queues come before any count: a queue write right behind a count stalls the host.
-    void enqueue(uint32_t entry, std::span<const service_abi::Request> requests);
-    void publish(uint32_t entries);
+    // Posts requests the queue has room for, with one update of its posted count.
+    void post(uint32_t entry, std::span<const service_abi::Request> requests);
 
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;
