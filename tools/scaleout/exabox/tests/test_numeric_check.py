@@ -24,19 +24,7 @@ IDS = {24: "0000:c1:00.0", 16: "0000:81:00.0"}  # /dev/tenstorrent number -> PCI
 
 
 def chip(metal):
-    return dict(
-        metal=metal,
-        checks=1,
-        mismatched=1,
-        first_iter=1,
-        first_s=0.0,
-        bad_elems=1,
-        max_bad_elems=1,
-        max_abs_err=0.0,
-        nan=0,
-        inf=0,
-        first_check_bad=True,
-    )
+    return dict(metal=metal, mismatched=1, max_abs_err=0.0)
 
 
 class NumericChipNames(unittest.TestCase):
