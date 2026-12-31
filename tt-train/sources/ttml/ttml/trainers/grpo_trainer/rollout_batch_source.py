@@ -75,32 +75,34 @@ def validate_rollout_batch(
             raise RuntimeError(f"row {r}: invalid behavior log-probs (non-finite or > 0)")
 
 
-def pad_logprobs(completions: List[List[int]], token_logprobs: List[List[float]], width: int) -> np.ndarray:
-    """Pack ragged per-token log-probs into a zero-padded float32 [len(completions), width] array."""
-    if len(token_logprobs) != len(completions):
-        raise RuntimeError(f"{len(token_logprobs)} log-prob rows for {len(completions)} completions")
-    logprobs = np.zeros((len(completions), width), dtype=np.float32)
-    for r, (c, lp) in enumerate(zip(completions, token_logprobs)):
-        if len(lp) != len(c):
-            raise RuntimeError(f"row {r}: {len(lp)} log-probs for {len(c)} tokens")
+def _pad_per_token(
+    completions: List[List[int]],
+    rows: List[List[float]],
+    width: int,
+    *,
+    row_label: str,
+    entry_label: str,
+) -> np.ndarray:
+    if len(rows) != len(completions):
+        raise RuntimeError(f"{len(rows)} {row_label} for {len(completions)} completions")
+    out = np.zeros((len(completions), width), dtype=np.float32)
+    for r, (c, row) in enumerate(zip(completions, rows)):
+        if len(row) != len(c):
+            raise RuntimeError(f"row {r}: {len(row)} {entry_label} for {len(c)} tokens")
         if len(c) > width:
             raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
-        logprobs[r, : len(c)] = lp
-    return logprobs
+        out[r, : len(c)] = row
+    return out
+
+
+def pad_logprobs(completions: List[List[int]], token_logprobs: List[List[float]], width: int) -> np.ndarray:
+    """Pack ragged per-token log-probs into a zero-padded float32 [len(completions), width] array."""
+    return _pad_per_token(completions, token_logprobs, width, row_label="log-prob rows", entry_label="log-probs")
 
 
 def pad_loss_mask(completions: List[List[int]], token_masks: List[List[float]], width: int) -> np.ndarray:
     """Pack ragged per-token binary loss masks into a zero-padded float32 [len(completions), width] array."""
-    if len(token_masks) != len(completions):
-        raise RuntimeError(f"{len(token_masks)} loss-mask rows for {len(completions)} completions")
-    mask = np.zeros((len(completions), width), dtype=np.float32)
-    for r, (c, m) in enumerate(zip(completions, token_masks)):
-        if len(m) != len(c):
-            raise RuntimeError(f"row {r}: {len(m)} mask entries for {len(c)} tokens")
-        if len(c) > width:
-            raise RuntimeError(f"row {r}: completion length {len(c)} > max_completion_length {width}")
-        mask[r, : len(c)] = m
-    return mask
+    return _pad_per_token(completions, token_masks, width, row_label="loss-mask rows", entry_label="mask entries")
 
 
 def encode_rollout(rollout: RolloutBatch) -> Dict[str, Any]:

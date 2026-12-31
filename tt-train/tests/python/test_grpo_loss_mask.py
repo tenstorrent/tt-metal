@@ -32,7 +32,7 @@ def _make_minimal_trainer(epsilon: float = 0.2, max_completion_length: int = 6) 
 
 
 @pytest.mark.requires_device
-def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(expect_error):
+def test_rollout_batch_loss_mask_layout_validation_and_device_gradients():
     prompts = [[10, 11, 12], [20, 21]]
     completions = [[101, 102, 900, 901, 103], [201, 202, 203]]
     token_lps = [[-0.2, -0.3, 0.0, 0.0, -0.4], [-0.1, -0.2, -0.3]]
@@ -97,11 +97,33 @@ def test_rollout_batch_loss_mask_layout_validation_and_device_gradients(expect_e
     sentinel_old = grpo_trainer.place_old_nlog_probs(prompts, completions, sentinel_rb.logprobs, sTp)
     new_np = np.where(smask_np > 0, sentinel_old + 0.05, np.float32(0.5)).astype(np.float32)
 
-    for adv_pair in ([1.0, -1.0], [-1.0, 1.0]):
+    # Unmasked tokens: (0, 2) ratio=exp(+0.3)>1.2, (0, 3) ratio=exp(-0.05), (0, 6) ratio=exp(-0.3)<0.8,
+    #                  (1, 1) ratio=exp(+0.3)>1.2, (1, 3) ratio=exp(-0.05).
+    clip_new_np = new_np.copy()
+    clip_new_np[0, 2] = sentinel_old[0, 2] - 0.3
+    clip_new_np[0, 6] = sentinel_old[0, 6] + 0.3
+    clip_new_np[1, 1] = sentinel_old[1, 1] - 0.3
+
+    # compute_tis_weights must sanitize NaN/-inf sentinels on mask == 0 without FP errors.
+    prox_np = np.where(smask_np > 0, sentinel_old - 0.1, np.float32("nan")).astype(np.float32)
+    prox_np[0, 5] = np.float32("-inf")
+    prox_np[0, 2] = sentinel_old[0, 2] - 1.5  # exp(1.5) > cap=2.0 -> capped at 2.0
+    with np.errstate(invalid="raise", over="raise"):
+        tis = grpo_trainer.compute_tis_weights(sentinel_old, prox_np, smask_np, cap=2.0)
+    assert np.all(np.isfinite(tis))
+    assert np.all(tis[smask_np == 0] == 0.0)
+    expected_exp = float(np.exp(np.float32(0.1)))
+    assert np.allclose(tis[smask_np > 0], [2.0, expected_exp, expected_exp, expected_exp, expected_exp])
+
+    expected_clipped = [
+        ([1.0, -1.0], [True, False, False, False, False]),
+        ([-1.0, 1.0], [False, False, True, True, False]),
+    ]
+    for adv_pair, exp_clip in expected_clipped:
         adv_np = np.array(adv_pair, dtype=np.float32)
-        clipped = grpo_trainer.clipping_stats(sentinel_old, new_np, smask_np, adv_np, eps=0.2)
-        assert clipped.size == 5
-        assert np.all(np.isfinite(clipped.astype(np.float32)))
+        with np.errstate(invalid="raise", over="raise"):
+            clipped = grpo_trainer.clipping_stats(sentinel_old, clip_new_np, smask_np, adv_np, eps=0.2)
+        assert clipped.tolist() == exp_clip
 
         nlog_new = ttml.autograd.Tensor.from_numpy(new_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16)
         nlog_new.set_requires_grad(True)
@@ -202,6 +224,36 @@ def test_loss_mask_validation_pad_errors_and_precomputed_advantages(expect_error
     )
     with expect_error(RuntimeError, "loss_mask values must be binary"):
         rollout_batch_source.validate_rollout_batch(bad_val, num_prompts=2, num_generations=1, max_completion_length=4)
+
+    # Unmasked (loss_mask == 1.0) NaN or > 1e-3 logprobs are still rejected when loss_mask is set.
+    valid_mask = rollout_batch_source.pad_loss_mask(completions, [[1.0, 0.0, 1.0], [1.0, 1.0]], width=4)
+    unmasked_nan_lps = rollout_batch_source.pad_logprobs(
+        completions, [[float("nan"), float("-inf"), -0.3], [-0.4, -0.5]], width=4
+    )
+    bad_unmasked_nan = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=unmasked_nan_lps,
+        loss_mask=valid_mask,
+    )
+    with expect_error(RuntimeError, "invalid behavior log-probs"):
+        rollout_batch_source.validate_rollout_batch(
+            bad_unmasked_nan, num_prompts=2, num_generations=1, max_completion_length=4
+        )
+
+    unmasked_pos_lps = rollout_batch_source.pad_logprobs(completions, [[-0.1, 1.0, -0.3], [0.01, -0.5]], width=4)
+    bad_unmasked_pos = grpo_trainer.RolloutBatch(
+        weight_version=1,
+        prompts=prompts,
+        completions=completions,
+        logprobs=unmasked_pos_lps,
+        loss_mask=valid_mask,
+    )
+    with expect_error(RuntimeError, "invalid behavior log-probs"):
+        rollout_batch_source.validate_rollout_batch(
+            bad_unmasked_pos, num_prompts=2, num_generations=1, max_completion_length=4
+        )
 
     # Precomputed advantages branch in GRPOTrainer._resolve_advantages.
     trainer = _make_minimal_trainer()

@@ -101,7 +101,7 @@ Per generation batch the data flows as follows:
    `num_iterations` passes. The trainer runs **no** extra forward pass for it, also with
    `importance_sampling: "decoupled-tis"` (see [Importance sampling](#importance-sampling)).
    Every batch passes `validate_rollout_batch` first: row counts, shape, dtype,
-   and finite, non-positive log-probs on every real token.
+   and finite, non-positive log-probs on every unmasked (`loss_mask == 1.0`) token.
 2. Group-relative advantages are computed on the host from the batch's rewards,
    unless the rollout batch source supplies precomputed `ScoredRolloutBatch.advantages`
    (validated for shape and finiteness and used directly instead).

@@ -15,7 +15,7 @@ from ttml.common.utils import repeat_interleave
 
 from ..distributed import exit_on_error
 from ..grpo_trainer import RolloutBatch
-from ..rollout_batch_source import ScoredRolloutBatch, encode_rollout, pad_logprobs
+from ..rollout_batch_source import ScoredRolloutBatch, encode_rollout, pad_logprobs, pad_loss_mask
 from .transport import duplicate_distributed_context, recv_frame, send_frame
 
 # Tags are matched only within this queue's own communicator, so they cannot collide with other MPI traffic.
@@ -123,7 +123,9 @@ def _decode(body: bytes, num_generations: int) -> ScoredRolloutBatch:
             prompts=repeat_interleave(d["prompts"], num_generations),
             completions=d["completions"],
             logprobs=pad_logprobs(d["completions"], d["logprobs"], d["logprobs_width"]),
-            loss_mask=pad_logprobs(d["completions"], d["loss_mask"], d["logprobs_width"]) if "loss_mask" in d else None,
+            loss_mask=(
+                pad_loss_mask(d["completions"], d["loss_mask"], d["logprobs_width"]) if "loss_mask" in d else None
+            ),
         ),
         rewards=np.asarray(d["rewards"], dtype=np.float32),
         reward_components={k: np.asarray(v, dtype=np.float32) for k, v in d["reward_components"].items()},
