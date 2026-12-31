@@ -32,13 +32,11 @@ class TT_Projector(Module):
             config.merged_dim,
             config.merged_dim,
             activation_fn="gelu",
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
         self.fc1 = Linear(
             config.merged_dim,
             config.text_hidden_size,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
         self.post_norm = RMSNorm(
@@ -58,8 +56,8 @@ class TT_Projector(Module):
     def forward(self, x: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, S/(4*sp), 4096] -> [1, 1, S/(4*sp), 7168], bf16; rows are this device's shard,
         padding included. `x` is left allocated: the caller owns it."""
-        h = self.fc0(x, op_configs.projector_fc0)
-        y = self.fc1(h, op_configs.projector_fc1)
+        h = self.fc0(x, op_configs.projector_fc0, op_configs.memory_configs.projector_hidden)
+        y = self.fc1(h, op_configs.projector_fc1, op_configs.memory_configs.projector_output)
         ttnn.deallocate(h)
         out = self.post_norm(y)
         ttnn.deallocate(y)

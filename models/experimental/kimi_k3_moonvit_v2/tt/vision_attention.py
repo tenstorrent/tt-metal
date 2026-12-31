@@ -20,7 +20,8 @@ not replay one trace. The tensor is read on device each call.
 
 The ring attention runs on all but the last column of the worker grid; the last column runs the
 K/V all-gather that feeds it (`ccl_core_grid_offset`, column-major CCL cores). Each bucket has its own Q and
-K chunk sizes (`bucket_config.OpConfigs`).
+K chunk sizes, and its own memory configs of wqkv's outputs and wo's input and output
+(`bucket_config.OpConfigs`).
 """
 
 from __future__ import annotations
@@ -57,16 +58,13 @@ class TT_Vision_Attention(Module):
             config.hidden_size,
             3 * config.qkv_hidden_size,
             output_chunks=3,  # q, k, v
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
-        # fp32 out: added to the fp32 residual stream (vision_block.py). L1 out: the residual add reads it
-        # right after.
+        # fp32 out: added to the fp32 residual stream (vision_block.py).
         self.wo = Linear(
             config.qkv_hidden_size,
             config.hidden_size,
             output_dtype=ttnn.float32,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
             **kwargs,
         )
 
@@ -83,15 +81,15 @@ class TT_Vision_Attention(Module):
         return program_config, ttnn.CoreCoord(grid.x - 1, 0)
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
-        """[1, 1, rows, hidden_size] -> the same shape, fp32 in L1; rows are this device's shard of the padded,
+        """[1, 1, rows, hidden_size] -> the same shape, fp32; rows are this device's shard of the padded,
         window-ordered sequence. `logical_n` holds the real (unpadded) patch count.
 
-        `x` is freed once wqkv has read it: the caller hands it over. It may be in L1, and the ring attention
-        needs nearly all of each core's L1 for its circular buffers, so nothing of this layer stays in L1 while
-        it runs."""
+        `x` is freed once wqkv has read it: the caller hands it over. It may be in L1, which the ring attention's
+        circular buffers need, so nothing this layer allocates stays in L1 while it runs."""
         if not self.parallel.sp:
             raise ValueError("TT_Vision_Attention needs the sequence split over a ring (sp_factor > 1)")
-        q_lin, k_lin, v_lin = self.wqkv(x, op_configs.wqkv)  # each [1, 1, rows, qkv_hidden_size], DRAM
+        # Each [1, 1, rows, qkv_hidden_size].
+        q_lin, k_lin, v_lin = self.wqkv(x, op_configs.wqkv, op_configs.memory_configs.qkv)
         ttnn.deallocate(x)
 
         # The cos and sin tables are copied to L1 for the two RoPE calls and freed before the ring attention.
@@ -116,9 +114,10 @@ class TT_Vision_Attention(Module):
         ttnn.deallocate(k_rot)
         ttnn.deallocate(v)
 
-        merged = ttnn.experimental.nlp_concat_heads(attn, memory_config=ttnn.DRAM_MEMORY_CONFIG)  # [1, 1, rows, qkv]
+        # [1, 1, rows, qkv_hidden_size]
+        merged = ttnn.experimental.nlp_concat_heads(attn, memory_config=op_configs.memory_configs.merged_heads)
         ttnn.deallocate(attn)
-        out = self.wo(merged, op_configs.wo)
+        out = self.wo(merged, op_configs.wo, op_configs.memory_configs.residual_updates)
         ttnn.deallocate(merged)
         return out
 

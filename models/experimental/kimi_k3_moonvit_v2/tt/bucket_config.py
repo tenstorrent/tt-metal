@@ -9,58 +9,43 @@ the model's. `select_bucket` picks the one a grid runs in. `check_buckets` check
 other, and `check_bucket_split` against the number of devices they are split over. The device side of a bucket is
 `bucket.Bucket`.
 
-This module imports no ttnn, so host prep and the CPU tests can use it.
+The memory configs in `BUCKETS` are ttnn objects, so host prep must not import this module: what it needs of the
+buckets is in `host_config.py`.
 """
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
+
+import ttnn
+
+from .host_config import ALL_FRAME_COUNTS, LONGEST_BUCKET_LENGTH, RING_SIZE, TILE_SIZE, bucket_length_multiple
 
 if TYPE_CHECKING:
     from .model_config import MoonViTConfig
 
 
-# The largest grid the processor can produce for any image size: 510x132, from a 1889x7377 image.
-# `in_patch_limit` is not a hard cap on it: the processor applies the limit to the image's whole
-# patches before the resize, which rounds them down, and pads to 28 px after it.
-MAX_PROCESSOR_PATCHES = 67320
-# Video: the processor resizes each frame to `in_patch_limit_each_frame` (`video_prep.py`)
-# and the encoder attends over chunks of `temporal_merge_kernel_size` frames at once, so one chunk is one
-# sequence. The largest frame grid is 496x36, from a 489x7081 frame (found by searching every frame size
-# up to 20,000 px a side; rounded down and padded as above), so the largest chunk, 71,424 patches, is
-# larger than the largest image.
-TEMPORAL_MERGE_KERNEL_SIZE = 4
-MAX_FRAME_PATCHES = 17856
-MAX_CHUNK_PATCHES = TEMPORAL_MERGE_KERNEL_SIZE * MAX_FRAME_PATCHES  # 71,424
-# The layout the model targets: a padded sequence split over a ring of RING_SIZE chips.
-RING_SIZE = 4
-TILE_SIZE = 32  # rows and columns of a tile
-# Default `MoonViTConfig.merge_kernel_size`.
-MERGE_KERNEL_SIZE = (2, 2)
-ALL_FRAME_COUNTS = tuple(range(1, TEMPORAL_MERGE_KERNEL_SIZE + 1))
-
-
-def bucket_length_multiple(
-    frame_counts: tuple[int, ...],
-    sp_factor: int = RING_SIZE,
-    merge_area: int = MERGE_KERNEL_SIZE[0] * MERGE_KERNEL_SIZE[1],
-) -> int:
-    """What the length of a bucket that serves grids of `frame_counts` frames must be a multiple of: each of
-    `sp_factor` chips' share is then a whole number of 32-row tiles after the merge of t frames of 2x2 windows
-    (`TT_Patch_Merger`), for every t."""
-    return sp_factor * merge_area * TILE_SIZE * math.lcm(*frame_counts)
-
-
-# The length of the longest bucket (`BUCKETS`): the largest image or video chunk, rounded up to a length that serves
-# every frame count.
-_ALL_FRAMES_MULTIPLE = bucket_length_multiple(ALL_FRAME_COUNTS)  # 6,144
-LONGEST_BUCKET_LENGTH = (
-    math.ceil(max(MAX_PROCESSOR_PATCHES, MAX_CHUNK_PATCHES) / _ALL_FRAMES_MULTIPLE) * _ALL_FRAMES_MULTIPLE
-)  # 73,728
 # One device without the split runs at most one ring chip's share of the longest bucket.
 ONE_DEVICE_MAX_PATCHES = LONGEST_BUCKET_LENGTH // RING_SIZE
+
+
+def block_sharded(
+    grid_x: int,
+    grid_y: int,
+    shard_shape: list[int],
+    orientation: ttnn.ShardOrientation = ttnn.ShardOrientation.ROW_MAJOR,
+) -> ttnn.MemoryConfig:
+    """L1 block sharded over the first `grid_x` columns and `grid_y` rows of cores, with shards of `shard_shape`
+    [rows, columns].
+
+    The shards in `BUCKETS` are what each core writes of a `minimal_matmul` output of that size, so that it writes to
+    its own L1. The matmul splits the output's rows over the grid's rows and its columns over the grid's columns, or
+    the other way round (`COL_MAJOR` here) when the output has more rows than columns."""
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(cores, shard_shape, orientation)
+    )
 
 
 class MatmulBlocks(NamedTuple):
@@ -89,9 +74,35 @@ class Matmul2DBlocks(NamedTuple):
     out_block_w: int
 
 
+class MemoryConfigs(NamedTuple):
+    """Where every `Linear`'s output and the encoder blocks' other tensors are. What is in L1 while an op runs shares
+    each core's L1 with the op's circular buffers, so what is there limits the block and chunk sizes."""
+
+    # The patch embed's output, before the position embeddings are added.
+    patch_embed: ttnn.MemoryConfig
+    # The fp32 residual stream between blocks, from the patch embed to the final norm. Allocated while the ring
+    # attention runs.
+    residual: ttnn.MemoryConfig
+    # The fp32 residual stream between a block's attention and its MLP.
+    post_attention_residual: ttnn.MemoryConfig
+    # wo's and fc1's fp32 outputs, which are added to the residual stream.
+    residual_updates: ttnn.MemoryConfig
+    # wqkv's outputs q, k and v, before the split into heads. Not sharded.
+    qkv: ttnn.MemoryConfig
+    # The attention output with its heads merged, wo's input. Not sharded.
+    merged_heads: ttnn.MemoryConfig
+    # The MLP's hidden activations: fc0's output, before and after the GELU.
+    mlp_hidden: ttnn.MemoryConfig
+    # The projector's hidden activations: its fc0's output, before and after the GELU.
+    projector_hidden: ttnn.MemoryConfig
+    # The projector's fc1's output, before the final norm.
+    projector_output: ttnn.MemoryConfig
+
+
 class OpConfigs(NamedTuple):
-    """The op configs of one bucket: ring attention's Q and K chunk sizes, in rows (`vision_attention.py`), and the
-    blocks of every `Linear`. The modules take them per call, so one set of weights serves every bucket.
+    """The op configs of one bucket: ring attention's Q and K chunk sizes, in rows (`vision_attention.py`), the
+    blocks of every `Linear`, and the memory configs of the outputs. The modules take them per call, so one set of
+    weights serves every bucket.
 
     Both chunk sizes are multiples of 32. A chunk size that divides each chip's rows leaves no chunk partly empty."""
 
@@ -104,6 +115,7 @@ class OpConfigs(NamedTuple):
     mlp_fc1: MatmulBlocks
     projector_fc0: MatmulBlocks
     projector_fc1: MatmulBlocks
+    memory_configs: MemoryConfigs
 
 
 @dataclass(frozen=True)
@@ -126,51 +138,84 @@ BUCKETS = (
         padded_length=1024,
         frame_counts=(1, 2),
         op_configs=OpConfigs(
-            q_chunk_size=192,
-            k_chunk_size=512,
+            q_chunk_size=32,
+            k_chunk_size=256,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=1, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=1, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=1, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=1, k=4, n=4, subblock_h=1, subblock_w=4),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[32, 96]),
+                post_attention_residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[32, 96]),
+                residual_updates=block_sharded(grid_x=11, grid_y=8, shard_shape=[32, 96]),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=block_sharded(grid_x=12, grid_y=8, shard_shape=[32, 352]),
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=2048,
         frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=64,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=2, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=2, k=8, n=3, subblock_h=1, subblock_w=3),
+            mlp_fc0=MatmulBlocks(m=2, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=2, k=4, n=3, subblock_h=1, subblock_w=3),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[64, 96]),
+                post_attention_residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[64, 96]),
+                residual_updates=block_sharded(grid_x=11, grid_y=8, shard_shape=[64, 96]),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=block_sharded(grid_x=12, grid_y=8, shard_shape=[64, 352]),
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=4096,
         frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=128,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=2, k=8, n=4, subblock_h=2, subblock_w=2),
+            wo=MatmulBlocks(m=4, k=8, n=3, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=2, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=3, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[128, 96]),
+                post_attention_residual=block_sharded(grid_x=11, grid_y=8, shard_shape=[128, 96]),
+                residual_updates=block_sharded(grid_x=11, grid_y=8, shard_shape=[128, 96]),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -182,46 +227,83 @@ BUCKETS = (
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=3, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=3, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=2, subblock_w=2),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=block_sharded(
+                    grid_x=12, grid_y=8, shard_shape=[128, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
+                ),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=8192,
         frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=128,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=6, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc1=MatmulBlocks(m=6, k=4, n=4, subblock_h=1, subblock_w=4),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=block_sharded(
+                    grid_x=11, grid_y=8, shard_shape=[192, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
+                ),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=10240,
         frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=96,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=2, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=7, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=2, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=7, k=4, n=4, subblock_h=1, subblock_w=4),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.L1_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -233,29 +315,53 @@ BUCKETS = (
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=block_sharded(
+                    grid_x=12, grid_y=8, shard_shape=[256, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
+                ),
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=16384,
         frame_counts=(1, 2, 4),
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=160,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            wo=MatmulBlocks(m=6, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -267,29 +373,51 @@ BUCKETS = (
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=7, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=7, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=7, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=5, k=4, n=4, subblock_h=1, subblock_w=4),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
         padded_length=24576,
         frame_counts=ALL_FRAME_COUNTS,
         op_configs=OpConfigs(
-            q_chunk_size=192,
+            q_chunk_size=96,
             k_chunk_size=512,
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=6, k=8, n=4, subblock_h=1, subblock_w=4),
             wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
+            mlp_fc0=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.L1_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.L1_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -307,6 +435,17 @@ BUCKETS = (
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.DRAM_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -324,6 +463,17 @@ BUCKETS = (
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.DRAM_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -335,12 +485,23 @@ BUCKETS = (
             patch_embed=Matmul2DBlocks(
                 grid_x=12, grid_y=8, in0_block_w=19, subblock_h=1, subblock_w=3, out_block_h=11, out_block_w=3
             ),
-            wqkv=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            wo=MatmulBlocks(m=8, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc0=MatmulBlocks(m=12, k=8, n=4, subblock_h=4, subblock_w=1),
-            mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
+            wqkv=MatmulBlocks(m=10, k=8, n=4, subblock_h=1, subblock_w=4),
+            wo=MatmulBlocks(m=5, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc0=MatmulBlocks(m=10, k=8, n=4, subblock_h=1, subblock_w=4),
+            mlp_fc1=MatmulBlocks(m=8, k=4, n=4, subblock_h=2, subblock_w=2),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.L1_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -358,6 +519,17 @@ BUCKETS = (
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.DRAM_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -375,6 +547,17 @@ BUCKETS = (
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.DRAM_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
     BucketConfig(
@@ -392,6 +575,17 @@ BUCKETS = (
             mlp_fc1=MatmulBlocks(m=4, k=4, n=4, subblock_h=4, subblock_w=1),
             projector_fc0=MatmulBlocks(m=4, k=8, n=8, subblock_h=4, subblock_w=1),
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
+            memory_configs=MemoryConfigs(
+                patch_embed=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.DRAM_MEMORY_CONFIG,
+                post_attention_residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
+                qkv=ttnn.DRAM_MEMORY_CONFIG,
+                merged_heads=ttnn.DRAM_MEMORY_CONFIG,
+                mlp_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_hidden=ttnn.DRAM_MEMORY_CONFIG,
+                projector_output=ttnn.DRAM_MEMORY_CONFIG,
+            ),
         ),
     ),
 )

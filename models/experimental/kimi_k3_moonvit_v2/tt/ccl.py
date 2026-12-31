@@ -103,22 +103,23 @@ class TT_CCL:
 
         # Sub-device 0 is the whole worker grid; no sub-device manager is loaded.
         self.sub_device_id = ttnn.SubDeviceId(0)
-        self._semaphores: dict[int, list[ttnn.GlobalSemaphore]] = {}
+        # Created here, before any tensor is in L1. Semaphores stay in L1 for good, so created below a tensor they would
+        # keep the circular buffers of every later op out of the space above them, also once that tensor is freed.
+        grid = mesh_device.compute_with_storage_grid_size()
+        cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+        self._semaphores = [
+            [ttnn.create_global_semaphore(mesh_device, cores, 0) for _ in range(RING_ATTENTION_SEMAPHORES)]
+            for _ in range(CCL_SLOTS)
+        ]
+        # Every device must have zeroed its semaphores before any device starts a ring attention, or an increment from
+        # a fast neighbour lands first and is overwritten.
+        ttnn.synchronize_device(mesh_device)
         self._buffers: dict[tuple, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
 
     def ring_attention_semaphores(self, slot: int) -> list[ttnn.GlobalSemaphore]:
         """`RING_ATTENTION_SEMAPHORES` global semaphores for `ring_joint_scaled_dot_product_attention`
-        in `slot`, created on first use."""
+        in `slot`."""
         _check_slot(slot)
-        if slot not in self._semaphores:
-            grid = self.mesh_device.compute_with_storage_grid_size()
-            cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-            self._semaphores[slot] = [
-                ttnn.create_global_semaphore(self.mesh_device, cores, 0) for _ in range(RING_ATTENTION_SEMAPHORES)
-            ]
-            # Every device must have zeroed its semaphores before any device starts the op, or an
-            # increment from a fast neighbour lands first and is overwritten.
-            ttnn.synchronize_device(self.mesh_device)
         return self._semaphores[slot]
 
     def ring_attention_buffers(self, slot: int, shape, dim: int, mesh_axis: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:

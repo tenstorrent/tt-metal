@@ -30,7 +30,7 @@ import numpy as np
 import torch
 from PIL import Image
 
-from .model_config import MoonViTConfig, check_grid
+from .host_config import HostConfig, check_grid
 
 # `image_mean` and `image_std` of `preprocessor_config.json`, the same for every channel.
 IMAGE_MEAN = 0.5
@@ -49,7 +49,7 @@ class ResizePlan(NamedTuple):
     grid_w: int
 
 
-def resize_plan(width: int, height: int, config: MoonViTConfig) -> ResizePlan:
+def resize_plan(width: int, height: int, config: HostConfig) -> ResizePlan:
     """HF's `navit_resize_image`: shrink (never enlarge) to the patch limits, then pad each side to a
     multiple of one merge window."""
     p, side = config.patch_size, config.max_side_patches
@@ -62,13 +62,13 @@ def resize_plan(width: int, height: int, config: MoonViTConfig) -> ResizePlan:
     return ResizePlan(new_w, new_h, pad_w, pad_h, (new_h + pad_h) // p, (new_w + pad_w) // p)
 
 
-def resize_image(image: Image.Image, config: MoonViTConfig) -> np.ndarray:
+def resize_image(image: Image.Image, config: HostConfig) -> np.ndarray:
     """A PIL image of any mode -> uint8 [H, W, 3], resized, made RGB and padded with black as HF's processor does.
     H and W are multiples of one merge window (28 px), so the image is whole patches and whole merge windows."""
     return _resize_and_pad(image, image.width, image.height, config)
 
 
-def resize_array(media: np.ndarray, config: MoonViTConfig, out: np.ndarray | None = None) -> np.ndarray:
+def resize_array(media: np.ndarray, config: HostConfig, out: np.ndarray | None = None) -> np.ndarray:
     """`resize_image` for uint8 RGB pixels [height, width, 3]. An image that needs no resize never goes through PIL
     (at scale 1 Pillow's resize returns a copy, so this is the same), and is copied once, into the padded array.
     With `out`, a uint8 array of the padded size, the result is written there and `out` is returned: a video chunk
@@ -104,7 +104,7 @@ def _to_rgb(image: Image.Image | np.ndarray) -> np.ndarray:
 
 
 def _resize_and_pad(
-    image: Image.Image | np.ndarray, width: int, height: int, config: MoonViTConfig, out: np.ndarray | None = None
+    image: Image.Image | np.ndarray, width: int, height: int, config: HostConfig, out: np.ndarray | None = None
 ) -> np.ndarray:
     """The steps `resize_image` and `resize_array` share, for an image of width x height: check the grid, resize
     with Pillow only if the size changes, make it RGB, and pad."""
@@ -134,7 +134,7 @@ def _pad(pixels: np.ndarray, plan: ResizePlan, out: np.ndarray | None = None) ->
     return out
 
 
-def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int, int]:
+def check_pixels(pixels: np.ndarray, config: HostConfig) -> tuple[int, int, int]:
     """The grid (t, h, w) of `resize_image`'s output, uint8 [H, W, 3] (t = 1), or of a video chunk of t such frames,
     uint8 [t, H, W, 3]. ValueError unless H and W are multiples of one merge window and the grid is within the
     config's limits (`check_grid`)."""
@@ -151,9 +151,7 @@ def check_pixels(pixels: np.ndarray, config: MoonViTConfig) -> tuple[int, int, i
     return t, h, w
 
 
-def check_pixel_values(
-    pixel_values: torch.Tensor, grid_thws: torch.Tensor, config: MoonViTConfig
-) -> tuple[int, int, int]:
+def check_pixel_values(pixel_values: torch.Tensor, grid_thws: torch.Tensor, config: HostConfig) -> tuple[int, int, int]:
     """The grid (t, h, w) of `grid_thws` (`check_grid`); ValueError unless `pixel_values` is (t*h*w, C, p, p)."""
     t, h, w = check_grid(grid_thws, config)
     expected = (t * h * w, config.in_channels, config.patch_size, config.patch_size)
@@ -162,7 +160,7 @@ def check_pixel_values(
     return t, h, w
 
 
-def pixels_to_patches(pixels: np.ndarray, config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor]:
+def pixels_to_patches(pixels: np.ndarray, config: HostConfig) -> tuple[torch.Tensor, torch.Tensor]:
     """`resize_image`'s uint8 [H, W, 3], or a chunk of t such frames [t, H, W, 3] -> `pixel_values` (t*h*w, 3, p, p)
     float32, frame by frame, each in raster order, and `grid_thws` [[t, h, w]] int64: normalized and cut into patches
     as HF's processor does."""
@@ -177,7 +175,7 @@ def pixels_to_patches(pixels: np.ndarray, config: MoonViTConfig) -> tuple[torch.
     return torch.from_numpy(x), grid_thws
 
 
-def image_to_patches(image: Image.Image, config: MoonViTConfig) -> tuple[torch.Tensor, torch.Tensor]:
+def image_to_patches(image: Image.Image, config: HostConfig) -> tuple[torch.Tensor, torch.Tensor]:
     """A PIL image -> `pixel_values` (h*w, 3, p, p) float32 in raster order and `grid_thws` [[1, h, w]] int64:
     `resize_image`, then `pixels_to_patches`."""
     return pixels_to_patches(resize_image(image, config), config)

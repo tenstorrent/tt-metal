@@ -13,7 +13,8 @@ window order and padded on the host to the rows of the shortest bucket that hold
 `bucket.Bucket`; the values are `tests.host_prep.prepare_host_inputs`', built fast by `host_fill`), written split along
 `sp_axis` into the bucket's device inputs, allocated once (`DeviceInput`, so a trace can replay them), run through
 the tower, merger and projector, and gathered back with the padding dropped. The merged tokens come out in the
-reference's order. Weights are replicated and activations are DRAM interleaved.
+reference's order. Weights are replicated, in DRAM; activations are in DRAM or L1
+(`bucket_config.MemoryConfigs`, `patch_merger.py`).
 
 Child names match the reference, so `load_torch_state_dict(reference.state_dict())` loads it, and
 `module.load_cached` caches it.
