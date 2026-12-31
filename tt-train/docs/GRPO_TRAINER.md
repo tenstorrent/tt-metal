@@ -125,7 +125,7 @@ seconds spent pushing weights (`0.0` when no push was due or no weights moved).
 ## Importance sampling
 
 The rollout sampler and the trainer give different log-probs for the same token at the same weights. They use
-different kernels, precision and layouts. With `ttt_remote_async`, a batch can also come from older weights.
+different kernels, precision and layouts. With async backends (`ttt_remote_async`, `http_remote_async`), a batch can also come from older weights.
 `importance_sampling` selects how the loss corrects this gap. For background, read the verl page
 [Rollout Correction](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html) and the blog
 [Your Efficient RL Framework Secretly Brings You Off-Policy RL Training](https://fengyao.notion.site/off-policy-rl).
@@ -579,8 +579,8 @@ logprob_mismatch_mean, logprob_mismatch_max, clip_frac
 weight push before the step's batch was generated (including the version-0 push
 before step 1), 0 when there was none; `rollout_weight_version` is the weight
 version that generated the step's batch; `rollouts_dropped` is the number of
-stale batches that rank 0 dropped before the step's batch (only
-`ttt_remote_async` drops batches; later mini-epochs report 0);
+stale batches that rank 0 dropped before the step's batch (only async backends —
+`ttt_remote_async` and `http_remote_async` — drop batches; later mini-epochs report 0);
 `rollout_staleness_mean` / `rollout_staleness_max` are the optimizer steps
 between the policy and that weight version; `logprob_mismatch_mean` /
 `logprob_mismatch_max` are `|log π − log π_old|` over completion tokens, with the

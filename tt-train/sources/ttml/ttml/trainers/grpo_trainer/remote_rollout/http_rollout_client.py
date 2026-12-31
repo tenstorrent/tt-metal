@@ -53,6 +53,7 @@ Async worker contract (``check_version_match=False``, used by ``http_remote_asyn
 from __future__ import annotations
 
 import logging
+import queue
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -453,7 +454,12 @@ class HttpRolloutClient:
         return res
 
     def remote_generate(
-        self, prompts: List[List[int]], *, check_version_match: bool = True, daemon_threads: bool = False
+        self,
+        prompts: List[List[int]],
+        *,
+        check_version_match: bool = True,
+        daemon_threads: bool = False,
+        abort_event: Optional[threading.Event] = None,
     ) -> Tuple[List[List[int]], List[List[float]], int, Optional[List[List[float]]]]:
         """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version, loss_mask)``.
 
@@ -467,9 +473,12 @@ class HttpRolloutClient:
         quiescence / first-token version contract).
 
         When ``daemon_threads`` is ``True`` (used by async rollout producers),
-        generation requests run on daemon ``threading.Thread`` instances bounded
-        by ``max_workers`` rather than ``ThreadPoolExecutor`` so interpreter exit
-        never hangs waiting on an in-flight request against a paused worker.
+        generation requests run on at most ``max_workers`` daemon
+        ``threading.Thread`` workers pulling from a bounded work queue rather
+        than ``ThreadPoolExecutor`` so interpreter exit never hangs waiting on
+        an in-flight request against a paused worker, partial failures fail
+        fast on the first error, and queued requests stop firing after an error
+        or ``abort_event`` signal.
         """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
@@ -478,33 +487,72 @@ class HttpRolloutClient:
 
         max_workers = min(total, self._max_workers)
         if daemon_threads:
-            sem = threading.Semaphore(max_workers)
+            if abort_event is not None and abort_event.is_set():
+                raise RuntimeError("Rollout generation aborted")
+            work_q: "queue.SimpleQueue[Tuple[int, List[int]]]" = queue.SimpleQueue()
+            for idx, prompt_ids in enumerate(repeated_prompts):
+                work_q.put((idx, prompt_ids))
+
+            abort = threading.Event()
+            done = threading.Event()
+            state_lock = threading.Lock()
             results_buf: List[Optional[Tuple[List[int], List[float], int, Optional[List[float]]]]] = [None] * total
-            errors: List[Optional[BaseException]] = [None] * total
+            first_error: List[BaseException] = []
+            remaining = [total]
 
-            def _run(idx: int, prompt_ids: List[int]) -> None:
-                try:
-                    with sem:
-                        results_buf[idx] = self._generate_one(prompt_ids)
-                except BaseException as exc:  # noqa: BLE001
-                    errors[idx] = exc
+            def _is_aborted() -> bool:
+                return abort.is_set() or (abort_event is not None and abort_event.is_set())
 
-            threads = [
+            def _worker() -> None:
+                while not _is_aborted():
+                    try:
+                        idx, prompt_ids = work_q.get_nowait()
+                    except queue.Empty:
+                        return
+                    if _is_aborted():
+                        return
+                    try:
+                        res = self._generate_one(prompt_ids)
+                    except BaseException as exc:  # noqa: BLE001
+                        with state_lock:
+                            if not first_error:
+                                first_error.append(exc)
+                            abort.set()
+                            done.set()
+                        return
+                    with state_lock:
+                        if _is_aborted():
+                            return
+                        results_buf[idx] = res
+                        remaining[0] -= 1
+                        if remaining[0] == 0:
+                            done.set()
+
+            workers = [
                 threading.Thread(
-                    target=_run,
-                    args=(idx, p),
-                    name=f"http-rollout-gen-{idx}",
+                    target=_worker,
+                    name=f"http-rollout-gen-{w}",
                     daemon=True,
                 )
-                for idx, p in enumerate(repeated_prompts)
+                for w in range(max_workers)
             ]
-            for t in threads:
+            for t in workers:
                 t.start()
-            for t in threads:
+            try:
+                if abort_event is None:
+                    done.wait()
+                else:
+                    while not done.wait(timeout=0.1):
+                        if abort_event.is_set():
+                            abort.set()
+                            raise RuntimeError("Rollout generation aborted")
+            except BaseException:
+                abort.set()
+                raise
+            if first_error:
+                raise first_error[0]
+            for t in workers:
                 t.join()
-            for err in errors:
-                if err is not None:
-                    raise err
             results = [r for r in results_buf if r is not None]
         else:
             pool = ThreadPoolExecutor(max_workers=max_workers)

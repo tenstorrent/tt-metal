@@ -77,16 +77,19 @@ class _HttpRolloutSampler(RolloutSampler):
         *,
         num_generations: int,
         max_completion_length: int,
+        abort_event: Optional[threading.Event] = None,
     ) -> None:
         self._http_client = http_client
         self._num_generations = num_generations
         self._max_completion_length = max_completion_length
+        self._abort_event = abort_event
 
     def generate(self, prompts: List[List[int]]) -> RolloutBatch:
         completions, token_logprobs, version, loss_mask = self._http_client.remote_generate(
             prompts,
             check_version_match=False,
             daemon_threads=True,
+            abort_event=self._abort_event,
         )
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
@@ -147,10 +150,12 @@ class AsyncHttpRolloutClient:
         self._batch_prompts = batch_prompts
         self._num_generations = num_generations
         self._max_completion_length = max_completion_length
+        self._stop_event = threading.Event()
         self._sampler = _HttpRolloutSampler(
             http_client,
             num_generations=num_generations,
             max_completion_length=max_completion_length,
+            abort_event=self._stop_event,
         )
         # Drop any trailing partial batch so every wrapped epoch yields full `batch_prompts` slices.
         full_len = (len(prompts) // batch_prompts) * batch_prompts
@@ -169,7 +174,6 @@ class AsyncHttpRolloutClient:
         self._initial_pushed: bool = False
         self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=rollout_queue_capacity)
         self._slots = threading.Semaphore(rollout_queue_capacity)
-        self._stop_event = threading.Event()
         self._producer_thread: Optional[threading.Thread] = None
         self._producer_error: Optional[BaseException] = None
 
@@ -191,6 +195,7 @@ class AsyncHttpRolloutClient:
 
     def _produce_loop(self) -> None:
         if not self._has_prompts:
+            self._stop_event.set()
             self._queue.put(None)
             return
         batches = itertools.chain.from_iterable(itertools.repeat(self._batch_source))
@@ -212,6 +217,7 @@ class AsyncHttpRolloutClient:
                 logger.exception("[http_rollout_async] rollout producer failed")
                 self._producer_error = exc
         finally:
+            self._stop_event.set()
             try:
                 self._queue.put_nowait(None)
             except queue.Full:
@@ -242,9 +248,10 @@ class AsyncHttpRolloutClient:
         while True:
             self._raise_if_background_error()
             try:
-                scored = self._queue.get(timeout=_POLL_INTERVAL_S)
+                scored = self._queue.get(timeout=0.0 if self._stop_event.is_set() else _POLL_INTERVAL_S)
             except queue.Empty:
                 if self._stop_event.is_set():
+                    self._raise_if_background_error()
                     return None
                 continue
             if scored is None:
@@ -386,7 +393,9 @@ class AsyncHttpRolloutClient:
         # Join any in-flight background sync first so a paused worker resumes before joining the producer.
         sync_still_alive = False
         if self._sync_thread is not None:
-            sync_join_timeout = max(30.0, float(self._http_client._request_timeout_s) + 15.0)
+            sender = self._http_client.weight_sender
+            sender_timeout = float(getattr(sender, "http_timeout_s", 0.0) or 0.0)
+            sync_join_timeout = max(30.0, sender_timeout + float(self._http_client._request_timeout_s) + 15.0)
             self._sync_thread.join(timeout=sync_join_timeout)
             sync_still_alive = self._sync_thread.is_alive()
             if sync_still_alive:

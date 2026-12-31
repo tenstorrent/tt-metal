@@ -446,6 +446,11 @@ class DisaggregatedWeightSender:
     def _copy_to_pads(self, weights: Mapping[str, "ttnn.Tensor"]) -> float:
         if not self.send_pads:
             raise RuntimeError("DisaggregatedWeightSender has been closed")
+        if self._unsettled_migration_id is not None:
+            raise RuntimeError(
+                f"DisaggregatedWeightSender cannot overwrite publish pad while migration "
+                f"{self._unsettled_migration_id} is unsettled"
+            )
 
         expected_keys = set(self.summary.keys)
         actual_keys = set(weights.keys())

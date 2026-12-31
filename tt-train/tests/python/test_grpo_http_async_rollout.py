@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 
@@ -156,7 +155,7 @@ def test_http_remote_async_config_validation_and_wiring(expect_error, caplog):
         GRPOConfig(
             **_base_grpo_kwargs(),
             rollout_backend="ttt_remote_async",
-            rollout_queue_capacity=5,
+            rollout_queue_capacity=2,
             remote_rollout=RemoteRolloutConfig(
                 mesh_shape=[1, 1], max_batch_size=4, max_seq_len=128, rollout_queue_capacity=4
             ),
@@ -578,7 +577,7 @@ def test_async_http_rollout_overlapped_migration_ordering_join_and_commit_failur
 
 def test_http_rollout_client_mixed_versions_check_version_match_false():
     lock = threading.Lock()
-    wire_versions = iter([7, 9, 8, 9])
+    wire_versions = iter([9, 8, 7, 9])
 
     class _MixedVersionHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -614,7 +613,7 @@ def test_http_rollout_client_mixed_versions_check_version_match_false():
         )
         assert len(comps) == 4
         assert len(lps) == 4
-        assert batch_ver == 2  # min(7-5, 9-5, 8-5, 9-5) = 2
+        assert batch_ver == 2  # min(9-5, 8-5, 7-5, 9-5) = 2
         assert mask is None
     finally:
         srv.shutdown()
@@ -655,11 +654,11 @@ def test_async_http_inflight_generate_across_commit_reports_start_version(tmp_pa
             n = int(self.headers.get("Content-Length", "0") or "0")
             req = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
             if self.path == "/pause_generation":
-                pause_entered.set()
                 with in_flight_zero:
                     state["paused"] = True
                     if state["in_flight"] > 0:
                         state["pause_waited_for_drain"] = True
+                    pause_entered.set()
                     while state["in_flight"] > 0:
                         in_flight_zero.wait(timeout=5.0)
                     ver = state["wire_version"]
@@ -789,3 +788,115 @@ def test_async_http_inflight_generate_across_commit_reports_start_version(tmp_pa
             srv.shutdown()
             srv.server_close()
             thr.join(timeout=5.0)
+
+
+def test_http_rollout_client_daemon_threads_partial_failure_fails_fast_and_stops_waves():
+    """With daemon_threads=True, a fast failure raises promptly without waiting for wedged peers or queued waves."""
+    lock = threading.Lock()
+    state = {"calls": 0}
+    release_hung = threading.Event()
+    hung_entered = threading.Event()
+
+    class _PartialFailHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            _ = self.rfile.read(n)
+            with lock:
+                state["calls"] += 1
+                call_no = state["calls"]
+            if call_no == 1:
+                hung_entered.set()
+                release_hung.wait(timeout=10.0)
+                body = json.dumps(
+                    {
+                        "output_ids": [10],
+                        "meta_info": {"output_token_logprobs": [[-0.1, 10]], "weight_version": 0},
+                    }
+                ).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
+            body = b"internal error"
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, thr, base_url = _start_server(_PartialFailHandler)
+    try:
+        client = HttpRolloutClient(
+            worker_url=base_url,
+            num_generations=2,
+            max_completion_length=4,
+            request_timeout_s=30.0,
+            max_workers=2,
+        )
+        err_box: List[BaseException] = []
+        done = threading.Event()
+
+        def _call() -> None:
+            try:
+                client.remote_generate([[1, 2], [3, 4]], check_version_match=False, daemon_threads=True)
+            except BaseException as exc:  # noqa: BLE001
+                err_box.append(exc)
+            finally:
+                done.set()
+
+        caller = threading.Thread(target=_call, daemon=True)
+        caller.start()
+        assert done.wait(timeout=3.0), "remote_generate(daemon_threads=True) stalled instead of failing fast"
+        assert len(err_box) == 1
+        assert isinstance(err_box[0], RuntimeError)
+        assert "500" in str(err_box[0])
+        # Only the first wave (max_workers=2) should have been sent; queued items 2 and 3 must not fire.
+        with lock:
+            assert state["calls"] == 2
+        assert hung_entered.is_set()
+    finally:
+        release_hung.set()
+        srv.shutdown()
+        srv.server_close()
+        thr.join(timeout=5.0)
+
+
+def test_async_http_rollout_client_empty_prompts_pop_twice_returns_none():
+    """Calling pop() repeatedly when len(prompts) < batch_prompts returns None without spinning."""
+    http_client = HttpRolloutClient(
+        worker_url="http://127.0.0.1:30000",
+        num_generations=1,
+        max_completion_length=4,
+    )
+    async_client = AsyncHttpRolloutClient(
+        http_client=http_client,
+        prompts=[[1, 2]],
+        extra_columns={},
+        batch_prompts=2,
+        tokenizer=_DummyTokenizer(),
+        reward_funcs=[_zero_reward],
+        num_generations=1,
+        max_completion_length=4,
+        rollout_queue_capacity=1,
+    )
+    try:
+        assert async_client.pop() is None
+        done = threading.Event()
+        res_box: List[Any] = []
+
+        def _pop_second() -> None:
+            res_box.append(async_client.pop())
+            done.set()
+
+        t = threading.Thread(target=_pop_second, daemon=True)
+        t.start()
+        assert done.wait(timeout=2.0), "second pop() spun on queue.Empty after early producer exit"
+        assert res_box == [None]
+    finally:
+        async_client.shutdown()
