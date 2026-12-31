@@ -945,9 +945,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
                 .nb = nb, .team_k = k, .n_a = n_a, .w_a = w_a, .n_b = n_b, .total_items = NH * (n_a + n_b)};
             return true;
         };
-        const bool ok = try_layout(std::min({dyn_team_req, nb, num_cores})) || try_layout(1u);
+        // The last core only hosts the item counter and takes no work (see dyn_counter_sem_id below).
+        const uint32_t worker_cores = num_cores - 1u;
+        const bool ok = try_layout(std::min({dyn_team_req, nb, worker_cores})) || try_layout(1u);
         TT_FATAL(ok, "SolSDPA dyn_work: no valid item layout (nb={}, resident_slots={})", nb, resident_slots);
-        dyn_n_teams = num_cores / dyn_k;
+        dyn_n_teams = worker_cores / dyn_k;
         log_debug(
             tt::LogOp,
             "SolSDPA dyn_work: teams={}x{}, S_a={}, S_b={}, n_a={}, w_a={}, n_b={}, items={}",
@@ -1087,8 +1089,11 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         .core_ranges = core_grid_set,
         .initial_value = 1,
     });
-    // Dyn-work item counter (only the copy on logical core (0, 0) is used). Semaphore initial values are rewritten on
-    // every program launch, so the queue restarts at 0 on every (traced) replay.
+    // Dyn-work item counter. Only the copy on the last grid core is used, and that core takes no work: on Blackhole a
+    // NoC atomic's returned Result can be corrupted while the target tile has its own response-marked atomic
+    // outstanding on the same NoC (tt-isa-documentation BlackholeA0/NoC/Atomics.md, "a response can carry the wrong
+    // Result"), and every working core issues such atomics (item fetches, multicast acks). Semaphore initial values are
+    // rewritten on every program launch, so the queue restarts at 0 on every (traced) replay.
     uint32_t dyn_counter_sem_id = 0u;
     uint32_t dyn_counter_xy = 0u;
     if (dyn_work) {
@@ -1099,7 +1104,8 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
             .core_ranges = core_grid_set,
             .initial_value = 0,
         });
-        const CoreCoord counter_phys = mesh_device->worker_core_from_logical_core({0, 0});
+        const CoreCoord counter_phys = mesh_device->worker_core_from_logical_core(
+            {(num_cores - 1u) % grid_size.x, (num_cores - 1u) / grid_size.x});
         dyn_counter_xy = (static_cast<uint32_t>(counter_phys.x) & 0xFFu) |
                          ((static_cast<uint32_t>(counter_phys.y) & 0xFFu) << 8u);
     }
