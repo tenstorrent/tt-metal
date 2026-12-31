@@ -197,7 +197,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         in1_data_format,
         bias_single_tile_size,
         bias_data_format);
-    uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
     // Dataflow buffer entry counts
@@ -212,9 +211,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
 
     uint32_t in3_block_tiles = per_core_N;
 
-    uint32_t out_shard_tiles = out_tensor.shard_spec()->shape[0] / output_tile.get_tile_shape()[0] *
-                               out_tensor.shard_spec()->shape[1] / output_tile.get_tile_shape()[1];
-    uint32_t out_num_entries = out_shard_tiles;
+    // out is packed in place: the output storage core is the worker core, so compute names this node's shard of
+    // the tensor (a LocalTensorAccessor, one batch after the other) and there is no out DFB to copy from. The
+    // partials sit on the same tiles when they have the output's format.
+    const bool partials_on_out = interm0_data_format == output_data_format;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(),
+        /*untilize_into_dfb=*/false,
+        /*in0_transpose_tile=*/false,
+        {in0_num_entries, in1_num_entries, bias_tensor.has_value() ? in3_block_tiles : 0});
 
     // Page sizes for DRAM reads
     uint32_t in1_buffer_page_size, in1_buffer_num_pages;
@@ -224,7 +229,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     // Tensor stride calculations
     uint32_t in0_batch_stride_bytes = per_core_M * K * in0_single_tile_size;
     uint32_t in1_batch_stride_bytes = K * per_core_N * in1_single_tile_size;
-    uint32_t out_batch_stride_bytes = per_core_M * per_core_N * output_single_tile_size;
 
     const KernelSpecName IN0_READER{"in0_reader"};
     const KernelSpecName IN1_WRITER{"in1_writer"};
@@ -233,7 +237,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
     const DFBSpecName IN0_DFB{"in0"};
     const DFBSpecName IN1_DFB{"in1"};
     const DFBSpecName BIAS_DFB{"bias"};
-    const DFBSpecName OUT_DFB{"out"};
     // The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by
     // the compute semaphore PACKED_SEM (not a self-loop DFB).
     const ScratchpadSpecName INTERMED0_SCRATCH{"intermed0"};
@@ -263,29 +266,22 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         .data_format_metadata = in1_data_format,
         .tile_format_metadata = in1_tile,
     };
-    DataflowBufferSpec out_dfb_spec{
-        .unique_id = OUT_DFB,
-        .entry_size = output_single_tile_size,
-        .num_entries = out_num_entries,
-        .data_format_metadata = output_data_format,
-        .tile_format_metadata = output_tile,
-    };
-    // One tile when K is not split: the kernel names the scratchpad either way.
-    ScratchpadSpec intermed0_scratch_spec{
-        .unique_id = INTERMED0_SCRATCH,
-        .size_per_node = (num_blocks > 1 ? interm0_num_entries : 1) * interm0_single_tile_size,
-        .data_format_metadata = interm0_data_format,
-        .tile_format_metadata = output_tile,
-    };
-    // Orders the partials' PACK writes before the UNPACK reload.
-    SemaphoreSpec packed_sem{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
-    packed_sem.advanced_options.max_value = 1;
+    Group<ScratchpadSpec> scratchpads = operations::experimental::quasar::matmul::utilities::make_partials_scratchpad(
+        INTERMED0_SCRATCH,
+        partials_on_out,
+        operations::experimental::quasar::matmul::utilities::packs_partials(
+            num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+        interm0_num_entries,
+        interm0_single_tile_size,
+        interm0_data_format,
+        output_tile);
+    SemaphoreSpec packed_sem =
+        operations::experimental::quasar::matmul::utilities::make_packed_semaphore(PACKED_SEM, all_cores_in_rect_grid);
 
     Group<DataflowBufferSpec> dataflow_buffers;
-    dataflow_buffers.reserve(bias_tensor.has_value() ? 5 : 4);
+    dataflow_buffers.reserve(bias_tensor.has_value() ? 3 : 2);
     dataflow_buffers.push_back(std::move(in0_dfb_spec));
     dataflow_buffers.push_back(std::move(in1_dfb_spec));
-    dataflow_buffers.push_back(std::move(out_dfb_spec));
     if (bias_tensor.has_value()) {
         dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = BIAS_DFB,
@@ -329,7 +325,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
 
     tt_metal::NOC in0_noc = tt::tt_metal::detail::preferred_noc_for_dram_write(device.arch());
 
-    writer_defines["OUT_SHARDED"] = "1";
+    mm_kernel_defines["OUT_RESIDENT"] = "1";
+    if (partials_on_out) {
+        mm_kernel_defines["PARTIALS_ON_OUT"] = "1";
+    }
 
     ////////////////////////////////////////////////////////////////////////////
     //                      Runtime Args (per-core loops)
@@ -470,11 +469,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
                     .accessor_name = "in1",
                     .endpoint_type = DFBEndpointType::PRODUCER,
                 },
-                DFBBinding{
-                    .dfb_spec_name = OUT_DFB,
-                    .accessor_name = "out",
-                    .endpoint_type = DFBEndpointType::CONSUMER,
-                },
             },
         .tensor_bindings =
             {
@@ -482,20 +476,14 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
                     .tensor_parameter_name = IN1,
                     .accessor_name = "in1",
                 },
-                TensorBinding{
-                    .tensor_parameter_name = OUTPUT,
-                    .accessor_name = "output",
-                },
             },
         .compile_time_args =
             {
                 {"in1_page_size", in1_buffer_page_size},
                 {"in1_block_num_tiles", in1_block_tiles},
                 {"num_blocks", num_blocks},
-                {"out_block_num_tiles", out_block_tiles},
                 {"num_batches_per_core", batches_per_core},
                 {"in1_tensor_stride_batch_bytes", in1_batch_stride_bytes},
-                {"out_tensor_stride_batch_bytes", out_batch_stride_bytes},
             },
         .runtime_arg_schema =
             {
@@ -564,15 +552,9 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
                     .accessor_name = "cb_in1",
                     .endpoint_type = DFBEndpointType::CONSUMER,
                 },
-                DFBBinding{
-                    .dfb_spec_name = OUT_DFB,
-                    .accessor_name = "cb_out",
-                    .endpoint_type = DFBEndpointType::PRODUCER,
-                },
             },
         .semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = PACKED_SEM, .accessor_name = "packed"}},
-        .scratchpad_bindings = {ScratchpadBinding{
-            .scratchpad_spec_name = INTERMED0_SCRATCH, .accessor_name = "cb_intermed0"}},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"}},
         .compile_time_args =
             {
                 {"in0_block_w", in0_block_w},
@@ -629,6 +611,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
 
     Group<KernelSpec> kernels;
     kernels.reserve(3);
+    if (!partials_on_out) {
+        compute.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = INTERMED0_SCRATCH, .accessor_name = "cb_intermed0"});
+    }
+    // After the bias binding: every consumed DFB is read by all the engines.
+    operations::experimental::quasar::matmul::utilities::bind_compute_engines(
+        compute, compute_threads, DFBSpecName{"cb_out"}, out_subblock_num_tiles);
     kernels.push_back(std::move(in0_reader));
     kernels.push_back(std::move(in1_writer));
     kernels.push_back(std::move(compute));
@@ -647,7 +636,7 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = {std::move(packed_sem)},
-        .scratchpads = {std::move(intermed0_scratch_spec)},
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units =
             {

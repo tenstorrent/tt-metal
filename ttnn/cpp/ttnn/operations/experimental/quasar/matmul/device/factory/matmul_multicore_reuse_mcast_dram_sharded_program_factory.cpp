@@ -262,7 +262,13 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     }
 
     uint32_t out_block_tiles = per_core_M * per_core_N_compute;
-    uint32_t out_num_entries = out_block_tiles;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(),
+        untilize_out,
+        /*in0_transpose_tile=*/false,
+        {in0_num_entries, in1_num_entries, bias.has_value() ? per_core_N_compute : 0});
+    // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
+    uint32_t out_num_entries = tt::round_up(out_block_tiles, compute_threads * out_subblock_h * out_subblock_w);
 
     uint32_t in0_shard_width_in_tiles = in0_tensor.shard_spec()->shape[1] / in0_tile.get_tile_shape()[1];
     // The activation multicast is one semaphore-gated block per sender, so its cost is the block
@@ -466,14 +472,15 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     dataflow_buffers.reserve(8);
     dataflow_buffers.push_back(std::move(in0_dfb_spec));
     dataflow_buffers.push_back(std::move(in1_dfb_spec));
-    Group<ScratchpadSpec> scratchpads;
-    // One tile when K is not split: the kernel names the scratchpad either way.
-    scratchpads.push_back(ScratchpadSpec{
-        .unique_id = INTERMED0_SCRATCH,
-        .size_per_node = (num_blocks > 1 ? out_block_tiles : 1) * interm0_single_tile_size,
-        .data_format_metadata = interm0_data_format,
-        .tile_format_metadata = output_tile,
-    });
+    Group<ScratchpadSpec> scratchpads = operations::experimental::quasar::matmul::utilities::make_partials_scratchpad(
+        INTERMED0_SCRATCH,
+        /*partials_on_out=*/false,
+        operations::experimental::quasar::matmul::utilities::packs_partials(
+            num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+        out_block_tiles,
+        interm0_single_tile_size,
+        interm0_data_format,
+        output_tile);
     if (shards_per_block > 1) {
         // One block of scratch for a storage core that does no compute to assemble its multi-shard
         // block in: its in0 slot lies inside the multicast rectangle and receives the other senders'
@@ -501,12 +508,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
 
     Group<SemaphoreSpec> semaphores;
     semaphores.reserve(4);
-    {
-        // Orders the partials' PACK writes before the UNPACK reload.
-        SemaphoreSpec packed{.unique_id = PACKED_SEM, .target_nodes = all_cores_in_rect_grid};
-        packed.advanced_options.max_value = 1;
-        semaphores.push_back(std::move(packed));
-    }
+    semaphores.push_back(
+        operations::experimental::quasar::matmul::utilities::make_packed_semaphore(PACKED_SEM, all_cores_in_rect_grid));
     semaphores.push_back(SemaphoreSpec{
         .unique_id = IN0_MCAST_SENDER_SEM,
         .target_nodes = all_cores_in_rect_grid,
@@ -1121,6 +1124,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
     ////////////////////////////////////////////////////////////////////////////
     //                      Assemble
     ////////////////////////////////////////////////////////////////////////////
+
+    // After the bias binding: every consumed DFB is read by all the engines.
+    operations::experimental::quasar::matmul::utilities::bind_compute_engines(
+        compute, compute_threads, OUT_DFB, out_subblock_num_tiles);
 
     Group<KernelSpec> kernels;
     kernels.reserve(3);

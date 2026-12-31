@@ -96,16 +96,20 @@ void kernel_main() {
 
     constexpr uint32_t cb_id_in1 = dfb::cb_in1;
 
+#ifndef OUT_RESIDENT  // a resident out is packed in place by compute: this kernel has no cb_out
     // WRITER
     constexpr uint32_t cb_id_out0 = dfb::cb_out;
 
     // WRITER
     // single-tile
     const uint32_t output_single_tile_size_bytes = get_tile_size(cb_id_out0);
+#endif
 
     Noc noc;
     DataflowBuffer cb_in1(dfb::cb_in1);
+#ifndef OUT_RESIDENT
     DataflowBuffer cb_out(dfb::cb_out);
+#endif
     Semaphore sender_sem(sem::in1_sender);
     Semaphore receiver_sem(sem::in1_receiver);
 #ifdef FUSE_BIAS
@@ -226,15 +230,20 @@ void kernel_main() {
                     }
                     // Pop fully padded subblocks along the row
                     if (bw == num_blocks_w_dim_ - 1) {
-                        cb_out.wait_front(padded_block_tiles_w_skip);
-                        cb_out.pop_front(padded_block_tiles_w_skip);
+                        // One subblock at a time: the unit compute pushes, and the unit of a BLOCKED cb_out.
+                        for (uint32_t t = 0; t < padded_block_tiles_w_skip; t += out_subblock_tile_count) {
+                            cb_out.wait_front(out_subblock_tile_count);
+                            cb_out.pop_front(out_subblock_tile_count);
+                        }
                     }
                     out_tensor_sbh_start_tile_id += out_tensor_next_subblock_stride_h;
                 }
                 // Pop row(s) of fully padded subblocks
                 if (bh == num_blocks_h_dim_ - 1) {
-                    cb_out.wait_front(padded_block_tiles_h_skip);
-                    cb_out.pop_front(padded_block_tiles_h_skip);
+                    for (uint32_t t = 0; t < padded_block_tiles_h_skip; t += out_subblock_tile_count) {
+                        cb_out.wait_front(out_subblock_tile_count);
+                        cb_out.pop_front(out_subblock_tile_count);
+                    }
                 }
 #endif
                 out_tensor_current_w_dim_block_tile_id += out_tensor_next_w_dim_block_stride;
@@ -249,9 +258,9 @@ void kernel_main() {
         }
     }
 
-#if OUT_SHARDED
-    // The sharded output stays in place, so this kernel only waits for compute to finish it. Pop what it
-    // waited for so the buffer is left balanced.
+#if defined(OUT_SHARDED) && !defined(OUT_RESIDENT)
+    // An untilized sharded output: compute writes it through cb_out, which borrows the shard, so this kernel only
+    // waits for compute to finish it. Pop what it waited for so the buffer is left balanced.
     // Compute pushes out_block_num_tiles tiles for each of the num_blocks_h_dim * num_blocks_w_dim output
     // blocks per batch, so this kernel pops the same number.
     constexpr uint32_t out_block_num_tiles = get_arg(args::out_block_num_tiles);

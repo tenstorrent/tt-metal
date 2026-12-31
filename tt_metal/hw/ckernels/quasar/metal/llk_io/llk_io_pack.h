@@ -28,6 +28,9 @@ inline void dfb_trisc_wait_for_free(const std::int32_t num_tiles, const std::uin
            static_cast<std::uint32_t>(num_tiles)) {
     }
 #else
+    LLK_ASSERT(
+        DFB_OP_COUNT_FITS(TT_OP_WAIT_FREE, num_tiles),
+        "llk_wait_for_free_tiles: more tiles than one buffer op can move");
     TT_WAIT_FREE(ckernel::p_stall::STALL_PACK, num_tiles, tc_id);
 #endif
 }
@@ -86,6 +89,8 @@ inline void llk_push_tiles(const std::int32_t dfb_id, const std::int32_t num_til
     if (dfb_op_is_split<Pap, Cap, true>(local_dfb_interface)) {
         // Split: post each counter its share of the block and step every bookmark past it.
         const std::int32_t per_tc = num_tiles / local_dfb_interface.num_tcs_to_rr;
+        LLK_ASSERT(
+            DFB_OP_COUNT_FITS(TT_OP_PUSH_TILES, per_tc), "llk_push_tiles: more tiles than one buffer op can move");
         for (std::uint8_t i = 0; i < local_dfb_interface.num_tcs_to_rr; i++) {
             TT_PUSH_TILES(PACK_SEL, per_tc, dfb::get_counter_id(local_dfb_interface.tc_slots[i].packed_tile_counter));
         }
@@ -95,6 +100,8 @@ inline void llk_push_tiles(const std::int32_t dfb_id, const std::int32_t num_til
     }
     auto& slot = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx];
     std::uint32_t tc_id = dfb::get_counter_id(slot.packed_tile_counter);
+    LLK_ASSERT(
+        DFB_OP_COUNT_FITS(TT_OP_PUSH_TILES, num_tiles), "llk_push_tiles: more tiles than one buffer op can move");
     // Update the tile counters values
     TT_PUSH_TILES(PACK_SEL, num_tiles, tc_id);
 

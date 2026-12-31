@@ -5,8 +5,13 @@
 #pragma once
 
 #include <bit>
+#include <initializer_list>
+#include <map>
 #include <optional>
+#include <string>
 #include <vector>
+
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/distributed/types.hpp"
@@ -54,6 +59,13 @@ uint32_t estimate_interm_tile_size(
 // has only been run with bf16 / fp32 partials.
 tt::DataFormat get_interm_data_format(bool packer_l1_acc_en, bool fp32_dest_acc_en, tt::DataFormat output_data_format);
 
+// Whether the fused-bias compute kernel packs partials: when K is split into chunks, and for one chunk with a Float32
+// bias at a 32-bit Dest (its bias pass). The partials then need one output block, else the scratchpad is one tile.
+inline bool packs_partials(
+    uint32_t num_k_blocks, bool has_bias, bool fp32_dest_acc_en, tt::DataFormat bias_data_format) {
+    return num_k_blocks > 1 || (has_bias && fp32_dest_acc_en && bias_data_format == tt::DataFormat::Float32);
+}
+
 /**
  * L1 stride of an interleaved operand's tiles in the reader buffers: the tile size rounded up to the NOC's DRAM
  * read alignment, so every tile's L1 offset matches its DRAM page offset modulo that alignment. 64 B on Blackhole
@@ -64,6 +76,128 @@ tt::DataFormat get_interm_data_format(bool packer_l1_acc_en, bool fp32_dest_acc_
  * from NOC_DRAM_READ_ALIGNMENT_BYTES.
  */
 uint32_t get_interleaved_tile_stride(const tt::tt_metal::distributed::MeshDevice& device, uint32_t tile_size);
+
+/**
+ * Engines per node the fused-bias matmul compute kernel (bmm_large_block_zm_fused_bias_activation_metal2.cpp) runs
+ * on: every engine of a Quasar node, one elsewhere. One also where the kernel cannot deal its output subblocks to
+ * the engines: it untilizes into a DFB (whole rows of a block, not subblocks), or it transposes in0 through a DFB
+ * that only it reads and writes. One as well where a ring in `shared_ring_tiles` (the entries of each DFB the kernel
+ * consumes from a data-movement kernel) is too large to share between engines: see engines_for_shared_rings.
+ */
+uint32_t get_compute_num_threads(
+    tt::ARCH arch, bool untilize_into_dfb, bool in0_transpose_tile, std::initializer_list<uint32_t> shared_ring_tiles);
+
+/**
+ * The largest ring, in tiles, that an ALL binding from a data-movement producer to several engines has run with on
+ * the Quasar emulator. With such a binding the producer is credited from the engines' pops; with a ring of 256
+ * tiles that credit was lost, and the program did not finish (the producer waits for room, or in its kernel-exit
+ * drain), with no error. Nothing between 128 and 256 was run. ttsim credits any ring, so it does not show this.
+ * Mirrors DFB_SHARED_RING_MAX_TILES (tt_metal/hw/ckernels/quasar/metal/llk_io/llk_io.h), which a kernel built with
+ * LLK asserts checks on its first wait.
+ */
+constexpr uint32_t QUASAR_SHARED_RING_MAX_TILES = 128;
+
+/**
+ * The engines per node a compute kernel can run on when it reads the listed rings through an ALL binding from a
+ * data-movement producer: `engines` when every ring holds at most QUASAR_SHARED_RING_MAX_TILES tiles, one
+ * otherwise (one engine shares its counter with the producer and has no such limit). A property of the binding,
+ * not of an op: for any factory that binds several engines ALL on a data-movement kernel's ring (the Quasar matmul
+ * and conv2d). List each ring's entries; 0 for a ring the program does not have.
+ */
+uint32_t engines_for_shared_rings(uint32_t engines, std::initializer_list<uint32_t> shared_ring_tiles);
+
+/**
+ * Sets the KernelSpec of that kernel, or of the blank kernel that stands in for it on a node without work, to
+ * `num_threads` engines. Nothing changes for one engine. For more:
+ *   - every DFB it consumes is bound ALL: one copy in L1, each engine reads every entry through its own cursor;
+ *   - `out_dfb`, where it produces it, is bound BLOCKED by `out_subblock_num_tiles`: the engines fill one subblock
+ *     each in turn, so the consumer still sees the subblocks in order.
+ */
+void bind_compute_engines(
+    tt::tt_metal::KernelSpec& compute,
+    uint32_t num_threads,
+    const tt::tt_metal::DFBSpecName& out_dfb,
+    uint32_t out_subblock_num_tiles);
+
+/**
+ * The spec names the compute kernel description of the multicast (1d and 2d) factories binds. The factories name
+ * their DFBs, tensors, the partials scratchpad and the compute semaphore with them.
+ */
+namespace mcast_names {
+inline const tt::tt_metal::DFBSpecName RO_IN0_DFB{"cb_in0"};
+inline const tt::tt_metal::DFBSpecName RO_IN1_DFB{"cb_in1"};
+inline const tt::tt_metal::DFBSpecName RO_BIAS_DFB{"cb_bias"};
+inline const tt::tt_metal::DFBSpecName RO_OUT_DFB{"cb_out"};
+inline const tt::tt_metal::DFBSpecName RO_IN0_TRANSPOSE_DFB{"cb_in0_transposed"};
+// The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by the
+// compute semaphore RO_PACKED_SEM (not a self-loop DFB).
+inline const tt::tt_metal::ScratchpadSpecName RO_INTERM0_SCRATCH{"cb_intermed0"};
+inline const tt::tt_metal::SemaphoreSpecName RO_PACKED_SEM{"packed"};  // partials packed -> reload, capacity 1
+inline const tt::tt_metal::TensorParamName RO_IN0_TENSOR{"in0"};
+inline const tt::tt_metal::TensorParamName RO_OUT_TENSOR{"out"};
+inline const tt::tt_metal::KernelSpecName RO_COMPUTE_KERNEL{"compute"};
+inline constexpr const char* COMPUTE_KERNEL_PATH =
+    "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/"
+    "bmm_large_block_zm_fused_bias_activation_metal2.cpp";
+}  // namespace mcast_names
+
+// std::map<string,string> defines -> Metal 2.0 Defines (Table<string,string>).
+tt::tt_metal::KernelSpec::CompilerOptions::Defines to_m2_defines(const std::map<std::string, std::string>& m);
+
+/**
+ * The compute KernelSpec of the multicast (1d and 2d) factories, with the names of mcast_names. in0_transpose is the
+ * IN0_TRANSPOSE_TILE_PATH define plus the self-loop transposed DFB bindings (not a compile-time arg).
+ *   - in0_resident / out_resident: the kernel reads in0 / packs out in this node's shard of the tensor (a
+ *     LocalTensorAccessor), with no cb_in0 / cb_out DFB.
+ *   - partials_on_out: the K-chunk partials live on the resident out shard's own tiles (no scratchpad).
+ *   - num_threads > 1 (engines per node): see bind_compute_engines.
+ */
+tt::tt_metal::KernelSpec make_mcast_compute_kernel(
+    uint32_t in0_block_w,
+    uint32_t in0_num_subblocks,
+    uint32_t in0_block_num_tiles,
+    uint32_t in0_subblock_num_tiles,
+    uint32_t in1_num_subblocks,
+    uint32_t in1_block_num_tiles,
+    uint32_t in1_per_core_w,
+    uint32_t num_blocks,
+    uint32_t out_num_blocks_x,
+    uint32_t out_num_blocks_y,
+    uint32_t out_subblock_h,
+    uint32_t out_subblock_w,
+    uint32_t out_subblock_num_tiles,
+    uint32_t batch,
+    uint32_t out_block_tiles,
+    bool untilize_out,
+    bool in0_transpose_tile,
+    bool has_bias,
+    uint32_t bias_ntiles,
+    bool row_broadcast_bias,
+    const std::map<std::string, std::string>& mm_kernel_defines,
+    const std::optional<ttnn::operations::unary::UnaryWithParam>& fused_activation,
+    const tt::tt_metal::ComputeHardwareConfig& compute_hw_config,
+    uint32_t num_threads,
+    bool in0_resident,
+    bool out_resident,
+    bool partials_on_out);
+
+/**
+ * The partials scratchpad of the fused-bias compute kernel: `tiles` tiles when the kernel packs partials (see
+ * packs_partials), one tile otherwise (the kernel names it either way), and none when the partials are on the out
+ * shard.
+ */
+tt::tt_metal::Group<tt::tt_metal::ScratchpadSpec> make_partials_scratchpad(
+    const tt::tt_metal::ScratchpadSpecName& name,
+    bool partials_on_out,
+    bool packs_partials,
+    uint32_t tiles,
+    uint32_t tile_size,
+    tt::DataFormat format,
+    const tt::tt_metal::Tile& tile);
+
+// The compute semaphore that orders the partials' PACK writes before the UNPACK reload (capacity 1).
+tt::tt_metal::SemaphoreSpec make_packed_semaphore(
+    const tt::tt_metal::SemaphoreSpecName& name, const tt::tt_metal::CoreRangeSet& nodes);
 
 uint32_t get_max_l1_space(const ttnn::Tensor& input_tensor_a);
 

@@ -27,6 +27,8 @@ inline void dfb_trisc_wait_tiles(const std::uint32_t num_tiles, const std::uint3
     while ((ckernel::trisc::tile_counters[tc_id].f.posted & DFB_TILE_COUNTER_COUNT_MASK) < num_tiles) {
     }
 #else
+    LLK_ASSERT(
+        DFB_OP_COUNT_FITS(TT_OP_WAIT_TILES, num_tiles), "llk_wait_tiles: more tiles than one buffer op can move");
     TT_WAIT_TILES(ckernel::p_stall::STALL_UNPACK, num_tiles, tc_id);
 #endif
 }
@@ -42,6 +44,12 @@ inline void llk_wait_tiles(const std::int32_t dfb_id, const std::uint32_t num_ti
     LLK_ASSERT(
         dfb_op_is_whole_share(local_dfb_interface, num_tiles),
         "llk_wait_tiles: an op on a BLOCKED ring must move this hart's whole share");
+    LLK_ASSERT(
+        Cap != dfb::AccessPattern::ALL ||
+            ckernel::trisc::tile_counters[dfb::get_counter_id(local_dfb_interface.tc_slots[local_dfb_interface.tc_idx]
+                                                                  .packed_tile_counter)]
+                    .f.buf_capacity <= DFB_SHARED_RING_MAX_TILES,
+        "llk_wait_tiles: an ALL binding on a ring above the size the producer is credited for");
 #if defined(UCK_CHLKC_ISOLATE_SFPU)
     ckernel::tensix_sync();  // let this thread's earlier POP_TILES finish before polling any counter
 #endif
@@ -92,6 +100,7 @@ inline void llk_pop_tiles(const std::int32_t dfb_id, const std::int32_t num_tile
     if (dfb_op_is_split<Pap, Cap, false>(local_dfb_interface)) {
         // Split: ack each counter its share of the block and step every bookmark past it.
         const std::uint32_t per_tc = num_tiles / local_dfb_interface.num_tcs_to_rr;
+        LLK_ASSERT(DFB_OP_COUNT_FITS(TT_OP_POP_TILES, per_tc), "llk_pop_tiles: more tiles than one buffer op can move");
         for (std::uint8_t i = 0; i < local_dfb_interface.num_tcs_to_rr; i++) {
             TT_POP_TILES(UNPACK_SEL, per_tc, dfb::get_counter_id(local_dfb_interface.tc_slots[i].packed_tile_counter));
         }
@@ -101,6 +110,7 @@ inline void llk_pop_tiles(const std::int32_t dfb_id, const std::int32_t num_tile
     auto& slot = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx];
     std::uint32_t tc_id = dfb::get_counter_id(slot.packed_tile_counter);
 
+    LLK_ASSERT(DFB_OP_COUNT_FITS(TT_OP_POP_TILES, num_tiles), "llk_pop_tiles: more tiles than one buffer op can move");
     // Wait until selected unpackers are reading from L1
     TT_POP_TILES(UNPACK_SEL, num_tiles, tc_id);
 

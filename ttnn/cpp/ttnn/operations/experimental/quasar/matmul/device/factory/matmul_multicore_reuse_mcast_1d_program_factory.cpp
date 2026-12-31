@@ -3309,13 +3309,24 @@ m2::DataMovementHardwareConfig make_datamovement_hardware_config(
 }
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 
-const m2::DFBSpecName RO_IN0_DFB{"cb_in0"};
-const m2::DFBSpecName RO_IN1_DFB{"cb_in1"};
-const m2::DFBSpecName RO_BIAS_DFB{"cb_bias"};
-const m2::DFBSpecName RO_OUT_DFB{"cb_out"};
-// The K-chunk partials: L1 only the compute kernel's PACK and UNPACK threads touch, so a scratchpad ordered by the
-// compute semaphore RO_PACKED_SEM (not a self-loop DFB).
-const m2::ScratchpadSpecName RO_INTERM0_SCRATCH{"cb_intermed0"};
+// The spec names the compute kernel description binds, and the builders of that description, are shared with the
+// other multicast factory (matmul_utilities.hpp). Named one by one: in a unity build another matmul factory's names
+// of the same spelling sit in an enclosing scope, and would hide the names of a using-directive.
+using operations::experimental::quasar::matmul::utilities::make_mcast_compute_kernel;
+using operations::experimental::quasar::matmul::utilities::make_packed_semaphore;
+using operations::experimental::quasar::matmul::utilities::make_partials_scratchpad;
+using operations::experimental::quasar::matmul::utilities::to_m2_defines;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_BIAS_DFB;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_COMPUTE_KERNEL;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_IN0_DFB;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_IN0_TENSOR;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_IN0_TRANSPOSE_DFB;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_IN1_DFB;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_INTERM0_SCRATCH;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_OUT_DFB;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_OUT_TENSOR;
+using operations::experimental::quasar::matmul::utilities::mcast_names::RO_PACKED_SEM;
+
 const m2::DFBSpecName RO_SPARSITY_DFB{"cb_sparsity"};
 // The in0 sender and in1 sender writer both reference dfb::cb_sparsity (inert scratch:
 // batchB == 0 for these non-sparse forks, so it is never actually filled/read), and they
@@ -3323,18 +3334,14 @@ const m2::DFBSpecName RO_SPARSITY_DFB{"cb_sparsity"};
 // producers on the overlap cores (per-node census violation), so give each kernel its own
 // sparsity scratch DFB (each a single-kernel PRODUCER+CONSUMER self-loop).
 const m2::DFBSpecName RO_SPARSITY_IN1_DFB{"cb_sparsity_in1"};
-const m2::DFBSpecName RO_IN0_TRANSPOSE_DFB{"cb_in0_transposed"};
 
-const m2::TensorParamName RO_IN0_TENSOR{"in0"};
 const m2::TensorParamName RO_IN1_TENSOR{"in1"};
-const m2::TensorParamName RO_OUT_TENSOR{"out"};
 const m2::TensorParamName RO_BIAS_TENSOR{"bias"};
 
 const m2::SemaphoreSpecName RO_IN0_SENDER_SEM{"in0_sender"};
 const m2::SemaphoreSpecName RO_IN0_RECEIVER_SEM{"in0_receiver"};
 const m2::SemaphoreSpecName RO_IN1_SENDER_SEM{"in1_sender"};
 const m2::SemaphoreSpecName RO_IN1_RECEIVER_SEM{"in1_receiver"};
-const m2::SemaphoreSpecName RO_PACKED_SEM{"packed"};  // compute semaphore: partials packed -> reload, capacity 1
 
 const m2::KernelSpecName RO_IN0_SENDER_KERNEL{"in0_sender"};
 const m2::KernelSpecName RO_IN0_NO_WORK_IN_RECV_KERNEL{"in0_no_work_in_recv"};
@@ -3342,7 +3349,6 @@ const m2::KernelSpecName RO_IN0_NO_WORK_NOT_IN_RECV_KERNEL{"in0_no_work_not_in_r
 const m2::KernelSpecName RO_IN0_RECEIVER_KERNEL{"in0_receiver"};
 const m2::KernelSpecName RO_IN1_SENDER_WRITER_KERNEL{"in1_sender_writer"};
 const m2::KernelSpecName RO_IN1_RECEIVER_WRITER_KERNEL{"in1_receiver_writer"};
-const m2::KernelSpecName RO_COMPUTE_KERNEL{"compute"};
 // Noop-pad kernels: placed on the multicast bounding-box cores that have no matmul work ("phantom"
 // cores on a ragged grid) so every core the in1/bias multicast rectangle touches is program-owned.
 const m2::KernelSpecName RO_NOOP_BRISC_KERNEL{"noop_brisc"};
@@ -3364,147 +3370,12 @@ constexpr const char* IN1_SENDER_WRITER_KERNEL_PATH =
 constexpr const char* IN1_RECEIVER_WRITER_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/dataflow/"
     "reader_bmm_tile_layout_in1_receiver_writer_padding_metal2.cpp";
-constexpr const char* COMPUTE_KERNEL_PATH =
-    "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/"
-    "bmm_large_block_zm_fused_bias_activation_metal2.cpp";
 // No-op kernels for the matmul's idle ("noop") cores, co-located with this op (the old
 // tt_metal/kernels/{dataflow,compute}/blank.cpp were moved to tests/ by #44980 and are not shipped).
 constexpr const char* NOOP_DM_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/dataflow/blank.cpp";
 constexpr const char* NOOP_COMPUTE_KERNEL_PATH =
     "ttnn/cpp/ttnn/operations/experimental/quasar/matmul/device/kernels/compute/blank.cpp";
-
-// std::map<string,string> defines -> Metal 2.0 Defines (Table<string,string>).
-m2::KernelSpec::CompilerOptions::Defines to_m2_defines(const std::map<std::string, std::string>& m) {
-    m2::KernelSpec::CompilerOptions::Defines result;
-    for (const auto& [k, v] : m) {
-        result.insert({k, v});
-    }
-    return result;
-}
-
-// Build the compute KernelSpec (shared by in0 / in1 mcast). Mirrors reuse_optimized: per-group block
-// count is the compute "batch" CTA, in0_transpose handled via the IN0_TRANSPOSE_TILE_PATH define +
-// the self-loop transposed DFB bindings (NOT a CTA).
-m2::KernelSpec make_compute_kernel(
-    uint32_t in0_block_w,
-    uint32_t in0_num_subblocks,
-    uint32_t in0_block_num_tiles,
-    uint32_t in0_subblock_num_tiles,
-    uint32_t in1_num_subblocks,
-    uint32_t in1_block_num_tiles,
-    uint32_t in1_per_core_w,
-    uint32_t num_blocks,
-    uint32_t out_num_blocks_x,
-    uint32_t out_num_blocks_y,
-    uint32_t out_subblock_h,
-    uint32_t out_subblock_w,
-    uint32_t out_subblock_num_tiles,
-    uint32_t batch,
-    uint32_t out_block_tiles,
-    bool untilize_out,
-    bool in0_transpose_tile,
-    bool has_bias,
-    uint32_t bias_ntiles,
-    bool row_broadcast_bias,
-    const std::map<std::string, std::string>& mm_kernel_defines,
-    const std::optional<UnaryWithParam>& fused_activation,
-    const m2::ComputeHardwareConfig& compute_hw_config) {
-    std::vector<m2::DFBBinding> dfb_bindings = {
-        m2::DFBBinding{
-            .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-        m2::DFBBinding{
-            .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-        m2::DFBBinding{
-            .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-    };
-    if (has_bias) {
-        dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = RO_BIAS_DFB, .accessor_name = "cb_bias", .endpoint_type = m2::DFBEndpointType::CONSUMER});
-    }
-    if (in0_transpose_tile) {
-        // The compute kernel both produces (transposes into) and consumes the transposed in0 DFB.
-        dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = RO_IN0_TRANSPOSE_DFB,
-            .accessor_name = "cb_in0_transposed",
-            .endpoint_type = m2::DFBEndpointType::PRODUCER});
-        dfb_bindings.push_back(m2::DFBBinding{
-            .dfb_spec_name = RO_IN0_TRANSPOSE_DFB,
-            .accessor_name = "cb_in0_transposed",
-            .endpoint_type = m2::DFBEndpointType::CONSUMER});
-    }
-
-    m2::KernelSpec::CompileTimeArgs cta = {
-        {"in0_block_w", in0_block_w},
-        {"in0_num_subblocks", in0_num_subblocks},
-        {"in0_block_num_tiles", in0_block_num_tiles},
-        {"in0_subblock_num_tiles", in0_subblock_num_tiles},
-        {"in1_num_subblocks", in1_num_subblocks},
-        {"in1_block_num_tiles", in1_block_num_tiles},
-        {"in1_block_w", in1_per_core_w},
-        {"num_blocks_inner_dim", num_blocks},
-        {"num_blocks_w_dim", out_num_blocks_x},
-        {"num_blocks_h_dim", out_num_blocks_y},
-        {"out_subblock_h", out_subblock_h},
-        {"out_subblock_w", out_subblock_w},
-        {"out_subblock_num_tiles", out_subblock_num_tiles},
-        {"batch", batch},
-        {"out_block_num_tiles", out_block_tiles},
-        {"untilize_out", (uint32_t)untilize_out},
-        {"get_batch_from_reader", 0u},
-        {"bias_ntiles", bias_ntiles},
-    };
-    if (has_bias) {
-        cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
-    }
-    if (mm_kernel_defines.contains("SFPU_ACTIVATION")) {
-        using ttnn::operations::experimental::quasar::matmul::utilities::get_activation_params;
-        const auto params = get_activation_params(fused_activation.value());
-        cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
-        cta.insert({"activation_param0", params.param0});
-        cta.insert({"activation_param1", params.param1});
-        cta.insert({"activation_param2", params.param2});
-    }
-
-    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
-    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
-    // (the TT-1.x default) for all of them.
-    auto hw_config = compute_hw_config;
-    for (const auto& binding : dfb_bindings) {
-        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
-            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
-        }
-    }
-
-    return m2::KernelSpec{
-        .unique_id = RO_COMPUTE_KERNEL,
-        .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
-        .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
-        .dfb_bindings = std::move(dfb_bindings),
-        .semaphore_bindings = {m2::SemaphoreBinding{.semaphore_spec_name = RO_PACKED_SEM, .accessor_name = "packed"}},
-        .scratchpad_bindings = {m2::ScratchpadBinding{
-            .scratchpad_spec_name = RO_INTERM0_SCRATCH, .accessor_name = "cb_intermed0"}},
-        .compile_time_args = std::move(cta),
-        .hw_config = std::move(hw_config),
-    };
-}
-
-// The partials scratchpad (one tile when K is not split: the kernel names it either way) and the compute semaphore
-// that orders its PACK writes before the UNPACK reload.
-m2::ScratchpadSpec make_partials_scratchpad(
-    uint32_t num_k_blocks, uint32_t tiles, uint32_t tile_size, tt::DataFormat format, const tt::tt_metal::Tile& tile) {
-    return m2::ScratchpadSpec{
-        .unique_id = RO_INTERM0_SCRATCH,
-        .size_per_node = (num_k_blocks > 1 ? tiles : 1) * tile_size,
-        .data_format_metadata = format,
-        .tile_format_metadata = tile,
-    };
-}
-m2::SemaphoreSpec make_packed_semaphore(const CoreRangeSet& nodes) {
-    m2::SemaphoreSpec packed{.unique_id = RO_PACKED_SEM, .target_nodes = nodes};
-    packed.advanced_options.max_value = 1;
-    return packed;
-}
 
 // ---------------------------------------------------------------------------------------------------
 // mcast_in0 (ProgramArtifacts).
@@ -3628,6 +3499,17 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         out_CB_tiles = out_shard_tiles;
     }
     uint32_t interm0_CB_tiles = out_block_tiles;
+
+    // A sharded out is packed in place: compute names this node's shard of the tensor (no out DFB) and the writers
+    // have nothing to do for it. The partials sit on the same tiles when they have the output's format. An
+    // untilized out keeps its DFB.
+    const bool out_resident = output_is_sharded && !untilize_out;
+    const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(),
+        untilize_out,
+        in0_transpose_tile,
+        {in0_CB_tiles, in1_CB_tiles, bias_tensor.has_value() ? out_block_w : 0});
 
     uint32_t in3_block_tiles = out_block_w;
     uint32_t in3_CB_tiles = in3_block_tiles;
@@ -3810,6 +3692,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
             std::numeric_limits<uint16_t>::max());
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
     }
+    if (out_resident) {
+        mm_kernel_in1_sender_writer_defines["OUT_RESIDENT"] = "1";
+    }
     if (in0_mcast_receiver_num_cores == 1) {
         mm_kernel_in0_sender_defines["SKIP_MCAST"] = "1";
     }
@@ -3881,11 +3766,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     // Metal 2.0 forbids on DM kernels), so no DataflowBuffer is needed here.
 
     // out. The partials (intermed0) are a compute scratchpad: see make_partials_scratchpad.
-    {
+    if (!out_resident) {
         m2::DataflowBufferSpec out_dfb{
             .unique_id = RO_OUT_DFB,
             .entry_size = output_single_tile_size,
-            .num_entries = out_CB_tiles,
+            // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
+            .num_entries = tt::round_up(out_CB_tiles, compute_threads * out_subblock_h * out_subblock_w),
             .data_format_metadata = output_data_format,
             .tile_format_metadata = output_tile,
         };
@@ -3924,7 +3810,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         m2::SemaphoreSpec{.unique_id = RO_IN0_RECEIVER_SEM, .target_nodes = all_cores},
         m2::SemaphoreSpec{.unique_id = RO_IN1_SENDER_SEM, .target_nodes = all_cores},
         m2::SemaphoreSpec{.unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = all_cores},
-        make_packed_semaphore(all_cores),
+        make_packed_semaphore(RO_PACKED_SEM, all_cores),
     };
 
     m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
@@ -4182,9 +4068,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         std::vector<m2::DFBBinding> b = {
             m2::DFBBinding{
                 .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         };
+        if (!out_resident) {
+            b.push_back(m2::ConsumerOf(RO_OUT_DFB, "cb_out"));
+        }
         if (sparsity_enabled) {
             // Sparsity scratch self-loop — gated off (kernel builds without SPARSITY so it does
             // not reference dfb::cb_sparsity).
@@ -4294,7 +4181,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     }
 
     // compute (on all_cores_with_work).
-    kernels.push_back(make_compute_kernel(
+    kernels.push_back(make_mcast_compute_kernel(
         in0_block_w,
         in0_num_subblocks,
         in0_block_num_tiles,
@@ -4317,7 +4204,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         row_broadcast_bias,
         mm_kernel_defines,
         fused_activation,
-        compute_hw_config));
+        compute_hw_config,
+        compute_threads,
+        /*in0_resident=*/false,
+        out_resident,
+        partials_on_out));
 
     // ---- Work units ----
     // WorkUnitSpec target_nodes must be DISJOINT, and each work unit must list ALL kernels that
@@ -4563,8 +4454,15 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = std::move(semaphores),
-        .scratchpads = {make_partials_scratchpad(
-            num_blocks, interm0_CB_tiles, interm0_single_tile_size, interm0_data_format, output_tile)},
+        .scratchpads = make_partials_scratchpad(
+            RO_INTERM0_SCRATCH,
+            partials_on_out,
+            operations::experimental::quasar::matmul::utilities::packs_partials(
+                num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+            interm0_CB_tiles,
+            interm0_single_tile_size,
+            interm0_data_format,
+            output_tile),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };
@@ -4687,10 +4585,16 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         in0_shard_width_in_tiles = in0_tensor.shard_spec()->shape[1] / in0_tile.get_width();
         // Do a real per-block copy (not point the in0 buffer at L1) when K needs splitting, or when there's more
         // than 1 row-block AND col-block: a row-block's data is needed twice, but advancing lands on the wrong one.
-        if (in0_shard_width_in_tiles / in0_block_w > 1 || (in0_num_blocks_y > 1 && in1_num_blocks_x > 1)) {
+        // Also when the last K tile needs zero padding (the copy is padded, not the caller's tensor) or the tiles
+        // are transposed (compute transposes out of the in0 buffer).
+        if (in0_shard_width_in_tiles / in0_block_w > 1 || (in0_num_blocks_y > 1 && in1_num_blocks_x > 1) ||
+            in0_last_ktile_w > 0 || in0_last_ktile_h > 0 || in0_transpose_tile) {
             extract_shard_sub_blocks = true;
         }
     }
+    // Otherwise in0 is not moved at all: compute reads this node's shard in place (a LocalTensorAccessor), and
+    // there is no in0 buffer, no in0 sender kernel and none of its semaphores.
+    const bool in0_resident = in0_is_sharded && !extract_shard_sub_blocks;
     [[maybe_unused]] uint32_t in2_CB_tiles = in0_block_tiles;
 
     uint32_t in1_block_tiles = out_block_w * in0_block_w;
@@ -4706,6 +4610,17 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         out_CB_tiles = out_shard_tiles;
     }
     uint32_t interm0_CB_tiles = out_block_tiles;
+
+    // A sharded out is packed in place: compute names this node's shard of the tensor (no out DFB) and the writers
+    // have nothing to do for it. The partials sit on the same tiles when they have the output's format. An
+    // untilized out keeps its DFB.
+    const bool out_resident = output_is_sharded && !untilize_out;
+    const bool partials_on_out = out_resident && interm0_data_format == output_data_format;
+    const uint32_t compute_threads = operations::experimental::quasar::matmul::utilities::get_compute_num_threads(
+        device.arch(),
+        untilize_out,
+        in0_transpose_tile,
+        {in0_resident ? 0 : in0_CB_tiles, in1_CB_tiles, bias_tensor.has_value() ? out_block_w : 0});
 
     uint32_t in3_block_tiles = out_block_w;
     uint32_t in3_CB_tiles = in3_block_tiles;
@@ -4824,6 +4739,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
         mm_kernel_in1_receiver_writer_defines["OUT_SHARDED"] = "1";
     }
+    if (out_resident) {
+        mm_kernel_in1_sender_writer_defines["OUT_RESIDENT"] = "1";
+        mm_kernel_in1_receiver_writer_defines["OUT_RESIDENT"] = "1";
+    }
     mm_kernel_in0_sender_defines["SKIP_MCAST"] = "1";
     if (in1_mcast_receiver_num_cores == 1) {
         mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";
@@ -4842,7 +4761,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
 
     // ---- Dataflow buffers ----
     m2::Group<m2::DataflowBufferSpec> dataflow_buffers;
-    {
+    if (!in0_resident) {
         m2::DataflowBufferSpec in0_dfb{
             .unique_id = RO_IN0_DFB,
             .entry_size = in0_aligned_tile_size,
@@ -4895,11 +4814,12 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
 
     // out. The partials (intermed0) are a compute scratchpad: see make_partials_scratchpad.
-    {
+    if (!out_resident) {
         m2::DataflowBufferSpec out_dfb{
             .unique_id = RO_OUT_DFB,
             .entry_size = output_single_tile_size,
-            .num_entries = out_CB_tiles,
+            // Whole rounds of the engines' subblocks, so each engine's blocks stay inside the ring.
+            .num_entries = tt::round_up(out_CB_tiles, compute_threads * out_subblock_h * out_subblock_w),
             .data_format_metadata = output_data_format,
             .tile_format_metadata = output_tile,
         };
@@ -4932,14 +4852,16 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     // grid; includes the bbox-only noop-pad cores on a ragged grid) so the receiver_sem VALID
     // broadcast lands in program-owned L1 on every core the multicast rectangle touches. ----
     m2::Group<m2::SemaphoreSpec> semaphores = {
-        m2::SemaphoreSpec{.unique_id = RO_IN0_SENDER_SEM, .target_nodes = all_cores},
-        m2::SemaphoreSpec{.unique_id = RO_IN0_RECEIVER_SEM, .target_nodes = all_cores},
         m2::SemaphoreSpec{
             .unique_id = RO_IN1_SENDER_SEM, .target_nodes = CoreRangeSet(in1_mcast_receiver_cores_bounding_box)},
         m2::SemaphoreSpec{
             .unique_id = RO_IN1_RECEIVER_SEM, .target_nodes = CoreRangeSet(in1_mcast_receiver_cores_bounding_box)},
-        make_packed_semaphore(all_cores),
+        make_packed_semaphore(RO_PACKED_SEM, all_cores),
     };
+    if (!in0_resident) {
+        semaphores.push_back(m2::SemaphoreSpec{.unique_id = RO_IN0_SENDER_SEM, .target_nodes = all_cores});
+        semaphores.push_back(m2::SemaphoreSpec{.unique_id = RO_IN0_RECEIVER_SEM, .target_nodes = all_cores});
+    }
 
     m2::ComputeHardwareConfig compute_hw_config = ttnn::to_compute_hardware_config(ttnn::ComputeKernelConfig{
         .math_fidelity = math_fidelity,
@@ -4962,8 +4884,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
 
     m2::Group<m2::KernelSpec> kernels;
 
-    // in0 sender (SKIP_MCAST; on all_cores). Uses the sender_padding fork.
-    {
+    // in0 sender (SKIP_MCAST; on all_cores). Uses the sender_padding fork. Not needed when compute reads the shard
+    // in place.
+    if (!in0_resident) {
         std::vector<m2::DFBBinding> b = {
             m2::DFBBinding{
                 .dfb_spec_name = RO_IN0_DFB, .accessor_name = "cb_in0", .endpoint_type = m2::DFBEndpointType::PRODUCER},
@@ -5052,9 +4975,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         std::vector<m2::DFBBinding> b = {
             m2::DFBBinding{
                 .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         };
+        if (!out_resident) {
+            b.push_back(m2::ConsumerOf(RO_OUT_DFB, "cb_out"));
+        }
         if (sparsity_enabled) {
             // Sparsity scratch self-loop — gated off (kernel builds without SPARSITY so it does
             // not reference dfb::cb_sparsity).
@@ -5164,9 +5088,10 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         std::vector<m2::DFBBinding> b = {
             m2::DFBBinding{
                 .dfb_spec_name = RO_IN1_DFB, .accessor_name = "cb_in1", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = RO_OUT_DFB, .accessor_name = "cb_out", .endpoint_type = m2::DFBEndpointType::CONSUMER},
         };
+        if (!out_resident) {
+            b.push_back(m2::ConsumerOf(RO_OUT_DFB, "cb_out"));
+        }
         if (bias_tensor.has_value()) {
             b.push_back(m2::DFBBinding{
                 .dfb_spec_name = RO_BIAS_DFB,
@@ -5242,7 +5167,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
 
     // compute (on all_cores).
-    kernels.push_back(make_compute_kernel(
+    kernels.push_back(make_mcast_compute_kernel(
         in0_block_w,
         in0_num_subblocks,
         in0_block_num_tiles,
@@ -5265,21 +5190,30 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         row_broadcast_bias,
         mm_kernel_defines,
         fused_activation,
-        compute_hw_config));
+        compute_hw_config,
+        compute_threads,
+        in0_resident,
+        out_resident,
+        partials_on_out));
 
     // ---- Work units ----
     m2::Group<m2::WorkUnitSpec> work_units;
     work_units.push_back(m2::WorkUnitSpec{
         .name = "wu_sender",
-        .kernels = {RO_IN0_SENDER_KERNEL, RO_IN1_SENDER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
+        .kernels = {RO_IN1_SENDER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
         .target_nodes = CoreRangeSet(in1_mcast_sender),
     });
     if (has_in1_receiver) {
         work_units.push_back(m2::WorkUnitSpec{
             .name = "wu_receiver",
-            .kernels = {RO_IN0_SENDER_KERNEL, RO_IN1_RECEIVER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
+            .kernels = {RO_IN1_RECEIVER_WRITER_KERNEL, RO_COMPUTE_KERNEL},
             .target_nodes = in1_mcast_receivers,
         });
+    }
+    if (!in0_resident) {
+        for (auto& work_unit : work_units) {
+            work_unit.kernels.push_back(RO_IN0_SENDER_KERNEL);
+        }
     }
 
     // ---- Noop-pad the multicast bounding box (ragged-grid hardening; no-op when rectangular) ----
@@ -5345,6 +5279,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             .dfb_bindings = std::move(noop_compute_dfb),
             .hw_config = std::move(noop_compute_hw_config),
         });
+        // The same engines and access pattern as the real consumer of in1 and bias.
+        operations::experimental::quasar::matmul::utilities::bind_compute_engines(
+            kernels.back(), compute_threads, RO_OUT_DFB, out_subblock_num_tiles);
         work_units.push_back(m2::WorkUnitSpec{
             .name = "wu_noop",
             .kernels = {RO_NOOP_BRISC_KERNEL, RO_NOOP_NCRISC_KERNEL, RO_NOOP_COMPUTE_KERNEL},
@@ -5493,7 +5430,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
             });
     }
 
-    run_args.kernel_run_args.push_back(std::move(in0_sender_run_args));
+    if (!in0_resident) {
+        run_args.kernel_run_args.push_back(std::move(in0_sender_run_args));
+    }
     run_args.kernel_run_args.push_back(std::move(in1_sender_writer_run_args));
     if (has_in1_receiver) {
         run_args.kernel_run_args.push_back(std::move(in1_receiver_writer_run_args));
@@ -5511,8 +5450,15 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
         .semaphores = std::move(semaphores),
-        .scratchpads = {make_partials_scratchpad(
-            num_blocks, interm0_CB_tiles, interm0_single_tile_size, interm0_data_format, output_tile)},
+        .scratchpads = make_partials_scratchpad(
+            RO_INTERM0_SCRATCH,
+            partials_on_out,
+            operations::experimental::quasar::matmul::utilities::packs_partials(
+                num_blocks, bias_tensor.has_value(), fp32_dest_acc_en, bias_data_format),
+            interm0_CB_tiles,
+            interm0_single_tile_size,
+            interm0_data_format,
+            output_tile),
         .tensor_parameters = std::move(tensor_parameters),
         .work_units = std::move(work_units),
     };

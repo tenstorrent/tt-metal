@@ -59,12 +59,16 @@ void kernel_main() {
     constexpr uint32_t out_m_block_stride = get_arg(args::out_m_block_stride);
 
     constexpr uint32_t cb_id_in1 = dfb::in1;
+#ifndef OUT_RESIDENT  // a resident out is packed in place by compute: this kernel has no out DFB
     // WRITER
     constexpr uint32_t cb_id_out0 = dfb::out;
+#endif
 
     Noc noc;
     DataflowBuffer cb_in1(dfb::in1);
+#ifndef OUT_RESIDENT
     DataflowBuffer cb_out(dfb::out);
+#endif
 
 #ifdef IN1_SHARDED
     const uint32_t in1_num_tiles = batch * num_blocks * in1_block_h * in1_block_w;
@@ -168,7 +172,8 @@ void kernel_main() {
     }
 #endif  // not defined IN1_SHARDED or not defined OUT_SHARDED
 
-#ifdef OUT_SHARDED
+#if defined(OUT_SHARDED) && !defined(OUT_RESIDENT)
+    // An untilized sharded output goes through the out DFB, which borrows the shard: wait for compute to finish it.
     cb_out.wait_front(batch * out_num_subblocks_h * out_num_subblocks_w * out_subblock_w * out_subblock_h);
-#endif  // OUT_SHARDED
+#endif
 }

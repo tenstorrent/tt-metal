@@ -12,6 +12,22 @@
 // The posted / acked tile counts are 16 bits wide; mask off the rest of the word when reading them.
 constexpr std::uint32_t DFB_TILE_COUNTER_COUNT_MASK = 0xFFFFu;
 
+// The largest ring, in tiles, that an ALL binding from a data-movement producer to several engines has run with on
+// the emulator. There the producer is credited from its consumers' pops, and with a ring of 256 tiles that credit
+// was lost: the producer never saw room again, or never left its kernel-exit drain, with no error. Nothing between
+// 128 and 256 was run, and ttsim credits any ring.
+constexpr std::uint32_t DFB_SHARED_RING_MAX_TILES = 128;
+
+// Whether num_tiles fits the tile count field of the buffer op TT_OP_X builds (TT_OP_WAIT_TILES, TT_OP_POP_TILES,
+// TT_OP_WAIT_FREE or TT_OP_PUSH_TILES). This is the one check of that limit: every compute-side wait, pop, reserve
+// and push goes through it, and no host code repeats the number. Those macros add the count into the op unchecked,
+// so above the limit the op waits for and releases a different tile count: the kernel reads a block before it has
+// arrived and never releases it, and the program does not finish, with no error. The limit comes from the macro
+// itself: the op for one unit of the field above the count, over the op for a count of one.
+#define DFB_OP_COUNT_FITS(TT_OP_X, num_tiles) \
+    (static_cast<std::uint32_t>(num_tiles) <  \
+     static_cast<std::uint32_t>((TT_OP_X(1, 0, 0) - TT_OP_X(0, 0, 0)) / (TT_OP_X(0, 1, 0) - TT_OP_X(0, 0, 0))))
+
 // Unpack and pack only work on a DFB this thread itself consumes / produces; on any other DFB the cursor
 // never moves and nothing waits for tiles.
 #define LLK_DFB_ASSERT_MY_CONSUMER(intf, op) \

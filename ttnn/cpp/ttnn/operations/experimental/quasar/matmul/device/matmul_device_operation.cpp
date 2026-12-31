@@ -98,6 +98,27 @@ void validate_matmul_matrix_dimensions(
     TT_FATAL(Kt_a == Kt_b, "K dimension in tiles must match between input A ({}) and input B ({})", Kt_a, Kt_b);
 }
 
+// Sharded A with transpose_a: the sharded readers hand the shard to compute in stored tile order and compute only
+// transposes inside each tile, so the tile grid stays untransposed. Only the interleaved readers reorder tiles, with
+// their strides. One tile per batch keeps the stored order right on every route, so it is the only layout accepted
+// (as in the legacy op).
+void validate_matmul_sharded_in0_transpose_a(
+    const MatmulParams& attributes,
+    const Tensor& input_tensor_a,
+    const ttnn::Shape& a_shape_padded,
+    const tt::tt_metal::Tile& in0_tile) {
+    if (!attributes.transpose_a || !input_tensor_a.is_sharded() ||
+        input_tensor_a.memory_config().buffer_type() == BufferType::DRAM) {
+        return;
+    }
+    TT_FATAL(
+        a_shape_padded[-2] == in0_tile.get_height() && a_shape_padded[-1] == in0_tile.get_width(),
+        "transpose_a with an L1-sharded input A supports one tile per batch, got padded [M, K] = [{}, {}]. "
+        "Use an interleaved input A.",
+        a_shape_padded[-2],
+        a_shape_padded[-1]);
+}
+
 void validate_matmul_tile_constraints(
     const Tensor& input_tensor_a,
     const Tensor& input_tensor_b,
@@ -1000,6 +1021,7 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
         "prefetcher_pipes delivery of B is supported only with MatmulUnifiedProgramConfig, got {}",
         ttsl::get_active_type_name_in_variant(attributes.program_config.value()));
     validate_matmul_matrix_dimensions(a_shape, b_shape, a_shape_padded, b_shape_padded, in0_tile, in1_tile);
+    validate_matmul_sharded_in0_transpose_a(attributes, input_tensor_a, a_shape_padded, in0_tile);
 
     const bool is_optional_output_tensor =
         !optional_output_tensors.empty() && optional_output_tensors.at(0).has_value();

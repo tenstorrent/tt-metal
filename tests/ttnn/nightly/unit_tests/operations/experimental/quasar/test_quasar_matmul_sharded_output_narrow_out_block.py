@@ -8,7 +8,12 @@ one output block.
 
 #62465 in the Quasar 1D mcast_in1 factory: the in0 buffer may point straight at a height-sharded in0 only when no
 row-block is read twice. With in0_block_w == K and more than one row-block and column-block per core, each row-block
-is consumed once per column-block, so in0 must be copied per block instead."""
+is consumed once per column-block, so in0 must be copied per block instead.
+
+A height-sharded in0 is also copied per block (and not read in place) when its last K tile is padded or its tiles are
+transposed (1D mcast_in1 factory), and when the 2D factory runs on a single column."""
+
+import math
 
 import pytest
 import torch
@@ -146,3 +151,156 @@ def test_quasar_matmul_2d_sharded_output_narrow_out_block(device, out_block_w):
         ttnn_input_a, ttnn_input_b, program_config=program_config, memory_config=output_memory_config
     )
     assert_with_pcc(torch_output, ttnn.to_torch(output).float(), 0.999)
+
+
+def _with_tile_padding(device, values, pad_value, memory_config=None):
+    """`values` on the device as a tile-layout tensor whose tile padding holds `pad_value` instead of zeros."""
+    padded_shape = [*values.shape[:-2], *(math.ceil(dim / 32) * 32 for dim in values.shape[-2:])]
+    stored = torch.full(padded_shape, pad_value, dtype=torch.bfloat16)
+    stored[..., : values.shape[-2], : values.shape[-1]] = values
+    tensor = ttnn.from_torch(stored, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
+    return ttnn.experimental.quasar.reshape(tensor, list(values.shape), padded_shape)
+
+
+@pytest.mark.parametrize(
+    "m, k, transpose_a",
+    [(64, 48, False), (32, 16, True), (32, 32, True)],
+    ids=["k_padding", "in0_transposed_k_padding", "in0_transposed"],
+)
+def test_quasar_matmul_1d_height_sharded_in0_copied(device, m, k, transpose_a):
+    """The in0 sender copies a height-sharded in0 block by block when the last K tile is padded (the padding is zeroed
+    in the copy, not in the caller's tensor) or the tiles are transposed (compute transposes out of the in0 buffer).
+
+    Both inputs carry non-zero tile padding. Left in, it adds the same constant to every output value, which PCC
+    cannot see: the check is on absolute error. A transposed sharded in0 keeps the stored tile order, hence one tile
+    per batch."""
+    torch.manual_seed(0)
+    batch, n = 2, 64
+    grid = device.compute_with_storage_grid_size()
+    torch_input_a = torch.randn(batch, 1, m, k, dtype=torch.bfloat16) * 0.5
+    torch_input_b = torch.randn(1, 1, k, n, dtype=torch.bfloat16) * 0.5
+    torch_output = torch_input_a.float() @ torch_input_b.float()
+    stored_a = torch_input_a.transpose(-1, -2) if transpose_a else torch_input_a
+    in0_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(batch, grid, row_wise=True),
+            [math.ceil(dim / 32) * 32 for dim in stored_a.shape[-2:]],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    ttnn_input_a = _with_tile_padding(device, stored_a, 1.0, in0_memory_config)
+    ttnn_input_b = _with_tile_padding(device, torch_input_b, 2.0)
+    logical_a_before = ttnn.to_torch(ttnn_input_a)
+    program_config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=math.ceil(k / 32),
+        out_subblock_h=1,
+        out_subblock_w=n // 32,
+        out_block_h=m // 32,
+        out_block_w=n // 32,
+        per_core_M=m // 32,
+        per_core_N=n // 32,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=False,
+        gather_in0=False,
+    )
+    output = ttnn.experimental.quasar.matmul(
+        ttnn_input_a,
+        ttnn_input_b,
+        transpose_a=transpose_a,
+        program_config=program_config,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    output = ttnn.to_torch(output).float().reshape(torch_output.shape)
+    assert (output - torch_output).abs().max().item() < 1.0
+    assert torch.equal(ttnn.to_torch(ttnn_input_a), logical_a_before)
+
+
+def test_quasar_matmul_transpose_a_sharded_in0_above_one_tile_is_rejected(device):
+    """A sharded in0 keeps the stored tile order (only the inside of each tile is transposed), so transpose_a with more
+    than one tile per batch gave wrong values: the op rejects it, as the legacy op does."""
+    torch.manual_seed(0)
+    grid = device.compute_with_storage_grid_size()
+    in0_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.num_cores_to_corerangeset(1, grid, row_wise=True), [64, 64], ttnn.ShardOrientation.ROW_MAJOR
+        ),
+    )
+    ttnn_input_a = ttnn.from_torch(
+        torch.randn(1, 1, 64, 64, dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in0_memory_config,
+    )
+    ttnn_input_b = ttnn.from_torch(
+        torch.randn(1, 1, 64, 64, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device
+    )
+    program_config = qsr.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=grid,
+        in0_block_w=2,
+        out_subblock_h=1,
+        out_subblock_w=2,
+        out_block_h=2,
+        out_block_w=2,
+        per_core_M=2,
+        per_core_N=2,
+        fuse_batch=True,
+        fused_activation=None,
+        mcast_in0=False,
+        gather_in0=False,
+    )
+    with pytest.raises(RuntimeError, match="transpose_a with an L1-sharded input A supports one tile per batch"):
+        ttnn.experimental.quasar.matmul(
+            ttnn_input_a,
+            ttnn_input_b,
+            transpose_a=True,
+            program_config=program_config,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        )
+
+
+def test_quasar_matmul_2d_height_sharded_in0_single_column(device):
+    """2D factory on one column with a height-sharded in0: there is no other column to multicast in0 to, and the in0
+    sender copies each in0 block out of the shard into its own buffer."""
+    torch.manual_seed(0)
+    grid_y, per_core_M, per_core_N = 2, 2, 2
+    M, K, N = 32 * per_core_M * grid_y, 64, 32 * per_core_N
+    in0_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, grid_y - 1))}),
+            [32 * per_core_M, K],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    torch_input_a = torch.randn(1, 1, M, K, dtype=torch.bfloat16)
+    torch_input_b = torch.randn(1, 1, K, N, dtype=torch.bfloat16)
+    torch_output = torch_input_a.float() @ torch_input_b.float()
+    ttnn_input_a = ttnn.from_torch(
+        torch_input_a, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in0_memory_config
+    )
+    ttnn_input_b = ttnn.from_torch(torch_input_b, layout=ttnn.TILE_LAYOUT, device=device)
+    program_config = qsr.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=ttnn.CoreCoord(1, grid_y),
+        in0_block_w=K // 32,
+        out_subblock_h=1,
+        out_subblock_w=per_core_N,
+        out_block_h=per_core_M,
+        out_block_w=per_core_N,
+        per_core_M=per_core_M,
+        per_core_N=per_core_N,
+        transpose_mcast=False,
+        fused_activation=None,
+    )
+    output = ttnn.experimental.quasar.matmul(
+        ttnn_input_a, ttnn_input_b, program_config=program_config, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    output = ttnn.to_torch(output).float()
+    assert_with_pcc(torch_output, output, 0.999)
+    assert_allclose(torch_output, output, rtol=0, atol=0.1 * torch_output.abs().max().item())

@@ -10,8 +10,9 @@
 //   D  two-hop datacopy through a kDepth-slot L1 ring `mid`: in[i] -> mid[slot] (PACK wait_not_full(), up()),
 //      then mid[slot] -> out[i] (UNPACK wait_min() before the read, down() after). The semaphore alone orders
 //      PACK's write of a slot before UNPACK's read. Blackhole: LLKOperand on host-written L1, no DM kernels.
-//      Quasar (PATTERN_D_DFB): DFBs with DM reader/writer; `mid` is never pushed or popped. Host checks
-//      out == in bit for bit. `nosync`=1 drops the waits and down (and up on Quasar): must corrupt.
+//      Quasar (PATTERN_D_DFB): DFBs with DM reader/writer; `mid` is never pushed or popped. Runs on one engine or
+//      on all four (each engine its own tiles, `mid` lane and semaphore). Host checks out == in bit for bit.
+//      `nosync`=1 drops the waits and down (and up on Quasar): must corrupt.
 //   E  producer back-pressure: PACK produces num_iters credits in up(batch)s, each gated by
 //      wait_not_full(batch); UNPACK is a deliberately slow consumer that records the highest value it ever
 //      observes. With the host's max_value = kDepth that high-water mark stays <= kDepth (batch > 1 takes
@@ -39,6 +40,7 @@
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/kernel_thread_globals.h"
 #else
 #include "api/compute/experimental/2_0/hw_startup.h"
 #include "api/compute/experimental/2_0/pack.h"
@@ -237,7 +239,10 @@ void kernel_main() {
 
         compute_kernel_hw_startup(in_id, out_id);
 
-        for (std::uint32_t i = 0; i < num_iters; ++i) {
+        // With several engines the tiles are dealt round-robin (STRIDED in and out) and each engine has its own
+        // lane of `mid` and its own semaphore.
+        const std::uint32_t my_iters = num_iters / get_num_threads();
+        for (std::uint32_t i = 0; i < my_iters; ++i) {
             const std::uint32_t slot = i % kDepth;
 
             // Round 1: in[i] -> DST[0] -> mid[slot], then PACK publishes the slot.
@@ -278,7 +283,7 @@ void kernel_main() {
             dfb_out.push_back(1);
         }
 
-        PACK(store_u32(report_addr + 0u, num_iters);)
+        PACK(store_u32(report_addr + 0u, my_iters);)
         UNPACK(store_u32(report_addr + 8u, sem.value());)
     }
 #endif
