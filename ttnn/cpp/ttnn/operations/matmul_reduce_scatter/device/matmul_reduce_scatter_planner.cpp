@@ -394,39 +394,6 @@ Geo make_geometry(
     return make_geometry_inner(Mt, Nt, G, sd, chunks_m, chunks_n, rect, stack_y, bal, sd == -1 ? ro : 0);
 }
 
-// The fewest cores per half that keep every chunk's largest core block: a chunk of n tiles over k cores loads the
-// busiest one with ceil(n / k), which often stays the same for a smaller k (12 tiles: 2 on 10 cores and on 6).
-Geo trim_grid(Geo g) {
-    auto fewest = [](const std::vector<std::pair<uint32_t, uint32_t>>& chunks, uint32_t cores) {
-        for (uint32_t k = 1; k < cores; ++k) {
-            const bool same = std::all_of(chunks.begin(), chunks.end(), [&](const auto& c) {
-                return (c.second + k - 1) / k == (c.second + cores - 1) / cores;
-            });
-            if (same) {
-                return k;
-            }
-        }
-        return cores;
-    };
-    for (auto& h : g.halves) {
-        if (h.empty()) {
-            continue;
-        }
-        h.n_row = fewest(h.rows, h.n_row);
-        h.n_col = fewest(h.cols, h.n_col);
-        h.w = h.rows_on_y ? h.n_col : h.n_row;
-        h.h = h.rows_on_y ? h.n_row : h.n_col;
-    }
-    if (!g.halves[0].empty()) {  // half 1 stays next to half 0
-        if (g.stack_y) {
-            g.halves[1].y0 = g.halves[0].y0 + g.halves[0].h;
-        } else {
-            g.halves[1].x0 = g.halves[0].x0 + g.halves[0].w;
-        }
-    }
-    return g;
-}
-
 std::vector<const Half*> live_halves(const Geo& g) {
     std::vector<const Half*> out;
     for (const auto& h : g.halves) {
@@ -1076,9 +1043,7 @@ std::optional<Sol> solve_plan(const Ctx& c, const PlanOverrides& ov, int finish_
         }
     }
     Sol s;
-    // Per-core args are sent to every core on every call, so a core that does not lower the busiest one only costs host
-    // time. Rows only: scatter on N rotates its remainder over all grid columns (bal) and uses every one.
-    s.geo = sd == -2 && !ov.ncol.has_value() ? trim_grid(geo) : geo;
+    s.geo = geo;
     s.kb = chosen.first;
     s.nkb = Kt / chosen.first;
     s.res_kt = chosen.second;
