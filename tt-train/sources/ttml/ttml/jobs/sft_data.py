@@ -82,6 +82,9 @@ def tokenize_example(tokenizer: Any, prompt: str, response: str) -> Example:
     if eos_id < 0 or eos_id > UINT32_MAX:
         raise ValueError(f"tokenizer.eos_token_id must be in [0, {UINT32_MAX}], got {eos_id}")
     prompt_ids = list(tokenizer(prompt, truncation=False, padding=False)["input_ids"])
+    # Strip trailing EOS when a tokenizer has add_eos_token=True so EOS never lands between prompt and response.
+    if getattr(tokenizer, "add_eos_token", False) and prompt_ids and prompt_ids[-1] == eos_id:
+        prompt_ids = prompt_ids[:-1]
     if not prompt_ids:
         raise ValueError("prompt tokenized to zero tokens; cannot align next-token response labels")
     # The response adds no special tokens: the prompt's stay only at the start; append EOS id directly.

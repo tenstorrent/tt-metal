@@ -114,6 +114,29 @@ def test_each_position_is_labelled_with_the_next_response_token(expect_error):
     with expect_error(ValueError, "zero tokens"):
         tokenize_example(tokenizer, "", "3")
 
+    # Tokenizers with add_eos_token=True must not place an EOS token between prompt and response.
+    class _AddEosTokenizer:
+        eos_token_id = 2
+        add_eos_token = True
+
+        def __call__(self, text, truncation=False, padding=False, add_special_tokens=True):
+            ids = [10, 11] if text else []
+            if add_special_tokens:
+                ids = [3] + ids + [self.eos_token_id]
+            return {"input_ids": ids}
+
+    eos_ex = tokenize_example(_AddEosTokenizer(), "hi", "ok")
+    assert eos_ex["input_ids"] == [3, 10, 11, 10, 11, 2]
+    assert eos_ex["labels"] == [IGNORED_INDEX, IGNORED_INDEX, 10, 11, 2, IGNORED_INDEX]
+
+    # A prompt that only emitted a single auto-EOS token still raises cleanly after stripping.
+    class _OnlyEosTokenizer(_AddEosTokenizer):
+        def __call__(self, text, truncation=False, padding=False, add_special_tokens=True):
+            return {"input_ids": [self.eos_token_id] if add_special_tokens else [10]}
+
+    with expect_error(ValueError, "zero tokens"):
+        tokenize_example(_OnlyEosTokenizer(), "", "ok")
+
 
 @pytest.mark.parametrize(
     "bad_eos, pattern",
