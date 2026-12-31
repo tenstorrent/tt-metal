@@ -369,7 +369,8 @@ TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_rt_dim_loop_(
  * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
  *       @ref _llk_unpack_compressed_custom_mm_uninit_ only the executes of this op may issue unpack instructions.
  * @note On the math thread, pair with the @ref _llk_math_compressed_custom_mm_ that takes rt_dim, with the same
- *       rt_dim, kt_dim and ct_dim.
+ *       rt_dim, kt_dim and ct_dim. With rt_dim = 1 this function does what the execute for one tile-row does, so
+ *       the math execute for one tile-row pairs with it as well.
  */
 inline void _llk_unpack_compressed_custom_mm_(
     const std::uint32_t base_address_in1,

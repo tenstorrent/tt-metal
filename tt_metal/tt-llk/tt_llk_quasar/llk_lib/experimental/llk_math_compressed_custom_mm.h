@@ -82,7 +82,8 @@ inline void _llk_math_compressed_custom_mm_(const std::uint32_t dst_index, const
  * @param rt_dim: Number of Input 0 tile-rows, values >= 1. The rt_dim * ct_dim output tiles must fit one Dest section.
  * @note Call @ref _llk_math_compressed_custom_mm_init_ before this function.
  * @note On the unpack thread, pair with the @ref _llk_unpack_compressed_custom_mm_ that takes rt_dim, with the same
- *       rt_dim, kt_dim and ct_dim.
+ *       rt_dim, kt_dim and ct_dim. With rt_dim = 1 this function does what the execute for one tile-row does, so
+ *       the unpack execute for one tile-row pairs with it as well.
  * @note The Dest sync mode and width are not known here. A caller that knows them should assert that the output fits:
  *       dst_index + rt_dim * ct_dim <= @ref get_dest_max_tiles, after the init.
  */
