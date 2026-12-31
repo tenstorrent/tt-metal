@@ -36,18 +36,19 @@ class Precision:
     activations: ttnn.DataType = ttnn.bfloat16  # between the norm and the residual add, also over the fabric
     # HiFi2 skips the lowest mantissa bit of one BFLOAT16 operand: every matmul then comes out about 0.4 % small.
     linear_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi3
-    linear_fp32: bool = True  # off: 16-bit registers in the blocks' matmuls; the LM head's stay 32-bit
+    # Off: 16-bit registers in the blocks' matmuls, not the LM head's. 2 % faster in LOW_PRECISION, but one more of 8
+    # answers is unusable at block length 256.
+    linear_fp32: bool = True
     sdpa_fidelity: ttnn.MathFidelity = ttnn.MathFidelity.HiFi4
     sdpa_fp32: bool = True  # off: 16-bit registers and SDPA's faster streaming kernel
 
 
 LOSSLESS = Precision()
-# 98.3 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.7 % lossless.
+# 99.1 % top-1 agreement with the CPU reference on 1,024 masked positions, against 99.8 % lossless.
 LOW_PRECISION = Precision(
     weights=ttnn.bfloat8_b,
     activations=ttnn.bfloat8_b,
     linear_fidelity=ttnn.MathFidelity.LoFi,
-    linear_fp32=False,
     sdpa_fidelity=ttnn.MathFidelity.HiFi2,
     sdpa_fp32=False,
 )
@@ -71,11 +72,16 @@ REDUCE_SCATTER = {"chunks_per_sync": 16, "num_workers_per_link": 4, "num_buffers
 
 # Multiply this chip's part of the input while the other parts arrive.
 FUSED_GATHER = True
-# out width per chip: (K block, N block) on 11x8 cores, 3 rows of tiles per core
-FUSED_GATHER_BLOCKS = {3072: (4, 6), 6144: (4, 6)}
 
 # Reduce ff_out's blocks while the matmul computes the next ones. For attn_out, a smaller matmul, it is slower.
 FUSED_REDUCE_SCATTER = True
+
+# (K block, N block) by activation format and (in, out) width per chip, for 3 rows of tiles per core: qkv_proj, up_gate
+# and ff_out on the fused ops' 11x8 cores. attn_out runs on all cores; its BFLOAT16 blocks are in the table above.
+BLOCKS = {
+    ttnn.bfloat16: {(4096, 3072): (8, 9), (4096, 6144): (4, 6), (3072, 4096): (4, 6)},
+    ttnn.bfloat8_b: {(4096, 3072): (8, 9), (4096, 6144): (4, 18), (3072, 4096): (8, 4), (1024, 4096): (4, 12)},
+}
 
 # The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
 HEAD_1D = True
@@ -113,9 +119,14 @@ def _compute_config(mesh_device, fidelity, *, packer_l1_acc=False, fp32=True):
     )
 
 
-def _subblock_width(layer) -> int:
-    """Of the blocks' matmuls, whose subblocks are 3 high: DST holds 4 tiles of 32 bits or 8 of 16."""
-    return 1 if layer.compute_config.fp32_dest_acc_en else 2
+def _blocks(layer, dtype) -> dict[str, int] | None:
+    """Swept block sizes for 3 rows of tiles per core. Subblocks: DST holds 4 tiles of 32 bits or 8 of 16."""
+    blocks = BLOCKS.get(dtype, {}).get(tuple(layer.weight.data.padded_shape)[-2:])
+    if blocks is None:
+        return None
+    k, n = blocks
+    subblock_w = 1 if layer.compute_config.fp32_dest_acc_en or n % 2 else 2
+    return {"M_block_size": 3, "K_block_size": k, "N_block_size": n, "subblock_h": 3, "subblock_w": subblock_w}
 
 
 def _linear_args(precision, mesh_device, ccl_manager, mesh_axis, *, fp32=None):
@@ -139,8 +150,9 @@ def _matmul(layer, x: ttnn.Tensor, *, dtype=None, memory_config=None) -> ttnn.Te
     weight = layer.weight.data
     grid = x.device().compute_with_storage_grid_size()
     config = get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid)
-    if config.subblock_h == 3 and config.N_block_size % 2 == 0:
-        config.subblock_w = _subblock_width(layer)
+    blocks = _blocks(layer, x.dtype)
+    if x.dtype != ttnn.bfloat16 and blocks and (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768:
+        config = ttnn.MinimalMatmulConfig(**blocks, compute_with_storage_grid_size=grid)
     return ttnn.experimental.minimal_matmul(
         input_tensor=x,
         weight_tensor=weight,
@@ -182,23 +194,17 @@ def _head_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
 def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     """x, split by width over the mesh axis, @ the weight of a column-parallel layer."""
     ccl, axis = layer.ccl_manager, layer.mesh_axis
-    out_width = layer.weight.data.padded_shape[-1]
+    blocks = _blocks(layer, x.dtype)
     grid = x.device().compute_with_storage_grid_size()
     ring = ccl.get_topology(axis) == ttnn.Topology.Ring
-    swept = (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and out_width in FUSED_GATHER_BLOCKS
+    swept = (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and blocks is not None
     if not (FUSED_GATHER and ring and swept):
         x = ccl.all_gather_persistent_buffer(
             x, dim=3, mesh_axis=axis, use_hyperparams=True, memory_config=ACTIVATION_MEMORY
         )
         return _matmul(layer, x)
-    k_block, n_block = FUSED_GATHER_BLOCKS[out_width]
     config = ttnn.MinimalMatmulConfig(
-        M_block_size=3,
-        K_block_size=k_block,
-        N_block_size=n_block,
-        subblock_h=3,
-        subblock_w=_subblock_width(layer),
-        compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),  # the gather's own cores take the other rows
+        **blocks, compute_with_storage_grid_size=ttnn.CoreCoord(11, 8)  # the gather's own cores take the other rows
     )
     return ttnn.experimental.all_gather_minimal_matmul_async(
         input_tensor=x,
@@ -226,16 +232,10 @@ def _fused_matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     ccl, axis = layer.ccl_manager, layer.mesh_axis
     grid = x.device().compute_with_storage_grid_size()
     ring = ccl.get_topology(axis) == ttnn.Topology.Ring
-    if not (FUSED_REDUCE_SCATTER and ring and (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768):
+    blocks = _blocks(layer, x.dtype)
+    if not (FUSED_REDUCE_SCATTER and ring and (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and blocks):
         return _matmul_reduce_scatter(layer, x)
-    config = ttnn.MinimalMatmulConfig(
-        M_block_size=3,
-        K_block_size=4,
-        N_block_size=6,
-        subblock_h=3,
-        subblock_w=_subblock_width(layer),
-        compute_with_storage_grid_size=ttnn.CoreCoord(11, 8),
-    )
+    config = ttnn.MinimalMatmulConfig(**blocks, compute_with_storage_grid_size=ttnn.CoreCoord(11, 8))
     return ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
         input_tensor=x,
         weight_tensor=layer.weight.data,
