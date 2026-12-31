@@ -131,7 +131,9 @@ class MoEBlock:
             max_tokens_per_expert=(
                 cap
                 if max_tokens_per_expert is None
-                else min(max_tokens_per_expert, cap) if resources.config.chunk_splits > 1 else max_tokens_per_expert
+                else min(max_tokens_per_expert, cap)
+                if resources.config.chunk_splits > 1
+                else max_tokens_per_expert
             ),
             layout=layout,
             combine=self.combine,
