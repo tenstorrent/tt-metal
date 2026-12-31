@@ -424,10 +424,12 @@ TEST_F(Fabric2DFixture, TestUnicastRaw) {
     }
 }
 
-// Every pair of neighbouring chips has a router on each requested plane, and packets sent over them arrive.
+// Every pair of neighbouring chips has a router on each requested plane, and packets sent over them arrive. Only the
+// routers are checked where dispatch to remote chips holds the one plane requested: a worker can't connect to it.
 void RunTestRoutingPlanesConnectNeighbors(BaseFabricFixture* fixture, size_t num_routing_planes) {
     const auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
     size_t num_neighbors = 0;
+    bool workload_has_plane = true;
     for (const auto& device : fixture->get_devices()) {
         const auto node = control_plane.get_fabric_node_id_from_physical_chip_id(device->get_device_ids()[0]);
         for (const auto direction :
@@ -436,13 +438,14 @@ void RunTestRoutingPlanesConnectNeighbors(BaseFabricFixture* fixture, size_t num
                 continue;
             }
             ++num_neighbors;
+            workload_has_plane &= control_plane.get_num_usable_routing_planes(node, direction) > 0;
             EXPECT_EQ(
                 control_plane.get_active_fabric_eth_channels_in_direction(node, direction).size(), num_routing_planes)
                 << node << " direction " << enchantum::to_string(direction);
         }
     }
     ASSERT_GT(num_neighbors, 0u);
-    if (::testing::Test::HasFailure()) {
+    if (::testing::Test::HasFailure() || !workload_has_plane) {
         return;
     }
     for (uint32_t i = 0; i < 10; i++) {
