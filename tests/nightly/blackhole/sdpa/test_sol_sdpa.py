@@ -481,8 +481,8 @@ def test_sol_sdpa_rising_logits(device, rise, tau):
     """Lossless accuracy when later exact key blocks raise the row max by far more than the lazy-rescale threshold
     (16 ln2): every exact path must rescale, none may keep the old max. A path that keeps the old max overflows
     exp(S - m_old) once the jump passes ~88 (fp32 exponent range): PCC ~0.5 at rise=96. Logits that large also cost
-    the rescaling path HiFi2 / bf16-P precision (PCC 0.9984, RMSE/std 0.057 at rise=96 with the fused path compiled out), so
-    rise=96 uses a looser bar that still separates the two."""
+    the rescaling path HiFi2 / bf16-P precision (PCC 0.9984, RMSE/std 0.057 at rise=96 with the fused path compiled
+    out), so rise=96 uses a looser bar that still separates the two."""
     min_pcc, max_rmse = (HIFI2_MIN_PCC, HIFI2_MAX_REL_RMSE) if rise <= 8.0 else (0.995, 0.1)
     H, seq_len, D = 4, 2048, 128
     q, k, v = (x.bfloat16().float() for x in _make_rising_logit_qkv(H, seq_len, D, rise=rise, seed=907))
