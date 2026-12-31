@@ -15,6 +15,7 @@ from ..rollout_batch_source import (
     RolloutBatchSource,
     ScoredRolloutBatch,
     pad_logprobs,
+    pad_loss_mask,
     score_rollout,
     validate_rollout_batch,
 )
@@ -70,9 +71,10 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
                 prompts=repeat_interleave(prompts, g),
                 completions=completions,
                 logprobs=pad_logprobs(completions, token_logprobs, self._max_completion_length),
-                loss_mask=None
-                if loss_mask is None
-                else pad_logprobs(completions, loss_mask, self._max_completion_length),
+                loss_mask=(
+                    None if loss_mask is None else pad_loss_mask(completions, loss_mask, self._max_completion_length)
+                ),
+                rewards=getattr(self._client, "last_batch_rewards", None),
             )
             validate_rollout_batch(
                 rollout, num_prompts=len(prompts), num_generations=g, max_completion_length=self._max_completion_length

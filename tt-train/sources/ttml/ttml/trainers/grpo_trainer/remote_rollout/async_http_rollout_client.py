@@ -51,7 +51,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch, RolloutSampler
-from ..rollout_batch_source import InProcessRolloutBatchSource, ScoredRolloutBatch, pad_logprobs
+from ..rollout_batch_source import InProcessRolloutBatchSource, ScoredRolloutBatch, pad_logprobs, pad_loss_mask
 from .http_rollout_client import HttpRolloutClient, HttpSyncStats
 
 logger = logging.getLogger(__name__)
@@ -90,13 +90,14 @@ class _HttpRolloutSampler(RolloutSampler):
         )
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
-        padded_mask = None if loss_mask is None else pad_logprobs(completions, loss_mask, self._max_completion_length)
+        padded_mask = None if loss_mask is None else pad_loss_mask(completions, loss_mask, self._max_completion_length)
         return RolloutBatch(
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
             weight_version=version,
             loss_mask=padded_mask,
+            rewards=getattr(self._http_client, "last_batch_rewards", None),
         )
 
     @property

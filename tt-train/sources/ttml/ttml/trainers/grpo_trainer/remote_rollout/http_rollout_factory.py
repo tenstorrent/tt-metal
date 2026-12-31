@@ -221,6 +221,7 @@ def build_http_rollout_client(
         weight_sender=sender,
         worker_url=hc.worker_url,
         control_url=hc.control_url,
+        agent_orchestrator_url=hc.agent_orchestrator_url,
     )
     try:
         if ws.manifest_path:
@@ -239,6 +240,8 @@ def build_http_rollout_client(
         wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
         if hc.control_url and service_root_url(hc.control_url) != service_root_url(hc.worker_url):
             wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
+        if hc.agent_orchestrator_url:
+            wait_for_worker_ready(hc.agent_orchestrator_url, timeout_s=hc.ready_timeout_s)
         resolved_model_name = validate_http_worker_info(
             hc.control_url or hc.worker_url,
             sender=sender,
@@ -259,6 +262,9 @@ def build_http_rollout_client(
             top_p=top_p,
             protocol=hc.protocol,
             model_name=resolved_model_name,
+            agent_orchestrator_url=hc.agent_orchestrator_url,
+            env_id=hc.env_id,
+            max_turns=hc.max_turns,
         )
     except BaseException:
         weight_sync.close()

@@ -154,8 +154,40 @@ def score_rollout(
             "RolloutBatch.prompts must hold each prompt repeated num_generations times, in order "
             f"(got {len(rollout.prompts)} prompts for {len(prompts)} x {g})"
         )
+    if rollout.rewards is not None:
+        env_rewards = np.asarray(rollout.rewards, dtype=np.float32)
+        if env_rewards.shape != (len(rollout.completions),):
+            raise RuntimeError(
+                f"RolloutBatch.rewards must have shape ({len(rollout.completions)},), got {env_rewards.shape}"
+            )
+        if not np.all(np.isfinite(env_rewards)):
+            raise RuntimeError("RolloutBatch.rewards must contain only finite values")
+        return ScoredRolloutBatch(
+            rollout=rollout,
+            rewards=env_rewards,
+            reward_components={"env_reward": env_rewards},
+            generation_time_s=generation_time_s,
+            reward_time_s=time.perf_counter() - start,
+        )
+    if not reward_funcs:
+        raise RuntimeError(
+            "score_rollout received RolloutBatch.rewards=None with no host reward_funcs configured; "
+            "either configure host reward_funcs or have the agent orchestrator return env_reward."
+        )
     columns_x = {k: repeat_interleave(col, g) for k, col in extra_columns.items()}
     columns_x["tool_responses"] = tool_response_texts(tokenizer, rollout.completions, rollout.loss_mask)
+    if rollout.loss_mask is not None:
+        columns_x["assistant_completions"] = [
+            tokenizer.decode(
+                [tok for tok, m in zip(c, mask[: len(c)]) if m > 0.0],
+                skip_special_tokens=True,
+            )
+            for c, mask in zip(rollout.completions, rollout.loss_mask)
+        ]
+    else:
+        columns_x["assistant_completions"] = [
+            tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions
+        ]
     prompt_strs = [tokenizer.decode(p) for p in rollout.prompts]
     completion_strs = [tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions]
     per_func = [
