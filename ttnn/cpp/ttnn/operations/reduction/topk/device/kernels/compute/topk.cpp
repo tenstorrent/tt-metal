@@ -219,6 +219,54 @@ void kernel_main() {
 
     constexpr int end_phase = 5;  // The end phase of the local sort, based on topk_local_sort documentation
     for (uint32_t core_loop = 0; core_loop < work_per_core; core_loop++) {
+#ifdef ARCH_QUASAR
+        if constexpr (output_tiles == 1 && !stable_sort) {
+            // k <= 32: the top 32 stay in Dest 0/2 for the whole row. Each new tile is transposed straight
+            // into Dest 1/3 and sorted against them; the bottom 32 it leaves there are overwritten by the next
+            // tile. The math thread holds one Dest section for the row, and the top 32 are packed once at the end.
+            tile_regs_acquire();
+            for (uint32_t count = 0; count < Wt; count++) {
+                const uint32_t dst_offset = count == 0 ? 0 : 1;
+                input_val_dfb.wait_front(1);
+                input_ind_dfb.wait_front(1);
+                read_cb_and_transpose(input_val_dfb_index, DST_VAL + dst_offset);
+                read_cb_and_transpose(input_ind_dfb_index, DST_IND + dst_offset);
+                input_val_dfb.pop_front(1);
+                input_ind_dfb.pop_front(1);
+                if (count == 0) {
+                    continue;
+                }
+                ckernel::topk_local_sort<network_stable, DST_ACCUM_MODE, /*fused=*/false, rank_stamped, tie_order>(
+                    0, static_cast<int>(largest == 0), end_phase);
+                // The next transpose writes Dest 1/3 with the FPU, and nothing before it waits on the SFPU:
+                // drain the sort's stores first so a late one cannot land in the new tile.
+                ckernel::topk_wait_sfpu_idle();
+            }
+            tile_regs_commit();
+
+            result_prep_val_dfb.reserve_back(1);
+            result_prep_ind_dfb.reserve_back(1);
+            tile_regs_wait();
+            // Poll until math commits the row. pack_init blocks on one register read until earlier pack instructions
+            // finish, and a read held for a long row hits the TRISC read timeout: a hardware fault that hangs the core.
+            PACK((ckernel::wait_sync_idle()));
+            pack_reconfig_data_format(result_prep_val_dfb_index);
+            pack_init(result_prep_val_dfb_index);
+            pack_tile(DST_VAL, result_prep_val_dfb_index);
+            pack_reconfig_data_format(result_prep_ind_dfb_index);
+            pack_init(result_prep_ind_dfb_index);
+            pack_tile(DST_IND, result_prep_ind_dfb_index);
+            tile_regs_release();
+            result_prep_val_dfb.push_back(1);
+            result_prep_ind_dfb.push_back(1);
+
+            cb_reserve_push_back(result_prep_val_dfb, output_tiles);
+            cb_reserve_push_back(result_prep_ind_dfb, output_tiles);
+            transpose_and_pack(result_prep_val_dfb, output_val_dfb, output_tiles);
+            transpose_and_pack(result_prep_ind_dfb, output_ind_dfb, output_tiles);
+            continue;
+        }
+#endif
         uint32_t ktiles_saved = 0;
 
         /*

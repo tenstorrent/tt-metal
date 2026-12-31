@@ -1891,5 +1891,10 @@ inline void topk_init() {
     }
 }
 
+[[gnu::error("topk_wait_sfpu_idle is only supported on Quasar")]] void
+topk_wait_sfpu_idle_is_not_supported_on_blackhole();
+
+inline void _topk_wait_sfpu_idle_() { topk_wait_sfpu_idle_is_not_supported_on_blackhole(); }
+
 }  // namespace sfpu
 }  // namespace ckernel
