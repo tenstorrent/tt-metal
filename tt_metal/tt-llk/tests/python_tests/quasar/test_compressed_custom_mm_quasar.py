@@ -112,6 +112,9 @@ SHORT_IN0_TILE_ROWS = MIN_FACE_DEST_ROWS
 # The Dest sections of the widest output of the sweep. In SyncHalf mode three is the smallest count
 # that comes back to the bank it started in.
 DEST_SECTIONS_OF_WIDE_OUTPUT = 3
+# The tile-rows of the in0 block shapes whose columns are counted from what fits the Dest section
+# under that many tile-rows.
+TWO_TILE_ROWS = 2
 
 
 def max_output_tiles(dest_acc, dest_sync, in0_tile_rows):
@@ -159,19 +162,21 @@ def in0_block_shapes(dest_acc, dest_sync):
     """
     full_tiles = max_output_tiles(dest_acc, dest_sync, TILE_DIM)
     half_tiles = max_output_tiles(dest_acc, dest_sync, HALF_TILE_ROWS)
-    # The columns that fit the section under two tile-rows.
-    full_columns = full_tiles // 2
-    half_columns = half_tiles // 2
+    # The columns that fit the section under TWO_TILE_ROWS tile-rows, and for the [32, 32] tiles
+    # half as many again, which is not a whole number of sections.
+    full_columns = full_tiles // TWO_TILE_ROWS
+    half_columns = half_tiles // TWO_TILE_ROWS
+    uneven_columns = full_columns + full_columns // 2
     return [
         (1, 1, 1, TILE_DIM),
         (full_tiles, 1, 2, TILE_DIM),
         (1, full_tiles, 1, TILE_DIM),
-        (full_columns, 2, 4, TILE_DIM),
-        (DEST_SECTIONS_OF_WIDE_OUTPUT * full_columns, 2, 2, TILE_DIM),
-        (3 * full_columns // 2, 2, 2, TILE_DIM),
+        (full_columns, TWO_TILE_ROWS, 4, TILE_DIM),
+        (DEST_SECTIONS_OF_WIDE_OUTPUT * full_columns, TWO_TILE_ROWS, 2, TILE_DIM),
+        (uneven_columns, TWO_TILE_ROWS, 2, TILE_DIM),
         (half_tiles, 1, 2, HALF_TILE_ROWS),
         (3, 2, 3, HALF_TILE_ROWS),
-        (DEST_SECTIONS_OF_WIDE_OUTPUT * half_columns, 2, 2, HALF_TILE_ROWS),
+        (DEST_SECTIONS_OF_WIDE_OUTPUT * half_columns, TWO_TILE_ROWS, 2, HALF_TILE_ROWS),
         (3, 4, 2, SHORT_IN0_TILE_ROWS),
         (2, 3, 9, 1),
     ]
