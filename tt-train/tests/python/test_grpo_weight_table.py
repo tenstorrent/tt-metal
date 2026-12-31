@@ -9,6 +9,8 @@ from __future__ import annotations
 import gc
 import json
 import math
+import os
+import stat
 from typing import Dict, Sequence, Tuple
 
 import pytest
@@ -323,8 +325,9 @@ def test_build_weight_chunk_table_readback_and_protobuf_roundtrip(tmp_path):
     restored = disagg.import_from_protobuf_file(pb_path)
     assert restored.num_configs() == table.num_configs()
     assert restored.total_entries() == table.total_entries()
-    # Atomic write must not leave stray temp files alongside the exported protobuf.
+    # Atomic write must not leave stray temp files alongside the exported protobuf and must be world-readable.
     assert [p.name for p in tmp_path.iterdir()] == ["weights.pb"]
+    assert stat.S_IMODE(os.stat(pb_path).st_mode) == 0o644
     assert len(summary.layout_digest) == 64
 
     # Slot 0 and slot 1 must assign the exact same (key, bank, pad_relative_offset, size) to every (cfg_id, pos).
@@ -422,6 +425,19 @@ def test_weight_table_layout_digest_detects_shape_swap_and_bank_mismatch(expect_
 
     with expect_error(RuntimeError, "missing canonical weight table layout digest"):
         weight_table.verify_matching_weight_table_layout(digest_8, "")
+    with expect_error(RuntimeError, "missing canonical weight table layout digest"):
+        weight_table.verify_matching_weight_table_layout(digest_8, None)
+    with expect_error(RuntimeError, "missing canonical weight table layout digest"):
+        weight_table.verify_matching_weight_table_layout(None, digest_8)
+
+    spec = [("w", (1, 1, 32, 32), (1, 1, 32, 32))]
+    for bad_max_chunk in (0, -weight_table.BF16_TILE_BYTES, 1000, True):
+        with expect_error(ValueError, "positive multiple of 2048"):
+            weight_table.compute_weight_table_layout_digest(spec, num_dram_banks=8, max_chunk_bytes=bad_max_chunk)
+
+    for bad_banks in (0, -1, False):
+        with expect_error(ValueError, "num_dram_banks must be a positive integer"):
+            weight_table.compute_weight_table_layout_digest(spec, num_dram_banks=bad_banks)
 
 
 def test_build_weight_chunk_table_rejects_bad_inputs(expect_error):

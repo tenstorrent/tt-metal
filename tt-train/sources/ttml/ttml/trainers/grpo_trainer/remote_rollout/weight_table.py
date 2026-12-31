@@ -66,7 +66,14 @@ def _relative_bank_chunks_for_padded_shape(
     tier_sizes: Sequence[int],
 ) -> Dict[int, List[Tuple[int, int]]]:
     """Return base-address-independent ``{tier_bytes: [(bank, relative_offset), ...]}`` for ``padded``."""
-    if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
+    if isinstance(num_banks, bool) or not isinstance(num_banks, int) or num_banks <= 0:
+        raise ValueError(f"num_banks must be a positive integer, got {num_banks!r}")
+    if (
+        len(padded) < 2
+        or any(isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in padded)
+        or padded[-2] % TILE_HEIGHT != 0
+        or padded[-1] % TILE_WIDTH != 0
+    ):
         raise ValueError(f"unexpected tile padded_shape={list(padded)}")
     num_tiles = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
     by_tier: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
@@ -101,6 +108,8 @@ def compute_weight_table_layout_digest(
     chunk order so sender and receiver tables can reject any layout mismatch before
     transferring bytes.
     """
+    if isinstance(num_dram_banks, bool) or not isinstance(num_dram_banks, int) or num_dram_banks <= 0:
+        raise ValueError(f"num_dram_banks must be a positive integer, got {num_dram_banks!r}")
     tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
     per_tier_chunks: Dict[int, List[List[int]]] = {tb: [] for tb in tier_sizes}
     normalized_specs: List[Dict[str, Any]] = []
@@ -146,8 +155,8 @@ def compute_weight_table_layout_digest(
 
 
 def verify_matching_weight_table_layout(
-    sender_layout_digest: str,
-    receiver_layout_digest: str,
+    sender_layout_digest: Optional[str],
+    receiver_layout_digest: Optional[str],
     *,
     context: str = "weight transfer",
 ) -> None:
@@ -279,6 +288,13 @@ def _num_dram_banks(device: Any) -> int:
 
 def _resolve_chunk_tiers(max_chunk_bytes: int) -> Tuple[int, ...]:
     """Return descending tile-aligned chunk-size tiers capped at ``max_chunk_bytes``."""
+    if (
+        isinstance(max_chunk_bytes, bool)
+        or not isinstance(max_chunk_bytes, int)
+        or max_chunk_bytes <= 0
+        or max_chunk_bytes % BF16_TILE_BYTES != 0
+    ):
+        raise ValueError(f"max_chunk_bytes must be a positive multiple of {BF16_TILE_BYTES}, got {max_chunk_bytes}")
     tiers = [t for t in DEFAULT_CHUNK_TIERS if t <= max_chunk_bytes]
     if max_chunk_bytes not in tiers:
         tiers.insert(0, max_chunk_bytes)
@@ -302,31 +318,22 @@ def _tensor_bank_chunks(
         raise ValueError(f"expected buffer_aligned_page_size == {BF16_TILE_BYTES}, got {page_size}")
 
     padded = [int(d) for d in device_tensor.padded_shape]
-    if len(padded) < 2 or padded[-2] % TILE_HEIGHT != 0 or padded[-1] % TILE_WIDTH != 0:
-        raise ValueError(f"unexpected tile padded_shape={padded}")
-    num_tiles = math.prod(padded) // (TILE_HEIGHT * TILE_WIDTH)
     base_addr = int(device_tensor.buffer_address())
     if base_addr < 0 or base_addr % DRAM_ALIGNMENT_BYTES != 0:
         raise ValueError(f"DRAM buffer_address 0x{base_addr:x} is not {DRAM_ALIGNMENT_BYTES}B-aligned")
 
-    by_tier: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
-    for bank in range(num_banks):
-        if bank >= num_tiles:
-            break
-        tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
-        remaining = tiles_on_bank * BF16_TILE_BYTES
-        if base_addr + remaining > (1 << 32):
-            raise ValueError(
-                f"DRAM bank {bank} range [0x{base_addr:x}, 0x{base_addr + remaining:x}) exceeds 32-bit offset space"
-            )
-        offset = base_addr
-        for tb in tier_sizes:
-            while remaining >= tb:
-                by_tier[tb].append((bank, offset))
-                offset += tb
-                remaining -= tb
-        if remaining != 0:
-            raise RuntimeError(f"non-zero bank remainder {remaining} bytes after tier decomposition {tier_sizes}")
+    rel_by_tier = _relative_bank_chunks_for_padded_shape(padded, num_banks=num_banks, tier_sizes=tier_sizes)
+    by_tier: Dict[int, List[Tuple[int, int]]] = {}
+    for tb in tier_sizes:
+        chunks: List[Tuple[int, int]] = []
+        for bank, rel_offset in rel_by_tier[tb]:
+            offset = base_addr + rel_offset
+            if offset + tb > (1 << 32):
+                raise ValueError(
+                    f"DRAM bank {bank} range [0x{offset:x}, 0x{offset + tb:x}) exceeds 32-bit offset space"
+                )
+            chunks.append((bank, offset))
+        by_tier[tb] = chunks
     return by_tier
 
 
@@ -386,13 +393,7 @@ def build_weight_chunk_table(
     pb_path:
         If given, serialize the table to this path via ``export_to_protobuf_file``.
     """
-    if (
-        isinstance(max_chunk_bytes, bool)
-        or not isinstance(max_chunk_bytes, int)
-        or max_chunk_bytes <= 0
-        or max_chunk_bytes % BF16_TILE_BYTES != 0
-    ):
-        raise ValueError(f"max_chunk_bytes must be a positive multiple of {BF16_TILE_BYTES}, got {max_chunk_bytes}")
+    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
     if not slot_pads:
         raise ValueError("slot_pads must be non-empty")
 
@@ -421,7 +422,6 @@ def build_weight_chunk_table(
             seen_nodes.add(node_key)
             fabric_nodes.append(node)
 
-    tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
     expected_shapes: Dict[str, Tuple[Tuple[int, ...], Tuple[int, ...]]] = {}
     per_slot_tiers: List[Dict[int, List[Tuple[int, int]]]] = []
     for slot_idx, pad_dict in enumerate(slot_pads):
@@ -511,6 +511,7 @@ def build_weight_chunk_table(
         os.close(fd)
         try:
             disagg.export_to_protobuf_file(table, tmp_path)
+            os.chmod(tmp_path, 0o644)
             os.replace(tmp_path, pb_dest)
         except BaseException:
             if os.path.exists(tmp_path):
