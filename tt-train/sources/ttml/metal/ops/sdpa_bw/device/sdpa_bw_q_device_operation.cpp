@@ -43,9 +43,10 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         key_shape,
         value_shape);
 
+    // The sequence lengths may differ (checked against the mask type below).
     TT_FATAL(
-        query_shape[0] == key_shape[0] && query_shape[2] == key_shape[2],
-        "Batch and sequence dimensions must match between query {} and key {}",
+        query_shape[0] == key_shape[0],
+        "Batch dimensions must match between query {} and key {}",
         query_shape,
         key_shape);
 
@@ -135,6 +136,20 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         kH);
 
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
+    // Queries may attend keys of another length unless the mask is causal (its diagonal pairs row i of Q with row i of
+    // K).
+    TT_FATAL(
+        qS == kS || operation_attributes.mask_type != AttentionMaskType::Causal,
+        "A causal mask needs equal query and key lengths; got {} and {}. Pass an arbitrary mask instead.",
+        qS,
+        kS);
+
+    const uint32_t heads_per_item = operation_attributes.heads_per_item;
+    TT_FATAL(
+        heads_per_item == 0U || (qH / kH) % heads_per_item == 0U,
+        "SDPABackwardQ: heads_per_item {} must divide the {} query heads per key/value head",
+        heads_per_item,
+        qH / kH);
 
     TT_FATAL(qE == kE, "Query and Key must have the same embedding dimension. Got qEmbd={}, kEmbd={}", qE, kE);
 
@@ -149,7 +164,7 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
         grad_output_shape,
         value_shape);
 
-    // Validate mask shape if provided - must be (1, 1, S, S)
+    // Validate mask shape if provided - must be (1, 1, Sq, Sk)
     if (tensor_args.attn_mask.has_value()) {
         const auto& mask = tensor_args.attn_mask.value();
         check_device_tensor(mask, "SDPABackwardQ", "attn_mask", any_memory_layout);
@@ -159,24 +174,24 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
 
         TT_FATAL(
             mB == 1 && mH == 1,
-            "Attention mask must have shape (1, 1, S, S) for broadcasting. "
+            "Attention mask must have shape (1, 1, Sq, Sk) for broadcasting. "
             "Got mask shape ({}, {}, {}, {}). "
-            "Full (B, H, S, S) masks will be supported in a future PR.",
+            "Full (B, H, Sq, Sk) masks will be supported in a future PR.",
             mB,
             mH,
             mS1,
             mS2);
 
         TT_FATAL(
-            mS1 == qS && mS2 == qS,
-            "Attention mask sequence dimensions must match query sequence length. "
+            mS1 == qS && mS2 == kS,
+            "Attention mask must be (1, 1, query length, key length). "
             "Got mask shape ({}, {}, {}, {}), expected (1, 1, {}, {})",
             mB,
             mH,
             mS1,
             mS2,
             qS,
-            qS);
+            kS);
     }
 
     // Validate mask type and mask tensor consistency
@@ -337,7 +352,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
-    const std::optional<ttnn::Tensor>& preallocated_grad_gate) {
+    const std::optional<ttnn::Tensor>& preallocated_grad_gate,
+    uint32_t heads_per_item) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -352,7 +368,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .grad_query = true,
             .u_scaler = true,
             .grad_gate = gate.has_value(),
-            .gated_grad_output = gate.has_value()})};
+            .gated_grad_output = gate.has_value()}),
+        .heads_per_item = heads_per_item};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,

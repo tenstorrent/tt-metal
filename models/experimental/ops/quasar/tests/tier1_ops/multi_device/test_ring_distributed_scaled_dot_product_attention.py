@@ -26,34 +26,34 @@ CASES = [
         "op": "ttnn.transformer.ring_distributed_scaled_dot_product_attention",
         "models": ["llama3.3-70b-galaxy"],
         "phase": "prefill",
-        "mesh": {"shape": [8, 4], "skus": ["wh_galaxy_perf"]},
+        "mesh": {"shape": [1, 2], "skus": ["wh_galaxy_perf"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": None, "dim": 2, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": None, "dim": 2, "ring_size": 2},
         "args": [
             {
                 "k": "t",
-                "shape": [1, 2, 256, 128],
+                "shape": [1, 2, 128, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {
                 "k": "t",
-                "shape": [1, 1, 256, 128],
+                "shape": [1, 1, 128, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
             {
                 "k": "t",
-                "shape": [1, 1, 256, 128],
+                "shape": [1, 1, 128, 128],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
         ],
         "kwargs": {
-            "ring_size": {"k": "lit", "v": 4},
+            "ring_size": {"k": "lit", "v": 2},
             "scale": {"k": "lit", "v": 0.08838834764831845},
             "compute_kernel_config": {
                 "k": "cfg",
@@ -82,10 +82,10 @@ CASES = [
             " >= 2*ring_size; per-device 2 chunks of 32 = q_chunk), 2 q heads / 1 kv head (GQ"
             "A kept), grid 2x1; bf8 -> BF16 (op rejects MX) || original: ring-distributed cau"
             "sal SDPA across the 4 columns (each device computes 2 balanced q-chunks); SDPA g"
-            "rid assumed (7,10) [S=2048, use_prefetcher=True] | shrink: no smaller config fou"
-            "nd that preserves the key; kept original (fits 8x4)"
+            "rid assumed (7,10) [S=2048, use_prefetcher=True] | shrink: ring_size 4 -> 2, mes"
+            "h [8, 4] -> [1, 2], seq 256 -> 128 (same chunks per device)"
         ),
-        "id": "00_1x2x256x128_bf16_i-dram_mesh8x4_ec5497",
+        "id": "00_1x2x128x128_bf16_i-dram_mesh1x2_ec5497",
         "kernel_key": ["RingDistributedSDPAProgramFactory", "multi_device(see CCL inventory)"],
         "covers": {
             "models": ["llama3.3-70b-galaxy", "qwen3-32b-galaxy"],

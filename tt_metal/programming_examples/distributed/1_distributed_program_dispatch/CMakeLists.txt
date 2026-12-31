@@ -5,6 +5,7 @@ target_link_libraries(
     distributed_program_dispatch
     PUBLIC
         tt_metal
+        ProgrammingExamples::Common
         pthread
 )
 

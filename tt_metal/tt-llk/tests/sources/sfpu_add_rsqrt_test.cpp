@@ -47,6 +47,10 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#ifndef SFPU_TEST_ITERATIONS
+#define SFPU_TEST_ITERATIONS 8
+#endif
+
 static constexpr ckernel::DstSync DST_SYNC = ckernel::DstSync::SyncHalf;
 
 #ifdef LLK_TRISC_UNPACK
@@ -60,13 +64,17 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const Operand& buffer_A         = params.buffer_A;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
+    const Operand& buffer_A = params.buffer_A;
 #endif
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
 
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
@@ -123,7 +131,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     {
         START_PERF_MEASURE("INIT")
@@ -184,13 +191,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // sfpu_binary_test.cpp for the same reason.
                 _llk_math_eltwise_unary_datacopy_uninit_<BroadcastType::NONE, unpack_to_dest>();
 
-                // ITERATIONS=8 with VectorMode::RC is exactly what add_rsqrt_tile dispatches.
+                // The default of 8 iterations with VectorMode::RC is exactly what add_rsqrt_tile dispatches.
                 _llk_math_eltwise_unary_sfpu_params_(
                     []
                     {
                         ckernel::sfpu::calculate_add_rsqrt<
                             APPROX_MODE,
-                            8 /* ITERATIONS */,
+                            SFPU_TEST_ITERATIONS,
                             is_fp32_dest_acc_en,
                             SFPU_FAST_APPROX,
                             SFPU_TYPED_BF16_STORE,
@@ -222,13 +229,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const Operand& buffer_Res       = params.buffer_Res;
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
+    const Operand& buffer_Res = params.buffer_Res;
 #endif
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }

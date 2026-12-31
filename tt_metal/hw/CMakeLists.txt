@@ -136,6 +136,32 @@ if(NOT ${GPP_VERSION} STREQUAL "${SFPI_version}")
     endif()
 endif()
 
+execute_process(
+    COMMAND
+        ${GPP_CMD} -dumpfullversion
+    OUTPUT_STRIP_TRAILING_WHITESPACE
+    OUTPUT_VARIABLE _SFPI_GCC_VERSION
+    COMMAND_ERROR_IS_FATAL ANY
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_DIR
+            "${SFPI_BASE}/sfpi"
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_GPP
+            "${GPP_CMD}"
+)
+set_property(
+    GLOBAL
+    PROPERTY
+        TT_SFPI_GCC_VERSION
+            "${_SFPI_GCC_VERSION}"
+)
+
 if(NOT TT_USE_SYSTEM_SFPI)
     # Check each executable is loadable, as the user might not have installed the dependencies
     # \tlibcsfml-window.so.2.2 => not found
@@ -145,17 +171,26 @@ if(NOT TT_USE_SYSTEM_SFPI)
         "${SFPI_BASE}/sfpi/compiler/bin/*"
         "${SFPI_BASE}/sfpi/compiler/libexec/gcc/riscv-tt-elf/*/*"
     )
+    # Without these the pipeline below finds nothing and the check passes silently
+    find_program(SFPI_CHECK_FILE file NO_CACHE)
+    find_program(SFPI_CHECK_LDD ldd NO_CACHE)
+    if(NOT SFPI_CHECK_FILE OR NOT SFPI_CHECK_LDD)
+        message(
+            FATAL_ERROR
+            "The SFPI dependency check needs file(1) and ldd(1). Install the missing one (install_dependencies.sh installs file)."
+        )
+    endif()
     execute_process(
         COMMAND
             echo ${SFPI_BINARIES}
         COMMAND
             sed "s/;/ /g"
         COMMAND
-            xargs file
+            xargs ${SFPI_CHECK_FILE}
         COMMAND
             sed -e "/ELF ..-bit .SB executable,/{s/:.*//;p}" -e d
         COMMAND
-            xargs ldd -d
+            xargs ${SFPI_CHECK_LDD} -d
         COMMAND
             sed -e "/=> not found/p" -e "/undefined symbol/{s/\t(.*)$//;p}" -e d
         COMMAND
@@ -596,6 +631,7 @@ file(GLOB_RECURSE quasar_kernels ckernels/quasar/*.h)
 # Kernels split into .inc fragments are globbed like the .h above, so a new kernel needs no sources.cmake line.
 file(GLOB_RECURSE blackhole_kernel_fragments ckernels/blackhole/*.inc)
 file(GLOB_RECURSE wormhole_kernel_fragments ckernels/wormhole_b0/*.inc)
+file(GLOB_RECURSE quasar_kernel_fragments ckernels/quasar/*.inc)
 
 include(sources.cmake)
 # A compute API header is installed without its own sources.cmake line; the listed ones stay listed.
@@ -630,6 +666,7 @@ target_sources(
             ${quasar_kernels}
             ${blackhole_kernel_fragments}
             ${wormhole_kernel_fragments}
+            ${quasar_kernel_fragments}
             ${HW_JIT_API_HEADERS}
         FILE_SET toolchain
         TYPE HEADERS

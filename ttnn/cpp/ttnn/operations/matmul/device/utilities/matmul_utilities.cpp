@@ -24,6 +24,23 @@
 
 namespace ttnn::operations::matmul::utilities {
 
+bool fused_bias_sharded_like_dram_width_sharded_in1(
+    const tt::tt_metal::TensorSpec& bias_spec, const tt::tt_metal::TensorSpec& in1_spec) {
+    const auto is_dram_width_sharded = [](const tt::tt_metal::MemoryConfig& memory_config) {
+        return memory_config.buffer_type() == tt::tt_metal::BufferType::DRAM &&
+               memory_config.memory_layout() == tt::tt_metal::TensorMemoryLayout::WIDTH_SHARDED &&
+               memory_config.shard_spec().has_value();
+    };
+    if (!is_dram_width_sharded(bias_spec.memory_config()) || !is_dram_width_sharded(in1_spec.memory_config())) {
+        return false;
+    }
+    const auto& bias_shard_spec = bias_spec.memory_config().shard_spec().value();
+    const auto& in1_shard_spec = in1_spec.memory_config().shard_spec().value();
+    return bias_shard_spec.grid == in1_shard_spec.grid && bias_shard_spec.orientation == in1_shard_spec.orientation &&
+           bias_shard_spec.shape[1] == in1_shard_spec.shape[1] &&
+           bias_spec.tile().get_width() == in1_spec.tile().get_width();
+}
+
 uint32_t get_estimated_size_of_cbs(
     uint32_t per_core_M,
     uint32_t per_core_N,

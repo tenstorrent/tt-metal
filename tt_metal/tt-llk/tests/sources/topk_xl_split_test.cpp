@@ -66,13 +66,12 @@ inline void topk_xl_split_perf_unpack_mock(std::uint32_t elements)
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        // Padding sources first: math sends the tile address only after the padding has used them.
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_unpack_stream_set_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        _perf_unpack_to_dest_handshakes();
     }
     else
     {
@@ -86,7 +85,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
 #endif
     const std::uint32_t src_format = formats.unpack_A_src;
@@ -94,7 +92,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(src_format, src_format, dst_format, dst_format, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+            src_format, src_format, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
         ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
         PROFILER_SYNC();
     }
@@ -179,11 +178,11 @@ inline void topk_xl_split_perf_math_drain_copy(std::uint32_t elements, std::uint
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
             return;
         }
-        math_unpack_to_dest_math_ready();
         if (elements < ELEMENTS_PER_TILE)
         {
             _perf_math_stream_clear_valid<true, true, PERF_RUN_TYPE>(1);
         }
+        math_unpack_to_dest_math_ready();
         math::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_tile);
         math::math_unpack_to_dest_tile_ready();
     }
@@ -284,7 +283,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
 #endif
     const std::uint32_t math_format = formats.math;
 
@@ -353,14 +351,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+            formats.pack_src, formats.pack_dst, 16 * 16 * 4 /* tile_size */, ckernel::DEFAULT_TENSOR_SHAPE);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
         topk_xl_split::wait_start();
         PROFILER_SYNC();
@@ -391,7 +388,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         {
                             _llk_packer_wait_for_math_done_();
                         }
-                        _llk_pack_mop_config_<PackMode::Default, false /* zero_output */>(FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES, 1 /* num_tiles */);
+                        _llk_pack_mop_config_<PackMode::Default, false /*zero_output*/>(
+                            ckernel::tensor_shape_from_legacy_pack_geometry(FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES), 1 /*num_tiles*/);
                         for (std::uint32_t t = 0; t < 2 * TILES_PER_SEQ; t++)
                         {
                             _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(t, L1_ADDRESS(buffer_Res[2 * TILES_PER_SEQ * r + t]));

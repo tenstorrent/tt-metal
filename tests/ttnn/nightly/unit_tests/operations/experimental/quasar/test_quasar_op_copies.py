@@ -54,18 +54,11 @@ QUASAR_OP_COPIES = (
             "attn_res_block_mix",
             "attn_res_block_stats",
             "attn_res_gather_softmax",
-            "attn_res_weighted_reduce_nc",
             "combine",
-            "combine_fabric2d",
             "compressor_state_exchange",
             "csa_compressor",
             "dispatch",
-            "dispatch_fabric2d",
-            "dispatch_fabric2d_buffers",
             "extract",
-            "hybrid_routed_expert_moe",
-            "hybrid_routed_expert_moe_channel_semaphore_count",
-            "hybrid_routed_expert_moe_forwarding_buffer",
             "inbound_socket_service_sync",
             "insert",
             "masked_bincount",
@@ -73,7 +66,6 @@ QUASAR_OP_COPIES = (
             "moe_fused_swiglu",
             "moe_grouped_topk",
             "moe_hash_gate",
-            "moe_padding_config",
             "offset_cumsum",
             "outbound_socket_service_sync",
             "pack_scaled_fp8_kv_cache",
@@ -81,7 +73,6 @@ QUASAR_OP_COPIES = (
             "per_token_cast_to_fp8",
             "post_combine_reduce",
             "rotary_embedding_indexed",
-            "routed_expert_ffn",
             "unified_routed_expert_moe",
             "update_padded_kv_cache",
             "zero_padded_kv_cache",
@@ -92,8 +83,6 @@ QUASAR_OP_COPIES = (
         for name in (
             "affine_exclusive_scan",
             "chain_affine_transforms",
-            "entry_correction",
-            "indexed_entry_copy",
             "prepare_chunk_recurrence",
             "qkv_causal_conv1d_silu",
             "qkv_causal_conv1d_silu_with_carry",
@@ -129,16 +118,6 @@ def test_quasar_upsample_nearest(device, layout, batch_size, channels, height, w
     assert_with_pcc(expected, actual, 0.9999)
 
 
-# 17x17 -> 4x3 becomes a 5x7 avg pool with stride (4, 6). On Wormhole the existing Quasar avg_pool2d (pool_generic)
-# returns garbage for any window of more than 16 elements with stride > 1, because it sums device memory that was
-# never cleared (the original ttnn.avg_pool2d does not). On a freshly opened device that memory happens to be zero,
-# so the case passes; after earlier tests it fails. Not strict for that reason.
-# Tracked in https://github.com/tenstorrent/tt-metal/issues/66262 (remove this xfail once it is fixed).
-_LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
-    reason="Quasar avg_pool2d reads uncleared memory for >16-element windows with stride > 1 (#66262)", strict=False
-)
-
-
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 @pytest.mark.parametrize(
     "pool_type, batch_size, channels, in_h, in_w, out_h, out_w",
@@ -147,7 +126,7 @@ _LARGE_WINDOW_AVG_POOL_XFAIL = pytest.mark.xfail(
         ("max", 1, 64, 14, 14, 7, 7),
         ("avg", 1, 128, 16, 16, 1, 1),
         ("max", 1, 128, 16, 16, 1, 1),
-        pytest.param("avg", 1, 32, 17, 17, 4, 3, marks=_LARGE_WINDOW_AVG_POOL_XFAIL),
+        ("avg", 1, 32, 17, 17, 4, 3),
         ("max", 1, 32, 17, 17, 4, 3),
     ],
 )
@@ -396,3 +375,108 @@ def test_quasar_std_var(device, dim, dtype, rtol, op):
     expected = getattr(torch, op)(x.double(), dim=dim, keepdim=True, correction=1)
     actual = ttnn.to_torch(getattr(ttnn.experimental.quasar, op)(tt_x, dim=dim, keepdim=True)).double()
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=1e-3)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize(
+    "in_channels, height, width, kernel, shard_layout",
+    [
+        (1024, 1, 32, (1, 5), ttnn.TensorMemoryLayout.HEIGHT_SHARDED),
+        (4864, 8, 8, (3, 7), ttnn.TensorMemoryLayout.BLOCK_SHARDED),
+    ],
+    ids=["height", "block"],
+)
+def test_quasar_conv2d_kernel_w_exceeds_noc_burst(device, in_channels, height, width, kernel, shard_layout):
+    """A kernel row longer than the 8192 B Wormhole NoC burst is read one stick at a time: 1024 channels x a 5-wide
+    kernel in the halo reader, and 608 channels per core x a 7-wide kernel in the 2D multicast readers. See
+    test_conv_kernel_w_exceeds_noc_burst for the original op."""
+    torch.manual_seed(0)
+    out_channels = 32
+    padding = (kernel[0] // 2, kernel[1] // 2)
+    x = torch.randn(1, in_channels, height, width, dtype=torch.bfloat16).float()
+    weight = torch.randn(out_channels, in_channels, *kernel, dtype=torch.bfloat16).float()
+    bias = torch.randn(1, 1, 1, out_channels, dtype=torch.bfloat16).float()
+    golden = torch.nn.functional.conv2d(x, weight, bias=bias.reshape(-1), padding=padding)
+
+    out, [out_h, out_w] = ttnn.experimental.quasar.conv2d(
+        input_tensor=ttnn.from_torch(x.permute(0, 2, 3, 1).contiguous(), dtype=ttnn.bfloat16, device=device),
+        weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
+        bias_tensor=ttnn.from_torch(bias, dtype=ttnn.bfloat16),
+        device=device,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=1,
+        input_height=height,
+        input_width=width,
+        kernel_size=kernel,
+        stride=(1, 1),
+        padding=padding,
+        dtype=ttnn.bfloat16,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, shard_layout=shard_layout),
+        compute_config=ttnn.init_device_compute_kernel_config(
+            device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, packer_l1_acc=True
+        ),
+        return_output_dim=True,
+    )
+    actual = ttnn.to_torch(ttnn.from_device(out)).reshape(1, out_h, out_w, -1)[..., :out_channels].permute(0, 3, 1, 2)
+    assert_with_pcc(golden, actual.float(), 0.998)
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 64 * 1024}], indirect=True)
+def test_quasar_conv_transpose2d_prepared_bias_output_padding(device):
+    """A bias prepared with output_padding has the layout conv_transpose2d gives a bias it prepares itself. See
+    test_conv_t2d_prepared_bias_output_padding for the original op."""
+    torch.manual_seed(0)
+    in_channels, out_channels, size = 32, 288, 3
+    x = torch.randn(1, in_channels, size, size, dtype=torch.bfloat16).float()
+    weight = torch.randn(in_channels, out_channels, 3, 3, dtype=torch.bfloat16).float()
+    bias = torch.randn(1, 1, 1, out_channels, dtype=torch.bfloat16).float()
+    golden = torch.nn.functional.conv_transpose2d(
+        x, weight, bias=bias.reshape(-1), stride=2, padding=1, output_padding=1
+    )
+    shared = dict(
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=1,
+        input_height=size,
+        input_width=size,
+        kernel_size=(3, 3),
+        stride=(2, 2),
+        padding=(1, 1),
+        output_padding=(1, 1),
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=ttnn.Conv2dConfig(weights_dtype=ttnn.bfloat16, output_layout=ttnn.TILE_LAYOUT),
+    )
+    prepared_bias = ttnn._ttnn.operations.experimental.quasar.prepare_conv_transpose2d_bias(
+        bias_tensor=ttnn.from_torch(bias, dtype=ttnn.bfloat16),
+        input_memory_config=ttnn.L1_MEMORY_CONFIG,
+        input_layout=ttnn.ROW_MAJOR_LAYOUT,
+        input_dtype=ttnn.bfloat16,
+        **shared,
+    )
+    x_tt = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).contiguous(), dtype=ttnn.bfloat16, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    out, [out_h, out_w], [weight_tt, own_bias] = ttnn.experimental.quasar.conv_transpose2d(
+        input_tensor=x_tt,
+        weight_tensor=ttnn.from_torch(weight, dtype=ttnn.bfloat16),
+        bias_tensor=ttnn.from_torch(bias, dtype=ttnn.bfloat16),
+        dtype=ttnn.bfloat16,
+        return_output_dim=True,
+        return_weights_and_bias=True,
+        **shared,
+    )
+    assert torch.equal(ttnn.to_torch(own_bias.cpu()), ttnn.to_torch(prepared_bias.cpu()))
+
+    out, [out_h, out_w] = ttnn.experimental.quasar.conv_transpose2d(
+        input_tensor=x_tt,
+        weight_tensor=weight_tt,
+        bias_tensor=prepared_bias,
+        dtype=ttnn.bfloat16,
+        return_output_dim=True,
+        **shared,
+    )
+    actual = ttnn.to_torch(ttnn.from_device(out)).reshape(1, out_h, out_w, -1)[..., :out_channels].permute(0, 3, 1, 2)
+    assert_with_pcc(golden, actual.float(), 0.99)

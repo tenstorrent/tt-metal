@@ -6,7 +6,7 @@
 #include <memory>
 #include <filesystem>
 #include "tt_metal/fabric/control_plane.hpp"
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <impl/context/metal_context.hpp>

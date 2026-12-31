@@ -204,9 +204,10 @@ class MiniMaxM3PrefillAdapter(PrefillModelAdapter):
 
                 media_embedding_reader = MooncakeEmbeddingReader.open(media_store_config)
             elif os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
-                from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+                from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
+                from models.demos.minimax_m3.multimodal import format as media_format
 
-                media_embedding_reader = StubEmbeddingReader(hf_config.hidden_size)
+                media_embedding_reader = StubEmbeddingReader(media_format, hf_config.hidden_size)
             else:
                 raise ValueError(
                     "PREFILL_MEDIA_MAX_REFS > 0 needs the media embedding store (PREFILL_MEDIA_STORE_MASTER) "

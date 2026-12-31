@@ -118,7 +118,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t unpack_size = params.TILE_SIZE_UNPACK_A;
     const Operand& input_a          = params.buffer_A;
@@ -135,7 +135,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         PROFILER_SYNC();
     }
     {
@@ -553,7 +558,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
 #else
     constexpr std::uint32_t loop_factor = LOOP_FACTOR;
@@ -708,7 +713,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t loop_factor = params.LOOP_FACTOR;
+    constexpr std::uint32_t loop_factor = LOOP_FACTOR;
     const std::uint32_t num_faces   = params.num_faces;
     const std::uint32_t pack_size   = params.TILE_SIZE_PACK;
     const Operand& output           = params.buffer_Res;
@@ -722,8 +727,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         // Every DEST tile is packed as uint16: the test compares bit patterns, so nothing may be
         // reformatted on the way out. Small ids are bf16 denormals and a float pack path would flush them.
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(ID_FORMAT, ID_FORMAT, pack_size, FACE_R_DIM, TILE_C_DIM, num_faces);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(ID_FORMAT, FACE_R_DIM, TILE_C_DIM, num_faces);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
+            ID_FORMAT, ID_FORMAT, pack_size, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
+        _llk_pack_init_wrapper_<PackMode::Default, false /*zero_output*/>(ID_FORMAT, ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_pack_dest_init_wrapper_<dest_sync, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }

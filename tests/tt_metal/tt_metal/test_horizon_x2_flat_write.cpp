@@ -141,6 +141,9 @@ bool flat_write_two_chips() {
 class HorizonX2FlatWriteFixture : public QuasarMeshDeviceSingleCardFixture {
 protected:
     void SetUp() override {
+        if (tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) != tt::ARCH::QUASAR) {
+            GTEST_SKIP() << "Not a Quasar device";
+        }
         if (!flat_write_two_chips()) {
             GTEST_SKIP() << "needs a horizon_x2 build with both chips visible";
         }
@@ -151,7 +154,19 @@ protected:
             mgd_path,
             {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
              {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
+        // With fabric disabled, setting the topology does not rebuild a control plane that already exists.
+        MetalContext::instance().initialize_control_plane();
         QuasarMeshDeviceSingleCardFixture::SetUp();
+    }
+
+    void TearDown() override {
+        for (auto& device : devices_) {
+            device->close();
+        }
+        id_to_device_.clear();
+        devices_.clear();
+        QuasarMeshDeviceSingleCardFixture::TearDown();
+        MetalContext::instance().set_default_fabric_topology();
     }
 };
 
@@ -161,6 +176,9 @@ protected:
     void create_devices() override { AnyDispatchMeshDeviceSingleCardFixture::create_devices({1}); }
 
     void SetUp() override {
+        if (tt::get_arch_from_string(tt::test_utils::get_umd_arch_name()) != tt::ARCH::QUASAR) {
+            GTEST_SKIP() << "Not a Quasar device";
+        }
         if (MetalContext::instance().get_cluster().number_of_devices() < 2) {
             GTEST_SKIP() << "needs a horizon_x2 build with both chips visible";
         }
@@ -171,7 +189,19 @@ protected:
             mgd_path,
             {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
              {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
+        // With fabric disabled, setting the topology does not rebuild a control plane that already exists.
+        MetalContext::instance().initialize_control_plane();
         QuasarMeshDeviceSingleCardFixture::SetUp();
+    }
+
+    void TearDown() override {
+        for (auto& device : devices_) {
+            device->close();
+        }
+        id_to_device_.clear();
+        devices_.clear();
+        QuasarMeshDeviceSingleCardFixture::TearDown();
+        MetalContext::instance().set_default_fabric_topology();
     }
 };
 

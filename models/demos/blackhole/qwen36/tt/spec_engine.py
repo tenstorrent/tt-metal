@@ -359,6 +359,8 @@ def spec_round_up(n, mult=32):
 
 # Verify row buckets below the decode width: a step whose live rows all sit below b replays the verify trace of b users.
 VERIFY_BUCKETS = (1, 2, 4)
+# Steps a smaller verify bucket must stay wanted before the engine leaves a larger one (avoids trace switches when the row count churns).
+VERIFY_BUCKET_HOLD = 16
 
 
 def verify_buckets(B):
@@ -370,6 +372,18 @@ def verify_bucket(buckets, active, B):
     """The smallest of ``buckets`` that holds every active row (row r needs a bucket above r), else B."""
     top = max((u for u, a in enumerate(active) if bool(a)), default=-1)
     return min((int(b) for b in buckets if int(b) > top), default=int(B))
+
+
+def held_bucket(want, cur, streak, smax, hold):
+    """Down-shift hold of the verify bucket. ``want`` is this step's bucket, ``cur`` the bucket now held (None: none).
+    A want at or above ``cur`` takes effect at once. A smaller want keeps ``cur`` until ``hold`` consecutive steps wanted
+    less; then the bucket drops to the largest want of that streak. Returns (bucket, streak, smax)."""
+    if cur is None or want >= cur:
+        return want, 0, 0
+    streak, smax = streak + 1, max(smax, want)
+    if streak >= hold:
+        return smax, 0, 0
+    return cur, streak, smax
 
 
 def spec_table_width(max_seq_len, draft_len, block_size=64):
@@ -508,7 +522,7 @@ def spec_memory_costs(
         + _tile_bytes([1, 1, rows, dim_frac], bf)  # rows_out (drafter feed)
         + _rm_bytes([1, 1, ids_lanes], i32)  # ids_out
     )
-    block_bytes = 2 * n_local_kv * int(block_size) * head_dim * int(kv_dtype_bytes)
+    block_bytes = round(2 * n_local_kv * int(block_size) * head_dim * kv_dtype_bytes)
     buckets = _MASK_BUCKETS_DEFAULT if mask_buckets is None else mask_buckets
     engine = (
         sum(_tile_bytes([1, 1, 1, b], bf) for b in buckets)  # _last_sel
@@ -526,7 +540,7 @@ def spec_memory_costs(
         groups = -(-n_gdn // max(1, L - n_gdn))  # MambaSpec groups: one GDN layer per attention layer slot each
         ctrl_words = -(-(1 + B + 2 * B * nv_tp) // 16) * 16
         fixed["gdn_verify"] = groups * (_rm_bytes([ctrl_words], i32) + _rm_bytes([B, 2 * T * nv_tp], i32))
-    per_token = {"mtp_kv": 2 * n_local_kv * head_dim * int(kv_dtype_bytes)}
+    per_token = {"mtp_kv": round(2 * n_local_kv * head_dim * kv_dtype_bytes)}
     for d in (per_seq, fixed, per_token):
         d["total"] = sum(d.values())
     return {"per_seq": per_seq, "fixed": fixed, "per_token": per_token}
@@ -547,7 +561,10 @@ def _device_bytes(t):
     if t is None:
         return 0
     shape = getattr(t, "padded_shape", None) or t.shape
-    return math.prod(int(d) for d in shape) * _elem_bytes(t.dtype)
+    n = math.prod(int(d) for d in shape)
+    if t.dtype == ttnn.bfloat8_b:  # block float: 1088 bytes per 1024-element tile (1024 mantissas + 64 exponents)
+        return n * 1088 // 1024
+    return n * _elem_bytes(t.dtype)
 
 
 class MTPSpecEngine:
@@ -1959,6 +1976,9 @@ class MTPBlockEngine(MTPSpecEngine):
         self.materialized_steps = 0  # chained verifies the engine built from a read predecessor instead
         self.prefills_over_pending = 0  # verifies a prefill ran behind before their propose
         self.verify_bucket_steps = {}  # users of the verify trace a step replayed -> verifies
+        self.verify_bucket_hold = VERIFY_BUCKET_HOLD  # down-shift hold in steps (0: none)
+        self._vb_cur = None  # the verify bucket held (users), None before the first step
+        self._vb_streak = self._vb_smax = 0  # consecutive steps that wanted less than _vb_cur, the largest such want
 
     def prepare_prefill(self, page_table):
         """Allocate the engine buffers and compile the drafter's prompt programs (the drafter KV warm and the last-row
@@ -2005,7 +2025,8 @@ class MTPBlockEngine(MTPSpecEngine):
     def _verify_bucket(self, active, read_logits=False, sample_plan=None):
         """The verify row bucket a step over ``active`` rows replays (verify_bucket over the captured ones; with
         ``sample_plan`` over those with a sampler trace), or None for the B-user trace; counts the step in
-        verify_bucket_steps."""
+        verify_bucket_steps. A held larger bucket (VERIFY_BUCKET_HOLD) runs rows past the live ones as inactive rows;
+        the logits verify takes the B-user trace and leaves the hold alone."""
         traces = getattr(self.model, "_vfy_bucket_traces", None) or {}
         if sample_plan is not None:
             sampled = getattr(self.model, "_vfy_bucket_sample_traces", None) or {}
@@ -2013,6 +2034,15 @@ class MTPBlockEngine(MTPSpecEngine):
         users = self.B
         if traces and not read_logits:
             users = verify_bucket(traces, active.tolist(), self.B)
+            if not bool(active.any()):
+                self._vb_cur, self._vb_streak, self._vb_smax = None, 0, 0
+            else:
+                users, streak, smax = held_bucket(
+                    users, self._vb_cur, self._vb_streak, self._vb_smax, self.verify_bucket_hold
+                )
+                if users != self.B and users not in traces:  # a held bucket without a trace for this step kind
+                    users, streak, smax = verify_bucket(traces, active.tolist(), self.B), 0, 0
+                self._vb_cur, self._vb_streak, self._vb_smax = users, streak, smax
         self.verify_bucket_steps[users] = self.verify_bucket_steps.get(users, 0) + 1
         return None if users == self.B else users
 

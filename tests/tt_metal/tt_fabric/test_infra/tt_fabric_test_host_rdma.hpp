@@ -31,8 +31,8 @@ std::optional<std::string> host_rdma_unsupported_reason(
     tt::tt_fabric::Topology topology, tt::tt_fabric::FabricTensixConfig fabric_tensix_config, bool needs_service);
 
 // One stream of host RDMA requests: the host asks the service on `src_chip` to copy `request_bytes` at a time from
-// the stimulus core's ring to the receiver's ring on `dst_node`, and to add `counter_increment` to the receiver's
-// counter once each request has landed.
+// the stimulus core's ring to the receiver's ring on `dst_node`. Each request counts on its flow's completion counter
+// at the destination's service once it has landed; the host then adds `counter_increment` to the receiver's counter.
 //
 // The stimulus kernel fills its ring and publishes how many requests are ready at `wrptr_addr`; the host publishes
 // how many have completed at `rdptr_addr`, which frees their slots for the kernel to refill.
@@ -57,6 +57,7 @@ struct HostRdmaFlow {
     // Destination: the receiver core.
     FabricNodeId dst_node{MeshId{0}, 0};
     ChipId dst_chip = 0;
+    tt_metal::distributed::MeshCoordinate dst_coord{0, 0};
     tt_metal::CoreCoord receiver_core;
     uint32_t receiver_ring_base = 0;
     uint32_t receiver_ring_bytes = 0;
@@ -70,6 +71,7 @@ struct HostRdmaFlow {
     uint32_t num_requests = 0;
 
     // Progress.
+    uint32_t completion_flow = 0;  // the destination counts this flow's requests apart from the others into it
     uint32_t issued = 0;
     uint32_t completed = 0;
     uint32_t validated = 0;
@@ -86,8 +88,8 @@ public:
     void add_flow(const HostRdmaFlow& flow) { flows_.push_back(flow); }
     bool has_flows() const { return !flows_.empty(); }
 
-    // Starts the host_rdma service on every chip a flow sends from, each on a one-chip submesh of `mesh_device`. Call
-    // with the fabric up and before the test's programs are launched. Does nothing without flows.
+    // Starts one service per local chip of `mesh_device`. Does nothing without host RDMA flows.
+    // Call with the fabric up and before launching the test's programs.
     void start_services(tt_metal::distributed::MeshDevice& mesh_device);
 
     // Returns once every request of every flow has completed, then stops the services. Does nothing without flows.
@@ -98,7 +100,6 @@ public:
 
 private:
     struct Service {
-        std::shared_ptr<tt_metal::distributed::MeshDevice> submesh;
         std::shared_ptr<host_rdma::HostRdmaService> service;
     };
 

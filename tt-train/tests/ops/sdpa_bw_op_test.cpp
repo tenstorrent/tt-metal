@@ -8,13 +8,14 @@
 
 #include <cmath>
 #include <functional>
+#include <initializer_list>
 #include <xtensor-blas/xlinalg.hpp>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
-#include "core/compute_kernel_config.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/common/sdpa_bw_grouping.hpp"
 #include "metal/operations.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
@@ -24,7 +25,6 @@
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
-#include "ttnn/operations/moreh/moreh_softmax_backward/moreh_softmax_backward.hpp"
 #include "ttnn/operations/reduction/generic/generic_reductions.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn_fixed/matmuls.hpp"
@@ -48,6 +48,18 @@ xt::xarray<float> generate_attn_mask(const xt::xarray<float>& query) {
     // Create causal mask (lower triangular) with shape (1, 1, S, S)
     xt::xarray<float> mask = xt::tril(xt::ones<float>({S, S}));
     return mask.reshape({1UL, 1UL, S, S});
+}
+
+// A (1, 1, Sq, Sk) mask that keeps about 70 percent of the scores at random. Row i also keeps key i % Sk, so that no
+// row is fully masked.
+xt::xarray<float> make_random_attn_mask(std::size_t Sq, std::size_t Sk, uint32_t seed) {
+    const auto uniform =
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sk}, 0.0F, 1.0F, seed);
+    xt::xarray<float> mask = xt::cast<float>(uniform > 0.3F);
+    for (std::size_t i = 0; i < Sq; ++i) {
+        mask(0, 0, i, i % Sk) = 1.0F;
+    }
+    return mask;
 }
 
 // Error analysis utility function
@@ -176,11 +188,12 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     const xt::xarray<float>& grad_output,
     const std::optional<xt::xarray<float>>& attn_mask = std::nullopt) {
     const auto shape = Q.shape();
-    const size_t B = shape[0], H = shape[1], S = shape[2], D = shape[3], intermediate_size = 32;
+    const size_t B = shape[0], H = shape[1], Sq = shape[2], D = shape[3], intermediate_size = 32;
     const size_t D_v = V.shape()[3];
 
     const auto kv_shape = K.shape();
-    const size_t G = kv_shape[1];  // number of KV heads (groups)
+    const size_t G = kv_shape[1];   // number of KV heads (groups)
+    const size_t Sk = kv_shape[2];  // key/value sequence length
 
     const float scale = 1.0F / std::sqrt(static_cast<float>(D));
 
@@ -191,11 +204,11 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
 
     // Step 2: Compute attention scores: S = Q_scaled @ K^T using xt::linalg::dot
     const xt::xarray<float> K_expanded = expand_kv_heads(K, H);
-    xt::xarray<float> scores = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> scores = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto q_slice = xt::view(Q_scaled, b, h, xt::all(), xt::all());    // (S, D)
-            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto q_slice = xt::view(Q_scaled, b, h, xt::all(), xt::all());    // (Sq, D)
+            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(scores, b, h, xt::all(), xt::all()) = xt::linalg::dot(q_slice, xt::transpose(k_slice));
         }
     }
@@ -207,27 +220,30 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     }
 
     // Step 4: Softmax over last dimension and store intermediates (loop-based for correctness)
-    xt::xarray<float> intermediates = xt::zeros<float>({B, H, S, intermediate_size});
-    xt::xarray<float> attention_weights = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> intermediates = xt::zeros<float>({B, H, Sq, intermediate_size});
+    xt::xarray<float> attention_weights = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            for (size_t i = 0; i < S; ++i) {
+            for (size_t i = 0; i < Sq; ++i) {
                 // Find max for numerical stability
                 float max_val = scores(b, h, i, 0);
-                for (size_t j = 1; j < S; ++j) {
+                for (size_t j = 1; j < Sk; ++j) {
                     max_val = std::max(max_val, scores(b, h, i, j));
                 }
                 // Compute exp and sum
                 float sum_exp = 0.0F;
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     float exp_val = std::exp(scores(b, h, i, j) - max_val);
                     attention_weights(b, h, i, j) = exp_val;
                     sum_exp += exp_val;
                 }
-                intermediates(b, h, i, 0) = max_val + std::log(sum_exp);
+                const float lse_val = max_val + std::log(sum_exp);
+                for (size_t col = 0; col < intermediates.shape()[3]; ++col) {
+                    intermediates(b, h, i, col) = lse_val;
+                }
 
                 // Normalize
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     attention_weights(b, h, i, j) /= sum_exp;
                 }
             }
@@ -237,13 +253,13 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     // Float forward output (P @ V_expanded): the bf16-free reference for the
     // kernel's forward attn_output. Composite (bf16) already drifts from this by
     // bf16 ULP, so this is what we should compare the kernel against for training.
-    xt::xarray<float> attn_output_float = xt::zeros<float>({B, H, S, D_v});
+    xt::xarray<float> attn_output_float = xt::zeros<float>({B, H, Sq, D_v});
     {
         const xt::xarray<float> V_expanded_fw = expand_kv_heads(V, H);
         for (size_t b = 0; b < B; ++b) {
             for (size_t h = 0; h < H; ++h) {
-                auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (S, S)
-                auto v_slice = xt::view(V_expanded_fw, b, h, xt::all(), xt::all());      // (S, D_v)
+                auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (Sq, Sk)
+                auto v_slice = xt::view(V_expanded_fw, b, h, xt::all(), xt::all());      // (Sk, D_v)
                 xt::view(attn_output_float, b, h, xt::all(), xt::all()) = xt::linalg::dot(p_slice, v_slice);
             }
         }
@@ -253,11 +269,11 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     const auto& dO = grad_output;
 
     // Step 4: dV = P^T @ dO using xt::linalg::dot, then reduce to groups
-    xt::xarray<float> dV_expanded = xt::zeros<float>({B, H, S, D_v});
+    xt::xarray<float> dV_expanded = xt::zeros<float>({B, H, Sk, D_v});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (S, S)
-            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());                // (S, D)
+            auto p_slice = xt::view(attention_weights, b, h, xt::all(), xt::all());  // (Sq, Sk)
+            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());                // (Sq, D)
             xt::view(dV_expanded, b, h, xt::all(), xt::all()) = xt::linalg::dot(xt::transpose(p_slice), do_slice);
         }
     }
@@ -265,27 +281,27 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
 
     // Step 5: dP = dO @ V^T using xt::linalg::dot
     const xt::xarray<float> V_expanded = expand_kv_heads(V, H);
-    xt::xarray<float> dP = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> dP = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());         // (S, D)
-            auto v_slice = xt::view(V_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto do_slice = xt::view(dO, b, h, xt::all(), xt::all());         // (Sq, D)
+            auto v_slice = xt::view(V_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(dP, b, h, xt::all(), xt::all()) = xt::linalg::dot(do_slice, xt::transpose(v_slice));
         }
     }
 
     // Step 6: Softmax backward (LOOP-BASED for correctness): dS = P * (dP - sum(P * dP))
-    xt::xarray<float> dS = xt::zeros<float>({B, H, S, S});
+    xt::xarray<float> dS = xt::zeros<float>({B, H, Sq, Sk});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            for (size_t i = 0; i < S; ++i) {
+            for (size_t i = 0; i < Sq; ++i) {
                 // Compute sum(P * dP) for this row
                 float sum_p_dp = 0.0F;
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     sum_p_dp += attention_weights(b, h, i, j) * dP(b, h, i, j);
                 }
                 // Compute dS = P * (dP - sum_p_dp)
-                for (size_t j = 0; j < S; ++j) {
+                for (size_t j = 0; j < Sk; ++j) {
                     dS(b, h, i, j) = attention_weights(b, h, i, j) * (dP(b, h, i, j) - sum_p_dp);
                 }
             }
@@ -296,21 +312,21 @@ std::vector<xt::xarray<float>> float_sdpa_backward(
     dS = dS * scale;
 
     // Step 7: dQ = dS @ K using xt::linalg::dot
-    xt::xarray<float> dQ = xt::zeros<float>({B, H, S, D});
+    xt::xarray<float> dQ = xt::zeros<float>({B, H, Sq, D});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());         // (S, S)
-            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (S, D)
+            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());         // (Sq, Sk)
+            auto k_slice = xt::view(K_expanded, b, h, xt::all(), xt::all());  // (Sk, D)
             xt::view(dQ, b, h, xt::all(), xt::all()) = xt::linalg::dot(ds_slice, k_slice);
         }
     }
 
     // Step 8: dK = dS^T @ Q using xt::linalg::dot, then reduce to groups
-    xt::xarray<float> dK_expanded = xt::zeros<float>({B, H, S, D});
+    xt::xarray<float> dK_expanded = xt::zeros<float>({B, H, Sk, D});
     for (size_t b = 0; b < B; ++b) {
         for (size_t h = 0; h < H; ++h) {
-            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());  // (S, S)
-            auto q_slice = xt::view(Q, b, h, xt::all(), xt::all());    // (S, D) - UNSCALED!
+            auto ds_slice = xt::view(dS, b, h, xt::all(), xt::all());  // (Sq, Sk)
+            auto q_slice = xt::view(Q, b, h, xt::all(), xt::all());    // (Sq, D) - UNSCALED!
             xt::view(dK_expanded, b, h, xt::all(), xt::all()) = xt::linalg::dot(xt::transpose(ds_slice), q_slice);
         }
     }
@@ -454,15 +470,7 @@ std::vector<ttnn::Tensor> composite_sdpa(
     ttnn::Tensor dL_dattention_weights =
         groups_shared_matmul(dL_dout, value, /*transpose_a=*/false, /*transpose_b=*/true);
 
-    auto dL_dscaled_dot = ttnn::moreh_softmax_backward(
-        attention_weights,
-        dL_dattention_weights,
-        /* axis */ 3,
-        /* output */ std::nullopt,
-        ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOp::SOFTMAX,
-        ttnn::operations::moreh::moreh_softmax_backward::MorehSoftmaxBackwardOpParallelizationStrategy::NONE,
-        /* output_mem_config */ std::nullopt,
-        /* compute_kernel_config */ core::ComputeKernelConfig::precise());
+    auto dL_dscaled_dot = ttml::metal::softmax_backward(attention_weights, dL_dattention_weights, /* axis */ 3);
     dL_dattention_weights.deallocate();
 
     dL_dscaled_dot =
@@ -500,6 +508,7 @@ std::vector<ttnn::Tensor> composite_sdpa(
 struct SDPABackwardTestConfig {
     uint32_t batch_size;
     uint32_t sequence_length;
+    uint32_t key_sequence_length = 0U;  // 0 means same as sequence_length (the query length)
     uint32_t query_dim;
     uint32_t key_value_dim;
     uint32_t value_dim = 0U;  // 0 means same as key_value_dim; total V dim = num_kv_heads * head_dim_v
@@ -524,6 +533,8 @@ struct SDPABackwardTestConfig {
     // gives s == 0.5 exactly.
     float gate_min = -2.0F;
     float gate_max = 2.0F;
+    // Forced grouping (0 = the program factory's pick).
+    ttml::metal::SDPABackwardProgramConfig program_config{};
 };
 
 void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
@@ -542,6 +553,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     const uint32_t qNH = config.num_query_heads;
     const uint32_t kvNH = config.num_kv_heads;
     const uint32_t S = config.sequence_length;
+    const uint32_t Sk = config.key_sequence_length > 0U ? config.key_sequence_length : S;
     const uint32_t qD = config.query_dim;
     const uint32_t kvD = config.key_value_dim;
     const uint32_t vD = config.value_dim > 0 ? config.value_dim / config.num_kv_heads : config.key_value_dim;
@@ -560,26 +572,34 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
 
     // Generate input tensors
     const std::array<std::size_t, 4> query_shape{B, qNH, S, qD};
-    const std::array<std::size_t, 4> kv_shape{B, kvNH, S, kvD};
+    const std::array<std::size_t, 4> kv_shape{B, kvNH, Sk, kvD};
 
     xt::xarray<float> query_tensor = ttml::test_utils::make_uniform_xarray<float>(query_shape, -1.0F, 1.0F, seed);
 
-    xt::xarray<float> key_tensor = ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed);
+    // Each input gets its own seed: the generator's values depend only on the seed and the position, so with equal
+    // head dims one seed would make dO == Q and V == K bit for bit, and a swapped operand would go unnoticed.
+    xt::xarray<float> key_tensor = ttml::test_utils::make_uniform_xarray<float>(kv_shape, -1.0F, 1.0F, seed + 1U);
 
-    const std::array<std::size_t, 4> value_shape{B, kvNH, S, vD};
-    xt::xarray<float> value_tensor = ttml::test_utils::make_uniform_xarray<float>(value_shape, -1.0F, 1.0F, seed);
+    const std::array<std::size_t, 4> value_shape{B, kvNH, Sk, vD};
+    xt::xarray<float> value_tensor = ttml::test_utils::make_uniform_xarray<float>(value_shape, -1.0F, 1.0F, seed + 2U);
 
-    // Create attention mask in kernel-expected format (1, 1, S, S) - broadcasted across batches/heads
+    // Create attention mask in kernel-expected format (1, 1, S, Sk) - broadcasted across batches/heads
     // For AttentionMaskType::None the kernel attends everywhere, so the float and composite
-    // references must see an all-ones mask. Causal and Arbitrary both use the lower-triangular mask.
-    xt::xarray<float> attn_mask_tensor = generate_attn_mask(query_tensor);
+    // references must see an all-ones mask. With equal lengths Causal and Arbitrary both use the
+    // lower-triangular mask; with unequal lengths (Arbitrary only) the mask is random, so every K tile
+    // is attended and no two rows share a mask.
+    xt::xarray<float> attn_mask_tensor;
     if (config.mask_type == ttml::metal::AttentionMaskType::None) {
-        attn_mask_tensor = xt::ones_like(attn_mask_tensor);
+        attn_mask_tensor = xt::ones<float>({std::size_t{1}, std::size_t{1}, std::size_t{S}, std::size_t{Sk}});
+    } else if (Sk == S) {
+        attn_mask_tensor = generate_attn_mask(query_tensor);
+    } else {
+        attn_mask_tensor = make_random_attn_mask(S, Sk, seed + 4U);
     }
 
     const std::array<std::size_t, 4> grad_output_shape{B, qNH, S, vD};
     xt::xarray<float> grad_output_tensor =
-        ttml::test_utils::make_uniform_xarray<float>(grad_output_shape, -1.0F, 1.0F, seed);
+        ttml::test_utils::make_uniform_xarray<float>(grad_output_shape, -1.0F, 1.0F, seed + 3U);
 
     const xt::xarray<float> scale_query_tensor = scale_tensor(query_tensor, scale_factor);
     const auto scaled_query = core::from_xtensor(scale_query_tensor, device);
@@ -594,8 +614,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     // Forward: Y = O * s with s = sigmoid(G), G shaped like grad_output (B, qNH, S, vD).
     // Backward receives dY (grad_output) and Y (attn_output). The ungated float reference below is
     // fed dO = dY * s, which is the gradient that reaches the attention block. The gate gradient
-    // is dG = dY * O * s * (1 - s). Use a different seed so G != dY (same shape, same seed would
-    // produce identical tensors and make the gate check vacuous).
+    // is dG = dY * O * s * (1 - s). G has its own seed too, so G != dY.
     const bool use_gate = config.use_gate;
     xt::xarray<float> gate_sigmoid;
     xt::xarray<float> effective_grad_output_tensor = grad_output_tensor;
@@ -604,7 +623,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
         const xt::xarray<float> gate_tensor =
             config.gate_min == config.gate_max ? xt::xarray<float>(xt::full_like(grad_output_tensor, config.gate_min))
                                                : ttml::test_utils::make_uniform_xarray<float>(
-                                                     grad_output_shape, config.gate_min, config.gate_max, seed + 1U);
+                                                     grad_output_shape, config.gate_min, config.gate_max, seed + 5U);
         gate_sigmoid = 1.0F / (1.0F + xt::exp(-gate_tensor));
         effective_grad_output_tensor = grad_output_tensor * gate_sigmoid;
         gate = core::from_xtensor(gate_tensor, device);
@@ -664,7 +683,10 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
         mask_type,
         mask_type == ttml::metal::AttentionMaskType::Arbitrary ? std::make_optional(attn_mask) : std::nullopt,
         dropout_probability,
-        gate);
+        gate,
+        /*preallocated_grad_gate=*/std::nullopt,
+        /*grads=*/{},
+        config.program_config);
 
     // Convert forward kernel outputs for comparison
     const xt::xarray<float> kernel_attn_output_cpu = core::to_xtensor(kernel_attn_output);
@@ -712,7 +734,7 @@ void run_sdpa_backward_test(const SDPABackwardTestConfig& config) {
     // whether the kernel is the outlier (vs composite which is also bf16).
     const bool fw_attn_output_matches_float =
         xt::allclose(kernel_attn_output_cpu, expected_float_attn_output, fw_rtol, fw_atol);
-    // Compare kernel intermediates (FP32 logsumexp) vs float reference (value at pos 0 only)
+    // Compare kernel intermediates (FP32 logsumexp) vs float reference, all 32 columns (the lse fills each)
     const bool fw_intermediates_matches = xt::allclose(kernel_intermediates_cpu, float_intermediates, fw_rtol, fw_atol);
 
     // Backward pass checks
@@ -1173,6 +1195,42 @@ INSTANTIATE_TEST_SUITE_P(
             .test_name = "NIGHTLY_Balanced_GQA_Causal",
             .mask_type = ttml::metal::AttentionMaskType::Causal,
             .use_gate = true}),
+    [](const ::testing::TestParamInfo<SDPABackwardTestConfig>& info) { return info.param.test_name; });
+
+// Forced grouping (several query heads per dQ item, several K/V rows per dK/dV item) against the float reference,
+// independently of the bitwise comparison with the one-head, one-row backward in SDPABackwardGroupingTest; the
+// one-head, one-row row checks that layout itself. 6 batches x 6 query heads (3 per K/V head) x 16 sequence tiles =
+// 576 Q rows and 6 x 2 x 16 = 192 K/V rows, more than the 130 cores of a p150, so both kernels pair rows.
+class SDPABackwardGroupedReferenceTest : public SDPABackwardGateTest {};
+
+TEST_P(SDPABackwardGroupedReferenceTest, MatchesReference) {
+    run_sdpa_backward_test(GetParam());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupedShapes,
+    SDPABackwardGroupedReferenceTest,
+    ::testing::Values(
+        SDPABackwardTestConfig{
+            .batch_size = 6U,
+            .sequence_length = 512U,
+            .query_dim = 64U,
+            .key_value_dim = 64U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .test_name = "NIGHTLY_Heads3_Rows2",
+            .mask_type = ttml::metal::AttentionMaskType::Causal,
+            .program_config = {.heads_per_item = 3U, .kv_rows_per_item = 2U}},
+        SDPABackwardTestConfig{
+            .batch_size = 6U,
+            .sequence_length = 512U,
+            .query_dim = 64U,
+            .key_value_dim = 64U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .test_name = "Heads1_Rows1",
+            .mask_type = ttml::metal::AttentionMaskType::Causal,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 1U}}),
     [](const ::testing::TestParamInfo<SDPABackwardTestConfig>& info) { return info.param.test_name; });
 
 // ========== Negative Shape-Mismatch Tests ==========
@@ -1646,6 +1704,7 @@ struct SDPABackwardSkipCase {
     uint32_t sequence_length = 64U;
     uint32_t qk_head_dim = 64U;
     uint32_t v_head_dim = 64U;
+    ttml::metal::SDPABackwardProgramConfig program_config{};
 };
 
 // gtest prints a failing row's parameter through this; without it the row prints as raw bytes.
@@ -1664,7 +1723,9 @@ struct SdpaBwSkipInputs {
     std::optional<ttnn::Tensor> gate;
 };
 
-SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_t seed) {
+// With run_forward = false the attention output and the intermediates are random too, for checks that only need the
+// shapes (no sdpa_fw launch).
+SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_t seed, bool run_forward = true) {
     using namespace ttml;
     auto* device = &autograd::ctx().get_device();
     const std::size_t B = c.batch_size, qNH = c.num_query_heads, kvNH = c.num_kv_heads, S = c.sequence_length;
@@ -1683,15 +1744,28 @@ SdpaBwSkipInputs make_sdpa_bw_skip_inputs(const SDPABackwardSkipCase& c, uint32_
     if (c.use_gate) {
         gate = uniform({B, qNH, S, c.v_head_dim}, -2.0F, 2.0F, seed + 4U);
     }
-    const auto fw =
-        metal::sdpa_fw(query, key, value, c.mask_type, attn_mask, 0.0F, /*return_intermediates=*/true, gate);
+    ttnn::Tensor attn_output;
+    ttnn::Tensor intermediates;
+    if (run_forward) {
+        const auto fw =
+            metal::sdpa_fw(query, key, value, c.mask_type, attn_mask, 0.0F, /*return_intermediates=*/true, gate);
+        attn_output = fw[0].value();
+        intermediates = fw[1].value();
+    } else {
+        constexpr std::size_t kIntermediateWidth = 32U;  // one logsumexp tile per query row
+        attn_output = uniform({B, qNH, S, c.v_head_dim}, -1.0F, 1.0F, seed + 5U);
+        intermediates = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+            ttml::test_utils::make_uniform_xarray<float>(
+                std::array<std::size_t, 4>{B, qNH, S, kIntermediateWidth}, -1.0F, 1.0F, seed + 6U),
+            device);
+    }
     return SdpaBwSkipInputs{
         .grad_output = uniform({B, qNH, S, c.v_head_dim}, -1.0F, 1.0F, seed + 3U),
-        .attn_output = fw[0].value(),
+        .attn_output = attn_output,
         .query = query,
         .key = key,
         .value = value,
-        .intermediates = fw[1].value(),
+        .intermediates = intermediates,
         .attn_mask = attn_mask,
         .gate = gate};
 }
@@ -1700,7 +1774,10 @@ using SdpaBwGrads = std::array<std::optional<ttnn::Tensor>, 4>;  // grad_Q, grad
 constexpr std::array<const char*, 4> kSdpaBwGradNames{"grad_Q", "grad_K", "grad_V", "grad_gate"};
 
 SdpaBwGrads run_sdpa_bw(
-    const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& in, const ttml::metal::SDPABackwardGrads& grads) {
+    const SDPABackwardSkipCase& c,
+    const SdpaBwSkipInputs& in,
+    const ttml::metal::SDPABackwardGrads& grads,
+    const ttml::metal::SDPABackwardProgramConfig& program_config = {}) {
     auto [dQ, dK, dV, dG] = ttml::metal::sdpa_bw(
         in.grad_output,
         in.attn_output,
@@ -1713,7 +1790,8 @@ SdpaBwGrads run_sdpa_bw(
         0.0F,
         in.gate,
         /*preallocated_grad_gate=*/std::nullopt,
-        grads);
+        grads,
+        program_config);
     return {std::move(dQ), std::move(dK), std::move(dV), std::move(dG)};
 }
 
@@ -1918,6 +1996,281 @@ INSTANTIATE_TEST_SUITE_P(
             .v_head_dim = 32U}),
     [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
 
+// ========== GQA reuse: several query heads per dQ item, several K/V rows per dK/dV item ==========
+// With causal light/heavy pairing a dQ work item can cover heads_per_item query heads of one K/V group (each K/V row
+// is read once for all of them) and a dK/dV work item kv_rows_per_item consecutive K/V rows (the Q-side suffix is read
+// once for all of them). Per head and per K/V row the kernels do the same arithmetic in the same order as with one, so
+// each row must match the one-head, one-row backward bit for bit; that backward is the one the reference tests above
+// check. The forced config must build new programs; a second input set, alive at the same time, must then hit the
+// cache and match its own one-head, one-row backward (override_runtime_arguments with the grouped work split).
+// Unless noted, 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows and 4 x 8 x 32 = 1024 Q rows, more than
+// there are cores; grouped, that is 1024 / 2 / 2 = 256 dQ pairs at two heads per item (several per core) but at most
+// 64 dK/dV pairs, one per core.
+
+class SDPABackwardGroupingTest : public SDPABackwardTest, public ::testing::WithParamInterface<SDPABackwardSkipCase> {};
+
+TEST_P(SDPABackwardGroupingTest, MatchesOneHeadOneRowBackward) {
+    using namespace ttml;
+    const SDPABackwardSkipCase& c = GetParam();
+    auto* device = &autograd::ctx().get_device();
+    device->enable_program_cache();
+    const uint32_t seed = autograd::ctx().get_generator()() ^ static_cast<uint32_t>(std::hash<std::string>{}(c.name));
+
+    const auto in_a = make_sdpa_bw_skip_inputs(c, seed);
+    const auto in_b = make_sdpa_bw_skip_inputs(c, seed + 10U);
+    const metal::SDPABackwardGrads grads{.query = c.grad_q, .key = c.grad_k, .value = c.grad_v, .gate = c.grad_gate};
+    const metal::SDPABackwardProgramConfig one_head_one_row{.heads_per_item = 1U, .kv_rows_per_item = 1U};
+    const auto ref_a = run_sdpa_bw(c, in_a, grads, one_head_one_row);
+    const auto ref_b = run_sdpa_bw(c, in_b, grads, one_head_one_row);
+
+    const auto entries_before = device->num_program_cache_entries();
+    const auto grouped_a = run_sdpa_bw(c, in_a, grads, c.program_config);
+    const auto entries_after_first = device->num_program_cache_entries();
+    // A picked config hashes as 0 and builds new programs whatever it resolves to, so only forced ones prove it.
+    if (c.program_config.heads_per_item != 0U && c.program_config.kv_rows_per_item != 0U) {
+        ASSERT_GT(entries_after_first, entries_before) << "the grouped run reused the one-head, one-row programs";
+    }
+    {
+        SCOPED_TRACE("first input set");
+        expect_requested_grads(c, grouped_a, ref_a);
+    }
+
+    const auto grouped_b = run_sdpa_bw(c, in_b, grads, c.program_config);
+    EXPECT_EQ(device->num_program_cache_entries(), entries_after_first)
+        << "second grouped run at identical shapes compiled a new program instead of hitting the cache";
+    {
+        SCOPED_TRACE("second input set (program-cache hit)");
+        expect_requested_grads(c, grouped_b, ref_b);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GroupingCases,
+    SDPABackwardGroupingTest,
+    ::testing::Values(
+        // The whole group of four heads per item, four K/V rows per item: rows past the item's first see the causal
+        // diagonal in later Q rows.
+        SDPABackwardSkipCase{
+            .name = "Heads4_Rows4",
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 4U}},
+        // Gated, V rows one tile wide: the per-head prologue pops dY, Y and G per head and keeps each head's gated dO
+        // for the K/V loop; the KV kernel's grouped rows read the gated dO.
+        SDPABackwardSkipCase{
+            .name = "Gate_Heads4_Rows2_SmallV",
+            .use_gate = true,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .v_head_dim = 32U,
+            .program_config = {.heads_per_item = 4U, .kv_rows_per_item = 2U}},
+        // Two heads per dQ item, two K/V rows per dK/dV item, with both grads. 8 batches x 4 K/V heads x 32 sequence
+        // tiles in items of two rows: 256 dK/dV pairs, several per core.
+        SDPABackwardSkipCase{
+            .name = "Heads2_Rows2_ManyPairsPerCore",
+            .batch_size = 8U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 4U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 2U}},
+        // An odd head count per item at head dim 256: the dQ and dK rows are two DST blocks each, so the heads' and
+        // rows' accumulator offsets cross blocks. 3 x 2 K/V heads x 32 tiles = 192 K/V rows, more than the 130 cores
+        // of a p150, so dK/dV pairs there too; 576 Q rows.
+        SDPABackwardSkipCase{
+            .name = "Heads3_Rows2_D256",
+            .batch_size = 3U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 3U, .kv_rows_per_item = 2U}},
+        // Multi-head attention (one query head per K/V head, so one head per dQ item) on 24 sequence tiles, not a
+        // power of two: 6 items of four rows per sequence. Q/K 192 wide and V 128 wide, as DeepSeek's MLA per chip:
+        // the Q/K rows take DST blocks of three tiles and the V rows of four.
+        SDPABackwardSkipCase{
+            .name = "MHA_Rows4_St24_QK192_V128",
+            .batch_size = 2U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 8U,
+            .sequence_length = 768U,
+            .qk_head_dim = 192U,
+            .v_head_dim = 128U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 4U}},
+        // Eight query heads per dQ item and eight K/V rows per dK/dV item, as GRPO Qwen3-32B picks on a p150's 130
+        // cores. 4 batches x 2 K/V heads x 32 sequence tiles = 256 K/V rows, so both kernels pair on 110 and 130 cores.
+        SDPABackwardSkipCase{
+            .name = "Heads8_Rows8",
+            .batch_size = 4U,
+            .num_query_heads = 16U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 8U, .kv_rows_per_item = 8U}},
+        // Without grad_Q the Q kernel only computes u_scaler, so its forced heads_per_item is ignored; the K/V rows
+        // are still grouped.
+        SDPABackwardSkipCase{
+            .name = "FrozenQ_HeadsIgnored_Rows2",
+            .grad_q = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 2U}},
+        // grad_Q alone: the grouped Q kernel without the u_scaler output; no KV kernel.
+        SDPABackwardSkipCase{
+            .name = "OnlyQ_Heads2",
+            .grad_k = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 2U, .kv_rows_per_item = 1U}},
+        // grad_K alone and grad_V alone on grouped K/V rows (the Q kernel without grad_Q is never paired).
+        SDPABackwardSkipCase{
+            .name = "OnlyK_Rows2",
+            .grad_q = false,
+            .grad_v = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 2U}},
+        SDPABackwardSkipCase{
+            .name = "OnlyV_Rows8",
+            .grad_q = false,
+            .grad_k = false,
+            .batch_size = 4U,
+            .num_query_heads = 8U,
+            .num_kv_heads = 2U,
+            .sequence_length = 1024U,
+            .program_config = {.heads_per_item = 1U, .kv_rows_per_item = 8U}},
+        // The per-chip Qwen3.8-27B TP4 shape (6 query heads per K/V head, head dim 256) at 8k:
+        // the whole group per dQ item and the pick's K/V rows.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Heads6",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 6U, .kv_rows_per_item = 0U}},
+        // The same shape with the program factory's picks.
+        SDPABackwardSkipCase{
+            .name = "NIGHTLY_Qwen_PerChip_8k_Picked",
+            .batch_size = 1U,
+            .num_query_heads = 6U,
+            .num_kv_heads = 1U,
+            .sequence_length = 8192U,
+            .qk_head_dim = 256U,
+            .v_head_dim = 256U,
+            .program_config = {.heads_per_item = 0U, .kv_rows_per_item = 0U}}),
+    [](const ::testing::TestParamInfo<SDPABackwardSkipCase>& info) { return info.param.name; });
+
+// What the cost model picks at the training shapes it changes, with every candidate fitting L1: on the 110 cores of a
+// p100 and the QuietBox 2, and on the 130 of a p150 (Merge Gate). The device rows above check that a pick runs
+// correctly, not which one it is; these pin it, so a change to the model's constants shows up here. Arguments as the
+// program factories pass them: the dQ pick takes batch * kv_heads * (St / 2) group pairs, the dK/dV pick as many row
+// pairs.
+TEST(SDPABackwardGroupingPickTest, PicksAtTrainingShapes) {
+    using namespace ttml::metal::sdpa_bw_grouping;
+    const auto fits_all = [](uint32_t) { return true; };
+    struct Pick {
+        uint32_t heads_per_item, kv_rows_per_item;
+    };
+    struct Shape {
+        const char* name;
+        uint32_t batch, q_heads, kv_heads, seq_len, qk_dim, v_dim;
+        Pick on_110, on_130;  // expected picks on 110 cores and on a p150's 130
+    };
+    for (const Shape& c : std::initializer_list<Shape>{
+             // Qwen3.8-27B TP4 per chip: grouped at 8k and 16k, one head and one row at 1k.
+             {"qwen3_8_tp4_s1k", 1U, 6U, 1U, 1024U, 256U, 256U, {1U, 1U}, {1U, 1U}},
+             {"qwen3_8_tp4_s8k", 1U, 6U, 1U, 8192U, 256U, 256U, {3U, 2U}, {6U, 2U}},
+             {"qwen3_8_tp4_s16k", 1U, 6U, 1U, 16384U, 256U, 256U, {6U, 4U}, {6U, 2U}},
+             // DeepSeek-V2-Lite 16B per chip: MHA (nothing to group in dQ), qk 192 / v 128.
+             {"deepseek_16b_s4k", 2U, 2U, 2U, 4096U, 192U, 128U, {1U, 4U}, {1U, 2U}},
+             // GRPO Qwen3-32B FSDP and the gated Qwen3.5 attention.
+             {"grpo_qwen3_32b_s1k", 8U, 64U, 8U, 1024U, 128U, 128U, {8U, 2U}, {8U, 8U}},
+             {"qwen3_5_gated_s1k", 1U, 16U, 4U, 1024U, 256U, 256U, {4U, 1U}, {2U, 1U}},
+         }) {
+        const uint32_t St = c.seq_len / 32U;
+        const uint64_t pairs = uint64_t{c.batch} * c.kv_heads * (St / 2U);
+        const uint32_t heads_per_group = c.q_heads / c.kv_heads;
+        for (const auto& [cores, expected] : {std::pair{110U, c.on_110}, std::pair{130U, c.on_130}}) {
+            SCOPED_TRACE(fmt::format("{} on {} cores", c.name, cores));
+            EXPECT_EQ(
+                pick_heads_per_item(heads_per_group, pairs, St, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.heads_per_item);
+            EXPECT_EQ(
+                pick_kv_rows_per_item(St, pairs, heads_per_group, c.qk_dim / 32U, c.v_dim / 32U, cores, fits_all),
+                expected.kv_rows_per_item);
+        }
+    }
+    constexpr uint32_t kCores = 110U;
+    // Candidates that do not fit L1 are skipped, and one head or one row (main's layout) is always a candidate.
+    EXPECT_EQ(pick_kv_rows_per_item(512U, 256U, 6U, 8U, 8U, kCores, [](uint32_t r) { return r <= 2U; }), 2U);
+    EXPECT_EQ(pick_heads_per_item(6U, 256U, 512U, 8U, 8U, kCores, [](uint32_t) { return false; }), 1U);
+    EXPECT_EQ(pick_kv_rows_per_item(512U, 256U, 6U, 8U, 8U, kCores, [](uint32_t) { return false; }), 1U);
+}
+
+// A forced heads_per_item / kv_rows_per_item that the shape or the work split cannot use is rejected, not ignored.
+// Only the shapes matter, so the inputs skip the forward.
+TEST_F(SDPABackwardTest, Validation_RejectsUnusableGrouping) {
+    using namespace ttml;
+    const SDPABackwardSkipCase causal{
+        .name = "causal", .batch_size = 4U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 1024U};
+    const auto in = make_sdpa_bw_skip_inputs(causal, 7U, /*run_forward=*/false);
+    const auto run = [&](const SDPABackwardSkipCase& c, const SdpaBwSkipInputs& inputs, uint32_t heads, uint32_t rows) {
+        return run_sdpa_bw(c, inputs, {}, {.heads_per_item = heads, .kv_rows_per_item = rows});
+    };
+    EXPECT_THAT(
+        [&] { run(causal, in, 3U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 3 must divide the 4 query heads per key/value head")));
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 3U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(
+            "kv_rows_per_item 3 must divide the 32 key sequence tiles into an even number of items")));
+    // 32 sequence tiles in items of 32 rows: one item per sequence, which cannot pair.
+    EXPECT_THAT(
+        [&] { run(causal, in, 1U, 32U); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("kv_rows_per_item 32 must divide")));
+
+    // Causal, but 1 x 8 heads x 8 sequence tiles = 64 Q rows: no more rows than cores, so nothing is paired.
+    const SDPABackwardSkipCase few_rows{
+        .name = "few_rows", .batch_size = 1U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 256U};
+    const auto in_few_rows = make_sdpa_bw_skip_inputs(few_rows, 7U, /*run_forward=*/false);
+    EXPECT_THAT(
+        [&] { run(few_rows, in_few_rows, 2U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 2 needs causal attention with light/heavy pairing")));
+
+    // One head per item and one row per item is main's layout, which any shape takes: 3 sequence tiles cannot pair.
+    const SDPABackwardSkipCase odd_tiles{
+        .name = "odd_tiles", .batch_size = 1U, .num_query_heads = 8U, .num_kv_heads = 2U, .sequence_length = 96U};
+    const auto in_odd_tiles = make_sdpa_bw_skip_inputs(odd_tiles, 7U, /*run_forward=*/false);
+    EXPECT_NO_THROW(run(odd_tiles, in_odd_tiles, 1U, 1U));
+
+    // Without a causal mask nothing is paired.
+    SDPABackwardSkipCase no_mask = causal;
+    no_mask.mask_type = metal::AttentionMaskType::None;
+    const auto in_no_mask = make_sdpa_bw_skip_inputs(no_mask, 7U, /*run_forward=*/false);
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 2U, 1U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("heads_per_item 2 needs causal attention with light/heavy pairing")));
+    EXPECT_THAT(
+        [&] { run(no_mask, in_no_mask, 1U, 2U); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("kv_rows_per_item 2 needs causal attention with light/heavy pairing")));
+}
+
 // The Q op called without `outputs` produces grad_Q and u_scaler, plus grad_gate and the gated dO when given a gate:
 // a gated caller that then feeds the KV op the gated dO, as sdpa_bw does, must get it. The defaulted call has to
 // build the same program as the explicit request, so the second call hits the cache and returns the same values.
@@ -2053,4 +2406,203 @@ TEST_F(SDPABackwardTest, Validation_CompositeRejectsMissingMask) {
     EXPECT_THROW(ops::scaled_dot_product_attention_composite(query, key, value, std::nullopt), std::invalid_argument);
     EXPECT_THROW(
         ops::scaled_dot_product_attention_composite(query, key, value, autograd::TensorPtr{}), std::invalid_argument);
+}
+
+// Unequal query and key lengths (Sq != Sk): queries attend a key/value sequence of another length under a
+// (1, 1, Sq, Sk) mask, or under no mask. Each row runs metal::sdpa_fw and metal::sdpa_bw and checks the output, the
+// LSE and dQ, dK, dV against the fp32 reference. The arbitrary rows take a random mask (run_sdpa_backward_test).
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryShorter) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 64U,
+        .key_sequence_length = 128U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_QueryShorter (B=2, Sq=64, Sk=128, D=64, qH=4, kvH=2)"});
+}
+
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_QueryLonger) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 128U,
+        .key_sequence_length = 64U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_QueryLonger (B=2, Sq=128, Sk=64, D=64, qH=4, kvH=2)"});
+}
+
+// Odd tile counts on both axes (3 query tiles, 5 key tiles): the forward chunks drop to one tile each, and a K/V or
+// mask tile taken modulo the wrong length would land on another row.
+TEST_F(SDPABackwardTest, UnequalSeqLen_Arbitrary_OddTiles) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 96U,
+        .key_sequence_length = 160U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_Arbitrary_OddTiles (B=2, Sq=96, Sk=160, D=64, qH=4, kvH=2)"});
+}
+
+// AttentionMaskType::None with Sq != Sk: every query row attends every key, against an all-ones mask reference.
+TEST_F(SDPABackwardTest, UnequalSeqLen_NoMask) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 64U,
+        .key_sequence_length = 160U,
+        .query_dim = 64U,
+        .key_value_dim = 64U,
+        .num_query_heads = 4U,
+        .num_kv_heads = 2U,
+        .test_name = "UnequalSeqLen_NoMask (B=2, Sq=64, Sk=160, D=64, qH=4, kvH=2)",
+        .mask_type = ttml::metal::AttentionMaskType::None});
+}
+
+// A cross-context shape (a long shared context plus the queries' own rows): 288 K/V tile rows and 256 query tile rows
+// give both backward ops two core groups on any grid, and the forward picks a four-tile K/V step (D=128).
+TEST_F(SDPABackwardTest, NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext) {
+    run_sdpa_backward_test(SDPABackwardTestConfig{
+        .batch_size = 2U,
+        .sequence_length = 512U,
+        .key_sequence_length = 4608U,
+        .query_dim = 128U,
+        .key_value_dim = 128U,
+        .num_query_heads = 8U,
+        .num_kv_heads = 1U,
+        .test_name = "NIGHTLY_UnequalSeqLen_Arbitrary_CrossContext (B=2, Sq=512, Sk=4608, D=128, qH=8, kvH=1)"});
+}
+
+// A second launch at the same shapes, on fresh inputs with a new mask and with every tensor of the first launch still
+// alive, must hit the program cache for sdpa_fw and sdpa_bw and match the fp32 reference of its own inputs: a hit that
+// kept the first launch's K/V, mask or LSE address would read the first launch's data.
+TEST_F(SDPABackwardTest, UnequalSeqLen_ProgramCacheHitOnFreshTensors) {
+    using namespace ttml;
+    using ttml::test_utils::CacheExpectation;
+    constexpr uint32_t B = 2U, qH = 4U, kvH = 2U, D = 64U;
+    constexpr auto mask_type = metal::AttentionMaskType::Arbitrary;
+    constexpr float atol = 3e-2F, rtol = 3e-2F;
+
+    struct HostInputs {
+        xt::xarray<float> query, key, value, grad_output, mask;
+    };
+    struct DeviceInputs {
+        ttnn::Tensor query, key, value, grad_output, mask;
+    };
+
+    for (const auto& lengths : {std::pair{64U, 128U}, std::pair{128U, 64U}}) {
+        const uint32_t Sq = lengths.first;
+        const uint32_t Sk = lengths.second;
+        const std::string label = fmt::format("Sq={} Sk={}", Sq, Sk);
+        SCOPED_TRACE(label);
+        auto& device = ttml::test_utils::device_with_empty_program_cache();
+
+        const auto make_host = [&](uint32_t seed) {
+            const auto uniform = [&](std::size_t heads, std::size_t seq, uint32_t tensor_seed) {
+                return ttml::test_utils::make_uniform_xarray<float>(
+                    std::array<std::size_t, 4>{B, heads, seq, D}, -1.0F, 1.0F, tensor_seed);
+            };
+            return HostInputs{
+                .query = uniform(qH, Sq, seed),
+                .key = uniform(kvH, Sk, seed + 1U),
+                .value = uniform(kvH, Sk, seed + 2U),
+                .grad_output = uniform(qH, Sq, seed + 3U),
+                .mask = make_random_attn_mask(Sq, Sk, seed + 4U)};
+        };
+        const auto upload = [&](const HostInputs& host) {
+            return DeviceInputs{
+                .query = core::from_xtensor(host.query, &device),
+                .key = core::from_xtensor(host.key, &device),
+                .value = core::from_xtensor(host.value, &device),
+                .grad_output = core::from_xtensor(host.grad_output, &device),
+                .mask = core::from_xtensor(host.mask, &device)};
+        };
+        const HostInputs first_host = make_host(11U);
+        const HostInputs second_host = make_host(21U);
+        ASSERT_FALSE(xt::all(xt::equal(first_host.mask, second_host.mask))) << "the second launch needs a new mask";
+        const DeviceInputs first = upload(first_host);
+        const DeviceInputs second = upload(second_host);
+
+        const auto run = [&](const DeviceInputs& in, CacheExpectation expectation, const std::string& launch) {
+            auto entries = device.num_program_cache_entries();
+            auto fw =
+                metal::sdpa_fw(in.query, in.key, in.value, mask_type, in.mask, 0.0F, /*return_intermediates=*/true);
+            ttml::test_utils::expect_cache(entries, expectation, label + ": " + launch + " sdpa_fw");
+            const ttnn::Tensor output = fw[0].value();
+            const ttnn::Tensor lse = fw[1].value();
+            entries = device.num_program_cache_entries();
+            const auto [dQ, dK, dV, dG] =
+                metal::sdpa_bw(in.grad_output, output, in.query, in.key, in.value, lse, mask_type, in.mask);
+            ttml::test_utils::expect_cache(entries, expectation, label + ": " + launch + " sdpa_bw");
+            return std::array{output, lse, dQ.value(), dK.value(), dV.value()};
+        };
+        const auto first_out = run(first, CacheExpectation::Miss, "first launch");
+        const auto second_out = run(second, CacheExpectation::Hit, "launch on fresh tensors");
+        ttml::test_utils::expect_new_buffers(
+            {first.query, first.key, first.value, first.mask, first_out[0], first_out[1]},
+            {second.query, second.key, second.value, second.mask, second_out[0], second_out[1]},
+            label);
+
+        // {dQ, dK, dV, LSE, output} from the reference; the kernels return {output, LSE, dQ, dK, dV}.
+        const auto ref = float_sdpa_backward(
+            second_host.query, second_host.key, second_host.value, second_host.grad_output, second_host.mask);
+        const std::array<std::pair<const char*, const xt::xarray<float>*>, 5> expected{
+            {{"output", &ref[4]}, {"LSE", &ref[3]}, {"dQ", ref.data()}, {"dK", &ref[1]}, {"dV", &ref[2]}}};
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            EXPECT_TRUE(xt::allclose(core::to_xtensor(second_out[i]), *expected[i].second, rtol, atol))
+                << label << ": " << expected[i].first << " of the launch on fresh tensors";
+        }
+    }
+}
+
+TEST_F(SDPABackwardTest, Validation_UnequalSeqLenRejectsCausalAndMismatchedMask) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr std::size_t B = 1U, H = 2U, Sq = 32U, Sk = 64U, D = 64U;
+    constexpr std::size_t kIntermediateWidth = 32U;  // one logsumexp tile per query row
+
+    const auto make_bf16 = [&](const std::array<std::size_t, 4>& shape, uint32_t seed) {
+        return core::from_xtensor(ttml::test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, seed), device);
+    };
+    const auto q = make_bf16({B, H, Sq, D}, 1U);
+    const auto k = make_bf16({B, H, Sk, D}, 2U);
+    const auto v = make_bf16({B, H, Sk, D}, 3U);
+    const auto grad_output = make_bf16({B, H, Sq, D}, 4U);
+    const auto attn_output = make_bf16({B, H, Sq, D}, 5U);
+    const auto lse = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(
+            std::array<std::size_t, 4>{B, H, Sq, kIntermediateWidth}, -1.0F, 1.0F, 6U),
+        device);
+    // A (1, 1, Sq, Sq) mask: the shape of an equal-length mask, which no longer matches the keys.
+    const auto sq_by_sq_mask =
+        core::from_xtensor(xt::xarray<float>(xt::ones<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sq})), device);
+
+    const auto rejects_causal =
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("A causal mask needs equal query and key"));
+    const auto rejects_mask_shape = ::testing::ThrowsMessage<std::runtime_error>(
+        ::testing::HasSubstr("Attention mask must be (1, 1, query length, key length)"));
+
+    EXPECT_THAT([&] { static_cast<void>(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Causal)); }, rejects_causal)
+        << "sdpa_fw should reject a causal mask with Sq != Sk";
+    EXPECT_THAT(
+        [&] { static_cast<void>(metal::sdpa_fw(q, k, v, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask)); },
+        rejects_mask_shape)
+        << "sdpa_fw should reject a mask that is not (1, 1, Sq, Sk)";
+    EXPECT_THAT(
+        [&] {
+            static_cast<void>(metal::sdpa_bw(grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Causal));
+        },
+        rejects_causal)
+        << "sdpa_bw should reject a causal mask with Sq != Sk";
+    EXPECT_THAT(
+        [&] {
+            static_cast<void>(metal::sdpa_bw(
+                grad_output, attn_output, q, k, v, lse, metal::AttentionMaskType::Arbitrary, sq_by_sq_mask));
+        },
+        rejects_mask_shape)
+        << "sdpa_bw should reject a mask that is not (1, 1, Sq, Sk)";
 }

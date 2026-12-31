@@ -26,7 +26,10 @@ namespace ckernel {
  * at the very top of the kernel - by compute_kernel_hw_startup(icb, ocb), which performs the one-time
  * hardware configuration. copy_init() then reconfigures the unpacker/math pipeline for the copy op and
  * is the function to call before copy_tile() (including when switching to copy from another op). It
- * does not reconfigure the unpacker data types. Eltwise-unary / SFPU kernels use this same init:
+ * does not reconfigure the unpacker data types, with one exception on Quasar: in a kernel that unpacks
+ * to a 32-bit DEST, a copy through SrcA sets unpacker 1 to the copied operand's format, because the
+ * 32-bit DEST datacopy retags SrcB through unpacker 1. The next init that unpacks an operand into
+ * SrcB sets unpacker 1 back. Eltwise-unary / SFPU kernels use this same init:
  * compute_kernel_hw_startup(icb, ocb) once, then copy_init(icb).
  *
  * Numerics: the copy preserves bf16 -0.0 and denormal inputs (it keeps the Src zero-substitution flag
@@ -34,13 +37,16 @@ namespace ckernel {
  * Matmul and eltwise-binary re-establish the format-driven default themselves, so this preservation never
  * leaks into them.
  *
+ * transpose_within_16x16_face must be 0 when the CB is unpacked to DST (32-bit data with UnpackToDestEn);
+ * use transpose_init for a 32-bit transpose. Within-face transpose also needs 16-row faces.
+ *
  * Return value: None
  *
  * | Argument                    | Description                                       | Type     | Valid Range                                                         | Required |
  * |-----------------------------|---------------------------------------------------|----------|--------------------------------------------------------------------|----------|
  * | cbid                        | The identifier of the input circular buffer (CB)  | uint32_t | 0 to 31                                                            | True     |
  * | transpose                   | Flag to perform transpose on SrcA                 | uint32_t | Any positive value will indicate transpose is set                  | False    |
- * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value will indicate transpose within 16x16 face is set | False    |
+ * | transpose_within_16x16_face | Flag to perform transpose within 16x16 face       | uint32_t | Any positive value sets it; needs 16-row faces, no unpack to DST    | False    |
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
@@ -50,9 +56,8 @@ ALWI void copy_init(
     std::uint32_t transpose_within_16x16_face = false,
     std::uint32_t call_line = __builtin_LINE()) {
     LLK_SAN_FUNCTION();
-#ifndef ARCH_QUASAR
     state_configure(cbid, call_line);
-#else
+#ifdef ARCH_QUASAR
     LLK_ASSERT(transpose_within_16x16_face == false, "Transpose within face not supported on Quasar");
     LLK_ASSERT(transpose == 0, "Transpose not supported on Quasar");
 #endif

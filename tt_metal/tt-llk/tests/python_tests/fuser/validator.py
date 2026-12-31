@@ -27,7 +27,7 @@ from fuser.l1_operation import L1Operation
 from fuser.pack_node import PackNode
 from fuser.pipeline_plan import dest_tile_capacity, plan_pipeline
 from fuser.sfpu_node import SfpuNode
-from helpers.chip_architecture import ChipArchitecture
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     AccToDest,
@@ -45,7 +45,11 @@ from helpers.llk_params import (
     UnpackToDest,
 )
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
-from helpers.tile_shape import TileShape, construct_tile_shape
+from helpers.tile_shape import (
+    TileShape,
+    construct_tile_shape,
+    reduce_dense_output_tile_dims,
+)
 from pydantic import (
     BaseModel,
     ConfigDict,
@@ -156,6 +160,19 @@ def validate_checks(checks, *args):
     for check, message in checks:
         if check(*args):
             raise ValueError(message(*args) if callable(message) else message)
+
+
+DENSE_TILES_CHECKS = [
+    reject(
+        lambda s, a, b: s.dense_tiles
+        and get_chip_architecture() != ChipArchitecture.QUASAR,
+        "dense_tiles is supported only on Quasar",
+    ),
+    reject(
+        lambda s, a, b: s.dense_tiles and s.operation != "Reduce",
+        "dense_tiles is supported only for Reduce",
+    ),
+]
 
 
 def format_tile_dims(shapes) -> str:
@@ -407,6 +424,93 @@ NO_TINY_TILE_BFP8_OUTPUT = reject(
 WH_BH_FPU_FORMAT_CHECKS = [INT_FPU_REQUIRES_DEST_ACC, NO_TINY_TILE_BFP8_INPUT]
 
 WH_BH_PACK_FORMAT_CHECKS = [INTEGER_PACK_NEEDS_TYPECAST, NO_TINY_TILE_BFP8_OUTPUT]
+
+# llk_unpack_A.h static_asserts it ("Not supported configuration when unpacking to dest!")
+DATACOPY_ACC_NOT_TO_DEST = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.unpack_to_dest == UnpackToDest.Yes,
+    "Datacopy acc_to_dest is not supported with unpack_to_dest",
+)
+
+
+def tilize_no_bfp8_input(*tilize_unpackers):
+    # test_unpack_tilize.py skips a Bfp8_b input: its shared exponents don't survive a row-major read
+    return reject(
+        lambda node, config: isinstance(node.unpacker, tilize_unpackers)
+        and node.src_a.data_format == DataFormat.Bfp8_b,
+        "tilize unpackers do not support a Bfp8_b input",
+    )
+
+
+# Block-max in0 formats that pass on WH and BH; Float16, Bfp8_b and Fp8_e4m3 fail
+BLOCK_MAX_IN0_FORMATS = (DataFormat.Float16_b, DataFormat.Float32)
+
+
+def block_max_in0_formats(*block_max_unpackers):
+    return reject(
+        lambda node, config: isinstance(node.unpacker, block_max_unpackers)
+        and node.src_a.data_format not in BLOCK_MAX_IN0_FORMATS,
+        "block-max reduces support only Float16_b and Float32 in0",
+    )
+
+
+def datacopy_acc_no_uint16(datacopy_fpu):
+    # llk_math_eltwise_unary_datacopy.h asserts "acc_to_dest broadcast needs a set dst_format other than UInt16"
+    return reject(
+        lambda node, config: isinstance(node.fpu, datacopy_fpu)
+        and node.acc_to_dest == AccToDest.Yes
+        and node.unpack_A_dst == DataFormat.UInt16,
+        "Datacopy acc_to_dest does not support UInt16",
+    )
+
+
+def check_no_reduce_pack_untilize(schema, arch):
+    # The reduce mask doesn't hold under _llk_pack_untilize_ for a column or scalar reduce
+    if any(getattr(p, "packer", None) == "PackUntilize" for p in schema.pack) and any(
+        getattr(m, "operation", None) == "Reduce"
+        and getattr(m, "reduce_dim", None) != ReduceDimension.Row
+        for m in schema.math
+    ):
+        raise ValueError(
+            f"a column or scalar Reduce cannot be packed with PackUntilize on {arch}"
+        )
+
+
+def _pack_sfpu_overlap(pipeline):
+    # Both threads drive the one SFPU (LRegs, lane flags, programmable constants), and the fuser has
+    # no handshake between them around it, so a pack-thread SFPU op must not overlap a math-thread
+    # one. Under SyncHalf the math thread works on the next block while the pack thread runs; and it
+    # starts later operations unless one of them waits for the packer (needs_pack_sync).
+    def has_sfpu(nodes):
+        return any(isinstance(n, SfpuNode) for n in nodes)
+
+    for k, op in enumerate(pipeline):
+        if not has_sfpu(op.pack_nodes):
+            continue
+        if op.dest_sync == DestSync.Half and has_sfpu(op.math_nodes):
+            return f"Operation {op.stage_id}: pack-thread SFPU with math-thread SFPU needs SyncFull"
+        for later in pipeline[k + 1 :]:
+            if later.needs_pack_sync:
+                break
+            if has_sfpu(later.math_nodes):
+                return (
+                    f"Operation {later.stage_id}: math-thread SFPU can overlap operation "
+                    f"{op.stage_id}'s pack-thread SFPU (no input from an earlier pack in between)"
+                )
+    return None
+
+
+WH_BH_PIPELINE_CHECKS = [
+    # The math and pack dest sync are initialized once, in the first operation
+    reject(
+        lambda pipeline, config: len({op.dest_sync for op in pipeline}) != 1,
+        "dest_sync must be the same for every operation",
+    ),
+    reject(
+        lambda pipeline, config: _pack_sfpu_overlap(pipeline) is not None,
+        lambda pipeline, config: _pack_sfpu_overlap(pipeline),
+    ),
+]
 
 
 UNARY_SFPU_CHECKS = [
@@ -674,6 +778,7 @@ class FpuMathSchemaBase(BlockSchema):
     transpose_faces: Transpose = Transpose.No
     math_fidelity: MathFidelity = MathFidelity.LoFi
     unpack_to_dest: UnpackToDest = UnpackToDest.No
+    dense_tiles: bool = False
     in0: Optional[str] = None
     in1: Optional[str] = None
     indexes: Optional[Union[str, IndexesSchema]] = None
@@ -727,6 +832,8 @@ class FpuMathSchemaBase(BlockSchema):
 
         factory, checks = type(self)._fpu_map[self.operation]
 
+        validate_checks(DENSE_TILES_CHECKS, self, src_a, src_b)
+
         if self.unpacker is not None:
             _, unpacker_checks = type(self)._unpacker_map[self.unpacker]
             validate_checks(unpacker_checks, self, src_a, src_b)
@@ -743,6 +850,7 @@ class FpuMathSchemaBase(BlockSchema):
             "math_fidelity": self.math_fidelity,
             "acc_to_dest": self.acc_to_dest,
             "unpack_to_dest": self.unpack_to_dest,
+            "dense_tiles": self.dense_tiles,
         }
         if self.unpacker is not None:
             unpacker_factory, _ = type(self)._unpacker_map[self.unpacker]
@@ -814,6 +922,7 @@ class OperationSchemaBase(BaseModel):
     dest_consuming_operations: ClassVar[frozenset] = frozenset()
     _fpu_format_checks: ClassVar[list] = []
     _pack_format_checks: ClassVar[list] = []
+    _pipeline_checks: ClassVar[list] = []
 
     dest_sync: DestSync = DestSync.Half
     pack: List[PackSchema] = Field(..., min_length=1)
@@ -841,6 +950,25 @@ class OperationSchemaBase(BaseModel):
                 f"{operation} cannot be the first math operation: "
                 "Dst must already contain data"
             )
+
+        # A reduce writes partial results across the whole Dst tile and relies on the packer's reduce mask to drop
+        # everything outside the reduced row or column; a TransposeDest after it moves those datums into the result
+        reduces = ("Reduce", "ReduceBlockMax", "ReduceBlockMaxRuntime")
+        ops = [getattr(m, "operation", None) for m in self.math]
+        for i, op in enumerate(ops):
+            if op == "TransposeDest" and any(o in reduces for o in ops[:i]):
+                raise ValueError(
+                    "TransposeDest cannot follow a reduce in the same operation"
+                )
+
+        sfpu = (UnarySfpuMathSchema, BinarySfpuMathSchema, TopKSfpuMathSchema)
+        for i, m in enumerate(list(self.math) + list(self.pack)):
+            if isinstance(m, sfpu) and any(
+                o in ("ReduceBlockMax", "ReduceBlockMaxRuntime") for o in ops[:i]
+            ):
+                raise ValueError(
+                    "an SFPU operation cannot follow a block-max reduce in the same operation"
+                )
 
     @property
     def pack_schemas(self) -> List[PackSchema]:
@@ -880,7 +1008,12 @@ class OperationSchemaBase(BaseModel):
                         f"in0 tile shape {src_a_ts.tile_dims} != in1 tile shape "
                         f"{src_b_ts.tile_dims} for {m.operation}"
                     )
-                output_tile_shapes.append(src_a_ts)
+                out_tile_dims = src_a_ts.tile_dims
+                if m.operation == "Reduce" and m.dense_tiles:
+                    out_tile_dims = reduce_dense_output_tile_dims(
+                        out_tile_dims, m.reduce_dim
+                    )
+                output_tile_shapes.append(construct_tile_shape(out_tile_dims))
 
         if not output_tile_shapes:
             output_tile_shapes = [
@@ -1029,6 +1162,12 @@ class OperationSchemaBase(BaseModel):
                     validate_checks(type(self)._pack_format_checks, node.output, source)
             except ValueError as e:
                 errors.append(f"Pack entry {index}\n    {e}")
+        packs = [n for n in operation.pack_nodes if isinstance(n, PackNode)]
+        if (
+            operation.reduce_dim is not None
+            and len({n.output.data_format for n in packs}) > 1
+        ):
+            errors.append("packs of a reduce's result must share one output format")
         if errors:
             raise ValueError("\n".join(errors))
 
@@ -1074,6 +1213,9 @@ def validate_pipeline(pipeline, config, schemas):
             raise ValueError("Quasar unpack_to_dest requires quasar_use_dvalid: false")
         if len({operation.dest_sync for operation in pipeline}) != 1:
             raise ValueError("Quasar unpack_to_dest requires a uniform dest_sync")
+
+    if schemas:
+        validate_checks(type(schemas[0])._pipeline_checks, pipeline, config)
 
     plans = []
     for operation, schema in zip(pipeline, schemas):

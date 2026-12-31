@@ -674,7 +674,7 @@ def test_tp8_device_logprobs_complete_full_decode_warmup(monkeypatch):
 
 def _build(mesh_device, bmax):
     model = Qwen36Model.from_pretrained(
-        mesh_device, max_batch_size=bmax, max_seq_len=CTX, n_layers=N_LAYERS, hf_model="Qwen/Qwen3.6-27B"
+        mesh_device, max_batch_size=bmax, max_seq_len=CTX, n_layers=N_LAYERS, hf_model=model_path()
     )
     num_blocks = bmax * BPU
     kv_shape = (num_blocks, model.args.n_local_kv_heads, BLOCK, model.args.head_dim)
@@ -880,7 +880,7 @@ def test_decode_width_scaling_traced(mesh_device, n_layers, reset_seeds, ensure_
     BMAX = 8
     ITERS = 50
     model = Qwen36Model.from_pretrained(
-        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=n_layers, hf_model="Qwen/Qwen3.6-27B"
+        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=n_layers, hf_model=model_path()
     )
     num_blocks = BMAX * BPU
     kv_shape = (num_blocks, model.args.n_local_kv_heads, BLOCK, model.args.head_dim)
@@ -979,7 +979,7 @@ def test_decode_capacity_width1_traced(mesh_device, reset_seeds, ensure_gc):
         max_seq_len=max_seq_len,
         n_layers=n_layers,
         layer_indices=layer_indices,
-        hf_model="Qwen/Qwen3.6-27B",
+        hf_model=model_path(),
     )
     assert model.sampling is not None, "on-device logits require the sampling module"
     sampler_batch = model.sampling.tt_sampling.max_batch_size
@@ -1083,7 +1083,7 @@ def test_decode_step_host_overhead(mesh_device, reset_seeds, ensure_gc):
 
     BMAX, ITERS, WIDTH = 8, 50, 1
     model = Qwen36Model.from_pretrained(
-        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=None, hf_model="Qwen/Qwen3.6-27B"
+        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=None, hf_model=model_path()
     )
     num_blocks = BMAX * BPU
     kv_shape = (num_blocks, model.args.n_local_kv_heads, BLOCK, model.args.head_dim)
@@ -1147,7 +1147,7 @@ def test_bucketed_on_device_sampling_traces(mesh_device, reset_seeds, ensure_gc)
 
     BMAX = 8
     model = Qwen36Model.from_pretrained(
-        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=N_LAYERS, hf_model="Qwen/Qwen3.6-27B"
+        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=N_LAYERS, hf_model=model_path()
     )
     if model.sampling is None:
         pytest.skip("on-device sampling unsupported on this mesh/vocab; nothing to verify")
@@ -1248,7 +1248,7 @@ def test_all_buckets_fit_trace_region(mesh_device, reset_seeds, ensure_gc):
 
     BMAX = 8
     model = Qwen36Model.from_pretrained(
-        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=None, hf_model="Qwen/Qwen3.6-27B"
+        mesh_device, max_batch_size=BMAX, max_seq_len=CTX, n_layers=None, hf_model=model_path()
     )
     num_blocks = BMAX * BPU
     kv_shape = (num_blocks, model.args.n_local_kv_heads, BLOCK, model.args.head_dim)
@@ -1386,7 +1386,10 @@ def test_vllm_warmup_leaves_no_late_allocations(
 
     T = 2048 + 100  # one traced chunk plus a masked tail
     prompt = torch.randint(1, 1000, (1, T), dtype=torch.int64)
-    long_prompt = torch.randint(1, 1000, (1, 4096), dtype=torch.int64)
+    # Long enough for the longest checkpoint case below at any block size (bf8 KV cache at TP=4 picks 2048-row blocks).
+    long_ends = (2048 + layout.block_size + 100, 4096)
+    assert max(long_ends) <= CTX, (long_ends, CTX)
+    long_prompt = torch.randint(1, 1000, (1, max(long_ends)), dtype=torch.int64)
     greedy = SamplingParams(temperature=[0.0] * bmax, top_k=[1] * bmax, top_p=[1.0] * bmax)
     sampled = SamplingParams(temperature=[1.0] * bmax, top_k=[10] * bmax, top_p=[0.9] * bmax)
     params = [greedy, sampled] if sampling else [None]
@@ -1434,7 +1437,7 @@ def test_vllm_warmup_leaves_no_late_allocations(
         decode(1, params[-1], starts=[hit] + [None] * (bmax - 1), dests=[cross] + [None] * (bmax - 1))
         # Checkpoints inside the prompt's last chunk, which that chunk's masked-bucket trace computes: after a replayed
         # chunk, and in a whole last chunk.
-        for end in (2048 + layout.block_size + 100, 4096):
+        for end in long_ends:
             state = layout.step_state(
                 [hit], bmax, checkpoints=[((end - 1) // layout.block_size * layout.block_size, ckpt)]
             )

@@ -121,7 +121,8 @@ DispatchSKernel::DispatchSKernel(
     this->kernel_type_ = FDKernelType::DISPATCH;
     // Log dispatch_s core info based on virtual core to inspector
     auto virtual_core = this->GetVirtualCore();
-    Inspector::set_dispatch_s_core_info(virtual_core, DISPATCH_S, cq_id, device_id, servicing_device_id);
+    Inspector::set_dispatch_s_core_info(
+        descriptor_.metal_context(), virtual_core, DISPATCH_S, cq_id, device_id, servicing_device_id);
 }
 
 void DispatchSKernel::GenerateStaticConfigs() {
@@ -467,7 +468,8 @@ void DispatchSKernel::ConfigureCore() {
     auto noc_round_trip = [&](const device_print_dispatch::NocLocationInputInfo& entry) {
         const auto noc0 =
             soc_desc.translate_coord_to(tt_xy_pair(entry.x, entry.y), CoordSystem::TRANSLATED, CoordSystem::NOC0);
-        return (noc0.x != my_noc0.x ? soc_desc.grid_size.x : 0) + (noc0.y != my_noc0.y ? soc_desc.grid_size.y : 0);
+        return (noc0.x != my_noc0.x ? soc_desc.get_grid_size().x : 0) +
+               (noc0.y != my_noc0.y ? soc_desc.get_grid_size().y : 0);
     };
     std::stable_sort(entries.begin(), entries.end(), [&](const auto& a, const auto& b) {
         // Prioritize entries that use DRAM alignment over those that do not.

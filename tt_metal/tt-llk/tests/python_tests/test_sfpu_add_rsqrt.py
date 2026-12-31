@@ -58,6 +58,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     SFPU_FAST_APPROX,
     SFPU_INPUT_SCALE,
+    SFPU_TEST_ITERATIONS,
     SFPU_TYPED_BF16_STORE,
     SFPU_UNARY_SCALAR,
     VECTOR_MODE,
@@ -153,6 +154,7 @@ def _build_add_rsqrt(
         test_name="sources/sfpu_add_rsqrt_test.cpp",
         formats=formats,
         templates=[
+            LOOP_FACTOR(1),
             APPROX_MODE(approx),
             SFPU_FAST_APPROX(fast_approx),
             SFPU_TYPED_BF16_STORE(typed_bf16_store),
@@ -160,7 +162,7 @@ def _build_add_rsqrt(
             SFPU_UNARY_SCALAR(fp32_bits(addend)),
             VECTOR_MODE(VectorMode.RC),
         ],
-        runtimes=[LOOP_FACTOR(1)],
+        runtimes=[],
         variant_stimuli=StimuliConfig(
             src_A.flatten(),
             formats.input_format,
@@ -377,6 +379,52 @@ def test_sfpu_add_rsqrt_input_scale(
         f"add_rsqrt input_scale mismatch (input_scale={input_scale}, approx={approx.name}, "
         f"dest_acc={dest_acc.name}, rtol={rtol})"
     )
+
+
+@parametrize(
+    formats=FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    iterations=[1, 2, 3, 8],
+    typed_bf16_store=[False, True],
+)
+def test_sfpu_add_rsqrt_fast_approx_iterations(
+    formats, dest_acc, iterations, typed_bf16_store
+):
+    """The approximate FAST_APPROX body at each iteration count it special-cases.
+
+    It carries x + addend from one row to the next in alternating registers, so 1, 2 and 3
+    or more iterations are separate code paths; 3 and 8 end on different registers. Each
+    face starts from its own base, so the rows past ``iterations`` must keep their input.
+    """
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
+    addend = 1.0
+    approx = ApproximationMode.Yes
+
+    configuration, src_A = _build_add_rsqrt(
+        formats,
+        dest_acc,
+        addend,
+        approx=approx,
+        fast_approx=True,
+        typed_bf16_store=typed_bf16_store,
+    )
+    # Added here, not in _build_add_rsqrt: the perf test shares that and would record it.
+    configuration["templates"].append(SFPU_TEST_ITERATIONS(iterations))
+    device, seen = _finish_add_rsqrt(configuration, src_A, formats, dest_acc)
+
+    # The result is in face order. One iteration covers the even or the odd columns of 4 rows.
+    datum = torch.arange(ELEMENTS_PER_TILE) % 256
+    row, col = datum // 16, datum % 16
+    written = 2 * (row // 4) + col % 2 < iterations
+    golden = round_to_dest_width(torch.rsqrt(seen + addend), dest_acc)
+    rtol = _RTOL[(approx, formats.output_format.is_32_bit())]
+
+    assert torch.isclose(
+        device[written], golden[written], rtol=rtol, atol=_ATOL
+    ).all(), f"add_rsqrt mismatch (iterations={iterations}, dest_acc={dest_acc.name})"
+    assert torch.equal(
+        device[~written], seen[~written]
+    ), f"add_rsqrt wrote past iteration {iterations}"
 
 
 @parametrize(

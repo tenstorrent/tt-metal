@@ -27,9 +27,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["ltx-2.3", "ltx-2.3-pro-t2v", "ltx-2.3-fast-t2v", "ltx-2.3-fast-i2v", "ltx-2.3-pro-i2v"],
         "phase": "unit/denoise",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1", "bh_sc1_high_power"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1", "bh_sc1_high_power"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -38,7 +38,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -76,10 +76,11 @@ CASES = [
         ],
         "notes": (
             "[self_a] norm_q | [self_a] norm_k | [text_a] norm_q | [text_a] norm_k | [v2a] no"
-            "rm_q | mesh normalized from [4, 8] (axis 0) | multi-device: fused all-gather of "
-            "stats (ring>1) needs fabric; not single-device"
+            "rm_q | mesh normalized from [4, 8] (axis 0) | shrink: mesh [8, 4] -> [1, 2], rin"
+            "g 4 -> 2 (ring size is a numeric CT arg) | multi-device: fused all-gather of sta"
+            "ts (ring>1) needs fabric; not single-device"
         ),
-        "id": "00_1x1x32x256_bf16_i-dram_mesh8x4_4430dc",
+        "id": "00_1x1x32x256_bf16_i-dram_mesh1x2_4430dc",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -122,9 +123,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["wan-2.2-t2v"],
         "phase": "denoise/unit",
-        "mesh": {"shape": [2, 2], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -169,8 +170,11 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": (" | multi-device: fused all-gather of stats (ring>1) needs fabric; not single-dev" "ice"),
-        "id": "01_1x1x64x2560_bf16_i-dram_mesh2x2_a388dd",
+        "notes": (
+            " | shrink: mesh [2, 2] -> [1, 2], ring 2 -> 2 (ring size is a numeric CT arg) | "
+            "multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device"
+        ),
+        "id": "01_1x1x64x2560_bf16_i-dram_mesh1x2_a388dd",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -195,9 +199,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["minimax-h3"],
         "phase": "unit",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -206,7 +210,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -251,10 +255,11 @@ CASES = [
         ],
         "notes": (
             "per-token dynamic weight (static folded) + bias | mesh normalized from [4, 8] (a"
-            "xis 0) | multi-device: fused all-gather of stats (ring>1) needs fabric; not sing"
-            "le-device"
+            "xis 0) | shrink: mesh [8, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric CT a"
+            "rg) | multi-device: fused all-gather of stats (ring>1) needs fabric; not single-"
+            "device"
         ),
-        "id": "02_1x1x64x64_bf16_i-dram_mesh8x4_6b9351",
+        "id": "02_1x1x64x64_bf16_i-dram_mesh1x2_6b9351",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -282,9 +287,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["ltx-2.3", "ltx-2.3-pro-t2v", "ltx-2.3-fast-t2v", "ltx-2.3-fast-i2v", "ltx-2.3-pro-i2v"],
         "phase": "unit/denoise",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1", "bh_sc1_high_power"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1", "bh_sc1_high_power"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -293,7 +298,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -323,10 +328,11 @@ CASES = [
             }
         ],
         "notes": (
-            " | mesh normalized from [4, 8] (axis 0) | multi-device: fused all-gather of stat"
-            "s (ring>1) needs fabric; not single-device"
+            " | mesh normalized from [4, 8] (axis 0) | shrink: mesh [8, 4] -> [1, 2], ring 4 "
+            "-> 2 (ring size is a numeric CT arg) | multi-device: fused all-gather of stats ("
+            "ring>1) needs fabric; not single-device"
         ),
-        "id": "03_1x1x32x64_bf16_i-dram_mesh8x4_839350",
+        "id": "03_1x1x32x64_bf16_i-dram_mesh1x2_839350",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -365,9 +371,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["flux.2-dev"],
         "phase": "denoise",
-        "mesh": {"shape": [4, 8], "skus": ["bh_sc1"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 8},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -433,8 +439,11 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": (" | multi-device: fused all-gather of stats (ring>1) needs fabric; not single-dev" "ice"),
-        "id": "04_1x1x64x768_bf16_i-dram_mesh4x8_8dda76",
+        "notes": (
+            " | shrink: mesh [4, 8] -> [1, 2], ring 8 -> 2 (ring size is a numeric CT arg) | "
+            "multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device"
+        ),
+        "id": "04_1x1x64x768_bf16_i-dram_mesh1x2_8dda76",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -462,9 +471,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["flux.2-dev"],
         "phase": "denoise",
-        "mesh": {"shape": [2, 2], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -530,8 +539,11 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": (" | multi-device: fused all-gather of stats (ring>1) needs fabric; not single-dev" "ice"),
-        "id": "05_1x1x64x3072_bf16_i-dram_mesh2x2_2976fa",
+        "notes": (
+            " | shrink: mesh [2, 2] -> [1, 2], ring 2 -> 2 (ring size is a numeric CT arg) | "
+            "multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device"
+        ),
+        "id": "05_1x1x64x3072_bf16_i-dram_mesh1x2_2976fa",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -559,9 +571,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["minimax-h3"],
         "phase": "unit",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -570,7 +582,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -607,9 +619,11 @@ CASES = [
             }
         ],
         "notes": (
-            "[h3 refiner] norm_q per-head | [h3 refiner] norm_k per-head | mesh normalized fr" "om [4, 8] (axis 0)"
+            "[h3 refiner] norm_q per-head | [h3 refiner] norm_k per-head | mesh normalized fr"
+            "om [4, 8] (axis 0) | shrink: mesh [8, 4] -> [1, 2], ring 4 -> 2 (ring size is a "
+            "numeric CT arg)"
         ),
-        "id": "06_1x1x64x448_bf16_i-dram_mesh8x4_31a797",
+        "id": "06_1x1x64x448_bf16_i-dram_mesh1x2_31a797",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -637,9 +651,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["minimax-h3"],
         "phase": "unit",
-        "mesh": {"shape": [8, 4], "skus": ["bh_sc1"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_sc1"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 4},
+        "ccl": {"cluster_axis": 1, "topology": "Ring", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -648,7 +662,7 @@ CASES = [
                 "layout": "TILE",
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             },
-            {"k": "lit", "v": 0},
+            {"k": "lit", "v": 1},
         ],
         "kwargs": {
             "topology": {"k": "lit", "v": "Ring"},
@@ -707,9 +721,10 @@ CASES = [
         ],
         "notes": (
             "[h3 attention] norm_q per-head + fused RoPE | [h3 attention] norm_k per-head + f"
-            "used RoPE | mesh normalized from [4, 8] (axis 0)"
+            "used RoPE | mesh normalized from [4, 8] (axis 0) | shrink: mesh [8, 4] -> [1, 2]"
+            ", ring 4 -> 2 (ring size is a numeric CT arg)"
         ),
-        "id": "07_1x1x64x1792_bf16_i-dram_mesh8x4_d4c116",
+        "id": "07_1x1x64x1792_bf16_i-dram_mesh1x2_d4c116",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",
@@ -738,9 +753,9 @@ CASES = [
         "op": "ttnn.experimental.dit_fused_distributed_rmsnorm",
         "models": ["flux.2-dev"],
         "phase": "denoise",
-        "mesh": {"shape": [2, 2], "skus": ["bh_quietbox_2"]},
+        "mesh": {"shape": [1, 2], "skus": ["bh_quietbox_2"]},
         "multi_device": True,
-        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2},
+        "ccl": {"cluster_axis": 1, "topology": "Linear", "num_links": 2, "dim": 3, "ring_size": 2, "wraps": False},
         "args": [
             {
                 "k": "t",
@@ -806,8 +821,8 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": "",
-        "id": "08_1x1x64x3072_bf16_i-dram_mesh2x2_aba448",
+        "notes": " | shrink: mesh [2, 2] -> [1, 2], ring 2 -> 2 (ring size is a numeric CT arg)",
+        "id": "08_1x1x64x3072_bf16_i-dram_mesh1x2_aba448",
         "kernel_key": [
             "DitFusedDistributedRmsnormMeshWorkloadFactory",
             "RMS",

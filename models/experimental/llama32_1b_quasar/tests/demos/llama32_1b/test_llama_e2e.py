@@ -123,6 +123,9 @@ def _install_quasar_tilize_from_torch(monkeypatch):
                         out_memcfg = ttnn.DRAM_MEMORY_CONFIG
             except Exception as e:
                 logger.warning(f"[llama-e2e][quasar] DRAM-sharded weight memcfg check failed ({e})")
+            # MX weights are packed on the host (TILE-only formats, no device tilize): upload them as they are.
+            if out_dtype in ttnn.MX_DTYPES:
+                return orig_from_torch(tensor, *args, **dict(kwargs, memory_config=out_memcfg))
             # A fingerprint of the exact weight/config so a failing case is identifiable in the log.
             try:
                 shp = tuple(tensor.shape)
@@ -146,7 +149,7 @@ def _install_quasar_tilize_from_torch(monkeypatch):
                 # bf8_b/bf4_b are unsupported on Quasar: any DEVICE op with a block-float DFB FATALs at
                 # program_spec.cpp:2253. When matmuls run on device (LLAMA_QSR_DEVICE_ATTN), the weights are
                 # in1 DFBs, so pack them bf16 instead of the requested block-float. (float32 -> bf16 also
-                # dodges the fp32 mainline-tilize hang.) Bring-up numeric downcast; the model is bf16 e2e.
+                # dodges the fp32 mainline-tilize hang.) Bring-up numeric downcast.
                 tilize_dtype = ttnn.bfloat16
             if out_dtype == ttnn.float32:
                 logger.warning(f"[llama-e2e][quasar] downcasting fp32 target -> bf16 for {desc} (fp32 hang dodge)")
@@ -1204,7 +1207,7 @@ def _install_quasar_eltwise(monkeypatch):
                 pass
             # bf8_b / bf4_b are not supported on Quasar (real HW limit): the MLP gate mul requests
             # dtype=bf8_b (cfg.mul_dtype) -> ValidateProgramSpec FATAL "DFB has data format 'Bfp8_b'...".
-            # Force the eltwise output to bf16 (the model is bf16 e2e; downstream matmuls are host-side).
+            # Force the eltwise output to bf16 (activations are bf16; downstream matmuls are host-side).
             try:
                 if kwargs.get("dtype") in (ttnn.bfloat8_b, ttnn.bfloat4_b):
                     kwargs["dtype"] = ttnn.bfloat16

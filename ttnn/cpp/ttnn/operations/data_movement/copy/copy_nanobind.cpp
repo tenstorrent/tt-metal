@@ -47,7 +47,14 @@ void bind_copy(nb::module_& mod) {
                 ``BFLOAT4_B`` `input_a` can be copied into a ``FLOAT32`` or ``BFLOAT16`` `input_b`, and a ``BFLOAT16``
                 `input_a` into a ``FLOAT32`` `input_b` when its values are not NaN or -0.0.
 
+                A ``FLOAT32`` `input_a` copied into a ``BFLOAT16`` `input_b` rounds to nearest (ties away from zero). As
+                a side effect the packer flushes subnormal results to +0.0, narrows NaN to inf and -0.0 to +0.0.
+
                 On Blackhole, `input_a` and `input_b` can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
+
+                On Quasar, `input_a` and `input_b` can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
+                ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
+                both of the same dtype. Use ``ttnn.typecast`` to convert to or from an MX dtype.
 
             Memory Support:
                 - Interleaved: DRAM and L1
@@ -105,7 +112,14 @@ void bind_assign(nb::module_& mod) {
                 give a ``FLOAT32`` or ``BFLOAT16`` output, and a ``BFLOAT16`` input a ``FLOAT32`` output when its
                 values are not NaN or -0.0.
 
+                A ``FLOAT32`` input with a ``BFLOAT16`` output rounds to nearest (ties away from zero). As a side
+                effect the packer flushes subnormal results to +0.0, narrows NaN to inf and -0.0 to +0.0.
+
                 On Blackhole, the input and the output can also be ``FP8_E4M3`` tensors in ROW_MAJOR layout.
+
+                On Quasar, the input and the output can also be ``MXFP8_E4M3``, ``MXFP8_E5M2``, ``MXFP6_E2M3``,
+                ``MXFP6_E3M2``, ``MXFP4``, ``MXINT8``, ``MXINT4`` or ``MXINT2`` tensors in TILE layout,
+                both of the same dtype. Use ``ttnn.typecast`` to convert to or from an MX dtype.
 
             Memory Support:
                 - Interleaved: DRAM and L1

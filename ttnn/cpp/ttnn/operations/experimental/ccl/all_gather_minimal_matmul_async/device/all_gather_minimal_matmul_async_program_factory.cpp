@@ -2009,8 +2009,8 @@ AgmmGroupedNSplit agmm_grouped_n_split(
     uint32_t N_block_tiles,
     uint32_t in0_parallel_axis_cores,
     uint32_t in1_parallel_axis_cores) {
-    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
     TT_FATAL(!(fabric_2d || mcast || linear), "swiglu_last_chunk is proven on the 1D fabric Ring unicast path only");
+    TT_FATAL(transpose_core_grid, "swiglu_last_chunk needs the transposed core grid (M > N or force_transpose)");
     AgmmGroupedNSplit split;
     for (size_t c = 0; c + 1 < chunk_sizes.size(); c++) {
         TT_FATAL(

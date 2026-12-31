@@ -29,7 +29,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -38,7 +37,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, num_faces, num_faces);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces),
+            ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces));
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */,
             0 /* within_face_16x16_transpose */,
@@ -82,6 +86,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         llk_barrier::rendezvous(false /* is_action_thread */);
     }
+    {
+        // L1_TO_L1 times each zone from unpack start to pack end, so every thread opens UNINIT.
+        ZONE_SCOPED("UNINIT")
+        _llk_unpack_A_uninit_<BroadcastType::NONE>();
+        PROFILER_SYNC();
+    }
 }
 #endif
 
@@ -100,7 +110,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
@@ -184,7 +193,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // pack action has explicitly drained before restoring shared remap state.
         llk_barrier::rendezvous(false /* is_action_thread */);
     }
-    _llk_math_reconfig_remap_(false);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_math_reconfig_remap_(false);
+        PROFILER_SYNC();
+    }
 }
 
 #endif
@@ -202,19 +215,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_BLOCKS         = params.NUM_BLOCKS;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const std::uint32_t num_faces          = params.num_faces;
     const std::uint32_t in0_tile_r_dim     = params.in0_tile_r_dim;
     const Operand& buffer_Res              = params.buffer_Res;
 #endif
+    // One 4-face tile is untilized as two 2-face tiles side by side.
+    const ckernel::TensorShape tensor_shape = ckernel::make_tensor_shape_from_legacy(in0_tile_r_dim, num_faces / 2);
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_<is_fp32_dest_acc_en, ckernel::PackMode::Default>(formats.pack_src, formats.pack_dst, 0 /* tile_size */);
         _llk_pack_dest_init_<dest_sync, is_fp32_dest_acc_en>();
-        // Ugly but we are converting one 4 face tile into two 2 face tiles side by side
-        _llk_pack_untilize_init_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, TILE_C_DIM, true>(formats.pack_src, formats.pack_dst, in0_tile_r_dim, num_faces / 2);
+        _llk_pack_untilize_init_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, TILE_C_DIM, true>(formats.pack_src, formats.pack_dst, tensor_shape);
         PROFILER_SYNC();
     }
     {
@@ -234,7 +247,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_packer_wait_for_math_done_();
                     }
                     _llk_pack_untilize_<BLOCK_CT_DIM * 2, FULL_CT_DIM * 2, false, 0, true>(
-                        L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK]), num_faces / 2, 0 /* tile_dst_rt_offset */);
+                        L1_ADDRESS(buffer_Res[block * NUM_TILES_IN_BLOCK]), tensor_shape, 0 /*tile_dst_rt_offset*/);
                     if constexpr (sync_with_math)
                     {
                         _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
@@ -250,7 +263,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // packer. Drain as the barrier action before releasing math's remap restore.
         llk_barrier::rendezvous(true /* is_action_thread */, [] { ckernel::tensix_sync(); });
     }
-    _llk_pack_untilize_uninit_(formats.pack_src);
+    {
+        ZONE_SCOPED("UNINIT")
+        _llk_pack_untilize_uninit_(formats.pack_src);
+        PROFILER_SYNC();
+    }
 }
 
 #endif

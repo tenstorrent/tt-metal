@@ -23,9 +23,17 @@ using namespace tt::tt_metal;
 namespace ttnn::operations::experimental::quasar::binary_ng {
 
 namespace utils {
+bool is_fp32_bf16_pair(DataType a, DataType b) {
+    return (a == DataType::FLOAT32 && b == DataType::BFLOAT16) || (a == DataType::BFLOAT16 && b == DataType::FLOAT32);
+}
+
 bool is_binary_sfpu_op(BinaryOpType val, DataType a, DataType b, bool fast_and_approximate_mode = false) {
     using enum BinaryOpType;
     using enum DataType;
+    // The SFPU kernel keeps the float32 operand of a float32/bfloat16 pair at full precision in Dest.
+    if (is_fp32_bf16_pair(a, b) && (val == ADD || val == SUB || val == MUL || val == DIV)) {
+        return true;
+    }
     switch (val) {
         case ADD:
         case SUB:
@@ -618,16 +626,12 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         // divide are all SFPU (is_sfpu true, so b_dtype = fp32 = a) and route the ported fp32 SFPU tile
         // ops. An fp32 FPU-only op keeps b_dtype = bf16 != fp32 and is not supported.
         //
-        // int32 is intentionally NOT admitted: although its RHS format derives to int32 == a (int add/mul
-        // are is_sfpu, and add_int_sfpu / mul_int_sfpu are compiled into the SFPU scalar kernel), the int32
-        // SFPU tile ops do NOT produce correct results on the Quasar DFB compute path (empirically: scalar
-        // add/multiply return all-zero tiles, and int32 tensor-tensor returns garbage). That is a
-        // compute/sim-level gap, not a format issue, so every int32 op is refused (a clean error over
-        // silent-wrong) until the int32 DFB compute path is fixed.
+        // int32 is refused: the Metal 2.0 factory sets unpack-to-Dest only for Float32, so it unpacks Int32
+        // through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
         using DT = tt::tt_metal::DataType;
         const DT adt = tensor_args.input_tensor_a.dtype();
         if (adt != DT::BFLOAT16 && adt != DT::FLOAT32) {
-            return false;  // int32 (broken on the Quasar DFB compute) + block-float: not supported
+            return false;  // int32 (no SrcA unpack on Quasar) + block-float: not supported
         }
         const DT b_dtype = (attributes.is_sfpu && !is_block_float(adt)) ? adt : DT::BFLOAT16;
         if (b_dtype != adt) {
@@ -660,9 +664,9 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
     // write-back L1 D$ is incoherent with the TL1 SRAM the compute consumer reads -- a plain cacheable fill
     // is invisible to the consumer and corrupts the neighbor DFB (see reader_row_col_mixed_bcast_dfb.cpp).
     // All are admitted only for bf16, on both the FPU (add/subtract) and SFPU
-    // (multiply/divide/maximum/minimum) compute kernels (fp32/int bcast paths are later tasks). Admitting a type
-    // here without a matching factory kernel would route it to an unwired factory path, so a not-yet-wired
-    // type stays unsupported.
+    // (multiply/divide/maximum/minimum) compute kernels (the fp32 and int broadcast paths are not wired here; on
+    // Quasar the native factory runs fp32 broadcast). Admitting a type here without a matching factory kernel would
+    // route it to an unwired factory path, so a not-yet-wired type stays unsupported.
     switch (attributes.subtile_broadcast_type) {
         case SubtileBroadcastType::NONE: break;  // whole no-broadcast slice (FPU/SFPU, any dtype)
         case SubtileBroadcastType::ROW_A:
@@ -674,7 +678,7 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         case SubtileBroadcastType::ROW_A_COL_B:
         case SubtileBroadcastType::ROW_B_COL_A:
             if (tensor_args.input_tensor_a.dtype() != tt::tt_metal::DataType::BFLOAT16) {
-                return false;  // bf16 only (FPU + SFPU) until the fp32 / int bcast paths are wired
+                return false;  // bf16 only (FPU + SFPU)
             }
             break;
     }
@@ -698,12 +702,8 @@ bool BinaryNgDeviceOperation::matches_metal_v2_slice(
         return false;
     }
 
-    // int32 is silent-wrong on the Quasar DFB compute path: the int32 SFPU tile ops run but return garbage
-    // output (suspected: the factory's set_unpack_mode emits an SFPU unpack mode only for Float32, never
-    // Int32). Refuse int32 (a clean error) rather than admit it to the DFB and silently
-    // return wrong results -- mirrors the tensor-scalar is_scalar branch above, which
-    // already excludes int32. bf16/fp32 are unaffected. Remove once the int32 DFB-compute path is fixed
-    // (tracked in QUASAR_PARITY_GAPS.md §2).
+    // int32 is refused, as in the tensor-scalar branch: the Metal 2.0 factory sets unpack-to-Dest only for
+    // Float32, so it unpacks Int32 through SrcA, and Quasar cannot do that (32-bit data unpacks only to Dest or SrcS).
     if (a.dtype() == tt::tt_metal::DataType::INT32) {
         return false;
     }
@@ -759,23 +759,26 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         return CMAKE_UNIQUE_NAMESPACE::where_with_a_scalar_ok(attributes, tensor_args) &&
                CMAKE_UNIQUE_NAMESPACE::native_thread_counts_ok(tuning, /*one_entry_operand=*/false);
     }
-    // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. That
-    // takes no 32-bit operand on Quasar, so in fp32 the reader expands them in software and the compute copies them.
+    // Subtile broadcast runs in bf16 and fp32. In bf16 the compute expands ROW, COL and SCALAR with unary_bcast. In
+    // fp32 the reader expands them in software and the compute copies them; Quasar's unary_bcast takes a 32-bit
+    // operand that unpacks to Dest, but this path does not use it yet.
 
     // In bf16 and MX, add and subtract run the FPU kernel; multiply, divide, maximum and minimum run the SFPU kernel.
     // In fast and approximate mode multiply runs the FPU kernel, and in bf16 divide does too. In fp32 all six run the
     // SFPU kernel.
     const BinaryOpType op_type = attributes.binary_op_type;
-    // a and b in one format: bf16, fp32 or one MX format; or one bf16 and one MX operand, either way round (the
-    // unpacker expands each operand to Float16_b on its own, so the compute never sees the mix). Other mixes are not
-    // validated on Quasar. The output's format is checked below.
+    // a and b in one format: bf16, fp32 or one MX format; one bf16 and one MX operand, either way round (the
+    // unpacker expands each operand to Float16_b on its own, so the compute never sees the mix); or one fp32 and one
+    // bf16 operand, either way round, which follow the fp32 rules. Other mixes are not validated on Quasar. The
+    // output's format is checked below.
     const DataType dtype = a.dtype();
     const DataType b_dtype = is_scalar ? dtype : b->dtype();
     const bool mixed_bf16_mx =
         !is_scalar && b_dtype != dtype &&
         ((dtype == DataType::BFLOAT16 && is_mx(b_dtype)) || (is_mx(dtype) && b_dtype == DataType::BFLOAT16));
+    const bool mixed_fp32_bf16 = !is_scalar && utils::is_fp32_bf16_pair(dtype, b_dtype);
     const bool mx_in = is_mx(dtype) || is_mx(b_dtype);
-    const bool fp32 = dtype == DataType::FLOAT32;
+    const bool fp32 = dtype == DataType::FLOAT32 || mixed_fp32_bf16;
     const bool compare = op_type == BinaryOpType::EQ || op_type == BinaryOpType::NE || op_type == BinaryOpType::LT ||
                          op_type == BinaryOpType::LE || op_type == BinaryOpType::GT || op_type == BinaryOpType::GE;
     bool base_op = false;
@@ -845,8 +848,13 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
         bcast != SubtileBroadcastType::COL_B && bcast != SubtileBroadcastType::SCALAR_B) {
         return false;
     }
-    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype)) ||
-        (!is_scalar && b_dtype != dtype && !mixed_bf16_mx)) {
+    // Plain int32 add runs the SFPU op type on SrcS (L1 to L1). No other int32 path is validated on Quasar.
+    const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
+                                 !attributes.post_activations.empty();
+    const bool int32_add = dtype == DataType::INT32 && op_type == BinaryOpType::ADD && !is_scalar &&
+                           bcast == SubtileBroadcastType::NONE && !user_activation;
+    if ((dtype != DataType::BFLOAT16 && dtype != DataType::FLOAT32 && !is_mx(dtype) && !int32_add) ||
+        (!is_scalar && b_dtype != dtype && !mixed_bf16_mx && !mixed_fp32_bf16)) {
         return false;
     }
     // The factory packs a scalar in a's format into the ring of b, whose format is derived: a's on the SFPU kernel,
@@ -861,7 +869,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if ((fp32 || compare) && !attributes.is_sfpu) {
         return false;
     }
-    if (!fp32 && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
+    if (!fp32 && !int32_add && attributes.is_sfpu && op_type != BinaryOpType::MUL && op_type != BinaryOpType::DIV &&
         op_type != BinaryOpType::MAXIMUM && op_type != BinaryOpType::MINIMUM && op_type != BinaryOpType::POWER &&
         op_type != BinaryOpType::REMAINDER && op_type != BinaryOpType::ATAN2 && !compare) {
         return false;
@@ -884,7 +892,7 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
 
     // is_binary_sfpu_op sees only the INPUT dtypes, so add(bf16, bf16, dtype=float32) reaches here with
     // is_sfpu false. data_type(), not dtype(), on TensorSpec.
-    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation rounds it to bf16.
+    // A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer narrows its result to bf16.
     // A widening output (bf16 in, fp32 out) runs with a 32-bit DST, where no bf16 rounding hides an error of the chain,
     // so it takes only the ops validated with it, multiply and divide only on the SFPU kernel, and no user activation.
     // A compare writes 0 or 1, which each format holds exactly.
@@ -900,12 +908,30 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
                              op_type == BinaryOpType::REMAINDER || op_type == BinaryOpType::LOGICAL_AND ||
                              op_type == BinaryOpType::LOGICAL_OR || op_type == BinaryOpType::LOGICAL_XOR ||
                              op_type == BinaryOpType::LDEXP || op_type == BinaryOpType::SQUARED_DIFFERENCE || compare;
-    const bool user_activation = !attributes.lhs_activations.empty() || !attributes.rhs_activations.empty() ||
-                                 !attributes.post_activations.empty();
     const bool widening =
         (dtype == DataType::BFLOAT16 || mx_in) && out_dtype == DataType::FLOAT32 && widening_op && !user_activation;
-    if (out_dtype != dtype && !narrowing && !widening && !mx_conversion) {
+    if (out_dtype != dtype && !narrowing && !widening && !mx_conversion && !mixed_fp32_bf16) {
         return false;
+    }
+    // Int32 add runs on SrcS, which writes the operands' format.
+    if (int32_add && out_dtype != dtype) {
+        return false;
+    }
+    // One fp32 and one bf16 operand are validated for the six base ops, with no activation, into an fp32 or a bf16
+    // output. The reader fills a broadcast fp32 operand; a broadcast bf16 one would need unary_bcast in a kernel that
+    // unpacks to Dest.
+    if (mixed_fp32_bf16) {
+        const bool a_is_fp32 = dtype == DataType::FLOAT32;
+        const bool bcast_of_fp32 =
+            bcast == SubtileBroadcastType::NONE ||
+            (a_is_fp32 && (bcast == SubtileBroadcastType::ROW_A || bcast == SubtileBroadcastType::COL_A ||
+                           bcast == SubtileBroadcastType::SCALAR_A)) ||
+            (!a_is_fp32 && (bcast == SubtileBroadcastType::ROW_B || bcast == SubtileBroadcastType::COL_B ||
+                            bcast == SubtileBroadcastType::SCALAR_B));
+        if (!base_op || user_activation || (out_dtype != DataType::FLOAT32 && out_dtype != DataType::BFLOAT16) ||
+            !bcast_of_fp32) {
+            return false;
+        }
     }
     // MX takes only the validated ops and no scalar beside an MX input: those paths are not validated with MX on
     // Quasar. An activation runs after the MX decode and before the MX encode, so it is admitted. A subtile broadcast
@@ -915,12 +941,13 @@ bool BinaryNgDeviceOperation::matches_quasar_native_slice(
     if ((mx_in || mx_out) && (!mx_validated_op || (is_scalar && mx_in))) {
         return false;
     }
-    // A subtile broadcast with MX, and one bf16 and one MX operand, are validated without an activation, and only
-    // with a's format, bf16 from an MX input, or MX from a bf16 a as the output.
+    // A subtile broadcast with MX is validated without an activation. One bf16 and one MX operand are validated with
+    // one: the unpacker expands each operand to Float16_b, where the activation runs. Both take only a's format, bf16
+    // from an MX input, or MX from a bf16 a as the output.
     const bool mx_subtile_broadcast = (mx_in || mx_out) && bcast != SubtileBroadcastType::NONE;
     const bool mixed_format_out =
         out_dtype == dtype || (mx_in && out_dtype == DataType::BFLOAT16) || (dtype == DataType::BFLOAT16 && mx_out);
-    if ((mx_subtile_broadcast || mixed_bf16_mx) && (user_activation || !mixed_format_out)) {
+    if ((mx_subtile_broadcast && user_activation) || ((mx_subtile_broadcast || mixed_bf16_mx) && !mixed_format_out)) {
         return false;
     }
     // get_shard_volumes counts every operand's shard in the output's tiles, so those must be 32x32 too.
@@ -970,8 +997,10 @@ BinaryNgDeviceOperation::program_factory_t BinaryNgDeviceOperation::select_progr
     TT_THROW(
         "ttnn.experimental.quasar binary op {} is not supported for a {} {}, b {}, broadcast {}. On Quasar the native "
         "factory runs what its gate admits; TTNN_QSR_NATIVE=0 selects the deprecated Metal 2.0 factory instead, which "
-        "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes, int32, "
-        "row-major layout, where with a scalar unless its condition and value are bf16 of one shape and interleaved, "
+        "refuses a float32 subtile broadcast and a DRAM shard. Unsupported cases include mixed a and b dtypes (except "
+        "bf16 with MX, and float32 with bf16 in add, subtract, multiply, divide, maximum and minimum, where only the "
+        "float32 operand may take a subtile broadcast), int32 other than a plain add, row-major layout, where with a "
+        "scalar unless its condition and value are bf16 of one shape and interleaved, "
         "quantization, zero volume, an op or format that the native gate does not admit, and "
         "TTNN_QSR_* thread counts that break a ring's ratio, or that put more reader than compute threads beside a "
         "COL, SCALAR or scalar operand. On Wormhole or Blackhole, use the production ttnn op.",

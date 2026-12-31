@@ -40,13 +40,14 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.common.multimedia_store.reader import FetchRequest, StoreUnavailable
 from models.common.utils import block_cyclic_reorder
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
+from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
 from models.demos.common.prefill.media.stub_keys import stub_media_key
-from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks
+from models.demos.common.prefill.packed_activations import tile_aligned_chunks
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, packed_warmup_plan, validate_chunks
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tt.residual import activation_mapper
 from models.demos.minimax_m3.utils.general_utils import sparse_attention_freq
@@ -105,27 +106,6 @@ class TtPrefillRuntimeConfig:
     @property
     def tp_factor(self) -> int:
         return self.mesh_shape[self.tp_axis]
-
-
-def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
-    try:
-        kind = media_format.Header.read(buf).kind
-        if kind != "image":
-            raise ValueError(f"media key {key.hex()} holds {kind!r}, not image rows")
-        return media_format.embeddings(buf, hidden)
-    except ValueError as e:
-        return e.with_traceback(None)  # kept past this call: drop the frames
-
-
-def _fetch_media(reader, hidden: int, keys: list[bytes], failures: Counter) -> dict[bytes, np.ndarray | Exception]:
-    """Each key's image rows, or the error that keeps it from being spliced, from one fetch_batch. An error that fails
-    the whole fetch is every key's, and counts once in failures["batch_failed"]."""
-    try:
-        got = reader.fetch_batch([FetchRequest(k) for k in keys])
-    except StoreUnavailable as e:
-        failures["batch_failed"] += 1
-        return dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
-    return {k: v if isinstance(v, Exception) else _image_rows(k, v, hidden) for k, v in zip(keys, got, strict=True)}
 
 
 class TtPrefillRuntime:
@@ -405,34 +385,18 @@ class TtPrefillRuntime:
         fetched values."""
         if not media_refs:
             return None
-        sink = self._chunk_failure_sink
-        failed = {}  # chunk index -> the first error among its refs
+        sink, failed = self._chunk_failure_sink, {}
         if rows_of is None:
-            keys = list(dict.fromkeys(ref.media_key for ref in media_refs))
-            got = _fetch_media(self.media_embedding_reader, self.hf_config.hidden_size, keys, self.media_failures)
-            for ref in media_refs:
-                rows = got[ref.media_key]
-                if isinstance(rows, Exception):
-                    failed.setdefault(ref.chunk_index, rows)
-                elif len(rows) != ref.num_tokens:
-                    failed.setdefault(ref.chunk_index, ValueError(f"{ref}: stored value has {len(rows)} tokens"))
-            if failed and sink is None:
-                raise next(iter(failed.values()))
-            rows_of = lambda ref: got[ref.media_key]
-
-        def report_failed():
-            for k, e in failed.items():
-                c = chunks[k]
-                self.media_failures[type(e).__name__] += 1
-                logger.error(
-                    f"prefill: failing slot {c.slot_id} chunk [{c.actual_start}, {c.actual_end}): {e!r}; "
-                    f"media failures so far: {dict(self.media_failures)}"
-                )
-                sink.chunk_failed(c.slot_id, c.actual_start, c.actual_end)
-
-        media_refs = [ref for ref in media_refs if ref.chunk_index not in failed]
+            media_refs, rows_of, failed = fetch_media(
+                self.media_embedding_reader,
+                media_refs,
+                image_rows(media_format, self.hf_config.hidden_size),
+                sink,
+                self.media_failures,
+            )
+            logger.info(f"[minimax_m3] splicing {len(media_refs)} media ref(s)")
         if not media_refs:
-            report_failed()
+            report_failed(chunks, failed, sink, self.media_failures)
             return None
         cfg = self.config
         by_position = not self.model.embedding.shard_vocab_on_sp
@@ -457,14 +421,14 @@ class TtPrefillRuntime:
                 by_position=by_position,
             )
         buffers.refill(plan)
-        report_failed()
+        report_failed(chunks, failed, sink, self.media_failures)
         return buffers
 
     def compile(self, kv_cache) -> None:
         """Warm the program cache so no served forward pays a first-run JIT.
 
-        For a fixed cache capacity a chunk runs one of exactly THREE program sets per layer, so three warm-up
-        forwards cover the served loop: (i) the FIRST chunk (start == 0: no-cache attention variants,
+        For a fixed cache capacity we warm the compact projections at each live count and cover three
+        kinds of attention and routing: (i) the FIRST chunk (start == 0: no-cache attention variants,
         exact-size gathers), followed by cache-read chunks when forward_tokens_budget > chunk_size, (ii) a full
         CACHE-READ chunk (start > 0), (iii) a RAGGED chunk (end < start + chunk_size: the MoE padding-config
         variant). (ii) and (iii) fill the rest of the forward with empty chunks (zero rows). Every
@@ -478,19 +442,7 @@ class TtPrefillRuntime:
         assert self.model_built
         cfg = self.config
         chunk, n_chunks = cfg.chunk_size, cfg.forward_chunks
-        per_slot = cfg.max_seq_len // chunk
-        cache_read_start = chunk if per_slot >= 2 else 0
-        empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
-
-        def fill(k):  # k-th chunk of filling slots 0, 1, ... in order; empty once every slot is full
-            slot_id, i = divmod(k, per_slot)
-            return PrefillChunk(slot_id, i * chunk, (i + 1) * chunk) if slot_id < cfg.num_users else empty
-
-        plan = [
-            [fill(k) for k in range(n_chunks)],
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n_chunks - 1),
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n_chunks - 1),
-        ]
+        plan = packed_warmup_plan(cfg, specialize=tile_aligned_chunks(chunk, cfg.sp_factor))
         logger.info(
             f"TtPrefillRuntime.compile() — warming first / cache-read / ragged forwards ({n_chunks} x {chunk}-token "
             f"chunks, capacity {cfg.max_seq_len})"

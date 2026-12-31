@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_with_pcc, assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1520,6 +1520,24 @@ def test_slice_tensor_args_upper_dim_offset(input_shape, dim, start, end, device
     assert_equal(torch_output_tensor, ttnn_output_tensor)
 
 
+def test_slice_tensor_args_l1_index_tensors(device):
+    # Both index tensors in L1: the reader must read only their num_dims values, since a read sized to
+    # an input tile runs past the end of a small L1 buffer (and of L1 when the buffer sits at the top
+    # of a bank). The simulator flags such a read; silicon tolerates it silently.
+    input_shape = [1, 1, 64, 64]
+    start, end = [0, 0, 32, 0], [1, 1, 64, 64]
+    # Distinct row-major values so a wrong tile-page offset is an exact mismatch.
+    torch_input = offset_increment_tensor(input_shape, dtype=torch.float32)
+
+    ttnn_tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32, device=device)
+    ttnn_start_tensor = ttnn.from_torch(torch.tensor(start), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+    ttnn_end_tensor = ttnn.from_torch(torch.tensor(end), device=device, memory_config=ttnn.L1_MEMORY_CONFIG)
+
+    ttnn_output = ttnn.slice(ttnn_tensor, ttnn_start_tensor, ttnn_end_tensor, slice_dim=2, num_devices=2)
+
+    assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(ttnn_output))
+
+
 @pytest.mark.parametrize(
     "input_shape, dim, start, end",
     (([32, 131072], 1, [0, 0], [32, 1024]),),
@@ -2660,6 +2678,60 @@ def test_slice_tensor_args_rejects_zero_num_devices(device, expect_error):
     ends = ttnn.from_torch(torch.tensor([1, 1, 32, 64]), device=device)
     with expect_error(RuntimeError, "num_devices must be greater than 0"):
         ttnn.slice(x, starts, ends, slice_dim=2, num_devices=0)
+
+
+@pytest.mark.parametrize(
+    "start_memory_config, end_memory_config",
+    [
+        (ttnn.L1_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+        (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG),
+        (ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG),
+    ],
+    ids=["both_l1", "start_l1", "end_l1"],
+)
+def test_slice_tensor_args_index_tensors_in_l1(device, start_memory_config, end_memory_config):
+    # The reader reads only the indices from page 0 of each index tensor (#69788). It used to read a whole input tile,
+    # which runs past the end of L1 when an index tensor is the first L1 buffer, at the top of the bank. The index
+    # tensors are allocated before the input here so that an L1 one sits at the top of the bank.
+    torch.manual_seed(0)
+    start = ttnn.from_torch(
+        torch.tensor([0, 0, 32, 0], dtype=torch.int32), device=device, memory_config=start_memory_config
+    )
+    end = ttnn.from_torch(
+        torch.tensor([1, 1, 64, 64], dtype=torch.int32), device=device, memory_config=end_memory_config
+    )
+    torch_input = torch.rand((1, 1, 64, 64), dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+
+    output = ttnn.slice(tt_input, start, end, slice_dim=2, num_devices=2)
+
+    assert_equal(torch_input[:, :, 32:64, :], ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "torch_start, start_shard_shape, error",
+    [
+        (torch.tensor([0, 0, 32, 0], dtype=torch.int32), [2], "first page must hold all 4 indices"),
+        (torch.tensor([0, 0, 32, 0], dtype=torch.bfloat16), None, "must be INT32 or UINT32"),
+        (torch.tensor([0, 0, 32, 0], dtype=torch.float32), None, "must be INT32 or UINT32"),
+    ],
+    ids=["indices_across_pages", "two_byte_dtype", "float32_dtype"],
+)
+def test_slice_tensor_args_rejects_unreadable_index_tensor(device, expect_error, torch_start, start_shard_shape, error):
+    # The reader reads the num_dims 4-byte indices from page 0 of each index tensor, so it can't read them from a
+    # tensor that spreads them over several pages (a sharded 1D tensor has one page per shard), and it takes them as
+    # integers, so they must be INT32 or UINT32 (#69788).
+    x = ttnn.from_torch(torch.randn(1, 1, 64, 64).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    start_memory_config = ttnn.DRAM_MEMORY_CONFIG
+    if start_shard_shape is not None:
+        grid = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+        start_memory_config = ttnn.MemoryConfig(
+            ttnn.BufferType.L1, ttnn.NdShardSpec(ttnn.Shape(start_shard_shape), grid)
+        )
+    start = ttnn.from_torch(torch_start, device=device, memory_config=start_memory_config)
+    end = ttnn.from_torch(torch.tensor([1, 1, 64, 64], dtype=torch.int32), device=device)
+    with expect_error(RuntimeError, error):
+        ttnn.slice(x, start, end, slice_dim=2, num_devices=2)
 
 
 def test_slice_rm_wide_row_after_l1_fills(device):

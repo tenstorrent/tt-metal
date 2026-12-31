@@ -28,6 +28,8 @@ namespace sfpu {
 // _softsign_x2_ in ckernel_sfpu_softsign.h carries a two-row interleaved copy of this
 // algorithm (seed, scale, Newton-Raphson steps) on values scaled by -1/2; keep it in sync
 // with changes here.
+// calculate_erfc in ckernel_sfpu_erfc.h open-codes the seed, the scale and one residual step.
+// It reads the fp32 seed that sfpu_reciprocal_init loads.
 template <int max_iter = 2, bool round_to_bf16 = false, bool normalized = false>
 sfpi_inline sfpi::vFloat sfpu_reciprocal_iter(const sfpi::vFloat in) {
     // Combines the sign and exponent of -1.0 with the mantissa of `in`.
@@ -114,9 +116,12 @@ inline void _calculate_reciprocal_internal_(const int iterations) {
         sfpi::vFloat in = sfpi::dst_reg[0];
         sfpi::vFloat out;
 
-        if constexpr (APPROXIMATION_MODE) {
+        if constexpr (APPROXIMATION_MODE && !is_fp32_dest_acc_en) {
             out = sfpu_reciprocal_iter<0>(in);
         } else if constexpr (is_fp32_dest_acc_en) {
+            // Approximate mode deliberately matches precise mode for FP32 Dest: one
+            // Newton step from the seed leaves up to 1711 ULP in FP32, two leave at most 1
+            // for normal results (see the max_iter = 2 note above; subnormal results flush to ±0).
             out = sfpu_reciprocal_iter<2>(in);
         } else {
             out = sfpu_reciprocal_iter<1 /*max_iter*/, true /*round_to_bf16*/>(in);

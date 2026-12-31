@@ -4,18 +4,19 @@
 
 from __future__ import annotations
 
-import json
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
-from pathlib import Path
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
+
+if TYPE_CHECKING:
+    from ttml.formats.hf import HfSpec
 
 import numpy as np
 import ttnn
 import ttml
-from ttml.common.utils import build_rope_params_from_config
+from ttml.common.utils import build_rope_params_from_config, round_up_to_tile, validate_positive_int
 from ttml.modules import (
     AbstractModuleBase,
     ColumnParallelLinear,
@@ -26,10 +27,7 @@ from ttml.modules import (
     VocabParallelEmbedding,
 )
 
-from ttml.common.utils import round_up_to_tile
-
 from .. import EmbeddingPlacement, RunnerType, WeightTyingType, memory_efficient_runner
-from .autograd_ops import SliceLastDim
 from ttml.parallel import SEQUENCE_DIM, TPStrategy, mark_partial
 from .transformer import LlamaBlock, RMSNormLayer, compute_swiglu_intermediate_size
 
@@ -44,21 +42,15 @@ class LlamaRopeScalingConfig:
     original_context_length: int = 0  # 0 means no scaling
 
 
-def _read_hf_config(path: str | os.PathLike) -> dict:
-    path = Path(path)
-    if path.is_dir():
-        path = path / "config.json"
-    with open(path) as f:
-        return json.load(f)
-
-
 @dataclass(frozen=True)
 class LlamaConfig:
     """Llama model hyper-parameters.
 
-    When ``tp_strategy`` enables tensor parallelism the mesh must already be open and the
-    ``"tp"`` axis size must evenly divide ``num_attention_heads``, ``num_key_value_heads``,
-    and ``intermediate_size`` — this is validated in ``__post_init__``.  The vocab does
+    When ``tp_strategy`` enables tensor parallelism, the open mesh's ``"tp"`` axis size must
+    evenly divide ``num_attention_heads``, ``num_key_value_heads``, and ``intermediate_size``
+    with tile-aligned per-device MLP width (validated device-free at ``tp_size=1`` in
+    ``__post_init__`` and against the live mesh in ``Llama.__init__`` via
+    :meth:`check_tensor_parallel`).  The vocab does
     *not* need to be TP-divisible: the embedding and LM-head weights are padded internally
     to a multiple of ``32 * tp_size``, exposed as ``Llama.padded_vocab_size``. Under TP,
     the logits keep the padded columns, masked to -1e4.
@@ -125,74 +117,94 @@ class LlamaConfig:
                 "Number of attention heads must be divisible by the number of key/value heads. "
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
+        if self.intermediate_size is not None:
+            object.__setattr__(
+                self, "intermediate_size", validate_positive_int(self.intermediate_size, what="intermediate_size")
+            )
+            if self.intermediate_size % ttnn.TILE_SIZE != 0:
+                raise ValueError(
+                    f"Intermediate size ({self.intermediate_size}) must be a multiple of {ttnn.TILE_SIZE} "
+                    "so the packed gate|up halves stay tile-aligned"
+                )
         if self.tp_strategy.tensor_parallel:
-            if (
-                self.weight_tying == WeightTyingType.Enabled
-                and self.embedding_placement != EmbeddingPlacement.VocabParallel
-            ):
-                raise ValueError(
-                    "weight tying ties the token embedding to the vocab-parallel LM head, so "
-                    "the embedding must share that layout: embedding_placement must be "
-                    f"VocabParallel, got {self.embedding_placement.name}. Set "
-                    "embedding_placement=VocabParallel or weight_tying=Disabled."
-                )
-            tp_size = ttml.mesh().axis_size("tp")
-            if self.num_attention_heads % tp_size != 0:
-                raise ValueError(
-                    "Number of attention heads must be divisible by TP size. "
-                    f"num_attention_heads={self.num_attention_heads}, tp_size={tp_size}"
-                )
-            if self.num_key_value_heads % tp_size != 0:
-                raise ValueError(
-                    "Number of key/value heads must be divisible by TP size. "
-                    f"num_key_value_heads={self.num_key_value_heads}, tp_size={tp_size}"
-                )
-            intermediate_size = self.intermediate_size
-            if intermediate_size is None:
-                intermediate_size = compute_swiglu_intermediate_size(self.hidden_size)
-            if intermediate_size % tp_size != 0:
-                raise ValueError(
-                    "Intermediate size must be divisible by TP size. "
-                    f"intermediate_size={intermediate_size}, tp_size={tp_size}"
-                )
+            self.check_tensor_parallel(1)
+
+    def check_tensor_parallel(self, tp_size: int) -> None:
+        """Raise ``ValueError`` unless *tp_size* devices on the ``"tp"`` axis can split this model: weight tying
+        needs the vocab-parallel embedding, *tp_size* must divide ``num_attention_heads``, ``num_key_value_heads``,
+        and ``intermediate_size`` with tile-aligned per-device MLP width, ``FeatureParallel`` embeddings must keep
+        ``hidden_size // tp_size`` tile-aligned, and sequence parallelism requires ``max_position_embeddings``
+        divisible by ``32 * tp_size``. Needs no device: ``__post_init__`` runs it at ``tp_size=1`` when tensor
+        parallel is on, ``Llama.__init__`` checks the open mesh's ``"tp"`` size, and ``ttml.models.check_hf`` checks
+        before a device opens."""
+        tp_size = validate_positive_int(tp_size, what="tp_size")
+        if (
+            self.weight_tying == WeightTyingType.Enabled
+            and self.embedding_placement != EmbeddingPlacement.VocabParallel
+        ):
+            raise ValueError(
+                "weight tying ties the token embedding to the vocab-parallel LM head, so "
+                "the embedding must share that layout: embedding_placement must be "
+                f"VocabParallel, got {self.embedding_placement.name}. Set "
+                "embedding_placement=VocabParallel or weight_tying=Disabled."
+            )
+        if self.num_attention_heads % tp_size != 0:
+            raise ValueError(
+                "Number of attention heads must be divisible by TP size. "
+                f"num_attention_heads={self.num_attention_heads}, tp_size={tp_size}"
+            )
+        if self.num_key_value_heads % tp_size != 0:
+            raise ValueError(
+                "Number of key/value heads must be divisible by TP size. "
+                f"num_key_value_heads={self.num_key_value_heads}, tp_size={tp_size}"
+            )
+        intermediate_size = self.intermediate_size
+        if intermediate_size is None:
+            intermediate_size = compute_swiglu_intermediate_size(self.hidden_size)
+        if intermediate_size % tp_size != 0:
+            raise ValueError(
+                "Intermediate size must be divisible by TP size. "
+                f"intermediate_size={intermediate_size}, tp_size={tp_size}"
+            )
+        if (intermediate_size // tp_size) % ttnn.TILE_SIZE != 0:
+            raise ValueError(
+                f"intermediate_size per device ({intermediate_size // tp_size}) must be a "
+                f"multiple of {ttnn.TILE_SIZE} so the packed gate|up halves stay tile-aligned"
+            )
+        if (
+            self.embedding_placement == EmbeddingPlacement.FeatureParallel
+            and (self.hidden_size // tp_size) % ttnn.TILE_SIZE != 0
+        ):
+            raise ValueError(
+                f"hidden_size per device ({self.hidden_size // tp_size}) must be a multiple of "
+                f"{ttnn.TILE_SIZE} for FeatureParallel embedding."
+            )
+        if self.tp_strategy.sequence_parallel and self.max_position_embeddings % (ttnn.TILE_SIZE * tp_size) != 0:
+            raise ValueError(
+                f"sequence_parallel requires max_position_embeddings divisible by {ttnn.TILE_SIZE}*tp_size "
+                f"(got max_position_embeddings={self.max_position_embeddings}, tp_size={tp_size})"
+            )
 
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
         """The architecture of a HuggingFace Llama checkpoint, read from its ``config.json``."""
+        from ttml.formats.hf import check_hf_config, parse_rope_config, read_hf_config
+
         if not isinstance(hf_config, Mapping):
-            hf_config = _read_hf_config(hf_config)
-        model_type = hf_config.get("model_type", "llama")
-        if model_type != "llama":
-            raise ValueError(f"model_type {model_type!r} is not a Llama checkpoint")
-        if (quantization := hf_config.get("quantization_config")) is not None:
-            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
-            raise ValueError(f"quantized checkpoints ({method}) are not supported")
+            hf_config = read_hf_config(hf_config)
+        check_hf_config(hf_config, model_type="llama", model_label="Llama", hidden_act="silu")
         # The model has no MLP bias, and the loader cannot load attention biases.
         for bias in ("attention_bias", "mlp_bias"):
-            if hf_config.get(bias, False):
+            if hf_config.get(bias, False) or overrides.get(bias, False):
                 raise ValueError(f"{bias}=true is not supported")
-        if (hidden_act := hf_config.get("hidden_act", "silu")) != "silu":
-            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
         hidden_size = hf_config["hidden_size"]
         num_heads = hf_config["num_attention_heads"]
         head_dim = hf_config.get("head_dim", hidden_size // num_heads)
         if head_dim * num_heads != hidden_size:
             raise ValueError(f"head_dim {head_dim} * num_attention_heads {num_heads} != hidden_size {hidden_size}")
 
-        # transformers v5 writes rope_theta and the scaling as rope_parameters; v4 as rope_theta and rope_scaling.
-        rope = hf_config.get("rope_parameters") or hf_config.get("rope_scaling") or {}
-        rope_type = rope.get("rope_type", rope.get("type", "default"))
-        if rope_type == "llama3":
-            rope_scaling = LlamaRopeScalingConfig(
-                scaling_factor=rope["factor"],
-                high_freq_factor=rope["high_freq_factor"],
-                low_freq_factor=rope["low_freq_factor"],
-                original_context_length=rope["original_max_position_embeddings"],
-            )
-        elif rope_type == "default":
-            rope_scaling = LlamaRopeScalingConfig()
-        else:
-            raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
+        rope_theta, llama3 = parse_rope_config(hf_config, default_theta=10000.0)
+        rope_scaling = LlamaRopeScalingConfig(**llama3) if llama3 is not None else LlamaRopeScalingConfig()
 
         architecture = dict(
             hidden_size=hidden_size,
@@ -202,7 +214,7 @@ class LlamaConfig:
             num_key_value_heads=hf_config.get("num_key_value_heads", num_heads),
             vocab_size=hf_config["vocab_size"],
             max_position_embeddings=max_position_embeddings,
-            rope_theta=rope.get("rope_theta", hf_config.get("rope_theta", 10000.0)),
+            rope_theta=rope_theta,
             rms_norm_eps=hf_config.get("rms_norm_eps", 1e-6),  # HF's default
             weight_tying=(
                 WeightTyingType.Enabled if hf_config.get("tie_word_embeddings", False) else WeightTyingType.Disabled
@@ -229,6 +241,7 @@ class Llama(AbstractModuleBase):
             # padded logits, so ``config.vocab_size`` can be anything.
             mesh = ttml.mesh()
             self.tp_size = mesh.axis_size("tp")
+            config.check_tensor_parallel(self.tp_size)
             self._tp_axis = mesh.axis_index("tp")
             self.padded_vocab_size = round_up_to_tile(config.vocab_size, ttnn.TILE_SIZE * self.tp_size)
             self._tp_vocab_pad_bias: Optional[ttnn.Tensor] = None
@@ -406,7 +419,7 @@ class Llama(AbstractModuleBase):
                     logits, self._vocab_pad_bias(logits.get_value(ttml.autograd.PreferredPrecision.NATIVE).dtype)
                 )
             else:
-                logits = SliceLastDim.apply(logits, self.config.vocab_size)
+                logits = ttml.ops.reshape.slice(logits, -1, 0, self.config.vocab_size)
         return logits
 
     def _vocab_pad_bias(self, dtype: ttnn.DataType) -> ttml.autograd.Tensor:
@@ -420,8 +433,18 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
+    @classmethod
+    def hf_spec(
+        cls,
+        config: LlamaConfig,
+        parameter_names: Optional[Iterable[str]] = None,
+        root: Optional[str] = None,
+    ) -> HfSpec:
+        """The HuggingFace conversion spec for a Llama built from *config*."""
+        return _build_hf_spec(config, parameter_names, root=root)
 
-from .safetensors_loader import load_from_safetensors
+
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
 
 __all__ = [
@@ -430,4 +453,5 @@ __all__ = [
     "LlamaRopeScalingConfig",
     "calculate_flops_per_token",
     "load_from_safetensors",
+    "patch_hf_config",
 ]

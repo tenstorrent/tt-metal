@@ -15,6 +15,7 @@
 #include "tt-metalium/vocabulary/core_coord.hpp"
 #include "tt-metalium/workload/legacy/kernel_types.hpp"
 #include "tt-metalium/data_formats/data_format.hpp"
+#include <tt-metalium/discovery/hal.hpp>
 #include "ttnn/operations/conv/conv2d/conv2d_op_program_factory_common.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
 #include "ttnn/operations/conv/conv2d/device/conv2d_op_sharded_program_factory.hpp"
@@ -341,6 +342,15 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     const bool is_conv_1d_depthwise_conv =
         is_1d_depthwise_conv(groups, ashape[3], output_channels, filter_h, ashape[1], has_bias);
     const uint32_t conv_act_c_read_bytes = conv_act_size_c * a.element_size() / conv_act_c_blocks;
+    // The height-sharded readers fetch each stick with a single-packet NoC read. The 1D depthwise reader
+    // splits a longer stick into several reads.
+    TT_FATAL(
+        !height_sharded || is_conv_1d_depthwise_conv ||
+            conv_act_c_read_bytes <= tt::tt_metal::hal::get_noc_max_burst_size_bytes(),
+        "Height-sharded conv2d reads {} bytes of input channels per stick, more than one {} byte NoC burst; use "
+        "block sharding or fewer input channels",
+        conv_act_c_read_bytes,
+        tt::tt_metal::hal::get_noc_max_burst_size_bytes());
     const bool coalesce_1d_depthwise_kw_reads = should_coalesce_1d_depthwise_conv_reads(
         is_conv_1d_depthwise_conv,
         a.memory_config().memory_layout(),
@@ -356,22 +366,24 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
 
     const bool enable_split_reader =
         is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles) &&
-        force_split_reader.value_or(is_split_reader_viable(
-            a.memory_config().memory_layout(),
-            act_block_h_ntiles,
-            input_channels_padded,
-            filter_w,
-            device->arch(),
-            tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
-            a.dtype(),
-            parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
-            dilation_w,
-            per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles,
-            act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output.dtype(),
-            enable_activation_reuse));
+        (force_split_reader.has_value()
+             ? *force_split_reader
+             : is_split_reader_viable(
+                   a.memory_config().memory_layout(),
+                   act_block_h_ntiles,
+                   input_channels_padded,
+                   filter_w,
+                   device->arch(),
+                   tt::tt_metal::experimental::get_device_properties(*device).node_local_mem_alignment(),
+                   a.dtype(),
+                   parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
+                   tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
+                   dilation_w,
+                   per_core_out_matrix_height_ntiles / block_config.act_block_h_ntiles,
+                   act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output.dtype(),
+                   enable_activation_reuse));
     log_debug(
         tt::LogOp,
         "force_split_reader: {}, enable_split_reader: {}, num_blocks_act_h: {}, "
@@ -1514,22 +1526,24 @@ tt::tt_metal::WorkloadDescriptor Conv2dShardedProgramFactory::create_workload_de
 
     const bool enable_split_reader =
         is_split_reader_supported(a.memory_config().memory_layout(), is_conv_1d_depthwise_conv, act_block_h_ntiles) &&
-        force_split_reader.value_or(is_split_reader_viable(
-            a.memory_config().memory_layout(),
-            act_block_h_ntiles,
-            input_channels_padded,
-            filter_w,
-            a.device()->arch(),
-            tt::tt_metal::experimental::get_device_properties(*a.device()).node_local_mem_alignment(),
-            a.dtype(),
-            parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
-            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
-            dilation_w,
-            parallelization_config.per_core_out_matrix_height_ntile / block_config.act_block_h_ntiles,
-            block_config.act_block_w_ntiles,
-            fp32_dest_acc_en,
-            output_tensor.dtype(),
-            enable_activation_reuse));
+        (force_split_reader.has_value()
+             ? *force_split_reader
+             : is_split_reader_viable(
+                   a.memory_config().memory_layout(),
+                   act_block_h_ntiles,
+                   input_channels_padded,
+                   filter_w,
+                   a.device()->arch(),
+                   tt::tt_metal::experimental::get_device_properties(*a.device()).node_local_mem_alignment(),
+                   a.dtype(),
+                   parallelization_config.per_core_out_matrix_width_ntile * block_config.act_block_w_ntiles,
+                   tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(b.dtype())),
+                   dilation_w,
+                   parallelization_config.per_core_out_matrix_height_ntile / block_config.act_block_h_ntiles,
+                   block_config.act_block_w_ntiles,
+                   fp32_dest_acc_en,
+                   output_tensor.dtype(),
+                   enable_activation_reuse));
 
     uint32_t act_block_h_nsubblocks_split = block_config.act_block_h_ntiles;
     uint32_t act_block_h_nsubblocks_split_last = 0;

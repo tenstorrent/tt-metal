@@ -13,7 +13,7 @@ VALID_ROWS and TOTAL_ROWS have to be even.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import ELEMENTS_PER_TILE
 from helpers.llk_params import format_dict
@@ -90,13 +90,13 @@ def _run(
             test_name="sources/sfpu_zero_pad_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(1),
                 ZERO_PAD_ROWS(
                     zero_pad_valid_rows=valid_rows,
                     zero_pad_total_rows=total_rows,
                 ),
             ],
             runtimes=[
-                LOOP_FACTOR(1),
                 TILE_COUNT(1),
             ],
             variant_stimuli=StimuliConfig(
@@ -124,7 +124,7 @@ def _run(
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     row_range=ROW_RANGES,
 )
 def test_sfpu_zero_pad(

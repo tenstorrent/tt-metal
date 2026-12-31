@@ -134,6 +134,7 @@ constexpr const char* kTileCapsViolation = "no TILE program takes these shapes w
 constexpr const char* kTileStaticFitViolation = "no TILE program fits the static L1 budget even at its smallest plan";
 constexpr const char* kLcmGeometryViolation = "the LCM route was planned without its geometry";
 constexpr const char* kLcmDtypeViolation = "the LCM program takes only bfloat16, uint16, float32, int32 and uint32";
+constexpr const char* kLcmFormatViolation = "the device does not support the LCM program's DFB format";
 
 // Native's row-major factory treats a stick as NOC-aligned at this multiple.
 constexpr uint32_t kNativeNocAlignment = 16;
@@ -463,6 +464,9 @@ const char* unsupported_reason(
         }
         if (!lcm_bit_exact(input.dtype())) {
             return kLcmDtypeViolation;
+        }
+        if (!lcm_format_supported(input)) {
+            return kLcmFormatViolation;
         }
         if (fit_lcm(*plan->lcm, budget, dram_alignment).has_value()) {
             return nullptr;

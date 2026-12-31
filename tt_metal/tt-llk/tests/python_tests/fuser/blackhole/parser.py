@@ -14,7 +14,9 @@ and one to OUTPUT_DIMS for output dimension computation.
 
 from typing import Annotated, ClassVar, List, Union
 
+from fuser.fpu_node import FpuNode
 from fuser.validator import (
+    DATACOPY_ACC_NOT_TO_DEST,
     DATACOPY_TILE_32X32_ONLY,
     DEST_TO_SRCA_NEEDS_ACC,
     ELTWISE_DIMS,
@@ -45,6 +47,7 @@ from fuser.validator import (
     TRANSPOSE_WITHIN_FACE_REQUIRED,
     WH_BH_FPU_FORMAT_CHECKS,
     WH_BH_PACK_FORMAT_CHECKS,
+    WH_BH_PIPELINE_CHECKS,
     BinarySfpuMathSchema,
     FpuMathSchemaBase,
     OperationSchemaBase,
@@ -52,16 +55,23 @@ from fuser.validator import (
     TernarySfpuMathSchema,
     TopKSfpuMathSchema,
     UnarySfpuMathSchema,
+    block_max_in0_formats,
+    check_no_reduce_pack_untilize,
+    datacopy_acc_no_uint16,
     eltwise_unpacker_rules,
     forced_unpackers,
     reject,
     require_dest_tiles,
     require_src_a_tiles,
+    tilize_no_bfp8_input,
 )
 from helpers.llk_params import (
+    AccToDest,
+    BroadcastType,
     MathOperation,
     ReduceDimension,
     Tilize,
+    Transpose,
 )
 from pydantic import Field
 
@@ -74,7 +84,7 @@ from .fpu.reduce_block_max import ReduceBlockMaxFpu
 from .fpu.reduce_block_max_runtime import ReduceBlockMaxRuntimeFpu
 from .fpu.sub_bcast_col_custom import SubBcastColCustomFpu
 from .fpu.transpose_dest import TransposeDestFpu
-from .packer.packer import Packer
+from .packer.packer import Packer, self_tilized
 from .packer.untilize import PackUntilize
 from .sfpu.binary import BinarySfpu
 from .sfpu.ternary import TernarySfpu
@@ -170,7 +180,33 @@ _eltwise_checks = [
 ]
 _eltwise_lofi_checks = [*_eltwise_checks, LOFI_ONLY]
 
+# Configs the BH LLK refuses (llk_math_matmul.h and experimental/llk_math_reduce_custom.h
+# assert them), documents as unsupported (llk_math_transpose_dest.h) or never accumulates
+# (llk_math_eltwise_unary_datacopy.h: B2D broadcasts only)
+_matmul_transpose_full_in1 = reject(
+    lambda s, a, b: b is not None
+    and s.transpose_within_face == Transpose.Yes
+    and b.tile_shape.tile_dims in ((32, 16), (16, 32)),
+    "Matmul transpose is not supported with 32x16 or 16x32 in1 tiles",
+)
+_block_max_16x32_no_dest_acc = reject(
+    lambda s, a, b: s._dest_acc
+    and a is not None
+    and a.tile_shape.tile_dims == (16, 32),
+    "16x32 reduce_block_max_row is not supported with dest_acc",
+)
+_datacopy_acc_needs_broadcast = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes
+    and s.broadcast_type == BroadcastType.None_,
+    "Datacopy acc_to_dest needs a broadcast: the math datacopy accumulates only for B2D broadcasts",
+)
+_transpose_dest_16b_needs_faces = reject(
+    lambda s, a, b: not s._dest_acc and s.transpose_faces == Transpose.No,
+    "TransposeDest of a 16-bit Dst always transposes the faces too: set transpose_faces",
+)
+
 _matmul_checks = [
+    _matmul_transpose_full_in1,
     NO_REUSE_DEST,
     MATMUL_OPERAND_DIMS,
     forced_unpackers("MatmulUnpacker"),
@@ -196,6 +232,8 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
+            _datacopy_acc_needs_broadcast,
+            DATACOPY_ACC_NOT_TO_DEST,
         ],
     ),
     "Matmul": (
@@ -220,6 +258,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "ReduceBlockMaxRuntime": (
@@ -228,6 +267,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("ReduceBlockMaxRuntimeUnpacker"),
             require_src_a_tiles((32, 32), (16, 32)),
+            _block_max_16x32_no_dest_acc,
         ],
     ),
     "SubBcastColCustom": (
@@ -245,6 +285,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("TransposeDestUnpacker"),
             TRANSPOSE_WITHIN_FACE_REQUIRED,
+            _transpose_dest_16b_needs_faces,
             require_dest_tiles((32, 32)),
         ],
     ),
@@ -308,7 +349,45 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuElwRightShift,
     MathOperation.SfpuElwLogicalRightShift,
     MathOperation.SfpuXlogy,
+    MathOperation.SfpuNextafter,
+    MathOperation.SfpuNextafterBf16,
     MathOperation.SfpuAddTopRow,
+    MathOperation.SfpuAbsBw,
+    MathOperation.SfpuAcosBw,
+    MathOperation.SfpuAsinBw,
+    MathOperation.SfpuAsinhBw,
+    MathOperation.SfpuAtanhBw,
+    MathOperation.SfpuCoshBw,
+    MathOperation.SfpuEluBw,
+    MathOperation.SfpuErfBw,
+    MathOperation.SfpuErfinvBw,
+    MathOperation.SfpuExp2Bw,
+    MathOperation.SfpuExpm1Bw,
+    MathOperation.SfpuHardshrinkBw,
+    MathOperation.SfpuHardsigmoidBw,
+    MathOperation.SfpuHardswishBw,
+    MathOperation.SfpuHardtanhBw,
+    MathOperation.SfpuLeakyReluBw,
+    MathOperation.SfpuLogBw,
+    MathOperation.SfpuLog10Bw,
+    MathOperation.SfpuLog1pBw,
+    MathOperation.SfpuLog2Bw,
+    MathOperation.SfpuLogSigmoidBw,
+    MathOperation.SfpuLogitBw,
+    MathOperation.SfpuMultigammalnBw,
+    MathOperation.SfpuReciprocalBw,
+    MathOperation.SfpuReluBw,
+    MathOperation.SfpuRelu6Bw,
+    MathOperation.SfpuRsqrtBw,
+    MathOperation.SfpuSeluBw,
+    MathOperation.SfpuSigmoidBw,
+    MathOperation.SfpuSiluBw,
+    MathOperation.SfpuSinhBw,
+    MathOperation.SfpuSoftplusBw,
+    MathOperation.SfpuSoftshrinkBw,
+    MathOperation.SfpuSqrtBw,
+    MathOperation.SfpuSquareBw,
+    MathOperation.SfpuTanhBw,
 }
 
 
@@ -369,8 +448,14 @@ PackEntrySchema = Union[
 
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
-    _fpu_format_checks: ClassVar = WH_BH_FPU_FORMAT_CHECKS
+    _fpu_format_checks: ClassVar = [
+        *WH_BH_FPU_FORMAT_CHECKS,
+        tilize_no_bfp8_input(UnpackerTilizeA, UnpackReduceTilize),
+        block_max_in0_formats(ReduceBlockMaxUnpacker, ReduceBlockMaxRuntimeUnpacker),
+        datacopy_acc_no_uint16(DatacopyFpu),
+    ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
+    _pipeline_checks: ClassVar = WH_BH_PIPELINE_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
@@ -388,6 +473,27 @@ class OperationSchema(OperationSchemaBase):
         if len(unique_unpackers) > 1 and "UnpackerTilizeA" in unique_unpackers:
             raise ValueError(
                 "UnpackerTilizeA cannot be combined with other unpackers on BH"
+            )
+        # unpack_tilize_pack_untilize.yaml lists wormhole and quasar only
+        if "UnpackerTilizeA" in unique_unpackers and any(
+            getattr(p, "packer", None) == "PackUntilize" for p in self.pack
+        ):
+            raise ValueError(
+                "UnpackerTilizeA cannot be combined with PackUntilize on BH"
+            )
+        check_no_reduce_pack_untilize(self, "BH")
+
+    def validate_formats(self, operation, config, blocks):
+        super().validate_formats(operation, config, blocks)
+        # The packer's tilize workaround is set once per operation, and these inputs need it off
+        widths = {
+            self_tilized(node)
+            for node in operation.math_nodes
+            if isinstance(node, FpuNode) and isinstance(node.unpacker, UnpackerTilizeA)
+        }
+        if len(widths) > 1:
+            raise ValueError(
+                "UnpackerTilizeA inputs in one operation must all be 8-bit or all wider"
             )
 
     def _arch_kwargs(self) -> dict:

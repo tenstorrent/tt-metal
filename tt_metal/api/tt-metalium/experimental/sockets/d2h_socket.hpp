@@ -25,6 +25,7 @@ class IoWindow;
 
 namespace tt::tt_metal::experimental::detail {
 struct D2HSocketTryReadAccess;
+struct D2HSocketEndpointAccess;
 }  // namespace tt::tt_metal::experimental::detail
 
 namespace tt::tt_metal::distributed {
@@ -145,6 +146,13 @@ public:
      * static_assert their own constant against it).
      */
     static uint32_t required_config_buffer_size(uint32_t l1_alignment);
+
+    /**
+     * Whether this host can use the hugepage D2H fallback (taken when the device lacks
+     * 64-bit PCIe addressing and the host has no IOMMU). The fallback relies on x86
+     * cache-line flush instructions, so it is only available on x86 hosts.
+     */
+    static bool hugepage_fallback_supported_on_host();
 
     /**
      * @brief Constructs a D2HSocket using a caller-provided config buffer address.
@@ -458,6 +466,7 @@ private:
     bool try_read_impl(void* data, uint32_t num_pages, bool notify_sender);
 
     friend struct tt::tt_metal::experimental::detail::D2HSocketTryReadAccess;
+    friend struct tt::tt_metal::experimental::detail::D2HSocketEndpointAccess;
 
     // Shared host-side init: pins host memory (or hugepage fallback), writes socket metadata
     // into `config_buffer_address_`, and configures the sender-side TLB. The caller must

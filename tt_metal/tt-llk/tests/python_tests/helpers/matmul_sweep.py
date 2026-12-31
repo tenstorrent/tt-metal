@@ -7,16 +7,33 @@ Helper functions for dimension-related calculations in matrix operations and Mat
 from dataclasses import dataclass
 from typing import Iterable, List, NamedTuple, Tuple
 
-from helpers.format_config import DataFormat, FormatConfig, is_dest_acc_needed
+from helpers.format_config import (
+    DataFormat,
+    FormatConfig,
+    InputOutputFormat,
+    is_dest_acc_needed,
+)
 from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
+    MathFidelity,
     StochasticRounding,
     Transpose,
 )
 from helpers.param_config import get_max_dst_index, max_dest_tiles
 from helpers.stimuli_config import StimuliConfig
+
+
+def matmul_tile_count(rt_dim, ct_dim, kt_dim, num_blocks=1):
+    """The ``TILE_COUNT`` divisor of ``perf_matmul`` and Quasar matmul: tile multiply-accumulates.
+
+    One per output tile per K step, times the independent repeated outputs
+    (``num_blocks``, 1 outside the Dest hand-off rows). ``matmul_custom_test.cpp``
+    also packs ``TILE_COUNT`` tiles, so ``test_matmul_custom`` passes
+    ``TileDimensions.output_tile_cnt`` instead.
+    """
+    return rt_dim * ct_dim * kt_dim * num_blocks
 
 
 # =========================
@@ -30,7 +47,6 @@ class TileDimensions:
     rt_dim: int
     ct_dim: int
     kt_dim: int
-    tile_cnt: int
     tile_cnt_in0: int
     tile_cnt_in1: int
     output_tile_cnt: int
@@ -180,7 +196,7 @@ def matmul_fits_l1(
         None,
         formats.input_format,
         None,
-        formats.input_format,
+        formats.input_format_B,
         formats.output_format,
         tile_count_A=rt_dim * kt_dim,
         tile_count_B=kt_dim * ct_dim,
@@ -188,6 +204,37 @@ def matmul_fits_l1(
     )
     res_end = layout.buf_res_addr + layout.buf_res_tile_size * (rt_dim * ct_dim)
     return res_end <= TestConfig.PERF_COUNTERS_BASE_ADDR
+
+
+# Block-float weights (in1) beside a wider activation (in0), the decode/linear case of the
+# ttnn matmul factories: Bfp8_b or Bfp4_b weights with Float16_b or Bfp8_b activations.
+# test_matmul and test_perf_matmul both sweep this slice, at the fidelities below only.
+MATMUL_MIXED_B_FORMATS = [
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, input_format_B=DataFormat.Bfp4_b
+    ),
+    InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Bfp8_b
+    ),
+    InputOutputFormat(
+        DataFormat.Bfp8_b, DataFormat.Bfp8_b, input_format_B=DataFormat.Bfp4_b
+    ),
+]
+MATMUL_MIXED_B_FIDELITIES = [MathFidelity.LoFi, MathFidelity.HiFi2]
+
+# Float16 beside Float16_b: the {Float16, Float16_b} pairs with a Float16 side, since the
+# main format lists already hold Float16_b -> Float16_b. Float16_b -> Float16 needs
+# dest_acc=Yes (is_dest_acc_needed). test_perf_matmul sweeps it with every dest_sync and
+# test_matmul at dest_sync=Half; test_math_matmul / test_perf_math_matmul on the per-tile
+# grid at throttle 0 and dest_sync=Half only.
+MATMUL_FLOAT16_FORMATS = [
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16),
+    InputOutputFormat(DataFormat.Float16, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16),
+]
 
 
 # Dest occupancy (rt, ct) through dest Half 16-bit (8 tiles): 1×N, 2×N, 4×1 / 4×2.
@@ -212,6 +259,15 @@ DEST_RT_CT_BLOCKS = (
 # Odd t_dim (rt, ct >= 3 with min(rt, ct) odd): 16-tile dest blocks the sweeps above never reach.
 ODD_REUSE_RT_CT = ((3, 3), (3, 4), (4, 3), (3, 5), (5, 3))
 ODD_REUSE_KT_DIMS = (1, 2)
+
+
+def matmul_tile_dims(rt_ct: Iterable[tuple], kt_dims: Iterable[int]) -> List[tuple]:
+    """(input_A_dimensions, input_B_dimensions) in elements for every (rt, ct) pair and kt, all in tiles."""
+    return [
+        ([rt_dim * TILE_DIM, kt_dim * TILE_DIM], [kt_dim * TILE_DIM, ct_dim * TILE_DIM])
+        for rt_dim, ct_dim in rt_ct
+        for kt_dim in kt_dims
+    ]
 
 
 def mid_fill_rt_ct_pairs(max_tiles: int) -> List[tuple]:
@@ -436,7 +492,6 @@ def generate_tile_dims(
         rt_dim=rt_dim,
         ct_dim=ct_dim,
         kt_dim=kt_dim,
-        tile_cnt=output_tile_cnt,
         tile_cnt_in0=(input0_dims[0] * input0_dims[1]) // (32 * 32),
         tile_cnt_in1=(input1_dims[0] * input1_dims[1]) // (32 * 32),
         output_tile_cnt=output_tile_cnt,
@@ -591,7 +646,7 @@ def sweep_matmul(
                         max_dst_index = get_max_dst_index(
                             dest_sync,
                             dest_acc == DestAccumulation.Yes,
-                            tile_dims.tile_cnt,
+                            tile_dims.output_tile_cnt,
                         )
 
                         face_layout_config_sweep = generate_face_layout_config_sweep(
@@ -695,7 +750,7 @@ def sweep_tiny_tiles_matmul(
             max_dst_index = get_max_dst_index(
                 config["dest_sync"],
                 config["dest_acc"] == DestAccumulation.Yes,
-                tile_dims.tile_cnt,
+                tile_dims.output_tile_cnt,
             )
             max_dst_indices = [0]
             if math_matmul and max_dst_index != 0:

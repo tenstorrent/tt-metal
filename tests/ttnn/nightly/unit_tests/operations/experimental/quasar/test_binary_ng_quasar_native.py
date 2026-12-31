@@ -18,11 +18,13 @@ Every TTNN_QSR_* tuning knob left unset takes the rule's value (resolve_native_c
 binary_ng_utils.cpp): 4 compute threads; where the operands move over the NoC, a reader thread per compute
 thread and the writer threads that the 6 DM cores leave, and one of each where they are borrowed. The batch size is
 the max batch size, the tiles that a DST section holds: 8 on the FPU kernel, 4 on the SFPU kernel (2 in fp32) and 2 on
-its where branch. The DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs
-batches of that size where each compute thread owns one tile counter of each ring. Every compute batch is exact. The
-tests in this process use DRAM tensors unless a case names L1. Each test predicts its output from its
-configuration: the tests in this process from the invocation's knobs, the arms from their own. A test that predicts
-wrong output is a strict expected failure, and it passes only on exactly the predicted wrong tiles.
+its where branch. An SFPU op type on SrcS runs one tile per cycle, and with one operand in DST (the mixed route) 8, or
+4 in fp32. The DM kernels move one batch per barrier, in rings of two batches per thread, and the compute runs
+batches of that size where each compute thread owns one tile counter of each ring. On the mixed route the compute
+takes its batch one tile at a time. Every compute batch is exact. The tests in this process use DRAM tensors unless a
+case names L1. Each test predicts its output from its configuration: the tests in this process from the invocation's
+knobs, the arms from their own. A test that predicts wrong output is a strict expected failure, and it passes only on
+exactly the predicted wrong tiles.
 """
 
 import json
@@ -37,8 +39,11 @@ import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
+    _DIVIDE_NOT_NAN,
+    _SPECIAL,
     _ULP,
     _add_goldens,
+    _assert_ulp,
     _fpu_add_bf16,
     _fpu_aligned_sum,
     _matches_none,
@@ -46,7 +51,7 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _sfpu_square_bf16,
     bound_kernel_sources,
 )
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.utils_for_testing import assert_with_pcc, ulp_distance
 from tt_py_test_utils_common.utility_functions import is_quasar
 
 # The benchmark shape: 32x40 tiles = 1280 tiles, ~40/core on the Quasar simulator's 8x4 worker grid.
@@ -68,7 +73,9 @@ _RULE_COMPUTE_THREADS = 4
 # The FPU kernel's rule batch is 8, the tiles that a 16-bit DST section holds, at every ring stride.
 _RULE_TILES_PER_CYCLE = 8
 # The SFPU kernel's rule batch is 4: it holds a tile in two DST slots, so 4 tiles fill a 16-bit DST section. In fp32
-# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it.
+# the rule runs it at 2; no prediction reads that batch, as SFPU batches are exact, and the log test checks it. An SFPU
+# op type runs at 1 on SrcS, and with one operand in DST (the mixed route) at 8, or at 4 in fp32, which the compute
+# takes one tile at a time.
 _RULE_SFPU_TILES_PER_CYCLE = 4
 _USER_DM_CORES = 6
 
@@ -606,19 +613,29 @@ _GUARD_ARMS = [
         "R + W must be <= 6 (Quasar has 6 user DM cores), got R=6 (TTNN_QSR_READER_THREADS) + W=1 (rule)",
     ),
     (
-        # A batch must fit one DST section: the SFPU kernel runs at most 4 tiles in a 16-bit DST, so a set batch of 8
-        # is refused for multiply.
+        # A batch must fit one DST section: with both operands in DST the SFPU kernel runs at most 4 tiles in a 16-bit
+        # DST, so a set batch of 8 is refused for multiply with a RELU on the result, which runs on the Dest route.
+        # Plain multiply runs on SrcS, at a batch of 1 whatever is set.
         "sfpu-batch",
         {"TTNN_QSR_TILES_PER_CYCLE": "8"},
         "tiles_per_cycle=8 (TTNN_QSR_TILES_PER_CYCLE) exceeds 4, the most the SFPU kernel runs in a 16-bit DST",
-        [("dram_128/multiply", "dram", None, None, (4 * 32, 32 * 32), {"op": "multiply"})],
+        [("dram_128/multiply/relu", "dram", None, None, (4 * 32, 32 * 32), {"op": "multiply", "act": "relu"})],
     ),
     (
-        # In a 32-bit DST the SFPU kernel runs at most 2 tiles, so a set batch of 4 is refused for fp32 add.
+        # In a 32-bit DST it runs at most 2 tiles, so a set batch of 4 is refused for the same op in fp32.
         "sfpu-batch-fp32",
         {"TTNN_QSR_TILES_PER_CYCLE": "4"},
         "tiles_per_cycle=4 (TTNN_QSR_TILES_PER_CYCLE) exceeds 2, the most the SFPU kernel runs in a 32-bit DST",
-        [("dram_128/fp32", "dram", None, None, (4 * 32, 32 * 32), {"dtype": "float32"})],
+        [
+            (
+                "dram_128/fp32/multiply/relu",
+                "dram",
+                None,
+                None,
+                (4 * 32, 32 * 32),
+                {"dtype": "float32", "op": "multiply", "act": "relu"},
+            )
+        ],
     ),
 ]
 
@@ -751,9 +768,12 @@ def _shard_cores(entry):
 
 def _runs_sfpu(entry):
     """True when the op of a _SHARD_ARM_SRC entry runs the SFPU kernel: multiply out of its fast mode, divide, maximum,
-    minimum, or any op on fp32 operands."""
+    minimum, or any op with an fp32 operand."""
     opts = entry[5] if len(entry) > 5 else {}
-    return opts.get("op") in ("multiply", "divide", "maximum", "minimum") or opts.get("dtype") == "float32"
+    return opts.get("op") in ("multiply", "divide", "maximum", "minimum") or "float32" in (
+        opts.get("dtype"),
+        opts.get("b_dtype"),
+    )
 
 
 def _expect_wrong(cases, knobs):
@@ -787,8 +807,10 @@ def _config_params(configs, cases):
 # y0, x1, y1) runs the op on that sub-core grid, "op" runs "subtract", "multiply", "divide", "maximum", "minimum" or
 # "multiply_fast" (multiply in fast and approximate mode) instead of add, "dtype": "float32" runs it on fp32 operands
 # and output (with "op" add, subtract, multiply, divide, maximum or minimum, and "act" None, "lhs", "rhs" or "relu"),
-# and "act" chains SQUARE on a ("lhs"), on b ("rhs"), on both ("both") or on the result ("post"), a lone RELU on the
-# result ("relu"), RELU on a ("relu_lhs"), or SQUARE on a and RELU on the result ("relu_chain"). "out" may also be None,
+# "b_dtype" gives b its own dtype and "out_dtype" the output's (a float32 operand runs the float32 golden, which a
+# bfloat16 output rounds to nearest even), and "act" chains SQUARE on a ("lhs"), on b ("rhs"), on both ("both") or on
+# the result ("post"), a lone RELU on the result ("relu"), RELU on a ("relu_lhs"), or SQUARE on a and RELU on the result
+# ("relu_chain"). "out" may also be None,
 # so that the op derives the output's memory config, or "height_specless", an L1 height-sharded config without a shard
 # spec, which the op completes; then "resolved_out" names the placement the output must take. A placement in an option
 # may add a fourth element, "col", for column-major shard order. For a broadcast, "a_shape" and "b_shape" give a or b
@@ -800,6 +822,8 @@ def _config_params(configs, cases):
 # the program cache; the other entries' tensors are freed, so that many cases fit in L1 one after another. With
 # ARM_EXPECT_NEOS or ARM_EXPECT_DMS (and the device profiler on), every cluster must show that many Neos running the
 # compute, or DM cores running a reader or writer thread; ARM_EXPECT_CORES names how many clusters must report.
+# ARM_EXPECT_ANY_CORES names how many clusters may record a kernel zone at all, on a Neo or a DM core, for every
+# program of the entry. "layout": "row_major" makes a and b row-major, and the result must come back row-major.
 _SHARD_ARM_SRC = """
 import collections, csv, json, os, pathlib, sys
 import torch, ttnn
@@ -810,6 +834,7 @@ SHARDS = json.loads(os.environ["ARM_SHARDS"])
 EXPECT_NEOS = int(os.environ.get("ARM_EXPECT_NEOS", "0"))
 EXPECT_DMS = int(os.environ.get("ARM_EXPECT_DMS", "0"))
 EXPECT_CORES = int(os.environ.get("ARM_EXPECT_CORES", "0"))
+EXPECT_ANY_CORES = int(os.environ.get("ARM_EXPECT_ANY_CORES", "0"))
 STRATEGY = {"height": ttnn.ShardStrategy.HEIGHT, "block": ttnn.ShardStrategy.BLOCK,
             "width": ttnn.ShardStrategy.WIDTH}
 LAYOUT = {"height": ttnn.TensorMemoryLayout.HEIGHT_SHARDED, "block": ttnn.TensorMemoryLayout.BLOCK_SHARDED,
@@ -875,7 +900,7 @@ ACTS_FP32 = {None: ACTS[None],
              "relu": ({"activations": [RELU]}, lambda a, b, op: torch.relu(op(a, b)))}
 DTYPES = {"bfloat16": ttnn.bfloat16, "float32": ttnn.float32}
 profile_csv = root / "generated" / "profiler" / ".logs" / "profile_log_device.csv"
-if (EXPECT_NEOS or EXPECT_DMS) and profile_csv.exists():
+if (EXPECT_NEOS or EXPECT_DMS or EXPECT_ANY_CORES) and profile_csv.exists():
     profile_csv.unlink()
 
 
@@ -966,9 +991,14 @@ try:
         else:
             out_mem = memory_config(*opts["out"]) if "out" in opts else mem
         b_mem = memory_config(*opts["b"]) if "b" in opts else mem
-        fp32 = opts.get("dtype") == "float32"
-        dtype = DTYPES[opts.get("dtype", "bfloat16")]
-        cfg = dict(dtype=dtype, device=device, layout=ttnn.TILE_LAYOUT)
+        # "dtype" is a's dtype; "b_dtype" and "out_dtype" default to it. A float32 operand runs the float32 program.
+        a_name = opts.get("dtype", "bfloat16")
+        b_name = opts.get("b_dtype", a_name)
+        out_name = opts.get("out_dtype", a_name)
+        fp32 = "float32" in (a_name, b_name)
+        dtype = DTYPES[a_name]
+        row_major = opts.get("layout") == "row_major"
+        cfg = dict(dtype=dtype, device=device, layout=ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT)
         # a and b take the output's shape unless a broadcast option gives them their own. A scalar b has no tensor; the
         # host packs it to the operands' format, rounding to nearest even.
         scalar = opts.get("scalar")
@@ -976,7 +1006,9 @@ try:
         tb = None
         if scalar is None:
             tb = ttnn.from_torch(
-                torch.randn(opts.get("b_shape", shape), dtype=torch.float32), memory_config=b_mem, **cfg
+                torch.randn(opts.get("b_shape", shape), dtype=torch.float32),
+                memory_config=b_mem,
+                **{**cfg, "dtype": DTYPES[b_name]},
             )
             b = ttnn.to_torch(tb).float()
         else:
@@ -985,6 +1017,9 @@ try:
         act_kwargs, model = (ACTS_FP32 if fp32 else ACTS)[opts.get("act")]
         a = ttnn.to_torch(ta).float()
         goldens = [model(a, b, op) for op in results]
+        # A float32 program's result rounds to nearest even into a bfloat16 output.
+        if fp32 and out_name == "bfloat16":
+            goldens = [golden.to(torch.bfloat16) for golden in goldens]
         cached = device.num_program_cache_entries()
         logged = len(kernels_logged())
         op_kwargs = {}
@@ -1001,9 +1036,13 @@ try:
                     torch.zeros(shape), memory_config=memory_config(*opts["output_tensor"]), **cfg)
             if out_mem is not None:
                 op_kwargs["memory_config"] = out_mem
-            out = op_fn(ta, tb if scalar is None else scalar, dtype=dtype, **op_extra, **act_kwargs, **op_kwargs)
+            out = op_fn(
+                ta, tb if scalar is None else scalar, dtype=DTYPES[out_name], **op_extra, **act_kwargs, **op_kwargs
+            )
         if "resolved_out" in opts and out.memory_config() != memory_config(*opts["resolved_out"]):
             failures.append("{}: the output took {}".format(name, out.memory_config()))
+        if row_major and out.layout != ttnn.ROW_MAJOR_LAYOUT:
+            failures.append("{}: row-major operands gave a {} result".format(name, out.layout))
         spec = json.dumps(entry[1:])
         if spec in seen and device.num_program_cache_entries() != cached:
             failures.append("{}: repeats an earlier spec but missed the program cache".format(name))
@@ -1024,7 +1063,15 @@ try:
         got = ttnn.to_torch(out)
         # Integer ULP distance per element, as production measures it: the sign of a zero does not count. A bf16
         # golden is the kernel's exact rounding; fp32 allows the op's measured bound.
-        bound = _ULP[ttnn.float32][opts.get("op", "add")] if fp32 else 0
+        # The golden is exact, so the bound is the kernel's own error: a float32 output allows the op's measured fp32
+        # bound; a bfloat16 output of a float32 program allows divide's 1 ULP, as production does.
+        op_name = opts.get("op", "add")
+        if not fp32:
+            bound = 0
+        elif out_name == "float32":
+            bound = _ULP[ttnn.float32][op_name]
+        else:
+            bound = _ULP[ttnn.bfloat16][op_name] if op_name == "divide" else 0
         differ = _matches_none(got, goldens, bound)
         if differ.any():
             # Pad a partial last tile row or column with matches, so that the mask holds whole tiles.
@@ -1037,7 +1084,7 @@ try:
 finally:
     ttnn.close_device(device)
 
-if EXPECT_NEOS or EXPECT_DMS:
+if EXPECT_NEOS or EXPECT_DMS or EXPECT_ANY_CORES:
     # A Neo ran the compute on a core when one of its TRISCs recorded a kernel zone there, and a DM core
     # ran a reader or writer thread when it recorded one.
     lines = profile_csv.read_text().splitlines() if profile_csv.exists() else []
@@ -1057,6 +1104,9 @@ if EXPECT_NEOS or EXPECT_DMS:
             failures.append("expected {} {} on every core, the profiler shows {}".format(expected, what, counts))
         if expected and EXPECT_CORES and len(found) != EXPECT_CORES:
             failures.append("expected {} cores to run {}, the profiler shows {}".format(EXPECT_CORES, what, len(found)))
+    ran = set(neos) | set(dms)
+    if EXPECT_ANY_CORES and len(ran) != EXPECT_ANY_CORES:
+        failures.append("expected {} cores to run any kernel, the profiler shows {}".format(EXPECT_ANY_CORES, len(ran)))
 
 if failures or mismatches:
     print("FAIL")
@@ -1344,6 +1394,34 @@ def test_native_l1_interleaved_keeps_the_noc_path(case, cores):
         },
     )
     _check_arm(p, f"{case[0]} on the NoC path at the rule's 4,4,2")
+
+
+# l1_128_sub_grid's 128 tiles and grid with row-major operands: the op runs on the 16 clusters of the grid (as in
+# test_native_l1_interleaved_keeps_the_noc_path), and so must the tilize of a and of b and the untilize of the result.
+# The tensor is 32 tile rows high, so on the full grid the conversions, which split rows over clusters, take 32. It
+# is 8 rows short of a tile row, so the padded conversions run: they take a grid at any height. The untilize of a
+# tile-aligned result takes a grid only one tile row high (test_row_major_tall_result_on_a_sub_core_grid_is_refused).
+_ROW_MAJOR_SUB_GRID = (
+    "rm_l1_128_sub_grid",
+    "l1",
+    None,
+    None,
+    (32 * 32 - 8, 4 * 32),
+    {"grid": (0, 0, 3, 3), "layout": "row_major"},
+)
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_row_major_runs_on_the_sub_core_grid():
+    """A row-major add with sub_core_grids must run every program on that grid: the tilize of a and of b, the op and
+    the untilize of the result. The child counts the clusters that record a kernel zone in the device profiler, on a
+    Neo or a DM core; a conversion on the full grid shows more than 16. The result must be row-major and right."""
+    p = _run_shard_arm(
+        [_ROW_MAJOR_SUB_GRID],
+        timeout=900,
+        knobs={**_PROFILED_BATCH_1, "TT_METAL_DEVICE_PROFILER": "1", "ARM_EXPECT_ANY_CORES": "16"},
+    )
+    _check_arm(p, "a row-major add on a 16-cluster sub-core grid")
 
 
 _L1_INTERLEAVED_PARTIAL_ROUTES = [
@@ -1776,8 +1854,8 @@ def test_native_mixed_layouts_match_the_prediction(name, knobs):
 # run the SFPU kernel. Each op runs one mix of each kind: the output's shard walked by the reader, the inputs' shard
 # walked by the writer, the bank walk in the reader and in the writer, pad slots in the reader and in the writer, all
 # three borrowed as slices with partial tiles, all three borrowed as shards with 4 tiles per compute thread, and the
-# NoC path beside DRAM. Under the rule, the shards hold 4 tiles per compute thread, so the SFPU kernel runs one full
-# batch per thread. Every output is exact.
+# NoC path beside DRAM. Under the rule, the shards hold 4 tiles per compute thread; multiply and divide run as SFPU op
+# types on SrcS, one tile per cycle. Every output is exact.
 # maximum and minimum run the SFPU kernel too, in bf16 and in fp32, on two of those mixes: the NoC path with partial
 # tiles, and borrowed inputs beside an output that moves. A and b are two normal draws, so they differ in sign and size
 # at almost every element, and a swap of maximum and minimum fails every case.
@@ -1825,8 +1903,8 @@ def test_native_other_ops_match_the_prediction(name, knobs):
 
 
 # Borrowed shards that 4 does not divide, so that their last tiles go through the tail rings: block_6 has a borrowed
-# part and a tail, height1 only a tail. At 1,1,1 height_5 runs a full SFPU batch and a short one; at the rule height_67
-# runs full batches before its tail block (test_native_prediction_tables_cover_their_cases checks it).
+# part and a tail, height1 only a tail. At 1,1,1 multiply and divide run height_5 on SrcS, one tile per cycle; at the
+# rule height_67 runs full batches before its tail block (test_native_prediction_tables_cover_their_cases checks it).
 _OP_TAIL_SHARDS = [
     _with_op(entry, op)
     for op in _OTHER_OPS
@@ -1886,7 +1964,8 @@ _ACT_CASES = (
 )
 
 # The activations change only the compute side: one compute thread at the rule's batch, four at batch 1, and the
-# rule, which batches the SFPU kernel at 4 and the FPU kernel at 8, both exact.
+# rule, which batches the FPU kernel at 8 and the SFPU kernel at 4, or at 8 on its mixed route (multiply with an
+# activation on one operand), all exact.
 _ACT_CONFIGS = {name: _MIXED_CONFIGS[name] for name in ("R1C1W1", "rule-n1", "rule")}
 
 
@@ -1903,9 +1982,11 @@ def test_native_activations_match_the_prediction(name, knobs):
     _check_arm(p, f"activations, {name}", expect_wrong=_expect_wrong(_ACT_CASES, knobs))
 
 
-# fp32: add, subtract, multiply and divide all run the SFPU kernel, in a 32-bit DST, where the rule's compute batch is 2.
-# They run the op mixes, the shards whose last tiles go through the tail rings, and three activations: SQUARE on a and
-# SQUARE on b, which run the Float32 activation rings of a and of b, and a lone RELU on the result, in the packer.
+# fp32: add, subtract, multiply and divide all run the SFPU kernel.
+# They run the op mixes, the shards whose last tiles go through the tail rings, and three activations: SQUARE on a,
+# SQUARE on b, and a lone RELU on the result, in the packer.
+# Each op takes its op type's routes: SrcS at a batch of 1; mixed with SQUARE on one operand, whose chain runs in DST
+# with no activation ring; and Dest with the RELU, in a 32-bit DST, where the rule's compute batch is 2.
 # maximum and minimum run the SFPU kernel too, on their two mixes (_MINMAX_MIXES), and nowhere else in this section.
 _FP32_OPS = ("add", "subtract", "multiply", "divide")
 
@@ -1938,7 +2019,7 @@ _FP32_ACT_CASES = [
 ]
 _FP32_CONFIGS = {name: _MIXED_CONFIGS[name] for name in ("R1C1W1", "rule-n1", "rule")}
 # The configurations that have tail rings: at C = 1 every shard divides, and R4C4W2-n1 builds rule-n1's program. At the
-# rule, height_67 runs eight full batches of 2 in each compute thread before its tail block.
+# rule, height_67 runs sixteen batches of 1 in each compute thread before its tail block: the four ops run on SrcS.
 _FP32_TAIL_CONFIGS = {name: _BORROWED_CONFIGS_C2[name] for name in ("rule-n1", "R1C2W1-n1", "rule")}
 
 
@@ -2191,7 +2272,7 @@ _OUTER = [
         "outer_b/multiply_fast", _OUTER_SHAPE, [1, 3, 64, 160], _modes(b_outer=True), op="multiply_fast", walk=_NOC_WALK
     ),
 ]
-# fp32: all four ops run the SFPU kernel, in L1, at the rule's batch of 2.
+# fp32: all four ops run the SFPU kernel, in L1, on SrcS, at a batch of 1.
 _OUTER_FP32 = [
     _bcast(
         f"outer_b/fp32/{op}",
@@ -2869,8 +2950,9 @@ def test_native_tensor_scalar_matches_the_oracle(name, knobs):
     _check_arm(p, f"tensor-scalar, {name}")
 
 
-# fp32 ROW, COL, SCALAR and mixed: unary_bcast takes no 32-bit operand on Quasar, so the reader expands the tile in
-# software and the SFPU kernel, at a batch of 2, copies it. col_b_split and the _full_batches and _slabs cases have a
+# fp32 ROW, COL, SCALAR and mixed: the reader expands the tile in software. A COL or SCALAR operand is held, and
+# the SFPU kernel, at a batch of 2, copies it; a ROW operand beside a full one runs on SrcS, at a batch of 1.
+# col_b_split and the _full_batches and _slabs cases have a
 # fill at entry 1 of a batch, so a fill must step one ring stride per entry: more than one entry where C >= 2.
 _FILLED = [
     _bcast(
@@ -3425,6 +3507,10 @@ def test_native_prediction_tables_cover_their_cases():
     cases += _ACT_CASES
     # The fp32 tables reuse the op and activation placements; the ones with pad slots stay out of the split check.
     cases += [case for case in _FP32_CASES if case[0][0].split("/")[0] not in _MIXED_PAD_SLOTS] + _FP32_ACT_CASES
+    # The float32 and bfloat16 table reuses placements without pad slots.
+    padded_dtypes = {case[0][0] for case in _MIXED_DTYPE_CASES if case[0][0].split("/")[0] in _MIXED_PAD_SLOTS}
+    assert not padded_dtypes, f"these float32 and bfloat16 cases have pad slots: {padded_dtypes}"
+    cases += _MIXED_DTYPE_CASES
     # In place, a wrong-tile prediction is not verified above a batch of 1: a batch may read other threads'
     # slots, which in place hold their results, not their inputs.
     in_place = [case for case in _MIXED_CASES if len(case[0]) > 5 and case[0][5].get("in_place")]
@@ -3505,6 +3591,8 @@ _CHAIN_SCALAR = {"signed": 0.75, "logical": 1.0, "ldexp": 2.0, "div": 1.25, "cmp
 # pow's bound: the largest ULP distance from torch.pow on the device operands, on Quasar (ttsim v1.16.0).
 _POW_ULP = {"bfloat16": 1, "float32": 3}
 # atan2's bound: the largest ULP distance from torch.atan2 on the device operands, on Quasar (ttsim v1.17.0).
+# On the emulator, atan2-float32-tt (the SrcS route) missed the bound once, on 64 elements, and passed on every re-run
+# of the same operands. The cause is open: _miss_report places such a miss and reads the output a second time.
 _ATAN2_ULP = {"bfloat16": 2, "float32": 3}
 _COMPARES = {"eq": torch.eq, "ne": torch.ne, "lt": torch.lt, "le": torch.le, "gt": torch.gt, "ge": torch.ge}
 
@@ -3658,6 +3746,25 @@ _CHAIN_TABLE = [
 _CHAIN_CASES = [(op, dtype, form) for op, dtype, forms in _CHAIN_TABLE for form in forms]
 
 
+def _miss_report(out, got, golden, differ, bound):
+    """Where `got` misses `golden`: the count, the count on a second read of `out`, the tiles hit, the rows and columns
+    hit inside a tile, and the first elements with their ULP distance."""
+    rows, cols = differ.nonzero(as_tuple=True)[-2:]
+    reread = int(_matches_none(ttnn.to_torch(out), [golden], bound).sum())
+    tiles = sorted(set(zip((rows // 32).tolist(), (cols // 32).tolist())))
+    ulp = ulp_distance(got, golden)
+    first = [
+        f"[{r}, {c}] got {got[..., r, c].item()} golden {golden[..., r, c].item()} ({int(ulp[..., r, c])} ULP)"
+        for r, c in zip(rows[:8].tolist(), cols[:8].tolist())
+    ]
+    return (
+        f"{len(rows)} of {differ.numel()} elements differ from the model, {reread} on a second read; "
+        f"{len(tiles)} tiles hit, the first (tile row, tile column) {tiles[:8]}; "
+        f"rows in a tile {sorted(set((rows % 32).tolist()))}; columns in a tile {sorted(set((cols % 32).tolist()))}; "
+        + "; ".join(first)
+    )
+
+
 @pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
 @pytest.mark.parametrize("op, dtype, form", _CHAIN_CASES, ids=["-".join(case) for case in _CHAIN_CASES])
 def test_native_op_chains_match_the_model(device, op, dtype, form):
@@ -3689,11 +3796,11 @@ def test_native_op_chains_match_the_model(device, op, dtype, form):
     a_full, b_full = torch.broadcast_tensors(a_held, b_held)
     if op in ("pow", "atan2"):
         fn, ulp = (torch.pow, _POW_ULP) if op == "pow" else (torch.atan2, _ATAN2_ULP)
-        golden = fn(a_full.double(), b_full.double()).to(got.dtype)
-        differ = _matches_none(got, [golden], ulp[dtype])
+        golden, bound = fn(a_full.double(), b_full.double()).to(got.dtype), ulp[dtype]
     else:
-        differ = _matches_none(got, [_chain_model(device, op, dtype_tt, a_full, b_full)])
-    assert int(differ.sum()) == 0, f"{int(differ.sum())} of {differ.numel()} elements differ from the model"
+        golden, bound = _chain_model(device, op, dtype_tt, a_full, b_full), 0
+    differ = _matches_none(got, [golden], bound)
+    assert int(differ.sum()) == 0, _miss_report(out, got, golden, differ, bound)
     if op in _TORCH_CHAINS:
         ref = _TORCH_CHAINS[op](a_full.double(), b_full.double()).float()
         assert_with_pcc(ref, got.float(), 0.999)
@@ -3776,11 +3883,428 @@ def test_native_refused_op_raises(device, expect_error, name):
         getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)
 
 
+# --- A float32 and a bfloat16 operand ---------------------------------------------------------------------------------
+#
+# The six base ops take one float32 and one bfloat16 operand, either way round, on the SFPU kernel in a 32-bit DST. A
+# bfloat16 value widens to float32 exactly, so the golden is the float32 op on the device operands, rounded to nearest
+# even into a bfloat16 output. The output dtype follows a, as in production. Only the float32 operand may take a
+# subtile broadcast: the reader fills it, and the compute copies it. Each operand takes the route its width allows: the
+# float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the datacopy. The cases run both
+# orders.
+_MIXED_DTYPE_PAIRS = (("float32", "bfloat16"), ("bfloat16", "float32"))
+
+
+def _with_dtypes(entry, a, b, out=None):
+    """A _SHARD_ARM_SRC entry with a in dtype a, b in dtype b and, if given, the output in dtype out, named after
+    them."""
+    opts = entry[5] if len(entry) > 5 else {}
+    name = f"{entry[0]}/{a}+{b}" + (f"->{out}" if out else "")
+    return (name, *entry[1:5], {**opts, "dtype": a, "b_dtype": b, **({"out_dtype": out} if out else {})})
+
+
+# Every op, both orders and both output dtypes on the NoC path with partial tiles; add and multiply in both orders,
+# with all three operands borrowed, and with the inputs borrowed beside an output that moves. The operands have
+# different tile sizes (4,096 B and 2,048 B), so add and multiply also borrow each operand's slice of its L1 bank in its
+# own pages, beside an L1 output and beside a DRAM output.
+_MIXED_DTYPE_CASES = [
+    (_with_dtypes(_with_op(entry, op), a, b, out), path, split)
+    for entry, path, split in _MIXED_CASES
+    if entry[0] == "I.I.I_partial"
+    for op in _FP32_OPS + _MINMAX_OPS
+    for a, b in _MIXED_DTYPE_PAIRS
+    for out in ("float32", "bfloat16")
+] + [
+    (_with_dtypes(_with_op(entry, op), a, b), path, split)
+    for entry, path, split in _MIXED_CASES
+    if entry[0] in ("B.B.B_partial", "B32.B32.I", "IL1.IL1.IL1_partial", "IL1.IL1.I_partial")
+    for op in ("add", "multiply")
+    for a, b in _MIXED_DTYPE_PAIRS
+]
+# Borrowed shards whose last tiles go through the tail rings: block_6 has a borrowed part and a tail, height1 only a
+# tail. block_6_again repeats block_6's spec while its tensors are alive, so it must hit the program cache. subtract
+# tells a from b, so a swap of the two operands fails it.
+_MIXED_DTYPE_TAIL_SHARDS = [
+    _with_dtypes(_with_op(entry, op), a, b)
+    for op in ("add", "subtract", "multiply")
+    for a, b in _MIXED_DTYPE_PAIRS
+    for entry in _SMALL_SHARDS
+    if entry[0] in ("block_6", "height1", "height_5", "height_67", "block_6_again")
+]
+# A subtile broadcast of the float32 operand, on a and on b, and an outer-dim broadcast of the bfloat16 operand, which
+# stays a full operand. A one-element float32 operand is one value for the whole op (VALUE): the reader fills its tile
+# from the first element, and the compute copies it like a full operand.
+_MIXED_DTYPE_BCAST = [
+    _bcast(
+        "row_a/fp32+bf16",
+        [2, 3, 1, 160],
+        _OUTER_SHAPE,
+        _modes(a="ROW"),
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "col_a/fp32+bf16",
+        [2, 3, 64, 1],
+        _OUTER_SHAPE,
+        _modes(a="COL"),
+        op="multiply",
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "scalar_a/fp32+bf16",
+        [2, 3, 1, 1],
+        _OUTER_SHAPE,
+        _modes(a="SCALAR"),
+        op="subtract",
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "row_b/bf16+fp32",
+        _OUTER_SHAPE,
+        [1, 3, 1, 160],
+        _modes(b="ROW", b_outer=True),
+        dtype="bfloat16",
+        b_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "col_b/bf16+fp32",
+        _OUTER_SHAPE,
+        [2, 3, 64, 1],
+        _modes(b="COL"),
+        op="divide",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "scalar_b/bf16+fp32",
+        _OUTER_SHAPE,
+        [2, 3, 1, 1],
+        _modes(b="SCALAR"),
+        op="maximum",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "outer_b/fp32+bf16",
+        _OUTER_SHAPE,
+        [1, 3, 64, 160],
+        _modes(b_outer=True),
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_b/bf16+fp32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_a/fp32+bf16",
+        [1, 1, 1, 1],
+        _OUTER_SHAPE,
+        _modes(a="VALUE"),
+        op="subtract",
+        dtype="float32",
+        b_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_b/bf16+fp32->float32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        out_dtype="float32",
+        walk=_NOC_WALK,
+    ),
+    _bcast(
+        "value_a/fp32+bf16->bfloat16",
+        [1, 1, 1, 1],
+        _OUTER_SHAPE,
+        _modes(a="VALUE"),
+        op="subtract",
+        dtype="float32",
+        b_dtype="bfloat16",
+        out_dtype="bfloat16",
+        walk=_NOC_WALK,
+    ),
+    # In L1 the anchor borrows the full operand beside the VALUE ring, with pad slots at one compute thread.
+    _bcast(
+        "value_b_L1/bf16+fp32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        walks=_L1_WALKS,
+    ),
+    _bcast(
+        "value_b_L1/bf16+fp32->float32",
+        _OUTER_SHAPE,
+        [1, 1, 1, 1],
+        _modes(b="VALUE"),
+        a=_IL1,
+        b=_IL1,
+        out=_IL1,
+        op="subtract",
+        dtype="bfloat16",
+        b_dtype="float32",
+        out_dtype="float32",
+        walks=_L1_WALKS,
+    ),
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", _config_params(_FP32_CONFIGS, _MIXED_DTYPE_CASES))
+def test_native_mixed_dtypes_match_the_prediction(name, knobs):
+    """A float32 and a bfloat16 operand, either way round, must run native for the six base ops into a float32 or a
+    bfloat16 output, and give the float32 result rounded to the output dtype."""
+    p = _run_shard_arm([case[0] for case in _MIXED_DTYPE_CASES], timeout=3600, knobs=knobs)
+    _check_arm(p, f"float32 and bfloat16 operands, {name}", expect_wrong=_expect_wrong(_MIXED_DTYPE_CASES, knobs))
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", list(_FP32_TAIL_CONFIGS.items()), ids=list(_FP32_TAIL_CONFIGS))
+def test_native_mixed_dtypes_on_the_tail_rings_match_the_oracle(name, knobs):
+    """A float32 and a bfloat16 operand must stay native and match the oracle where a shard's last tiles go through the
+    tail rings, in both orders."""
+    p = _run_shard_arm(_MIXED_DTYPE_TAIL_SHARDS, timeout=1800, knobs=knobs)
+    _check_arm(p, f"float32 and bfloat16 operands on the tail rings, {name}")
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name, knobs", list(_BCAST_CONFIGS.items()), ids=list(_BCAST_CONFIGS))
+def test_native_mixed_dtype_broadcast_matches_the_oracle(name, knobs):
+    """A ROW, COL, SCALAR or one-element (VALUE) float32 operand beside a bfloat16 one, on a and on b, and an outer-dim
+    broadcast of the bfloat16 operand, must run native and match the oracle."""
+    p = _run_shard_arm(_MIXED_DTYPE_BCAST, timeout=1800, knobs=knobs)
+    _check_arm(p, f"float32 and bfloat16 broadcast, {name}")
+
+
+def _dram_tensor(device, values, dtype):
+    """values on the device in dtype, TILE layout, in DRAM, and the values as the device holds them."""
+    t = ttnn.from_torch(
+        values,
+        dtype=getattr(ttnn, dtype),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return t, ttnn.to_torch(t).float()
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("n", [128, 256], ids=["L16", "L17"])
+def test_native_mixed_dtype_bias_add_is_exact(device, n):
+    """VAD's linear layers L16 and L17 add a bfloat16 bias (1, n) to a float32 result (1, 1, 1, n). The output is
+    float32, as a is, and exact."""
+    torch.manual_seed(0)
+    ta, a = _dram_tensor(device, torch.randn(1, 1, 1, n), "float32")
+    tb, b = _dram_tensor(device, torch.randn(1, n), "bfloat16")
+    out = ttnn.experimental.quasar.add(ta, tb)
+    assert out.dtype == ttnn.float32, f"output dtype {out.dtype}"
+    assert tuple(out.shape) == (1, 1, 1, n), f"output shape {tuple(out.shape)}"
+    golden = a + b
+    wrong = _matches_none(ttnn.to_torch(out), [golden], 0)
+    assert not wrong.any(), f"{int(wrong.sum())} of {wrong.numel()} elements differ from the oracle"
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("op", ["multiply", "divide"])
+def test_native_mixed_dtype_fast_mode_runs_the_sfpu(device, op):
+    """In fast and approximate mode, multiply and divide on a float32 and a bfloat16 operand still run the SFPU kernel
+    and keep the float32 result. The FPU kernel would read the float32 operand as TF32."""
+    torch.manual_seed(0)
+    ta, a = _dram_tensor(device, torch.randn(64, 128), "float32")
+    y = torch.randn(64, 128)
+    tb, b = _dram_tensor(device, y * 0.5 + 2.0 if op == "divide" else y, "bfloat16")
+    out = getattr(ttnn.experimental.quasar, op)(ta, tb, fast_and_approximate_mode=True)
+    golden = torch.multiply(a, b) if op == "multiply" else torch.divide(a, b)
+    wrong = _matches_none(ttnn.to_torch(out), [golden], _ULP[ttnn.float32][op])
+    assert not wrong.any(), f"{int(wrong.sum())} of {wrong.numel()} elements differ from the oracle"
+
+
+# (a's dtype, op): the special-value pairs that differ from torch. The 32-bit-DST datacopy of the bfloat16 operand
+# (ELWADD with a cleared SrcB) turns its -0.0 into +0.0. So a float32 a divided by a bfloat16 -0.0 gives the inf of
+# the wrong sign, and NaN / -0.0 gives inf, because Quasar's SFPU divide answers NaN / +0 with a number
+# (_DIVIDE_NOT_NAN).
+_MIXED_SPECIAL_WRONG = {
+    ("float32", "divide"): {("1.5", "-0"), ("-2", "-0"), ("inf", "-0"), ("-inf", "-0"), ("nan", "-0")},
+}
+_MIXED_SPECIAL_DATACOPY_XFAIL = pytest.mark.xfail(
+    raises=_WrongOutput,
+    strict=True,
+    reason="the 32-bit-DST datacopy turns a bfloat16 -0.0 into +0.0: x / -0.0 gives the inf of the wrong sign, "
+    "NaN / -0.0 gives inf",
+)
+_MIXED_SPECIAL_CASES = [
+    pytest.param(
+        a_dtype,
+        b_dtype,
+        op,
+        id=f"{pair}-op={op}",
+        marks=[_MIXED_SPECIAL_DATACOPY_XFAIL] if (a_dtype, op) in _MIXED_SPECIAL_WRONG else [],
+    )
+    for op in ("add", "subtract", "multiply", "divide")
+    for (a_dtype, b_dtype), pair in zip(_MIXED_DTYPE_PAIRS, ("fp32+bf16", "bf16+fp32"))
+]
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("a_dtype, b_dtype, op", _MIXED_SPECIAL_CASES)
+def test_native_mixed_dtype_special_values(device, a_dtype, b_dtype, op):
+    """Every pair of special values through the op on a float32 and a bfloat16 operand, checked as the same-dtype
+    special-value tests check them: inf and NaN where torch puts them, the sign of zero not checked. The bfloat16
+    operand reaches a 32-bit DST here, a path that no same-dtype program runs. divide's pairs that Quasar's SFPU
+    divide answers with a number where IEEE gives NaN stay out, as in the same-dtype tests. A case of
+    _MIXED_SPECIAL_WRONG differs from torch on exactly the elements of its pairs, where the device holds an inf."""
+    pairs = [(x, y) for x in _SPECIAL for y in _SPECIAL if op != "divide" or (x, y) not in _DIVIDE_NOT_NAN]
+    n = 32 * 32
+    reps = -(-n // len(pairs))
+    ta, a = _dram_tensor(device, torch.tensor(([_SPECIAL[x] for x, _ in pairs] * reps)[:n]).reshape(32, 32), a_dtype)
+    tb, b = _dram_tensor(device, torch.tensor(([_SPECIAL[y] for _, y in pairs] * reps)[:n]).reshape(32, 32), b_dtype)
+    out = getattr(ttnn.experimental.quasar, op)(ta, tb)
+    out_dtype = getattr(ttnn, a_dtype)
+    assert out.dtype == out_dtype, f"output dtype {out.dtype}"
+    golden = {"add": torch.add, "subtract": torch.subtract, "multiply": torch.multiply, "divide": torch.divide}[op](
+        a, b
+    )
+    bound = _ULP[ttnn.float32][op] if out_dtype == ttnn.float32 else (_ULP[ttnn.bfloat16][op] if op == "divide" else 0)
+    got = ttnn.to_torch(out).float()
+    wrong_pairs = _MIXED_SPECIAL_WRONG.get((a_dtype, op))
+    if wrong_pairs is None:
+        _assert_ulp(got, golden, out_dtype, bound, allow_nonfinite=True)
+        return
+    wrong = torch.nonzero(_matches_none(got, [golden], bound).flatten()).flatten().tolist()
+    predicted = [i for i in range(n) if pairs[i % len(pairs)] in wrong_pairs]
+    assert wrong == predicted, f"{len(wrong)} elements differ from torch, the prediction is {len(predicted)}"
+    assert got.flatten()[predicted].isinf().all(), "the device does not hold an inf at every predicted element"
+    raise _WrongOutput(f"{len(wrong)} elements differ, as predicted")
+
+
+# (a's dtype, b's dtype, the programs that the add builds), in order on one device: a repeat hits the program cache, and
+# a change of b's dtype alone builds a new program. The shape is one that no other test of the module adds. Every
+# step's tensors stay alive, so a cache hit runs on new addresses.
+_MIXED_DTYPE_CACHE_STEPS = (
+    ("float32", "bfloat16", 1),
+    ("float32", "bfloat16", 0),
+    ("float32", "float32", 1),
+    ("bfloat16", "float32", 1),
+)
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+def test_native_mixed_dtype_program_cache(device):
+    """Each new dtype pair builds its own program, a repeat hits the cache, and every output is exact."""
+    alive = []
+    for step, (a_dtype, b_dtype, built) in enumerate(_MIXED_DTYPE_CACHE_STEPS):
+        torch.manual_seed(step)
+        ta, a = _dram_tensor(device, torch.randn(3 * 32, 7 * 32), a_dtype)
+        tb, b = _dram_tensor(device, torch.randn(3 * 32, 7 * 32), b_dtype)
+        entries = device.num_program_cache_entries()
+        out = ttnn.experimental.quasar.add(ta, tb)
+        assert (
+            device.num_program_cache_entries() == entries + built
+        ), f"step {step} ({a_dtype} + {b_dtype}) built {device.num_program_cache_entries() - entries} programs"
+        got = ttnn.to_torch(out)
+        wrong = _matches_none(got, [(a + b).to(got.dtype)], 0)
+        assert not wrong.any(), f"step {step}: {int(wrong.sum())} of {wrong.numel()} elements differ from the oracle"
+        alive.append((ta, tb, out))
+
+
+# name -> (the refused call, the admitted control), each (op, a's dtype, a's shape, b's dtype, b's shape, kwargs). The
+# control runs first, so a gate that refuses the whole pair fails the case, and the refused call must raise the "not
+# supported" error.
+_MIXED_DTYPE_RELU = [ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)]
+_MIXED_DTYPE_REFUSED = {
+    # Only the float32 operand may take a subtile broadcast: a bfloat16 one would need unary_bcast in a kernel that
+    # unpacks to Dest.
+    "bf16_row_b": (
+        ("add", "float32", (64, 128), "bfloat16", (1, 128), {}),
+        ("add", "bfloat16", (64, 128), "float32", (1, 128), {}),
+    ),
+    "bf16_col_a": (
+        ("add", "bfloat16", (64, 1), "float32", (64, 128), {}),
+        ("add", "float32", (64, 1), "bfloat16", (64, 128), {}),
+    ),
+    # Only the six base ops are validated on the pair. atan2 always runs the SFPU kernel, so only this rule refuses it.
+    "atan2": (
+        ("atan2", "float32", (64, 128), "bfloat16", (64, 128), {}),
+        ("multiply", "float32", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    # No activation is validated on the pair.
+    "relu_post": (
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {"activations": _MIXED_DTYPE_RELU}),
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    # The output is float32 or bfloat16.
+    "mxint8_out": (
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.mxint8}),
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.bfloat16}),
+    ),
+    # The other operand of a float32 one is bfloat16: an int32 or an MX operand is not validated beside it.
+    "fp32_int32_b": (
+        ("add", "float32", (64, 128), "int32", (64, 128), {}),
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    "fp32_mxint8_b": (
+        ("add", "float32", (64, 128), "mxint8", (64, 128), {}),
+        ("add", "float32", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    # maximum and minimum pass dtype on, and neither is a widening op: a bfloat16 pair into float32 is refused.
+    "maximum_widening": (
+        ("maximum", "bfloat16", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.float32}),
+        ("maximum", "bfloat16", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+    "minimum_widening": (
+        ("minimum", "bfloat16", (64, 128), "bfloat16", (64, 128), {"dtype": ttnn.float32}),
+        ("minimum", "bfloat16", (64, 128), "bfloat16", (64, 128), {}),
+    ),
+}
+
+
+@pytest.mark.skipif(not _native_enabled(), reason="native factory off: TTNN_QSR_NATIVE=0, or not Quasar")
+@pytest.mark.parametrize("name", list(_MIXED_DTYPE_REFUSED))
+def test_native_mixed_dtype_refused(device, expect_error, name):
+    """The gate admits the control and refuses its neighbour with the "not supported" error."""
+    refused, control = _MIXED_DTYPE_REFUSED[name]
+
+    def call(op, a_dtype, a_shape, b_dtype, b_shape, kwargs):
+        ta, _ = _dram_tensor(device, torch.rand(a_shape) + 0.5, a_dtype)
+        tb, _ = _dram_tensor(device, torch.rand(b_shape) + 0.5, b_dtype)
+        return getattr(ttnn.experimental.quasar, op)(ta, tb, **kwargs)
+
+    call(*control)
+    with expect_error(RuntimeError, _NOT_SUPPORTED):
+        call(*refused)
+
+
 # --- bf16 and fp32 output formats -------------------------------------------------------------------------------------
 #
 # The native factory writes fp32 operands' result as bf16, and bf16 operands' result as fp32, where the chain allows it.
-# A narrowing output (fp32 in, bf16 out) runs the fp32 program, then a TYPECAST post activation on the SFPU, which
-# rounds to nearest even. A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
+# A narrowing output (fp32 in, bf16 out) runs the fp32 program, and the packer narrows its result: packer 0 on the Dest
+# route, packer 1 on SrcS and mixed. The Dest route's TYPECAST post activation issues no SFPU instruction on Quasar.
+# A widening output (bf16 in, fp32 out) runs the whole program with a 32-bit DST: the FPU then
 # keeps its aligned sum unrounded, and the SFPU keeps its fp32 result. A widening output is admitted only where the
 # chain has no approximate SFPU step, so not for logaddexp, logaddexp2, bias_gelu, hypot or pow;
 # test_native_refused_op_raises checks the refusal for logaddexp, logaddexp2 and bias_gelu. Each case compares its
@@ -3807,6 +4331,8 @@ def _format_model(device, op, a, b, out_dtype):
         result = _fpu_aligned_sum(x, y) if widening else x + y
     elif op == "multiply":
         result = a * b
+    elif op in ("maximum", "minimum"):
+        result = getattr(torch, op)(a, b)
     elif op == "divide":
         result = a / b  # held to _FORMAT_DIVIDE_ULP, not exact
     elif op == "remainder":
@@ -3871,6 +4397,7 @@ _FORMAT_CASES = (
         for op in ("logical_or", "logical_xor", "ldexp", "logaddexp", "logaddexp2")
     ]
     + [(op, "float32", "bfloat16", "tt", "") for op in ("squared_difference", "rsub", "lt", "eq")]
+    + [(op, "float32", "bfloat16", "tt", "") for op in ("maximum", "minimum")]
     + [(op, "float32", "bfloat16", "tt", pre) for op in ("add", "multiply") for pre in ("a", "b", "ab")]
     + [("add", "float32", "bfloat16", "tt", "post")]
     + [(op, "float32", "bfloat16", "ts", pre) for op in ("add", "subtract", "multiply") for pre in ("", "a")]
@@ -3950,7 +4477,7 @@ def test_native_output_formats_match_the_model(device, op, in_dtype, out_dtype, 
 
 
 # Special values through each conversion, written as raw bits where a float cannot be typed. Narrowing: add(a, 0) with
-# fp32 a, so the TYPECAST rounds a itself: Inf, NaN, the largest fp32 value (it rounds up to the bf16 Inf), exact bf16
+# fp32 a, so packer 1 narrows a itself: Inf, NaN, the largest fp32 value (it rounds up to the bf16 Inf), exact bf16
 # ties to even down and up, values just above and below a tie, fp32 subnormals and the zeros. Widening: bf16 a and b
 # with Inf, NaN and zeros beside finite values, through the FPU's aligned sum in a 32-bit DST.
 _F32_BITS = [

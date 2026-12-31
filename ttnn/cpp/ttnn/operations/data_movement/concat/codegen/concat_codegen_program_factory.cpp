@@ -7,18 +7,19 @@
 #include <algorithm>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/memory/buffer/buffer.hpp>
-#include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/concat/codegen/concat_codegen_supported.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -29,9 +30,6 @@ namespace ttnn::prim {
 
 namespace {
 
-constexpr uint32_t kCbOut = 0;
-constexpr uint32_t kCbScratch = 1;
-
 constexpr const char* kConcatKernelDir = "ttnn/cpp/ttnn/operations/data_movement/concat/codegen/kernels/";
 constexpr const char* kCommonKernelDir = "ttnn/cpp/ttnn/operations/data_movement/common/kernels/codegen/";
 
@@ -40,8 +38,6 @@ constexpr const char* kReaderRmNonwidthNway = "reader_concat_rm_nonwidth_nway.cp
 constexpr const char* kReaderRmWidthInterleaved = "reader_concat_rm_width_interleaved.cpp";
 constexpr const char* kReaderRmWidthNway = "reader_concat_rm_width_nway.cpp";
 constexpr const char* kWriterInterleaved = "writer_interleaved.cpp";
-
-using RtArgs = std::vector<std::variant<uint32_t, Buffer*>>;
 
 struct CoreSplit {
     CoreRangeSet all_cores;
@@ -77,19 +73,6 @@ uint32_t work_for_core(const CoreSplit& split, const CoreCoord& core) {
     return 0;
 }
 
-CBDescriptor make_cb(
-    const CoreRangeSet& cores, uint32_t index, tt::DataFormat format, uint32_t page_size, uint32_t num_pages) {
-    return CBDescriptor{
-        .total_size = num_pages * page_size,
-        .core_ranges = cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(index),
-            .data_format = format,
-            .page_size = page_size,
-        }}},
-    };
-}
-
 // Where a core that starts at output page `start` picks up each input: the tensor it is reading, how far into that
 // tensor's current block it is, and the first page of every tensor it will touch.
 struct BlockCursor {
@@ -122,21 +105,11 @@ BlockCursor block_cursor(uint32_t start, const std::vector<uint32_t>& pages_per_
     return cursor;
 }
 
-KernelDescriptor make_kernel(
-    const char* kernel_dir, const char* basename, const CoreRangeSet& cores, std::vector<uint32_t> compile_time_args) {
-    KernelDescriptor desc;
-    desc.kernel_source = std::string(kernel_dir) + basename;
-    desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    desc.core_ranges = cores;
-    desc.compile_time_args = std::move(compile_time_args);
-    return desc;
-}
-
 }  // namespace
 
 // The output is allocated by now, so the live L1 already excludes it; the program hash keys the same plan. Forced
 // codegen only checked the static window, so having no live room here is an error.
-ProgramDescriptor ConcatCodegenProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts ConcatCodegenProgramFactory::create_program_artifacts(
     const ConcatCodegenParams& operation_attributes,
     const ConcatCodegenInputs& tensor_args,
     Tensor& tensor_return_value) {
@@ -147,7 +120,7 @@ ProgramDescriptor ConcatCodegenProgramFactory::create_descriptor(
     const auto batches = cc::plan_batches_live(inputs, operation_attributes, /*output_allocated=*/true);
     if (!batches.has_value()) {
         TT_THROW(
-            "ttnn.concat: codegen path needs {} B of L1 per core for its circular buffers but only {} B is free",
+            "ttnn.concat: codegen path needs {} B of L1 per core for its dataflow buffers but only {} B is free",
             cc::cb_footprint_bytes(inputs, operation_attributes, cc::BatchPlan{}),
             operations::data_movement::get_max_l1_space(first));
     }
@@ -159,15 +132,13 @@ ProgramDescriptor ConcatCodegenProgramFactory::create_descriptor(
     const tt::DataFormat format = datatype_to_dataformat_converter(first.dtype());
     const cc::CbPages pages = cc::cb_pages(inputs, operation_attributes);
 
-    Buffer* dst_buffer = tensor_return_value.buffer();
+    const auto& output_mesh_tensor = tensor_return_value.mesh_tensor();
     const auto& out_shape = tensor_return_value.logical_shape();
     const uint32_t num_output_pages = out_shape.volume() / out_shape[cc::kLastAxis];
 
-    std::vector<Buffer*> src_buffers;
     std::vector<uint32_t> src_page_bytes;
     std::vector<uint32_t> src_stick_bytes;
     for (const Tensor& input : inputs) {
-        src_buffers.push_back(input.buffer());
         src_page_bytes.push_back(input.mesh_buffer().aligned_page_size());
         src_stick_bytes.push_back(input.logical_shape()[cc::kLastAxis] * input.element_size());
     }
@@ -190,90 +161,143 @@ ProgramDescriptor ConcatCodegenProgramFactory::create_descriptor(
 
     const CoreSplit split = split_work(first, num_output_pages);
 
-    ProgramDescriptor desc;
-    const uint32_t depth = cc::cb_depth(batches->read_batch, batches->write_batch);
-    desc.cbs.push_back(make_cb(split.all_cores, kCbOut, format, pages.out_page, depth));
-    if (pages.scratch_page > 0) {
-        desc.cbs.push_back(make_cb(split.all_cores, kCbScratch, format, pages.scratch_page, 1));
+    // Function-local: the unity build concatenates factories into one translation unit.
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName STICKS_DFB{"sticks"};
+    const ScratchpadSpecName SCRATCH{"scratch"};
+    const TensorParamName OUTPUT{"output"};
+    std::vector<TensorParamName> INPUTS;
+    std::vector<std::string> input_accessor_names;
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+        INPUTS.emplace_back("input_" + std::to_string(i));
+        input_accessor_names.push_back("in" + std::to_string(i));
     }
 
-    std::vector<uint32_t> reader_ct_args;
-    const char* reader_source = nullptr;
+    ProgramSpec spec;
+    spec.name = "concat_codegen";
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = STICKS_DFB,
+        .entry_size = pages.out_page,
+        .num_entries = cc::cb_depth(batches->read_batch, batches->write_batch),
+        .data_format_metadata = format,
+    });
+    const bool uses_scratch = pages.scratch_page > 0;
+    if (uses_scratch) {
+        spec.scratchpads.push_back(ScratchpadSpec{
+            .unique_id = SCRATCH,
+            .size_per_node = pages.scratch_page,
+        });
+    }
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = INPUTS[i], .spec = inputs[i].mesh_tensor().tensor_spec()});
+    }
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output_mesh_tensor.tensor_spec()});
+
+    // Two-input readers bind in0/in1 by name; N-way readers reach the inputs positionally through the `inputs`
+    // sequence.
+    KernelSpec reader{
+        .unique_id = READER,
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = STICKS_DFB,
+            .accessor_name = "out",
+            .endpoint_type = DFBEndpointType::PRODUCER,
+        }},
+        // Stick reads land at byte offsets inside a reserved batch, so the explicit reserve/push stays authoritative.
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+        reader.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = INPUTS[i], .accessor_name = input_accessor_names[i]});
+    }
+    if (!two_input) {
+        reader.advanced_options.tensor_binding_sequences = {
+            tt::tt_metal::experimental::KernelAdvancedOptions::TensorBindingSequence{
+                .sequence_name = "inputs",
+                .members = input_accessor_names,
+            },
+        };
+    }
+    if (uses_scratch) {
+        reader.scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SCRATCH, .accessor_name = "scratch"}};
+    }
+
+    // The DFB entry size again as a compile-time arg: a constant stride lets the compiler specialize the stick loops.
+    reader.compile_time_args = {{"batch", batches->read_batch}, {"out_page_size", pages.out_page}};
     if (!width && two_input) {
-        reader_source = kReaderRmInterleaved;
-        reader_ct_args = {
-            kCbOut,
-            batches->read_batch,
-            pages_per_block[0],
-            pages_per_block[1],
-            pages.out_page,
-            src_page_bytes[0],
-            src_page_bytes[1]};
-        TensorAccessorArgs(*src_buffers[0]).append_to(reader_ct_args);
-        TensorAccessorArgs(*src_buffers[1]).append_to(reader_ct_args);
+        reader.source = std::string(kConcatKernelDir) + kReaderRmInterleaved;
+        reader.compile_time_args["ppb_0"] = pages_per_block[0];
+        reader.compile_time_args["ppb_1"] = pages_per_block[1];
+        reader.runtime_arg_schema = {
+            .runtime_arg_names = {"num_sticks", "start_tensor", "start_tensor_id", "page_id_0", "page_id_1"},
+        };
     } else if (!width) {
-        reader_source = kReaderRmNonwidthNway;
-        reader_ct_args = {kCbOut, batches->read_batch, num_inputs, pages.out_page};
-        reader_ct_args.insert(reader_ct_args.end(), src_page_bytes.begin(), src_page_bytes.end());
-        for (const Buffer* src_buffer : src_buffers) {
-            TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-        }
+        reader.source = std::string(kConcatKernelDir) + kReaderRmNonwidthNway;
+        reader.runtime_arg_schema = {
+            .runtime_arg_names = {"num_sticks", "start_tensor", "start_tensor_id"},
+            .runtime_array_args = {ArrayArgDecl{.name = "page_ids", .size = num_inputs}},
+            .common_runtime_array_args = {ArrayArgDecl{.name = "sticks_per_block", .size = num_inputs}},
+        };
     } else if (two_input) {
-        reader_source = kReaderRmWidthInterleaved;
-        reader_ct_args = {
-            kCbOut,
-            src_stick_bytes[0],
-            src_stick_bytes[1],
-            pages.out_page,
-            src_page_bytes[0],
-            src_page_bytes[1],
-            kCbScratch,
-            src_buffers[1]->alignment(),
-            batches->read_batch};
-        TensorAccessorArgs(*src_buffers[0]).append_to(reader_ct_args);
-        TensorAccessorArgs(*src_buffers[1]).append_to(reader_ct_args);
+        reader.source = std::string(kConcatKernelDir) + kReaderRmWidthInterleaved;
+        reader.compile_time_args["in0_stick_size"] = src_stick_bytes[0];
+        reader.compile_time_args["in1_stick_size"] = src_stick_bytes[1];
+        reader.compile_time_args["in1_noc_alignment"] = inputs[1].buffer()->alignment();
+        reader.runtime_arg_schema = {.runtime_arg_names = {"num_sticks", "stick_id_0", "stick_id_1"}};
     } else {
-        reader_source = kReaderRmWidthNway;
+        reader.source = std::string(kConcatKernelDir) + kReaderRmWidthNway;
         uint32_t src_alignment = 0;
-        for (const Buffer* src_buffer : src_buffers) {
-            src_alignment = std::max(src_alignment, src_buffer->alignment());
+        for (const Tensor& input : inputs) {
+            src_alignment = std::max(src_alignment, input.buffer()->alignment());
         }
-        reader_ct_args = {kCbOut, kCbScratch, num_inputs, pages.out_page, batches->read_batch, src_alignment};
-        for (const Buffer* src_buffer : src_buffers) {
-            TensorAccessorArgs(*src_buffer).append_to(reader_ct_args);
-        }
+        reader.compile_time_args["src_noc_alignment"] = src_alignment;
+        reader.runtime_arg_schema = {
+            .runtime_arg_names = {"num_pages", "start_id"},
+            .common_runtime_array_args =
+                {ArrayArgDecl{.name = "stick_bytes", .size = num_inputs},
+                 ArrayArgDecl{.name = "page_bytes", .size = num_inputs}},
+        };
     }
-
-    KernelDescriptor reader_desc =
-        make_kernel(kConcatKernelDir, reader_source, split.all_cores, std::move(reader_ct_args));
-    reader_desc.config = ReaderConfigDescriptor{};
 
     // A whole aligned page per write: a sub-burst DRAM write for an unaligned stick costs more than the padding it
     // saves.
-    std::vector<uint32_t> writer_ct_args = {kCbOut, dst_buffer->aligned_page_size(), batches->write_batch};
-    TensorAccessorArgs(*dst_buffer).append_to(writer_ct_args);
-    KernelDescriptor writer_desc =
-        make_kernel(kCommonKernelDir, kWriterInterleaved, split.all_cores, std::move(writer_ct_args));
-    writer_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = std::string(kCommonKernelDir) + kWriterInterleaved,
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = STICKS_DFB,
+            .accessor_name = "in",
+            .endpoint_type = DFBEndpointType::CONSUMER,
+        }},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
+        .compile_time_args =
+            {
+                {"write_size", static_cast<uint32_t>(output_mesh_tensor.mesh_buffer().aligned_page_size())},
+                {"batch", batches->write_batch},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"num_pages", "start_id"}},
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
+    };
 
-    // Source addresses and per-input geometry are identical on every core, so they travel as common args.
-    KernelDescriptor::RTArgList reader_common_args;
-    for (Buffer* src_buffer : src_buffers) {
-        reader_common_args.push_back(src_buffer);
-    }
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "main",
+        .kernels = {READER, WRITER},
+        .target_nodes = split.all_cores,
+    });
+
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+
+    // Per-input geometry is identical on every core, so it travels as common args.
     if (!width && !two_input) {
-        for (const uint32_t pages : pages_per_block) {
-            reader_common_args.push_back(pages);
-        }
+        reader_run_args.common_runtime_array_arg_values["sticks_per_block"] = pages_per_block;
     } else if (width && !two_input) {
-        for (const uint32_t stick_bytes : src_stick_bytes) {
-            reader_common_args.push_back(stick_bytes);
-        }
-        for (const uint32_t page_bytes : src_page_bytes) {
-            reader_common_args.push_back(page_bytes);
-        }
+        reader_run_args.common_runtime_array_arg_values["stick_bytes"] = src_stick_bytes;
+        reader_run_args.common_runtime_array_arg_values["page_bytes"] = src_page_bytes;
     }
-    reader_desc.emplace_common_runtime_args(reader_common_args);
 
     uint32_t start = 0;
     for (const auto& core : split.cores_in_order) {
@@ -281,22 +305,43 @@ ProgramDescriptor ConcatCodegenProgramFactory::create_descriptor(
 
         if (!width) {
             const BlockCursor cursor = block_cursor(start, pages_per_block, output_per_block);
-            RtArgs args = {n, cursor.curr_tensor, cursor.curr_tensor_id};
-            args.insert(args.end(), cursor.page_id.begin(), cursor.page_id.end());
-            reader_desc.emplace_runtime_args(core, args);
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_sticks", n}, {"start_tensor", cursor.curr_tensor}, {"start_tensor_id", cursor.curr_tensor_id}});
+            if (two_input) {
+                AddRuntimeArgsForNode(
+                    reader_run_args.runtime_arg_values,
+                    core,
+                    {{"page_id_0", cursor.page_id[0]}, {"page_id_1", cursor.page_id[1]}});
+            } else {
+                reader_run_args.runtime_array_arg_values["page_ids"][core] = cursor.page_id;
+            }
         } else if (two_input) {
-            reader_desc.emplace_runtime_args(core, RtArgs{n, start, start});
+            AddRuntimeArgsForNode(
+                reader_run_args.runtime_arg_values,
+                core,
+                {{"num_sticks", n}, {"stick_id_0", start}, {"stick_id_1", start}});
         } else {
-            reader_desc.emplace_runtime_args(core, RtArgs{n, start});
+            AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_pages", n}, {"start_id", start}});
         }
 
-        writer_desc.emplace_runtime_args(core, RtArgs{dst_buffer, n, start});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_pages", n}, {"start_id", start}});
         start += n;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
+    for (uint32_t i = 0; i < num_inputs; ++i) {
+        run_args.tensor_args.emplace(INPUTS[i], inputs[i].mesh_tensor());
+    }
+    run_args.tensor_args.emplace(OUTPUT, output_mesh_tensor);
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::prim

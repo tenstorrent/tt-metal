@@ -3,9 +3,8 @@
 
 """GDDR retention and read-disturb test: nearly all of DRAM is written once, then read back later.
 
-The health check runs test_gddr_retention in its weekly and full tiers (PYTESTS["gddr_retention"] in
-tools/scaleout/exabox/health_check_test_suite/diag/device_tests.py), and
-tests/tt_metal/tt_metal/deployment/test_runner.sh runs it every iteration. By hand, on every chip unless
+The health check runs test_gddr_retention in its weekly, full and install tiers (PYTESTS["gddr_retention"] in
+tools/scaleout/exabox/health_check_test_suite/diag/device_tests.py), on 5 boots each. By hand, on every chip unless
 RETENTION_CHIPS lists some (RETENTION_CHIPS=0,5):
 
     pytest tests/dram/test_dram_retention.py

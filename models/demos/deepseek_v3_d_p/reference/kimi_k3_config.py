@@ -42,8 +42,6 @@ class KimiK3Config:
     EMB_SIZE = 7168  # embedding dimension
     # The dense FFN (layer 0) fuses its TP gather and reduce-scatter into its matmuls (TtFfn fuse_tp_collectives).
     FUSE_DENSE_FFN_TP_COLLECTIVES = True
-    # Callers can override this default with use_fused_rmsnorm at model initialization.
-    USE_FUSED_PREFILL_RMSNORM = True
     FABRIC_PAYLOAD_SIZE = EMB_SIZE  # max fabric packet payload; must stay in sync with migration code
     # The one definition of K3's l1_small pool, read by the adapter (and so by the runner) and by
     # the pytest gates, whose mesh fixture is built before any adapter is resolved. It is cut from
@@ -69,18 +67,6 @@ class KimiK3Config:
     NUM_LIMITED_GROUPS = 1
     ROUTE_SCALE = 1.0  # routed_scaling_factor
     ROUTED_EXPERT_HIDDEN_SIZE = 3584  # LatentMoE: routed experts run at a reduced hidden dim
-    # Depth of the MoE forwarding buffers. Any value would make model functional,
-    # but larger values make it faster and consume more DRAM, so it's a compromise.
-    MOE_FWD_VC_PAGES = 64
-    # Routed-expert hybrid split: experts with <= this many active tokens go to
-    # moe_fused_swiglu, the rest to unified_routed_expert_moe. The two ops cross ONCE on the
-    # 3584x3072 routed-expert shape, between 128 and 192: the composite's cost is flat inside an M
-    # chunk while the fused op's rises with the count. The composite takes 192 by 8.5% and never
-    # gives the band back. Measured under SituGlu, the activation these experts actually run.
-    # Not enabled: only Kimi K2.6/K2.7 and GLM 5.2 dispatch both routed-expert ops today.
-    # The measured crossover is kept under _MEASURED so it is not re-derived; rename it back to
-    # ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD to turn the split on, which is all the readers look for.
-    ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD_MEASURED = 128
 
     # Above this, moe_grouped_topk's circular buffers (sized from NUM_ROUTED_EXPERTS/32) no longer fit
     # L1 alongside the height-sharded gate input, and the program fails to validate. Enforced by

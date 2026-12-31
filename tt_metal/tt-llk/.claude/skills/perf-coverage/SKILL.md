@@ -56,7 +56,9 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   because the schema gate derives columns through it. A functional-only
   Quasar module follows the same rule, and its functions take the name of the
   WH/BH family they drive (`test_reduce_block_max_row_quasar.py` became
-  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`).
+  `test_reduce_block_max_quasar.py` with `test_reduce_block_max_runtime_quasar`,
+  so its later perf twin `perf_reduce_block_max_quasar.py` paired with
+  `perf_reduce_block_max.py` without a rename).
 - Name a new Quasar-only function (no WH/BH ISA path) with a trailing
   `_quasar`, not an infix: `test_perf_reduce_mxfp4_2x_gapool_quasar`
   normalizes to `reduce_mxfp4_2x_gapool`, and the cross-arch comparer reports
@@ -86,7 +88,8 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
 - Verdicts are per axis value set, not per combination. Yes+No on both sides
   is `identical` even if one side uses Yes for one op only.
 - Flattening does not rename axes. A dataclass on axis `formats` becomes
-  `formats.input`; the same fields packed as `formats_dest_acc` become
+  `formats.input`; the same fields packed into a bundled axis such as
+  `formats_dest_acc` become
   `formats_dest_acc.formats.input` and never meet. Tuples flatten to type
   names (`str`, `MathOperation`), which collide across ops. Unbundle the test
   axes; do not special-case a dataclass in the comparer.

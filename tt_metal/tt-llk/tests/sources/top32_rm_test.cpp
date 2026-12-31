@@ -158,14 +158,14 @@ CBInterface cb_interface[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_src_format[NUM_CIRCULAR_BUFFERS];
 std::uint8_t unpack_dst_format[NUM_CIRCULAR_BUFFERS];
 // Read by llk_operands.h accessors the top32 wrapper does not call; defined so the header compiles.
-std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS];
-std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS];
+constexpr std::uint8_t unpack_tile_num_faces[NUM_CIRCULAR_BUFFERS]  = {};
+constexpr std::uint8_t unpack_partial_face[NUM_CIRCULAR_BUFFERS]    = {};
+constexpr std::uint8_t unpack_tile_face_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_narrow_tile[NUM_CIRCULAR_BUFFERS]     = {};
+constexpr std::uint8_t unpack_tile_r_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_tile_c_dim[NUM_CIRCULAR_BUFFERS]      = {};
+constexpr std::uint8_t unpack_num_faces_r_dim[NUM_CIRCULAR_BUFFERS] = {};
+constexpr std::uint8_t unpack_num_faces_c_dim[NUM_CIRCULAR_BUFFERS] = {};
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-variable"
@@ -241,9 +241,7 @@ inline void top32_perf_unpack_mock()
     {
         // Stand in only for unpack's half of the unpack-to-Dest protocol. Math still
         // executes the same transpose/copy helpers measured by L1_TO_L1.
-        (void)mailbox_read(ThreadId::MathThreadId);
-        wait_for_dest_available();
-        t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+        _perf_unpack_to_dest_handshakes();
         _llk_unpack_set_srcb_dummy_valid_();
     }
     else
@@ -270,7 +268,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const Operand& buffer_A         = params.buffer_A;
     const Operand& buffer_B         = params.buffer_B;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
@@ -287,7 +284,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
         PROFILER_SYNC();
     }
 
@@ -380,17 +382,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     // The row-major Top32 tail leaves specialized unpack geometry behind.
                     // Restore the canonical transpose configuration before the next row.
-                    if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                    if constexpr (LOOP_FACTOR > 1)
                     {
-                        _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-                            formats.unpack_A_src,
-                            formats.unpack_B_src,
-                            formats.unpack_A_dst,
-                            formats.unpack_B_dst,
-                            FACE_R_DIM,
-                            FACE_R_DIM,
-                            TILE_NUM_FACES,
-                            TILE_NUM_FACES);
+                        if (loop + 1 < LOOP_FACTOR && tail_first < top32_row_elements)
+                        {
+                            _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
+                                formats.unpack_A_src,
+                                formats.unpack_B_src,
+                                formats.unpack_A_dst,
+                                formats.unpack_B_dst,
+                                ckernel::DEFAULT_TENSOR_SHAPE,
+                                ckernel::DEFAULT_TENSOR_SHAPE);
+                        }
                     }
                 }
             }
@@ -670,7 +673,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR = params.LOOP_FACTOR;
     const std::uint32_t top32_row_elements = params.TOP32_ROW_ELEMENTS;
 #else
     constexpr std::uint32_t top32_row_elements = TOP32_ROW_ELEMENTS;
@@ -835,7 +837,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR         = params.LOOP_FACTOR;
     const Operand& buffer_Res               = params.buffer_Res;
     const std::uint32_t top32_result_stride = params.TOP32_RESULT_STRIDE;
 #else
@@ -844,7 +845,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>();
         PROFILER_SYNC();
     }

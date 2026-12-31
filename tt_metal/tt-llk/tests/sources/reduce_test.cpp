@@ -43,7 +43,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t TILE_SIZE_UNPACK_A = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B = params.TILE_SIZE_UNPACK_B;
@@ -71,10 +70,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_A_src,
                 formats.unpack_B_dst,
                 formats.unpack_A_dst,
-                scaler_shape.face_r_dim,
-                tensor_shape.face_r_dim,
-                scaler_shape.total_num_faces(),
-                tensor_shape.total_num_faces(),
+                scaler_shape,
+                tensor_shape,
                 TILE_SIZE_UNPACK_B,
                 TILE_SIZE_UNPACK_A);
         }
@@ -85,10 +82,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 formats.unpack_B_src,
                 formats.unpack_A_dst,
                 formats.unpack_B_dst,
-                tensor_shape.face_r_dim,
-                scaler_shape.face_r_dim,
-                tensor_shape.total_num_faces(),
-                scaler_shape.total_num_faces(),
+                tensor_shape,
+                scaler_shape,
                 TILE_SIZE_UNPACK_A,
                 TILE_SIZE_UNPACK_B);
         }
@@ -132,7 +127,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t TILE_CNT           = params.TILE_CNT;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const bool IS_REDUCE_TO_ONE            = params.IS_REDUCE_TO_ONE;
@@ -230,7 +224,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR        = params.LOOP_FACTOR;
     const std::uint32_t NUM_TILES_IN_BLOCK = params.NUM_TILES_IN_BLOCK;
     const int OUTPUT_TILE_CNT              = params.OUTPUT_TILE_CNT;
     const int in0_face_r_dim               = params.in0_face_r_dim;
@@ -242,19 +235,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     TEST_TENSOR_SHAPE(tensor_shape, in0_face_r_dim, in0_face_c_dim, num_faces_r_dim_A, num_faces_c_dim_A);
 
     const std::uint32_t tile_size = tensor_shape.total_tensor_size();
-    const std::uint32_t num_faces = tensor_shape.total_num_faces();
     const bool partial_face       = tensor_shape.face_r_dim < FACE_R_DIM;
-    const bool narrow_tile        = tensor_shape.num_faces_c_dim == 1;
     constexpr bool sync_with_math = PERF_RUN_TYPE != PerfRunType::PACK_ISOLATE;
 
     {
         START_PERF_MEASURE("INIT")
-        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(
-            formats.pack_src, formats.pack_dst, tile_size, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(
-            formats.pack_dst, tensor_shape.face_r_dim, tensor_shape.total_col_dim(), num_faces, partial_face, narrow_tile);
+        _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, tile_size, tensor_shape, partial_face);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, tensor_shape, partial_face);
         _llk_pack_reduce_mask_config_<REDUCE_DIM>(tensor_shape);
-        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape.face_r_dim, narrow_tile);
+        _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, is_fp32_dest_acc_en, PackMode::Default>(tensor_shape);
         PROFILER_SYNC();
     }
     {
