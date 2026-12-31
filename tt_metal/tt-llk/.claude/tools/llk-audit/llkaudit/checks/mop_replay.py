@@ -88,10 +88,10 @@ class MopReplay(Check):
         "the `ckernel_template` / `ckernel_unpack_template` CONSTRUCTOR is invisible "
         "(the extractor does not visit CXXConstructExpr, so the constructor emits no "
         "call fact) — those words surface only via the unattributed-word hint, without "
-        "a slot, and nearly every loop op is constructor-passed (KNOWN_GAPS L14). (The "
-        "Blackhole HAL's `hal::mop::loop` / `if_clear` / `otherwise` / `patch` are plain "
-        "calls and do name every slot; a loop-body word that is neither a Src flip, a "
-        "sync op nor a wait is not reported.) "
+        "a slot, and nearly every loop op is constructor-passed (KNOWN_GAPS L14). (Of a "
+        "Blackhole HAL MOP every slot is known: the words are read where "
+        "`hal::mop::program` stores them, which is the line reported. A loop-body word "
+        "that is neither a Src flip, a sync op nor a wait is not reported, nor is a NOP.) "
         "`set_end_ops(a, b)` reports only its FIRST argument (the extractor captures "
         "arg0 only), so a flip installed as END_OP1 is missed. A "
         "replay record/expand reports its start INDEX but not its COUNT, so the "
@@ -126,8 +126,6 @@ class MopReplay(Check):
             slot, word = registry.mop_slot_of(f)
             if not slot:
                 continue
-            if f.get("mop_slot"):
-                f = dict(f, name="")  # the word alone: hal.py's slot is not a setter
             flips = registry.mop_word_flips_src(word)
             if flips:
                 hint = "MOP_SLOTTED_SRC_FLIP"
@@ -161,7 +159,7 @@ class MopReplay(Check):
     def _replay_ops(self, fb: FactBase):
         """(fact, op, exec mode, start index, source text) of every replay record or
         expansion: the lltt/ckernel wrappers, and a raw REPLAY macro (which is also
-        what hal.py makes of hal::replay::record/run) outside those wrappers' own
+        what hal.py makes of a HAL record or replay) outside those wrappers' own
         definitions, where the operands are only parameters."""
         for f in fb.family("call"):
             op, exec_mode = registry.replay_op_of(f)
@@ -245,8 +243,8 @@ class MopReplay(Check):
         out: list[Finding] = []
         for f in fb.family(registry.OPCODE_VALUE_FAMILY):
             name = f.get("name", "") or ""
-            if not registry.is_mop_word(name) or f.get("slotted"):
-                continue  # `slotted`: hal.py attributed it (see _slotted_words)
+            if not registry.is_mop_word(name):
+                continue
             text = f.get("text", "") or name
             up = name.upper()
             is_flip = registry.mop_word_flips_src(text)

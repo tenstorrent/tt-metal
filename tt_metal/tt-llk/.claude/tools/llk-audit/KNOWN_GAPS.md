@@ -38,7 +38,7 @@ artifact to diff.
 - **Risk:** CAP-REDUCTION — a silent recall drop.
 - **Live today:** no known drop. It has happened: the port of the Blackhole LLKs to the HAL
   (#68266 … #68271) took `srcreg-bank` BH from 28 findings to 5 and no check failed. An unknown `hal::`
-  call is now reported (`hal-coverage`), but a new wrapper outside the HAL would again be silent.
+  call that is not understood is now reported (`hal-coverage`), but a new wrapper outside the HAL would again be silent.
 - **Fix:** commit a `ground_truth.json` (per-arch, per-checker counts + sub-buckets) and add a
   CI/test step asserting `run.sh` output equals it; treat any intended change as a manifest edit.
 
@@ -71,7 +71,7 @@ raw `facts.<arch>.jsonl` inspection (L4's writes ARE emitted, just unrouted).
   2 further `mop_cfg->` lines are commented-out dead code) —
   all dropped. (`ckernel_unpack_template::program` uses the array form `mop_cfg[i]=` but is `#if 0`
   on QSR, so it contributes nothing either way.) WH/BH use the `mop_cfg[i]=` array form and ARE
-  captured (17 mmio-race writes in WH `ckernel_template.h`, the same in BH plus 18 in `hal/mop.h` and 3 at `hal::mop::update` calls; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
+  captured (17 mmio-race writes in WH `ckernel_template.h`, the same in BH plus 18 in `hal/mop.h` and 3 at the HAL calls that replace words of a live program; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
   backpressure / `mop_sync()`** (Confluence "MOP CFG double buffering" 113017192; LLK `program()`
   comment "in use should block, so no mop_sync() needed"), **not** TTSync (Confluence 1340276980
   EXCEPTS `MOP_CFG` from the RQ) — so a captured candidate would be LLM-adjudicated safe exactly like
@@ -285,10 +285,9 @@ call fact and the word carries no slot.
   the checker never claims a slot it did not resolve — but it means the slot inventory is
   deliberately partial, which is why the skills tell the LLM to resolve at the `run()` site.
   The unattributed hint carries some of these: `MOP_WORD_SLOT_UNATTRIBUTED` fires 32 (WH) /
-  34 (BH) / 20 (QSR).
-- **Blackhole HAL:** not affected. `hal::mop::loop(…)`, `if_clear`, `otherwise` and `patch` are plain calls
-  whose argument types fix the slot, so `hal.py` attributes every word passed to them. The 34 BH words are
-  constants installed elsewhere by name, and the bodies of helpers.
+  15 (BH) / 20 (QSR).
+- **Blackhole HAL:** not affected. The words are read where `hal::mop::program` stores them into MopCfg, so each
+  has its slot. The 15 unattributed BH words are the encoders in the HAL headers themselves.
 - **Fix:** add a `VisitCXXConstructExpr` branch emitting a `call`-shaped fact for these types
   (name = the type, args = the ctor args), then map positional args 3/4 to `LOOP_OP0`/`LOOP_OP1`.
 - **Fix hazard:** the positional→slot mapping differs between the two template types and
@@ -312,39 +311,43 @@ guarded by `mop_sync()`); nothing owns "which program is live at this `run()`".
   same-name/one-body approximation would produce exactly the false clears L5 and the
   `noc-l1-invalidate` same-name MERGE already document. Deferred as a design item, not a patch.
 
-### L16 — a HAL operand that is a template parameter or run-time value is not resolved
-`hal.py` uses an operand only when clang evaluated it, when the caller of a one-expression `hal_lib` helper
-supplies it, or when every choice of a conditional is known. Otherwise the call is reported as
-`HAL_OPERAND_UNRESOLVED` and the checks see it without that operand: a wait condition is not credited, a bank
-release is not counted as a flip, a config write of an unresolved field is in no word.
-- **Risk:** CAP-REDUCTION, but visible (one finding per call).
-- **Live today:** 60 on BH: 29 `hal::run` of a word from a table or a class template (25 of them in the
-  compressed matmul unpackers), 14 bank releases and 13 unpacker selections that are parameters of helpers
-  or run-time values, and 4 others.
-  One loses findings the pre-HAL tool had: the WRCFG of `Unpacker[Unpacker].Cntx[Cntx].Base` in
-  `matmul_unpack_and_advance` (`llk_unpack_AB_matmul.h`) no longer appears as a writer, so
-  `tensix-risc-order` misses the `THCON_SEC1_REG3_Base_cntx1_address` stores of
-  `_llk_unpack_AB_sdpa_custom_mm_` and `_llk_unpack_configure_addresses_`.
-- **Fix:** expand helpers with more than one statement at their call sites.
-- **Fix hazard:** a write or wait then exists both in the helper and at each call, which inflates the
-  shared-word and handshake lists; that is why only instruction issue and waits are expanded today.
+### L16 — a HAL operand that is a run-time value or an open template parameter is not resolved
+`hal_effects.h` compiles the LLK functions, so an operand is known when the compiler can fold it. A function
+argument stays unknown in the function itself (its callers' values are used where they are seen), and a
+template parameter is complete only when it is a `bool` or a plain enum, for which every value is
+compiled. An integer, a flag enum, a type or an object is tried with the values the parsed code uses plus one
+other value for each such parameter, or with `SAMPLES` when nothing uses the template, and an integer also
+around each constant that HAL code compares it with. A difference between these, in an operand or in whether
+the call does anything, is reported (`HAL_OPERAND_UNRESOLVED`); the checks see the call without the uncertain
+part: a wait condition is not credited, a possible bank release counts as one.
+- **Risk:** CAP-REDUCTION, visible, except where a value nobody tried changes the result, which is silent: HAL
+  code that compares something computed from the parameter (`N * 2 == 10`, `is_last(N)`), or LLK code that
+  branches on it with a plain `if` (a call in an `if constexpr` that no used value takes is reported).
+- **Live today:** 17 on BH: 10 stores through a `StateBank` that is a function argument (its callers do give the
+  address, so the checks have the stores), a MOP start op that is a function argument, 5 operands or config
+  words of helpers with integer parameters, and one semaphore that is a template parameter.
+- **Fix:** none cheap; the metal `llk_api` callers would add used values, not all of them.
 
-### L17 — `hal.py` restates what each HAL function issues
-The table was written from the HAL definitions. A new function is reported (`HAL_CALL_UNMODELED`) and the enum
-values are compared with the headers by a unit test, but a changed function BODY keeps its old meaning.
-- **Risk:** CAP-REDUCTION or FALSE-FLAG, silent.
-- **Live today:** none. Encoder calls that clang evaluates are decoded from the word itself, so those cannot
-  drift; the void functions (config writes, waits, counters, mailboxes) can.
-- **Fix:** derive the meaning from the instantiated HAL body. `--changed` reports a touched `llk_lib/hal/`
-  header in `degraded` as a reminder until then.
+### L18 — LLK code that clang cannot compile has no HAL effects
+The effects come from compiled code, so a HAL call in a function with an error is not decoded. Where clang drops
+the statement or the function from its syntax tree, `Visitor::listLostUses` finds the HAL names in the text that
+are not in the tree. sfpi-gcc accepts
+more than clang: the SFPU types (`sfpi.h` is a stub, see run.sh), and a lambda that names a constant of its
+function in a template argument, which `allowConstantsInLambdas` in `llk_extract.cpp` works around.
+- **Risk:** CAP-REDUCTION, visible: `HAL_CALL_UNMODELED` / `HAL_CALL_UNPARSED`.
+- **Live today:** 11 `HAL_CALL_UNMODELED` on BH: 6 in `debug/llk_math_hash_cb.h` and 1 in
+  `llk_math_welfords_sfpu.h` are in SFPU functions. The other 4 issue nothing: two default arguments that no
+  parsed caller uses and two calls between constant-evaluated `hal_lib` functions.
+- **Fix:** none short of an sfpi that clang can parse.
 
-### L18 — clang does not accept all the C++ that sfpi-gcc does
-The extractor parses as C++20 with clang; two constant expressions that sfpi-gcc accepts fail there, and the
-call around them is lost.
-- **Risk:** CAP-REDUCTION, but visible: `HAL_CALL_UNPARSED`.
-- **Live today:** 2 on BH, in `generalized_moe_gate_transpose_dest_single_face_step2_configure_mop`
-  (`llk_math_generalized_moe_gate_transpose_dest_single_face.h`), one of them a `MOVD2B` span.
-- **Fix:** none known short of a clang that evaluates them.
+### L19 — a HAL RISC load is only recalled where a check knows the register
+`hal.py` makes facts of the loads of the semaphore, mailbox and GPR windows, and reports one from an address it
+does not know. A load of a config word or of another fixed address (a debug register) is dropped, as it is for
+raw code, where the extractor emits no fact for a load outside a loop. So are the few register instructions in
+an asm statement that `readAsm` lists as harmless (`csr*`, `fence`, ...).
+- **Risk:** CAP-REDUCTION, silent, for a future check that needs loads.
+- **Live today:** none; no check reads one.
+- **Fix:** a load fact family for raw and HAL code alike.
 
 ## How to add an entry
 Append a `### <id> — <one-line title>` block with **Risk** (CAP-REDUCTION / FALSE-FLAG), **Live

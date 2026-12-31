@@ -9,11 +9,19 @@ It reports no hazard: each finding is a place the other checks' silence says not
 about, so read the call by hand for every class that applies to it.
 
 Hints:
-  HAL_CALL_UNMODELED      a hal:: function hal.py has no entry for
-  HAL_OPERAND_UNRESOLVED  a known call, but an operand that decides what it issues (a
-                          wait condition, a bank release, a config field, an instruction
-                          word) depends on a template parameter or run-time value
-  HAL_CALL_UNPARSED       clang could not resolve a call, so it is in no fact
+  HAL_CALL_UNMODELED      a call that no instance of its function makes that clang could
+                          compile (an SFPU function, a template argument that is not in
+                          use), so nothing says what it does there
+  HAL_OPERAND_UNRESOLVED  a call whose effect is known, except for an operand that a check
+                          needs (a wait condition, a bank release, a config word, the
+                          instruction word itself) or for whether it happens: it is a
+                          run-time value, or depends on a template parameter of which not
+                          every value was tried. Also what the extractor does not
+                          understand: a HAL function without a body or one that could not
+                          be inlined, a call through a pointer, an asm statement, an
+                          access to an unknown address
+  HAL_CALL_UNPARSED       a use of the HAL in a statement that clang dropped because of an
+                          error
   MMIO_MEMBER_UNCLASSIFIED a store through a pointer-to-volatile data member that
                           registry.CFG_MEMBER_POINTERS does not list
 """
@@ -29,13 +37,12 @@ class HalCoverage(Check):
     name = "hal-coverage"
     description = "Blackhole HAL calls the other checks cannot see or fully resolve"
     blind_spots = (
-        "Lists only what the extractor saw: a header that fails to parse before a call "
-        "loses the call without a finding (see parse_errors / out/parse.log). A HAL call "
-        "made through a function pointer or a generic lambda's own parameter is not "
-        "named hal:: and is not listed. An operand no check reads (an address modifier, "
-        "a row, a value) is not reported when it does not resolve. The modeled calls "
-        "rest on hal.py's reading of each HAL definition: a HAL function whose BODY "
-        "changes keeps its old meaning here until that file is edited."
+        "An operand no check reads (an address modifier, a row, a value) is not "
+        "reported when it does not resolve, nor is a RISC load of a config word or of a "
+        "debug register (KNOWN_GAPS L19). An integer template parameter is tried with the "
+        "values the parsed code uses, one other, and those around the constants that HAL "
+        "code compares it with, or with a few samples: a result that only another value "
+        "gives is not noticed (KNOWN_GAPS L16)."
     )
 
     def run(self, fb: FactBase) -> list[Finding]:
@@ -51,28 +58,24 @@ class HalCoverage(Check):
                         f"{f['name']}: {reason} — not known statically, so no check "
                         "relied on it"
                         if reason
-                        else f"{f['name']} has no entry in hal.py: what it issues is "
-                        "unknown to every check"
+                        else f"{f['name']} is in no instance of its function that "
+                        "compiles: what it does here is unknown to every check"
                     ),
                     f.get("text", ""),
                 )
             )
         # The same site can be unparsed in one translation unit and fine in another.
-        seen = {
-            (c["file"], c["off"])
-            for c in fb.family("call")
-            if c.get("qual") is not None
-        }
+        seen = {(c["file"], c["off"]) for c in fb.family("hal_reached")}
         for f in fb.family(hal.UNPARSED_FAMILY):
-            if (f["file"], f["off"]) in seen or not hal.is_hal_text(f.get("text", "")):
+            if (f["file"], f["off"]) in seen:
                 continue
             out.append(
                 self._finding(
                     f,
                     "unparsed",
                     "HAL_CALL_UNPARSED",
-                    "clang could not resolve this expression, so the HAL call in it "
-                    "reached no check",
+                    "clang dropped this statement because of an error, so the HAL "
+                    "call in it reached no check",
                     f.get("text", ""),
                 )
             )

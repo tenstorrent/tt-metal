@@ -10,8 +10,8 @@ function that produced a pointer, the macro that was expanded, the callee of a
 call). ALL knowledge of "get_cfg_pointer() yields a CONFIG pointer" or
 "TTI_UNPACR is a consumer" lives in the tables below. So when an LLK function is
 renamed, a macro is added, or a new cfg-pointer accessor appears, you update one
-table here — never the C++ and rarely a checker. What the Blackhole HAL's `hal::`
-calls issue is the same kind of table, kept in hal.py.
+table here — never the C++ and rarely a checker. The Blackhole HAL's functions need no
+table: hal.py takes what a `hal::` call does from the HAL source.
 ================================================================================
 
 Everything is matched case-insensitively unless noted. Where a rule is a
@@ -368,7 +368,7 @@ def mop_slot_of(fact: dict):
     """
     if fact.get("family") != "call":
         return None, None
-    # hal.py names the slot itself: hal::mop::loop(...) fills several in one call.
+    # hal.py names the slot itself: one hal::mop::program(...) fills them all.
     slot = fact.get("mop_slot") or MOP_SLOT_SETTERS.get(fact.get("name", ""))
     if not slot:
         return None, None

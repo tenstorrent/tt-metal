@@ -49,7 +49,7 @@ fi
 # have it. If no suitable Clang/LLVM (>=18) is available the build fails; we then
 # exit non-zero so the calling /*-audit skill falls back to its manual method
 # (its "Recall preflight" says: if unbuilt, proceed manually — absence != "no findings").
-if [ ! -x "$EXTRACT" ] || [ "$HERE/extractor/llk_extract.cpp" -nt "$EXTRACT" ]; then
+if [ ! -x "$EXTRACT" ] || [ "$HERE/extractor/llk_extract.cpp" -nt "$EXTRACT" ] || [ "$HERE/extractor/hal_effects.h" -nt "$EXTRACT" ]; then
   echo "llk-audit: extractor not built (or stale) — building once ..." >&2
   if ! "$HERE/extractor/build.sh" >&2; then
     echo "llk-audit: auto-build failed (need Clang/LLVM >= 18 dev libs). The audit" >&2
@@ -144,13 +144,28 @@ FLAGS=(-x c++-header --target=$TGT -ferror-limit=0
 mapfile -t HEADERS < <(find "$LLK_ROOT/$LLK/llk_lib" "$LLK_ROOT/$LLK/common/inc" -name '*.h' | sort)
 echo "Extracting fact base from ${#HEADERS[@]} headers for $ARCH ..." >&2
 
-FACTS="$OUT/facts.$ARCH.jsonl"; : > "$FACTS"
-: > "$OUT/parse.log"
-FAIL=0
-for h in "${HEADERS[@]}"; do
-  if ! "$EXTRACT" --arch="$ARCH" "$h" -- clang++ "${FLAGS[@]}" >>"$FACTS" 2>>"$OUT/parse.log"; then
-    FAIL=$((FAIL+1))
-  fi
+# One process per header, side by side; the parts are joined in header order.
+FACTS="$OUT/facts.$ARCH.jsonl"; PARTS="$(mktemp -d "$OUT/parts.XXXXXX")"
+trap 'rm -rf "$PARTS"' EXIT
+extract() {  # $1 = index of the header
+  local h="${HEADERS[$1]}" pre=() rc=0
+  # llk_fast_untilize_common.h (BH) uses FACE_R_DIM without including its header
+  case "$ARCH:$h" in blackhole:*_fast_untilize*) pre=(-include ckernel_defs.h);; esac
+  "$EXTRACT" --arch="$ARCH" "$h" -- clang++ "${FLAGS[@]}" "${pre[@]}" >"$PARTS/$1.jsonl" 2>"$PARTS/$1.log" || rc=$?
+  echo "$rc" >"$PARTS/$1.rc"
+}
+for i in "${!HEADERS[@]}"; do
+  while [ "$(jobs -rp | wc -l)" -ge "$(nproc)" ]; do wait -n || true; done
+  extract "$i" &
+done
+wait
+FAIL=0; NOTES=(); : > "$FACTS"; : > "$OUT/parse.log"
+for i in "${!HEADERS[@]}"; do
+  cat "$PARTS/$i.jsonl" >>"$FACTS"; cat "$PARTS/$i.log" >>"$OUT/parse.log"
+  rc="$(cat "$PARTS/$i.rc")"
+  [ "$rc" -eq 0 ] || FAIL=$((FAIL+1))
+  # Above 1 is not a parse error but a crash of the extractor: the header's facts are lost.
+  [ "$rc" -le 1 ] || NOTES+=(--degraded-note "extractor crashed (exit $rc) on ${HEADERS[$i]}: no facts from it")
 done
 [ "$FAIL" -eq 0 ] || echo "($FAIL header(s) failed to parse — see $OUT/parse.log; expected for SFPU-heavy files)" >&2
 
@@ -200,7 +215,7 @@ fi
 
 AUDIT="$OUT/audit.$ARCH.json"
 PYTHONPATH="$HERE" python3 -m llkaudit.cli --arch "$ARCH" --facts "$FACTS" \
-  --checks "$CHECKS" --metal-root "$METAL_DIR" "${CHANGED_ARG[@]}" > "$AUDIT"
+  --checks "$CHECKS" --metal-root "$METAL_DIR" "${CHANGED_ARG[@]}" "${NOTES[@]}" > "$AUDIT"
 
 # Summary.
 PYTHONPATH="$HERE" python3 - "$AUDIT" "$FACTS" <<'PY'

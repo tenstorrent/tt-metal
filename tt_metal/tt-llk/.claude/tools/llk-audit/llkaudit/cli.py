@@ -225,14 +225,14 @@ def main(argv=None) -> int:
                 + ", ".join(missing)
             )
 
-        # A HAL header holds no findings of its own to scope to: what a change in it
-        # means is decided at its call sites, through hal.py's reading of the old body.
+        # What a change in a HAL header means shows at its call sites, in files that did
+        # not change: the scope leaves those findings out.
         impl = sorted(c for c in changed if hal.HAL_IMPL_RE.search("/" + c))
         if impl:
             note = (
-                f"diff-scoped: HAL implementation changed ({', '.join(impl)}) — check "
-                "llkaudit/hal.py still describes it, and audit its callers with an "
-                "unscoped run"
+                f"diff-scoped: HAL implementation changed ({', '.join(impl)}) — its "
+                "effect shows at its callers, which the scope leaves out: compare "
+                "unscoped runs"
             )
             print(f"llk-audit: WARNING {note}", file=sys.stderr)
             degraded.append(note)
@@ -266,9 +266,12 @@ def main(argv=None) -> int:
         print(f"llk-audit: WARNING {note}", file=sys.stderr)
         degraded.append(note)
 
-    # HAL calls -> the raw facts they stand for (Blackhole; see hal.py). After the
+    # (6) HAL calls -> the raw facts they stand for (Blackhole; see hal.py). After the
     # guards above: it adds names to fb.addr32, which guard (2) tests for emptiness.
-    hal.lower(fb, root)
+    note = hal.lower(fb, root)
+    if note:
+        print(f"llk-audit: WARNING {note}", file=sys.stderr)
+        degraded.append(note)
 
     out = {
         "tool": "llk-audit",

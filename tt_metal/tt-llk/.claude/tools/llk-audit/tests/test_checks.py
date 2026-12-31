@@ -13,7 +13,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import sys
 import tempfile
 
@@ -4889,47 +4888,192 @@ def test_order_runtime_offset_store_end_to_end():
 
 
 # --- Blackhole HAL (llkaudit/hal.py) ---------------------------------------------
-# Nodes have the shape the extractor's Describer emits; `val` is present only for an
-# operand clang evaluated.
+# What a HAL call does comes from the extractor (hal_effects.h) as instruction words and
+# device accesses; these tests feed such effects. tests/test_hal_effects.py checks how the
+# extractor gets them from C++.
 HF = "tt_llk_blackhole/llk_lib/llk_unpack_X.h"
 MF = "tt_llk_blackhole/llk_lib/llk_math_X.h"
-STALL, SEMW = "hal::sync::wait::stall", "hal::sync::wait::semaphore"
 C_MATH, C_SRCA_VLD, C_SRCB_VLD, C_TRISC, C_SFPU = 0x10, 0x80, 0x100, 0x400, 0x800
 T_UNPACK, T_MATH, T_SYNC = 0x8, 0x40, 0x2
 
+#: mnemonic -> (opcode, [(operand, shift)]) of the encodings the tests use.
+ENCODINGS = {
+    "NOP": (0x02, []),
+    "REPLAY": (0x04, [("start", 14), ("len", 4), ("exec", 1), ("load", 0)]),
+    "MOVD2A": (0x08, [("d32", 23), ("srca", 17), ("am", 14), ("mode", 12), ("dst", 0)]),
+    "MOVD2B": (0x0A, [("d32", 23), ("srcb", 17), ("am", 14), ("mode", 12), ("dst", 0)]),
+    "MOVA2D": (0x12, [("d32", 23), ("srca", 17), ("am", 14), ("mode", 12), ("dst", 0)]),
+    "MVMUL": (0x26, [("clear", 22), ("bcast", 19), ("am", 14), ("dst", 0)]),
+    "ELWADD": (0x28, [("clear", 22), ("acc", 21), ("bcast", 19), ("am", 14), ("d", 0)]),
+    "CLEARDVALID": (0x36, [("clear", 22), ("reset", 0)]),
+    "SETRWC": (0x37, [("clear", 22), ("cr", 18), ("d", 14), ("bit", 0)]),
+    "INCRWC": (0x38, [("cr", 18), ("d", 14), ("b", 10), ("a", 6)]),
+    "UNPACR_NOP": (
+        0x43,
+        [("unp", 23), ("stream", 16), ("msg", 12), ("dvalid", 8), ("fmt", 6)]
+        + [("stall", 5), ("banks", 4), ("val", 2), ("pop", 0)],
+    ),
+    "SETDMAREG": (0x45, [("size", 22), ("sel", 8), ("mode", 7), ("reg", 0)]),
+    "SETADC": (0x50, [("mask", 21), ("chan", 20), ("dim", 18), ("val", 0)]),
+    "INCADCXY": (0x52, [("mask", 21), ("y1", 15), ("x0", 0)]),
+    "ATGETM": (0xA0, [("mutex", 0)]),
+    "ATRELM": (0xA1, [("mutex", 0)]),
+    "STALLWAIT": (0xA2, [("res", 15), ("cond", 0)]),
+    "SEMINIT": (0xA3, [("max", 20), ("init", 16), ("sem", 2)]),
+    "SEMPOST": (0xA4, [("sem", 2)]),
+    "SEMGET": (0xA5, [("sem", 2)]),
+    "SEMWAIT": (0xA6, [("res", 15), ("sem", 2), ("cond", 0)]),
+    "WRCFG": (0xB0, [("gpr", 16), ("wide", 15), ("reg", 0)]),
+    "SETC16": (0xB2, [("reg", 16), ("val", 0)]),
+    **{
+        f"RMWCIB{i}": (0xB3 + i, [("mask", 16), ("data", 8), ("reg", 0)])
+        for i in range(4)
+    },
+}
 
-def n(val=None, text="x", **kw):
-    """An operand node."""
-    out = dict(kw, text=text)
-    if val is not None:
-        out["val"] = val
-    return out
+
+def _define(name, opcode, operands):
+    params = f"({', '.join(o for o, _ in operands)})" if operands else ""
+    sum_ = " + ".join(f"(({o}) << {s})" for o, s in operands) or "0"
+    return f"#define TT_OP_{name}{params} \\\n    TT_OP({opcode:#04x}, ({sum_}))\n"
 
 
-def hal(file, off, qual, targs=(), args=(), func="f", end=None, **kw):
-    """A `hal::` call fact with its operand nodes."""
-    f = call(file, off, qual.split("::")[-1], text=qual, func=func)
-    f.update(
-        qual=qual, targs=list(targs), args=list(args), end_off=end or off + 5, **kw
+def _struct(name, **values):
+    body = "".join(
+        f"    constexpr static std::uint32_t {n} = {v}; // {n}\n"
+        for n, v in values.items()
     )
-    return f
+    return f"struct {name}\n{{\n{body}}};\n"
 
 
-def field(addr, shamt=0, width=32, count=1, sec_bits=0, thread=False):
-    """Constant value of a hal::cfg::Field at (addr, shamt)."""
-    return n(
-        {
-            "scope": 0 if thread else 1,
-            "word_size": 16 if thread else 32,
-            "base": addr,
-            "word": 0,
-            "shamt0": shamt,
-            "width": width,
-            "count": count,
-            "sec_bits": sec_bits,
-        },
-        text="cfg::F",
+CFG_BASE, MOP_BASE = 0xFFEF0000, 0xFFB80000
+HW = hal_mod.Hardware(
+    {
+        "ops": "".join(_define(n, *e) for n, e in ENCODINGS.items()),
+        "stall": _struct(
+            "p_stall",
+            NONE="0x0",
+            UNPACK0="0x2",
+            MATH="0x10",
+            SRCA_VLD="0x80",
+            SRCB_VLD="0x100",
+            TRISC_CFG="0x400",
+            WAIT_SFPU="0x800",
+            ALL="MATH | UNPACK0",
+            STALL_SYNC="0x2",
+            STALL_UNPACK="0x8",
+            STALL_MATH="0x40",
+            STALL_ON_ZERO="0x1",
+            STALL_ON_MAX="0x2",
+            SEMAPHORE_4="0x10",
+        ),
+        "sync": _struct(
+            "semaphore",
+            FPU_SFPU=0,
+            MATH_PACK=1,
+            UNPACK_TO_DEST=2,
+            UNPACK_SYNC=5,
+            NUM_SEMAPHORES=6,
+        )
+        + _struct("mutex", REG_RMW=0),
+        "gpr": _struct("p_gpr", ZERO=0)
+        + _struct("p_gpr_unpack", TMP0=12)
+        + _struct("p_gpr_math", TMP0=30)
+        + _struct("p_gpr_pack", TILE_HEADER=16),
+        "map": f"#define TENSIX_CFG_BASE {CFG_BASE:#x} // -\n"
+        f"#define TENSIX_MOP_CFG_BASE {MOP_BASE:#x} // -\n",
+        "cfg": "#define CFG_STATE_SIZE 56\n",
+    }
+)
+
+
+def value(known, *unknown):
+    """One value: known bits plus (name, bits it can set)."""
+    return {"v": known, "t": [list(u) for u in unknown]} if unknown else {"v": known}
+
+
+def word(mnemonic, *operands):
+    """An instruction word. A str operand is a run-time value, a tuple (known, name)
+    one of which some bits are known."""
+    opcode, layout = ENCODINGS[mnemonic]
+    v, unknown = opcode << 24, []
+    ends = sorted(s for _, s in layout) + [24]
+    for x, (_, shift) in zip(operands, layout):
+        name = x if isinstance(x, str) else x[1] if isinstance(x, tuple) else None
+        known = 0 if isinstance(x, str) else x[0] if isinstance(x, tuple) else x
+        v |= known << shift
+        if name:
+            width = ends[ends.index(shift) + 1] - shift
+            unknown.append((name, ((1 << width) - 1) << shift))
+    return value(v, *unknown)
+
+
+def issue(*words, **kw):
+    return dict({"k": "issue", "value": list(words)}, **kw)
+
+
+def store(addr, *values, **kw):
+    addr = [addr] if isinstance(addr, dict) else [value(a) for a in _list(addr)]
+    return dict(
+        {"k": "store", "addr": addr, "value": list(values) or [value(0, ("v", ~0))]},
+        **kw,
     )
+
+
+def _list(x):
+    return x if isinstance(x, list) else [x]
+
+
+def cfg(word_):
+    """The address of a config word, in either state bank."""
+    return [CFG_BASE + 4 * word_, CFG_BASE + 4 * (word_ + 224)]
+
+
+def at(variable, word_):
+    return value(4 * word_, (variable, 0xFFFFFFFF))
+
+
+def mop(**slots):
+    """The MopCfg stores of a whole template 1 program: slot name -> word."""
+    nop = word("NOP")
+    index = {name: i for i, name in hal_mod._SLOTS1.items()}
+    body = {"LOOP_OP0": nop, "LOOP_OP1": nop, **slots}
+    last = body["LOOP_OP1"] if body["LOOP_OP1"] != nop else body["LOOP_OP0"]
+    full = {**dict.fromkeys(index, nop), "LOOP0_LAST": last, "LOOP1_LAST": last, **body}
+    words = {0: value(4), 1: value(2), **{index[n]: w for n, w in full.items()}}
+    return [store(MOP_BASE + 4 * i, w) for i, w in sorted(words.items())]
+
+
+def hal(file, off, qual, *effects, func="f", at=()):
+    """A HAL call in LLK code and what it does. `at`: the calls that led here."""
+    f = dict(call(file, off, qual.split("::")[-1], text=qual, func=func))
+    f.update(family="hal_call", name=qual, end_off=off + 5, acts=True)
+    here = [file, off, off, func, True]
+    return f, [dict(e, at=[here, *at]) for e in effects]
+
+
+def program(*calls, instances=None, func="f", generic=False):
+    """The facts of LLK function `func` made of `calls`. `instances`: [(open template
+    parameters, calls)] when they differ between the instances of a template."""
+    instances = instances or [("", calls)]
+    sites = {(c["file"], c["off"]): c for _, cs in instances for c, _ in cs}
+    file = next(iter(sites))[0]
+    lo = min(o for _, o in sites) // 1000 * 1000
+    made = lambda c: {"k": "call", "at": [[c["file"], c["off"], c["off"], func, True]]}
+    runs = [
+        dict(
+            {"effects": [e for c, es in cs for e in (made(c), *es)]},
+            **({"open": o} if o else {}),
+        )
+        for o, cs in instances
+    ]
+    effects = {"family": "hal_effects", "name": func, "file": file, "off": lo}
+    effects.update(line=lo, end_off=lo + 999, instances=runs, generic=generic)
+    reached = [
+        {"family": "hal_reached", "file": f, "off": o, "line": o} for f, o in sites
+    ]
+    raw = [dict(c, family="call", name=func, end_off=None) for c in sites.values()]
+    return [fn(func, file, lo, lo + 999), effects, *sites.values(), *reached, *raw]
 
 
 HAL_DEFINES = {
@@ -4942,14 +5086,14 @@ HAL_DEFINES = {
     "ALU_FORMAT_SPEC_REG0_SrcB_ADDR32": 1,
     "ALU_FORMAT_SPEC_REG0_SrcB_MASK": 0xF0,
 }
-MMIO, CFGUNIT, S0 = n(0), n(1), n(0)
-BASE0, BASE1 = field(76), field(77)
+STALL, W = "hal::sync::wait::stall", "hal::cfg::write"
 
 
-def lowered(facts, arch="blackhole", defines=None, opcodes=None):
+def lowered(facts, arch="blackhole", defines=None):
     fb = FactBase(arch, facts)
     fb.addr32 = dict(HAL_DEFINES if defines is None else defines)
-    return hal_mod.Lowering(fb, opcodes).run()
+    hal_mod.lower_with(fb, HW)
+    return fb
 
 
 def hal_facts(fb, family):
@@ -4964,215 +5108,183 @@ def coverage(fb):
     return [(f.hint, f.kind) for f in HalCoverage().run(fb)]
 
 
+UNRESOLVED = "HAL_OPERAND_UNRESOLVED"
+
+
 @case
 def test_hal_mmio_store_and_stall_condition():
-    """StateBank::write is a RISC store; only a stall on RiscvAccessProcessed
-    (TRISC_CFG) orders it, exactly as for cfg[] + TTI_STALLWAIT."""
+    """A RISC config store is ordered only by a stall on TRISC_CFG, exactly as for
+    cfg[] + TTI_STALLWAIT."""
 
-    def hint(cond):
+    def hint(*conditions):
+        stall = issue(*(word("STALLWAIT", T_UNPACK, c) for c in conditions))
         fb = lowered(
-            [
-                fn("f", HF, 0, 100),
-                hal(HF, 10, "hal::cfg::StateBank::write", [BASE0, S0], [n(text="a")]),
-                hal(HF, 20, STALL, [n(T_UNPACK), cond]),
-            ]
+            program(
+                hal(HF, 10, "hal::cfg::StateBank::write", store(cfg(76))),
+                hal(HF, 20, STALL, stall),
+            )
         )
         out = MmioRace().run(fb)
         assert len(out) == 1 and out[0].kind == "cfg32", out
         assert "THCON_SEC0_REG3_Base_address_ADDR32" in out[0].detail
         return out[0].hint, coverage(fb)
 
-    assert hint(n(C_TRISC)) == ("LOCALLY_ORDERED", [])
-    assert hint(n(C_MATH)) == ("NO_LOCAL_ORDERING", [])
+    assert hint(C_TRISC) == ("LOCALLY_ORDERED", [])
+    assert hint(C_MATH) == ("NO_LOCAL_ORDERING", [])
     # An unresolved condition is surfaced and never credited as a guard ...
-    got, cov = hint(n(text="Cond", param="Cond"))
-    assert got == "NO_LOCAL_ORDERING"
-    assert cov == [("HAL_OPERAND_UNRESOLVED", STALL)], cov
+    assert hint("Cond") == ("NO_LOCAL_ORDERING", [(UNRESOLVED, STALL)])
     # ... a conditional one only with the bits every choice has.
-    either = n(text="c", alts=[n(C_TRISC), n(C_MATH)])
-    assert hint(either) == ("NO_LOCAL_ORDERING", [])
-    both = n(text="c", alts=[n(C_TRISC | C_MATH), n(C_TRISC)])
-    assert hint(both) == ("LOCALLY_ORDERED", [])
+    assert hint(C_TRISC, C_MATH) == ("NO_LOCAL_ORDERING", [])
+    assert hint(C_TRISC | C_MATH, C_TRISC) == ("LOCALLY_ORDERED", [])
     # `TRISC_CFG | Extra`: the known side of an OR holds whatever Extra is.
-    ored = n(
-        text="c | Extra",
-        call={"qual": "hal::sync::operator|", "args": [n(C_TRISC), n(text="Extra")]},
-    )
-    assert hint(ored) == (
-        "LOCALLY_ORDERED",
-        [("HAL_OPERAND_UNRESOLVED", STALL)],
-    )
+    assert hint((C_TRISC, "Extra")) == ("LOCALLY_ORDERED", [(UNRESOLVED, STALL)])
 
 
 @case
 def test_hal_thread_idle_drains_like_tensix_sync():
-    facts = [
-        fn("f", HF, 0, 100),
-        hal(HF, 10, "hal::cfg::StateBank::write", [BASE0, S0]),
-        hal(HF, 20, "hal::sync::wait::thread_idle"),
-    ]
+    facts = program(
+        hal(HF, 10, "hal::cfg::StateBank::write", store(cfg(76))),
+        hal(
+            HF, 20, "hal::sync::wait::thread_idle", store(at("ckernel::pc_buf_base", 1))
+        ),
+    )
     out = MmioRace().run(lowered(facts))
     assert out[0].hint == "LOCALLY_ORDERED" and "tensix_sync" in out[0].evidence[0], out
 
 
 @case
 def test_hal_write_indexed_is_one_store_per_field():
-    fb = lowered(
-        [hal(HF, 10, "hal::cfg::StateBank::write_indexed", [S0, BASE0, BASE1])]
-    )
-    assert [f["index_text"] for f in hal_facts(fb, "pointer_write")] == [
-        "THCON_SEC0_REG3_Base_address_ADDR32",
-        "THCON_SEC0_REG3_Base_cntx1_address_ADDR32",
+    Q = "hal::cfg::StateBank::write_indexed"
+    fb = lowered(program(hal(HF, 10, Q, store(cfg(76)), store(cfg(77)))))
+    words = [
+        registry.resolve_word(f["index_text"], fb.addr32)[0]
+        for f in hal_facts(fb, "pointer_write")
     ]
+    assert words == [76, 77], words
 
 
 @case
 def test_hal_cfg_write_mechanism_follows_access_scope_and_width():
-    W = "hal::cfg::write"
-    src_a, src_b = field(1, 0, 4), field(1, 4, 4)
     # MMIO of part of a word: load/modify/store -> masked but NOT atomic.
-    fb = lowered([hal(HF, 10, W, [MMIO, src_a, S0], [n(text="v")])])
+    kept = value(0, ("read back", 0xFFFFFFF0), ("v", 0xF))
+    read = {"k": "load", "addr": store(cfg(1))["addr"]}
+    fb = lowered(program(hal(HF, 10, W, read, store(cfg(1), kept))))
     (pw_,) = hal_facts(fb, "pointer_write")
     assert registry.classify_write(pw_)[0] == "cfg_rmw", pw_
+    assert pw_["index_text"] == "ALU_FORMAT_SPEC_REG0_SrcA_ADDR32"
     assert not registry.write_is_full_word("mmio:cfg_rmw")
     assert not registry.write_is_atomic_masked("mmio:cfg_rmw")
     # Tensix, state scope: RMWCIB of the field's own bits.
-    fb = lowered([hal(HF, 10, W, [CFGUNIT, src_b, S0], [n(text="v")])])
+    fb = lowered(program(hal(HF, 10, W, issue(word("RMWCIB0", 0xF0, "v", 1)))))
     (c,) = hal_facts(fb, "call")
     assert registry.resolve_write_mask("x", c["text"], {}) == 0xF0, c
     # Tensix, thread scope: SETC16, which is ThreadConfig, not the Config word 1.
-    fb = lowered([hal(HF, 10, W, [CFGUNIT, field(1, 0, 12, thread=True), S0], [n(5)])])
+    fb = lowered(program(hal(HF, 10, W, issue(word("SETC16", 1, 5)))))
     assert hal_texts(fb)[0].startswith("TTI_SETC16("), hal_texts(fb)
     assert CfgWordOverlap().run(fb) == []
-    # An unresolved field is surfaced, never guessed.
-    fb = lowered([hal(HF, 10, W, [CFGUNIT, n(text="F"), S0], [n(5)])])
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", W)]
+    # An unresolved word is surfaced, never guessed.
+    fb = lowered(program(hal(HF, 10, W, issue(word("RMWCIB0", 0xF, 5, "F")))))
+    assert coverage(fb) == [(UNRESOLVED, W)]
 
 
 @case
 def test_hal_cross_thread_word_safety():
     """Two threads' RMWCIBs on disjoint bits are safe; an MMIO read-modify-write on
     the same word is not."""
-    W = "hal::cfg::write"
-    a, b = field(1, 0, 4), field(1, 4, 4)
 
-    def safety(access):
+    def safety(*second):
         out = CfgWordOverlap().run(
             lowered(
-                [
-                    hal(HF, 10, W, [CFGUNIT, a, S0], [n(text="v")]),
-                    hal(MF, 10, W, [access, b, S0], [n(text="v")]),
-                ]
+                program(hal(HF, 10, W, issue(word("RMWCIB0", 0xF, "v", 1))))
+                + program(hal(MF, 10, W, *second))
             )
         )
         assert [f.hint for f in out] == ["CROSS_THREAD_SHARED_WORD"], out
         return out[0].safety
 
-    assert safety(CFGUNIT) == "SAFE_BY_MASKING"
-    assert safety(MMIO) == "POTENTIAL_CLOBBER"
+    assert safety(issue(word("RMWCIB0", 0xF0, "v", 1))) == "SAFE_BY_MASKING"
+    kept = value(0, ("read back", 0xFFFFFF0F), ("v", 0xF0))
+    read = {"k": "load", "addr": store(cfg(1))["addr"]}
+    assert safety(read, store(cfg(1), kept)) == "POTENTIAL_CLOBBER"
 
 
 @case
 def test_hal_grouped_write_and_from_gpr():
-    set_ = lambda f: n(text="s", ctor={"qual": "hal::cfg::set", "targs": [f, S0]})
-    gpr = n(text="hal::gpr<p_gpr_unpack::TMP0>()", type="hal::Gpr<4>")
-    wide = n(1, type="hal::cfg::GprTransferSize")
-    facts = [
-        hal(
-            HF,
-            10,
-            "hal::cfg::write",
-            [CFGUNIT],
-            [
-                set_(field(1, 0, 4)),
-                set_(field(1, 4, 4)),
-                n(text="from_gpr", call={"qual": "hal::cfg::from_gpr"}),
-                n(text="mystery"),
-            ],
-        ),
-        hal(HF, 12, "hal::cfg::from_gpr", [BASE0, S0, wide], [gpr]),
+    """Fields that one RMWCIB writes together are told apart again."""
+    fb = lowered(
+        program(
+            hal(HF, 10, W, issue(word("RMWCIB0", 0xFF, "v", 1))),
+            hal(HF, 20, W, issue(word("WRCFG", 12, 1, 76))),
+            hal(HF, 30, W, issue(word("RMWCIB1", 0xFF, 0, "mystery"))),
+        )
+    )
+    assert sorted(f["text"].split("_ADDR32")[0] for f in hal_facts(fb, "call")) == [
+        "cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcA",
+        "cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG0_SrcB",
     ]
-    fb = lowered(facts)
-    assert len(hal_facts(fb, "call")) == 2
     (w,) = hal_texts(fb)
     assert w == (
         "TTI_WRCFG(p_gpr_unpack::TMP0, p_cfg::WRCFG_128b, "
         "THCON_SEC0_REG3_Base_address_ADDR32)"
     )
     assert registry.wrcfg_word_count(w) == 4
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", "hal::cfg::write")]
+    assert coverage(fb) == [(UNRESOLVED, W)]
 
 
 @case
 def test_hal_array_write_covers_every_word():
-    W = "hal::cfg::write"
-    arr = n(text="words", type="std::array<unsigned long, 2>")
-    fb = lowered([hal(HF, 10, W, [MMIO, BASE0, S0, n(2)], [arr])])
-    words = [
-        registry.resolve_word(f["index_text"], fb.addr32)[0]
-        for f in hal_facts(fb, "pointer_write")
+    # Words 1.. of the array carry the first word's name, so none is taken for a write
+    # of whatever field happens to be defined there.
+    fb = lowered(program(hal(HF, 10, W, store(cfg(76)), store(cfg(77)))))
+    assert [f["index_text"] for f in hal_facts(fb, "pointer_write")] == [
+        "THCON_SEC0_REG3_Base_address_ADDR32",
+        "THCON_SEC0_REG3_Base_address_ADDR32 + 1",
     ]
-    assert words == [76, 77], words
     # A count that did not resolve keeps the unknown span visible.
-    fb = lowered([hal(HF, 10, W, [MMIO, BASE0, S0, n(text="Count")], [arr])])
+    addr = value(CFG_BASE + 4 * 76, ("i", 0xFC))
+    fb = lowered(program(hal(HF, 10, W, store(addr))))
     (f,) = hal_facts(fb, "pointer_write")
     assert registry.has_runtime_word_offset(f["index_text"]), f
-
-
-@case
-def test_hal_field_section_arithmetic():
-    """The example in hal/cfg/field.h: sections S0 / S1 of a THCON field."""
-    f = hal_mod.Field(
-        {
-            "scope": 1,
-            "word_size": 32,
-            "base": 64,
-            "word": 6,
-            "shamt0": 4,
-            "width": 4,
-            "count": 2,
-            "sec_bits": 1536,
-        },
-        "",
-    )
-    assert f.at(0) == (70, 4, 0xF0) and f.at(1) == (118, 4, 0xF0)
+    assert coverage(fb) == [(UNRESOLVED, W)]
 
 
 @case
 def test_hal_tensix_write_then_risc_store():
     """tensix-risc-order across the HAL: a WRCFG issued before a RISC store of the same
     register, with and without a thread_idle() between them."""
-    gpr = n(text="hal::gpr<p_gpr_unpack::TMP0>()", type="hal::Gpr<4>")
 
     def run(*between):
         return TensixRiscOrder().run(
             lowered(
-                [
-                    fn("f", HF, 0, 100),
-                    hal(HF, 10, "hal::cfg::write", [CFGUNIT, BASE0, S0], [gpr]),
+                program(
+                    hal(HF, 10, W, issue(word("WRCFG", 12, 0, 76))),
                     *between,
-                    hal(HF, 30, "hal::cfg::StateBank::write", [BASE0, S0]),
-                ]
+                    hal(HF, 30, "hal::cfg::StateBank::write", store(cfg(76))),
+                )
             )
         )
 
     assert [f.hint for f in run()] == ["TENSIX_WRITE_SAME_FN"]
-    assert run(hal(HF, 20, "hal::sync::wait::thread_idle")) == []
+    idle = store(at("ckernel::pc_buf_base", 1))
+    assert run(hal(HF, 20, "hal::sync::wait::thread_idle", idle)) == []
 
 
 @case
 def test_hal_semaphores():
-    A = "hal::sync::Access"
-    S = lambda i: n(i, type="hal::sync::Semaphore")
-    facts = [
-        hal(HF, 10, "hal::sync::semaphore::post", [S(1), S(2)]),
-        hal(HF, 20, "hal::sync::semaphore::get", [n(0, type=A), S(5)]),
-        hal(HF, 30, "hal::sync::semaphore::get", [n(1, type=A), S(5)]),
-        hal(HF, 40, "hal::sync::semaphore::read", [S(5)]),
-        hal(HF, 50, SEMW, [n(T_SYNC), n(2), S(2)]),
-        hal(HF, 60, "hal::sync::semaphore::init", [n(0), n(1), S(1)]),
-    ]
-    fb = lowered(facts)
+    pc_buf = lambda i: at("ckernel::pc_buf_base", 8 + i)
+    S, SEMW = "hal::sync::semaphore::", "hal::sync::wait::semaphore"
+    read = {"k": "load", "addr": [pc_buf(5)]}
+    fb = lowered(
+        program(
+            hal(HF, 10, S + "post", issue(word("SEMPOST", 1 << 1 | 1 << 2))),
+            hal(HF, 20, S + "get", store(pc_buf(5), value(1))),
+            hal(HF, 30, S + "get", issue(word("SEMGET", 1 << 5))),
+            hal(HF, 40, S + "read", read),
+            hal(HF, 50, SEMW, issue(word("SEMWAIT", T_SYNC, 1 << 2, 2))),
+            hal(HF, 60, S + "init", issue(word("SEMINIT", 1, 0, 1 << 1))),
+            hal(HF, 70, S + "post", store(pc_buf(5), value(0))),
+        )
+    )
     got = [(f["name"], f["arg0"]) for f in hal_facts(fb, "call")]
     assert got == [
         ("t6_semaphore_post", "semaphore::MATH_PACK"),
@@ -5182,61 +5294,64 @@ def test_hal_semaphores():
         ("semaphore_read", "semaphore::UNPACK_SYNC"),
         ("t6_semaphore_wait_on_max", "semaphore::UNPACK_TO_DEST"),
         ("t6_semaphore_init", "semaphore::MATH_PACK"),
+        ("semaphore_post", "semaphore::UNPACK_SYNC"),
     ], got
     out = SemaphoreHandshake().run(fb)
     assert [f.hint for f in out] == ["WAIT_WITHOUT_INIT"], out
-    # A semaphore given by a template parameter is surfaced.
-    fb = lowered([hal(HF, 10, SEMW, [n(T_SYNC), n(1), n(text="S", param="S")])])
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", SEMW)]
+    # A semaphore given by a parameter, or one of several, is surfaced.
+    for semaphores in (["S"], [1 << 1, 1 << 2]):
+        waits = [word("SEMWAIT", T_SYNC, s, 1) for s in semaphores]
+        fb = lowered(program(hal(HF, 10, SEMW, issue(*waits))))
+        assert coverage(fb) == [(UNRESOLVED, SEMW)], semaphores
+    index = value(32, ("ckernel::pc_buf_base", 0xFFFFFFFF), ("index", 0x1C))
+    fb = lowered(program(hal(HF, 10, S + "read", dict(read, addr=[index]))))
+    assert coverage(fb) == [(UNRESOLVED, S + "read")]
 
 
 @case
 def test_hal_mutex_imbalance():
-    facts = [hal(HF, 10, "hal::sync::mutex::acquire", [n(0)], func="f")]
-    assert [f.hint for f in SemaphoreHandshake().run(lowered(facts))] == [
-        "MUTEX_IMBALANCE"
-    ]
-    facts.append(hal(HF, 20, "hal::sync::mutex::release", [n(0)], func="f"))
-    assert SemaphoreHandshake().run(lowered(facts)) == []
+    acquire = hal(HF, 10, "hal::sync::mutex::acquire", issue(word("ATGETM", 0)))
+    release = hal(HF, 20, "hal::sync::mutex::release", issue(word("ATRELM", 0)))
+    out = SemaphoreHandshake().run(lowered(program(acquire)))
+    assert [f.hint for f in out] == ["MUTEX_IMBALANCE"]
+    assert SemaphoreHandshake().run(lowered(program(acquire, release))) == []
 
 
 @case
 def test_hal_mailbox_pairs_a_channel():
-    facts = [
-        hal(MF, 10, "hal::sync::mailbox::write", [n(1)], [n(text="v")]),
-        hal(HF, 10, "hal::sync::mailbox::read", [n(2)]),
-    ]
+    box = lambda byte: value(0, (f"ckernel::mailbox_base[{byte}]", 0xFFFFFFFF))
+    M = "hal::sync::mailbox::"
+    facts = program(hal(MF, 10, M + "write", store(box(4))))
+    facts += program(hal(HF, 10, M + "read", {"k": "load", "addr": [box(8)]}))
     out = MailboxSync().run(lowered(facts))
     assert [f.hint for f in out] == ["PAIRED_CHANNEL"] * 2, out
     assert "MATH->UNPACK" in out[0].detail
-
-
-def _span(src, dst, **fields):
-    t = f"hal::move::Span<hal::move::{src}, hal::move::{dst}>"
-    return n(text="span", type=t, fields={k: n(v) for k, v in fields.items()})
+    # A mailbox chosen at run time leaves the endpoint unresolved, but there.
+    fb = lowered(program(hal(MF, 10, M + "write", store(box("?")))))
+    assert [f.hint for f in MailboxSync().run(fb)] == ["UNRESOLVED_ENDPOINT"]
 
 
 @case
 def test_hal_dest_to_src_gate():
     T = "hal::fpu::Fpu::transfer"
 
-    def hints(cond, move=None):
-        facts = [
-            fn("f", MF, 0, 100),
-            hal(MF, 10, STALL, [n(T_MATH), n(cond)]),
-            hal(MF, 20, T, [move or _span("Dst", "SrcA", to_row=0)]),
-        ]
+    def hints(cond, move="MOVD2A"):
+        facts = program(
+            hal(MF, 10, STALL, issue(word("STALLWAIT", T_MATH, cond))),
+            hal(MF, 20, T, issue(word(move, 0, 0, 0, 0, 0))),
+        )
         return [f.hint for f in SrcRegBank().run(lowered(facts))]
 
     assert hints(C_MATH | C_SRCA_VLD) == []
     assert hints(C_SRCA_VLD) == ["DEST2SRC_NO_MATH_DRAIN"]
     assert hints(C_MATH | C_SRCB_VLD) == ["DEST2SRC_WRONG_SRC_GATE"]
-    assert hints(C_MATH | C_SRCB_VLD, _span("Dst", "SrcB")) == []
+    assert hints(C_MATH | C_SRCB_VLD, "MOVD2B") == []
     # Src -> Dest is the other direction and needs no gate.
-    assert hints(C_SFPU, _span("SrcA", "Dst")) == []
-    # hal_lib::move issues the same instructions; a pair that did not resolve is shown.
-    fb = lowered([hal(MF, 20, "hal_lib::move", [n(text="Options")])])
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", "hal_lib::move")]
+    assert hints(C_SFPU, "MOVA2D") == []
+    # A move that did not resolve is shown.
+    unknown = issue(value(0, ("Options", 0xFFFFFFFF)))
+    fb = lowered(program(hal(MF, 20, "hal_lib::move", unknown)))
+    assert coverage(fb) == [(UNRESOLVED, "hal_lib::move")]
 
 
 @case
@@ -5244,161 +5359,154 @@ def test_hal_flip_rearms_the_gate_through_a_helper():
     """hal_lib::mvmul<Release>() issues its MVMUL with the caller's release: seen at the
     call, where it re-arms the drain; in the helper the release is a parameter."""
     M = "hal::fpu::Fpu::matmul"
-    body = {
-        "qual": M,
-        "targs": [n(text="Matmul {..}", fields={"release": n(text="R", param="R")})],
-        "args": [],
-    }
-    d = {"tparams": [{"name": "R", "default": n(0)}], "params": [], "body": body}
+    gate = issue(word("STALLWAIT", T_MATH, C_MATH | C_SRCA_VLD))
+    move = issue(word("MOVD2A", 0, 0, 0, 0, 0))
+    helper = program(
+        hal(MF, 5010, M, issue(word("MVMUL", "Release")), func="mvmul"), func="mvmul"
+    )
 
-    def hints(*targs):
-        facts = [
-            fn("f", MF, 0, 100),
-            hal(MF, 10, STALL, [n(T_MATH), n(C_MATH | C_SRCA_VLD)]),
-            hal(MF, 20, "hal_lib::mvmul", targs, **{"def": d}),
-            hal(MF, 30, "hal::fpu::Fpu::transfer", [_span("Dst", "SrcA")]),
-        ]
-        fb = lowered(facts)
-        assert coverage(fb) == []
-        return [f.hint for f in SrcRegBank().run(fb)]
+    def hints(release):
+        # The caller has the helper inlined: its effect was reached through two calls.
+        inlined = issue(word("MVMUL", release))
+        site, _ = hal(MF, 20, "hal_lib::mvmul")
+        inlined["at"] = [[MF, 5010, 5010, "mvmul", True], [MF, 20, 20, "f", False]]
+        fb = lowered(
+            helper
+            + program(
+                hal(MF, 10, STALL, gate),
+                (site, [inlined]),
+                hal(MF, 30, "hal::fpu::Fpu::transfer", move),
+            )
+        )
+        assert coverage(fb) == [(UNRESOLVED, M)]
+        return [f.hint for f in SrcRegBank().run(fb) if f.function == "f"]
 
-    assert hints(n(1)) == ["DEST2SRC_DRAIN_REARMED"]
-    assert hints(n(0)) == []
-    assert hints() == []  # the default operand
-    fb = lowered([hal(MF, 5, M, body["targs"])])
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", M)]
+    assert hints(1) == ["DEST2SRC_DRAIN_REARMED"]
+    assert hints(0) == []
 
 
 @case
 def test_hal_source_release_and_dummy_publication():
-    src = n(
-        {},
-        type="hal::tensix_registers::SourceRegister<"
-        "hal::tensix_registers::detail::Sources::Both>",
-    )
-    fb = lowered(
-        [hal(MF, 5, "hal::tensix_registers::SourceRegister::release", recv_node=src)]
-    )
+    Q = "hal::tensix_registers::SourceRegister::release"
+    fb = lowered(program(hal(MF, 5, Q, issue(word("CLEARDVALID", 3, 0)))))
     assert hal_texts(fb) == ["TTI_CLEARDVALID(p_setrwc::CLR_AB, 0)"]
     assert [f.hint for f in SrcRegBank().run(fb)] == ["DVALID_CLEAR"]
 
     def hints(wait):
-        opts = n(text="Clear", fields={"handoff": n(1), "value": n(0), "wait": n(wait)})
-        eng = n({"engine": 0}, type="hal::unpack::Unpacker")
         F = "f_dummy_valid_"
-        fb = lowered(
-            [
-                fn(F, HF, 0, 100),
-                hal(
-                    HF, 9, "hal::unpack::Unpacker::clear", [opts], func=F, recv_node=eng
-                ),
-            ]
-        )
-        return [f.hint for f in SrcRegBank().run(fb)]
+        clear = issue(word("UNPACR_NOP", 0, 0, 0, 1, 0, wait, 0, 0, 1))
+        call_ = hal(HF, 9, "hal::unpack::Unpacker::clear", clear, func=F)
+        return [f.hint for f in SrcRegBank().run(lowered(program(call_, func=F)))]
 
-    assert hints(1) == []  # ClearWait::UnpackerBank: waits like UNPACR
+    assert hints(1) == []  # waits for the unpacker's bank, like UNPACR
     assert hints(0) == ["DUMMY_PUBLISH_SERIALIZING"]
 
 
-def _eltwise(release, text="op"):
-    q = "hal::fpu::Fpu::Operations::eltwise"
-    f = {"operation": n(0), "release": n(release)}
-    return n(text=text, call={"qual": q, "targs": [n(text="E", fields=f)], "args": []})
+ADD, FLIP_A, FLIP_AB = (word("ELWADD", c, 0, 0, 0, 0) for c in (0, 1, 3))
 
 
 @case
 def test_hal_mop_slots():
-    L = "hal::mop::loop"
-    inner = n(text="i", type="hal::mop::InnerLoop")
-    # loop(count, start, inner, end, second_end)
-    ops = [_eltwise(0), inner, _eltwise(1), _eltwise(0)]
-    fb = lowered([hal(MF, 10, L, args=[n(4), *ops])])
-    out = {f.kind: f.hint for f in MopReplay().run(fb)}
-    assert out == {
-        "START_OP": "MOP_SLOTTED_WORD",
-        "END_OP0 then END_OP1": "MOP_SLOTTED_SRC_FLIP",
-        "END_OP1": "MOP_SLOTTED_WORD",
-    }, out
-    # InnerLoop form: a body op is reported only when it flips (or is a sync op).
-    fb = lowered([hal(MF, 10, L, args=[n(4), _eltwise(0), _eltwise(3)])])
-    out = [(f.kind, f.hint) for f in MopReplay().run(fb)]
+    P = "hal::mop::program"
+    slots = lambda *effects: [
+        (f.kind, f.hint)
+        for f in MopReplay().run(lowered(program(hal(MF, 10, P, *effects))))
+    ]
+    out = slots(*mop(START_OP=ADD, END_OP0=FLIP_A, END_OP1=ADD))
+    assert sorted(out) == [
+        ("END_OP0 then END_OP1", "MOP_SLOTTED_SRC_FLIP"),
+        ("END_OP1", "MOP_SLOTTED_WORD"),
+        ("START_OP", "MOP_SLOTTED_WORD"),
+    ], out
+    # A body op is reported only when it flips (or is a sync op); the last-iteration ops
+    # only when they are not the body's own.
+    out = slots(*mop(LOOP_OP0=ADD, LOOP_OP1=FLIP_AB))
     assert out == [("LOOP_OP1", "MOP_SLOTTED_SRC_FLIP")], out
-    # patch / update name the word they replace; a count is not an instruction.
-    last = n({}, text="hal::mop::last_outer", type="hal::mop::Field<7>")
-    count = n({}, text="hal::mop::outer_count", type="hal::mop::Field<0>")
-    for q, field_, want in (
-        ("hal::mop::cfg::patch", last, ["LOOP0_LAST"]),
-        ("hal::mop::update", last, ["LOOP0_LAST"]),
-        ("hal::mop::update", count, []),
-        ("?hal::mop::loop::patch", last, ["LOOP0_LAST"]),
-    ):
-        fb = lowered([hal(MF, 10, q, args=[field_, _eltwise(1)])])
-        assert [f.kind for f in MopReplay().run(fb)] == want, q
-        assert coverage(fb) == [], q
-    # update() also stores to MopCfg, after waiting for the expander.
-    fb = lowered(
-        [fn("f", MF, 0, 99), hal(MF, 10, "hal::mop::update", args=[count, n(2)])]
-    )
-    assert [f.kind for f in MmioRace().run(fb)] == ["mmio_ptr"]
+    out = slots(*mop(LOOP_OP0=ADD, LOOP0_LAST=FLIP_A))
+    assert out == [("LOOP0_LAST", "MOP_SLOTTED_SRC_FLIP")], out
+    # Template 0 has other slots at the same words: it writes InsnA0 but no OuterCount.
+    t0 = {1: value(1), 2: FLIP_A, 3: ADD, 7: word("NOP"), 8: word("NOP")}
+    out = slots(*(store(MOP_BASE + 4 * i, w) for i, w in t0.items()))
+    assert out == [("INSN_B", "MOP_SLOTTED_SRC_FLIP")], out
+    # Replacing words of the live program names them too, and is recalled as a store; a
+    # count is not an instruction.
+    for word_, new, want in ((7, FLIP_A, ["LOOP0_LAST"]), (0, value(2), [])):
+        fb = lowered(
+            program(hal(MF, 10, "hal::mop::update", store(MOP_BASE + 4 * word_, new)))
+        )
+        assert [f.kind for f in MopReplay().run(fb)] == want
+        assert coverage(fb) == []
+        assert [f.kind for f in MmioRace().run(fb)] == ["mmio_ptr"]
+    # A word given at run time is still slotted.
+    out = slots(*mop(START_OP=value(0, ("op", 0xFFFFFFFF))))
+    assert out == [("START_OP", "MOP_SLOTTED_WORD")], out
 
 
 @case
 def test_hal_word_is_a_value_until_run():
-    """An encoder is an opcode value (its slot unattributed) unless hal::run issues it
-    or a mop::loop around it installs it."""
-    E = "hal::sync::semaphore::post_operation"
-    sem = n(1, type="hal::sync::Semaphore")
-    enc = lambda off: hal(MF, off, E, [sem])
-    fb = lowered([enc(10)])
-    assert [f.hint for f in MopReplay().run(fb)] == ["MOP_WORD_SLOT_UNATTRIBUTED"]
-    assert hal_facts(fb, "call") == []
-    word = n(text="post", call={"qual": E, "targs": [sem], "args": []})
-    fb = lowered([hal(MF, 5, "hal::run", args=[word], end=30), enc(10)])
+    """An encoder does nothing by itself; hal::run issues the word, a MOP slot holds it."""
+    E, post = "hal::sync::semaphore::post_operation", word("SEMPOST", 1 << 1)
+    fb = lowered(program(hal(MF, 10, E)))
+    assert hal_facts(fb, "call") == [] and coverage(fb) == []
+    fb = lowered(program(hal(MF, 5, "hal::run", issue(post)), hal(MF, 10, E)))
     assert [f["name"] for f in hal_facts(fb, "call")] == ["t6_semaphore_post"]
-    assert hal_facts(fb, registry.OPCODE_VALUE_FAMILY) == []
-    inner = n(text="i", type="hal::mop::InnerLoop")
-    fb = lowered(
-        [hal(MF, 5, "hal::mop::loop", args=[n(1), inner, word], end=30), enc(10)]
-    )
+    fb = lowered(program(hal(MF, 5, "hal::mop::program", *mop(END_OP0=post))))
     assert [f.kind for f in MopReplay().run(fb)] == ["END_OP0"]
-    fb = lowered([hal(MF, 5, "hal::run", args=[n(text="table[i]")])])
-    assert coverage(fb) == [("HAL_OPERAND_UNRESOLVED", "hal::run")]
+    assert [f for f in hal_facts(fb, "call") if "semaphore" in f["name"]] == []
+    unknown = issue(value(0, ("table[?]", 0xFFFFFFFF)))
+    fb = lowered(program(hal(MF, 5, "hal::run", unknown)))
+    assert coverage(fb) == [(UNRESOLVED, "hal::run")]
 
 
 @case
 def test_hal_constant_word_is_decoded():
-    """A word clang evaluated is read from its bits with the arch's own encodings."""
-    with tempfile.NamedTemporaryFile("w", suffix=".h") as fh:
-        fh.write(
-            "#define TT_OP_NOP TT_OP(0x02, 0)\n"
-            "#define TT_OP_STALLWAIT(stall_res, wait_res) \\\n"
-            "    TT_OP(0xa2, (((stall_res) << 15) + ((wait_res) << 0)))\n"
-        )
-        fh.flush()
-        ops = hal_mod.load_opcodes(fh.name)
-    word = (0xA2 << 24) + (T_MATH << 15) + (C_MATH | C_SRCA_VLD)
-    fb = lowered([hal(MF, 5, "hal::run", args=[n({"word_": word})])], opcodes=ops)
+    """A word is read from its bits with the arch's own encodings."""
+    stall = word("STALLWAIT", T_MATH, C_MATH | C_SRCA_VLD)
+    fb = lowered(program(hal(MF, 5, "hal::run", issue(stall))))
     assert hal_texts(fb) == [
         "TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD)"
     ]
-    fb = lowered([hal(MF, 5, "hal::run", args=[n({"word_": 2 << 24})])], opcodes=ops)
+    fb = lowered(program(hal(MF, 5, "hal::run", issue(word("NOP")))))
     assert hal_texts(fb) == ["TTI_NOP"]
-    assert hal_mod.decode_word(0x77 << 24, ops) is None
-    assert hal_mod.load_opcodes("/nonexistent") == {}
+    assert hal_mod.decode((0x77 << 24, ()), HW) is None
+    # An operand without a known bound belongs to the field it starts in.
+    op = hal_mod.decode((0x26 << 24, (("x", 0xFFFFC000),)), HW)
+    assert op.mnemonic == "MVMUL"
+    assert [bool(v[0][1]) for v in op.operands] == [False, False, True, False]
+
+
+@case
+def test_hal_headers_that_cannot_be_read_are_reported():
+    facts = program(hal(MF, 5, "hal::run", issue(word("NOP"))))
+    assert "not decoded" in hal_mod.lower(FactBase("blackhole", facts), "/nonexistent")
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl") as fh:
+        json.dump({"arch": "blackhole", "parse_errors": 0, "facts": facts}, fh)
+        fh.flush()
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            cli_main(
+                "--arch blackhole --checks mmio-race --metal-root /nonexistent "
+                f"--facts {fh.name}".split()
+            )
+        (note,) = json.loads(buf.getvalue())["degraded"]
+        assert "HAL calls not decoded" in note, note
 
 
 @case
 def test_hal_replay():
-    rng = lambda s, c: n({"start": s, "count": c}, type="hal::replay::BufferRange")
+    replay = lambda *a: {
+        "k": "replay",
+        "args": [[value(0, (x, 1)) if x == "ex" else value(x)] for x in a],
+    }
     R = "hal::replay::record"
     fb = lowered(
-        [
-            hal(MF, 10, R, [rng(16, 4)], [n(text="[] {}")]),
-            hal(MF, 20, R, [rng(16, 4), n(1)], [n(text="[] {}")]),
-            hal(MF, 30, R, [], [rng(0, 4), n(text="[] {}")]),
-            hal(MF, 40, "hal::replay::run", [rng(16, 4)]),
-            hal(MF, 50, R, [n(text="Behavior")], [rng(0, 4), n(text="[] {}")]),
-        ]
+        program(
+            hal(MF, 10, R, replay(16, 4, 0, 1)),
+            hal(MF, 20, R, replay(16, 4, 1, 1)),
+            hal(MF, 30, R, replay(0, 4, 0, 1)),
+            hal(MF, 40, "hal::replay::run", issue(word("REPLAY", 16, 4, 0, 0))),
+            hal(MF, 50, R, replay(0, 4, "ex", 1)),
+        )
     )
     assert hal_texts(fb)[:4] == [
         "TTI_REPLAY(16, 4, 0, 1)",
@@ -5416,75 +5524,156 @@ def test_hal_replay():
 
 @case
 def test_hal_scalar_and_counters():
-    gpr = n(text="hal::gpr<p_gpr_pack::TILE_HEADER + 1>()", type="hal::Gpr<17>")
-    A, C = "hal::scalar::Access", "hal::scalar::Completion"
+    PF = "tt_llk_blackhole/llk_lib/llk_pack_X.h"
+    gpr = at("ckernel::regfile", 17)
+    halves = [issue(word("SETDMAREG", 0, "v", 0, 2 * 17 + h)) for h in (0, 1)]
     SET = "hal::scalar::set"
     fb = lowered(
-        [
-            fn("f", HF, 0, 99),
-            hal(HF, 10, SET, [n(1, type=A), n(1, type=C)], [gpr, n(0)]),
-            hal(HF, 20, SET, [], [gpr, n(0)]),
-        ]
+        program(
+            hal(PF, 10, SET, store(gpr), {"k": "load", "addr": [gpr]}),
+            hal(PF, 20, SET, *halves),
+        )
     )
     out = MmioRace().run(fb)
     assert [(f.kind, f.hint) for f in out] == [("regfile_gpr", "LOCALLY_ORDERED")], out
     assert hal_texts(fb) == [
-        f"TTI_SETDMAREG(0, 0, 0, {h}_16(p_gpr_pack::TILE_HEADER + 1))"
+        f"TTI_SETDMAREG(0, v, 0, {h}_16(p_gpr_pack::TILE_HEADER + 1))"
         for h in ("LO", "HI")
     ]
-    adc = lambda a: n({"action": a}, text="AddrCounter")
-    names = lambda f: [x["name"] for x in hal_facts(lowered([f]), "macro")]
-    assert names(hal(HF, 1, "hal::counters::adc::set", [adc(0)])) == ["TTI_SETADC"]
+    names = lambda *words: [
+        x["name"]
+        for x in hal_facts(
+            lowered(program(hal(HF, 1, "hal::counters::set", *map(issue, words)))),
+            "macro",
+        )
+    ]
+    assert names(word("SETADC", 1, 0, 2, 0)) == ["TTI_SETADC"]
     # An increment is not a SETADC, which reconfig-stall counts as a config write.
-    (inc,) = names(hal(HF, 1, "hal::counters::adc::set", [adc(1)]))
+    (inc,) = names(word("INCADCXY", 1, 0, 1))
     assert registry.classify_macro(inc) is None, inc
-    upd = lambda op: {"op": op, "value": 1}
-    rwc = lambda a, d, flip=0, flex=0: n(
-        {
-            "src_a": upd(a),
-            "src_b": upd(0),
-            "dest": upd(d),
-            "flip": flip,
-            "clear_fidelity": 0,
-            "flexible": flex,
-        }
+    both = names(word("SETRWC", 0, 0, 0, 1), word("INCRWC", 0, 2, 0, 0))
+    assert both == ["TTI_SETRWC", "TTI_INCRWC"]
+    fb = lowered(
+        program(hal(MF, 1, "hal::counters::set", issue(word("SETRWC", 3, 0, 0, 0))))
     )
-    Q = "hal::counters::rwc::set"
-    assert names(hal(MF, 1, Q, [rwc(1, 0)])) == ["TTI_SETRWC"]
-    assert names(hal(MF, 1, Q, [rwc(0, 2)])) == ["TTI_INCRWC"]
-    assert names(hal(MF, 1, Q, [rwc(1, 2)])) == ["TTI_SETRWC", "TTI_INCRWC"]
-    assert names(hal(MF, 1, Q, [rwc(0, 3, flex=1)])) == ["TTI_INCRWC"]
-    assert names(hal(MF, 1, Q, [rwc(0, 3)])) == ["TTI_SETRWC"]
-    fb = lowered([hal(MF, 1, Q, [rwc(0, 0, flip=3)])])
     assert registry.is_bank_flip_macro(hal_texts(fb)[0])
 
 
 @case
 def test_hal_unknown_call_is_surfaced_never_silent():
     Q = "hal::sync::wait::brand_new"
-    fb = lowered([hal(HF, 10, Q)])
-    assert coverage(fb) == [("HAL_CALL_UNMODELED", Q)]
-    # No effect: stated in the table, so not reported. Neither are the HAL's own files.
-    assert coverage(lowered([hal(HF, 10, "hal::cfg::state_bank")])) == []
-    impl = "/r/tt_llk_blackhole/llk_lib/hal/sync.h"
-    assert coverage(lowered([hal(impl, 10, Q)])) == []
-    # hal_lib is LLK code: its own HAL calls are facts of their own.
-    assert coverage(lowered([hal(HF, 10, "hal_lib::anything")])) == []
+    # Compiled, but in no instance is it called.
+    unseen = lambda file: [
+        dict(f, instances=[{"effects": []}]) if f["family"] == "hal_effects" else f
+        for f in program(hal(file, 10, Q))
+    ]
+    assert coverage(lowered(unseen(HF))) == [("HAL_CALL_UNMODELED", Q)]
+    # Compiled and without an effect: nothing to report.
+    assert coverage(lowered(program(hal(HF, 10, "hal::cfg::state_bank")))) == []
+    # Anything the extractor or the decoder does not understand is.
+    for effect in (
+        {"k": "opaque", "text": "asm: fancy"},
+        issue(value(0x77 << 24)),
+        store(at("mystery", 0)),
+        issue(word("NOP"), at=[]),
+    ):
+        c, effects = hal(HF, 10, Q, effect)
+        if "at" in effect:
+            effects = [effect]
+        fb = lowered(program((c, effects)))
+        assert [h for h, _ in coverage(fb)] == [UNRESOLVED], effect
+
+
+@case
+def test_hal_effects_of_the_llk_source_itself():
+    """An effect at a place in LLK code is the LLK source's own, which has raw facts, unless
+    the HAL is what runs there or the source hides the HAL's part in it."""
+
+    def run(effect, by_hal, *raw):
+        frame = [HF, 40, 40, "f", by_hal]
+        # A call that is not of the HAL, so that the function has nothing else to report.
+        facts = program(hal(HF, 10, "hal::cfg::state_bank"))
+        facts[1]["instances"][0]["effects"].append(dict(effect, at=[frame]))
+        fb = lowered(facts + list(raw))
+        return hal_texts(fb), coverage(fb)
+
+    opaque = {"k": "opaque", "text": "call of hal::x()"}
+    assert run(opaque, True) == ([], [(UNRESOLVED, "f")])
+    assert run(opaque, False) == ([], [])
+    nop, tti = issue(word("NOP")), macro(HF, 40, "TTI_NOP", "TTI_NOP", "f")
+    assert run(nop, False, tti) == ([], [])
+    # No raw fact accounts for it: a word of the HAL that the LLK pushes itself.
+    assert run(nop, False) == (["TTI_NOP"], [])
+
+
+@case
+def test_hal_template_parameters():
+    """Facts are the union over the instances. A difference that an open parameter makes is
+    reported, since its other values were not tried; one that a closed one makes is not.
+    """
+    M = "hal::fpu::Fpu::matmul"
+    mvmul = lambda release, dst=0: [
+        hal(MF, 10, M, issue(word("MVMUL", release, 0, 0, dst)))
+    ]
+
+    def run(*instances):
+        fb = lowered(program(instances=list(instances)))
+        return hal_texts(fb), coverage(fb)
+
+    either = "TTI_MVMUL(p_setrwc::CLR_NONE /* or */ p_setrwc::CLR_A, 0, 0, 0)"
+    assert run(("", mvmul(0)), ("", mvmul(1))) == ([either], [])
+    got = run(("N = 1", mvmul(0)), ("N = 2", mvmul(1)))
+    assert got == ([either], [(UNRESOLVED, M)])
+    # Not when only an operand that no check reads depends on it.
+    assert run(("N = 1", mvmul(1, 1)), ("N = 2", mvmul(1, 2)))[1] == []
+    write = lambda reg: [hal(MF, 10, W, issue(word("RMWCIB0", 0xF, 0, reg)))]
+    fb = lowered(program(instances=[("N = 1", write(1)), ("N = 2", write(2))]))
+    assert len(hal_facts(fb, "call")) == 2 and coverage(fb) == [(UNRESOLVED, W)]
+
+
+@case
+def test_hal_argument_is_resolved_by_the_callers():
+    """A register that is an argument of the function is taken from its callers, and the
+    finding stays, since the parsed code need not have them all."""
+    Q = "hal::cfg::StateBank::write"
+    inner = hal(HF, 5010, Q, store(value(4 * 76, ("bank", 0xFFFFFFFF))), func="g")
+    seen = store(cfg(76), at=[[HF, 5010, 5010, "g", True], [HF, 20, 20, "f", False]])
+    caller = (hal(HF, 20, "g")[0], [seen])
+    fb = lowered(program(inner, func="g") + program(caller))
+    (f,) = hal_facts(fb, "pointer_write")
+    assert (f["off"], f["index_text"]) == (5010, "THCON_SEC0_REG3_Base_address_ADDR32")
+    assert coverage(fb) == [(UNRESOLVED, Q)]
+
+
+@case
+def test_hal_generic_function_belongs_to_its_callers():
+    """A template over types has no instance of its own: its effects are facts of the call
+    that names it."""
+    move = issue(word("MOVD2A", 0, 0, 0, 0, 0))
+    move["at"] = [[MF, 5010, 5010, "move", True], [MF, 20, 20, "f", False]]
+    generic = program(
+        hal(MF, 5010, "hal::fpu::Fpu::transfer", func="move"), func="move", generic=True
+    )
+    generic[1]["instances"] = []
+    fb = lowered(generic + program((hal(MF, 20, "hal_lib::move")[0], [move, move])))
+    assert {(f["name"], f["off"]) for f in hal_facts(fb, "macro")} == {
+        ("TTI_MOVD2A", 20)
+    }
 
 
 @case
 def test_hal_unparsed_expression_is_surfaced_once():
-    bad = lambda off, text: {
+    lost = lambda off, text: {
         "family": hal_mod.UNPARSED_FAMILY,
         "file": MF,
         "off": off,
         "line": off,
         "text": text,
     }
-    facts = [bad(5, "hal_lib::move<x>()"), bad(9, "sfpi::vFloat(1)")]
+    facts = [lost(5, "hal_lib::move<x>()")]
     assert coverage(lowered(facts)) == [("HAL_CALL_UNPARSED", "unparsed")]
     # Another translation unit resolved the same site.
-    facts.append(hal(MF, 5, "hal_lib::move", [_span("Dst", "SrcA")]))
+    facts += program(hal(MF, 5, "hal_lib::move", issue(word("NOP"))))
     assert coverage(lowered(facts)) == []
 
 
@@ -5492,52 +5681,30 @@ def test_hal_unparsed_expression_is_surfaced_once():
 def test_hal_lowering_leaves_other_arches_alone():
     facts = [macro("tt_llk_wormhole_b0/llk_lib/llk_math_X.h", 1, "TTI_NOP", "TTI_NOP")]
     fb = FactBase("wormhole", facts)
-    assert hal_mod.lower(fb).facts == facts
+    assert hal_mod.lower(fb) == "" and fb.facts == facts
 
 
 @case
-def test_hal_enum_tables_match_the_headers():
-    """The bit/index tables of hal.py against the HAL and ckernel headers they restate
-    (skipped outside a checkout)."""
-    llk = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 4))
-    bh = os.path.join(llk, "tt_llk_blackhole")
-    paths = [
-        os.path.join(bh, p)
-        for p in (
-            "llk_lib/hal/sync.h",
-            "common/inc/ckernel_instr_params.h",
-            "common/inc/ckernel_structs.h",
-        )
-    ]
-    if not all(map(os.path.exists, paths)):
+def test_hal_names_are_found_in_the_arch_headers():
+    """The names the checks match on, read from the real headers (skipped outside a
+    checkout). A renamed or reformatted table must not leave the decoder without names.
+    """
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 6))
+    paths = hal_mod.HEADERS["blackhole"].values()
+    if not all(os.path.exists(os.path.join(root, p)) for p in paths):
         return
-    sync, params, structs = (open(p).read() for p in paths)
-
-    def enum(name):
-        body = re.search(rf"enum class {name}[^{{]*{{(.*?)}};", sync, re.S).group(1)
-        return {
-            k: int(v, 0) << int(sh or 0)
-            for k, v, sh in re.findall(r"(\w+)\s*=\s*(\d+)u?(?:\s*<<\s*(\d+))?", body)
-        }
-
-    p_stall = re.search(r"struct p_stall\s*{(.*?)};", params, re.S).group(1)
-    p_stall = {
-        k: int(v, 0) for k, v in re.findall(r"(\w+)\s*=\s*(0x[0-9a-f]+|\d+);", p_stall)
-    }
-    for table, name in (
-        (hal_mod.STALL_TARGET_BITS, "StallTarget"),
-        (hal_mod.STALL_CONDITION_BITS, "StallCondition"),
-        (hal_mod.SEM_CONDITION_BITS, "SemaphoreCondition"),
-    ):
-        single = {v for v in enum(name).values() if v and not v & (v - 1)}
-        assert single == set(table), (name, single)
-        for bit, token in table.items():
-            assert p_stall[token] == bit, (token, bit)
-    conds = enum("StallCondition")
-    assert conds["RiscvAccessProcessed"] == p_stall["TRISC_CFG"]
-    assert conds["SrcAValid"] == p_stall["SRCA_VLD"]
-    for i, name in hal_mod.SEMAPHORES.items():
-        assert re.search(rf"\b{name}\s*= {i};", structs), name
+    hw = hal_mod.Hardware.load("blackhole", root)
+    assert set(hal_mod.DECIDING) <= {name for name, _ in hw.opcodes.values()}
+    assert set(hal_mod._CFG_OPERAND) <= {name for name, _ in hw.opcodes.values()}
+    assert (hw.targets[T_MATH], hw.targets[0x80]) == ("STALL_MATH", "STALL_CFG")
+    assert hw.conditions[C_TRISC] == "TRISC_CFG"
+    assert hw.conditions[C_SRCA_VLD] == "SRCA_VLD"
+    assert hw.sem_conditions == {1: "STALL_ON_ZERO", 2: "STALL_ON_MAX"}
+    assert hw.semaphores[1] == "MATH_PACK" and len(hw.semaphores) == 8
+    assert hw.mutexes[0] == "REG_RMW"
+    assert hw.gpr(0, "PACK") == "p_gpr::ZERO"
+    assert hw.gpr(13, "UNPACK").startswith("p_gpr_unpack::")
+    assert hw.cfg_words == 224
 
 
 # --- raw REPLAY macros (Wormhole issues them directly) --------------------------

@@ -13,10 +13,11 @@ hunt for novel hazards.
 ```
 ┌─ extractor/  (C++ / Clang libTooling) ─ parse once, emit a semantics-free FACT BASE
 │     llk_extract.cpp     functions · pointer-writes (+provenance) · pointer-reads · calls · macro expansions · opcode values
+│     hal_effects.h       what each Blackhole HAL call does, from the compiled HAL source
 │
 ├─ llkaudit/   (Python) ─ classify the fact base into recall candidates
 │     registry.py         ← THE table that maps LLK names/signatures to meaning (edit this)
-│     hal.py              ← the same for the Blackhole HAL: what each hal:: call issues
+│     hal.py              decode the HAL calls' effects into the raw facts the checks know
 │     factbase.py         load / merge / dedup / query
 │     checks/*.py         one checker per hazard class (augmentors)
 │     cli.py              run checks, emit one advisory JSON envelope
@@ -34,13 +35,18 @@ gotten right **once**. The frequently-edited work — *which* names count as *wh
 in `registry.py`; you rarely touch a checker and never the C++.**
 
 **Blackhole HAL.** The Blackhole LLKs call `hal::…` instead of the `TTI_*` macros, `cfg[]`
-stores and `t6_*` wrappers. `hal.py` adds, for each HAL call in LLK code, the raw facts it
-stands for (`hal::sync::wait::stall<Math, MathIdle | SrcAValid>()` → a
-`TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD)` fact), so the
-checks below need no HAL knowledge. The operands come from the extractor, which has clang
-evaluate them; one that depends on a template parameter or run-time value is not guessed.
-A call that `hal.py` does not know, or whose deciding operand did not resolve, is a
-`hal-coverage` finding: no other check saw it fully.
+stores and `t6_*` wrappers. The tool has no description of what those functions do: it takes it
+from their source on every run. `hal_effects.h` has clang compile each LLK function with the HAL
+inlined and lists what is left of every HAL call, namely the instruction words and the RISC
+stores and loads at device addresses, each with the call sites that led there. `hal.py` decodes
+them with the arch's own headers (`ckernel_ops.h`, `p_stall`, `cfg_defines.h`, …) into the raw
+facts the checks know (`hal::sync::wait::stall<Math, MathIdle | SrcAValid>()` → a
+`TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCA_VLD)` fact), so the checks
+below need no HAL knowledge. A template is compiled with every value of its `bool` and enum
+parameters; an integer parameter gets the values the parsed code uses, and a result that depends
+on it is reported. What is not known (a run-time operand a check needs, a call in a function that
+does not compile, a HAL function without a body, an asm statement) is a `hal-coverage` finding;
+`KNOWN_GAPS.md` L16 and L19 have the cases that stay silent.
 
 ## Checks (this build)
 
@@ -98,7 +104,7 @@ surfaces). The whole tree is still parsed for cross-file context; only output is
 scoped. Use it for a PR-scoped audit. Files are matched by path; evidence lines name a file
 whose basename is not unique by its shortest unique path tail (`hal/pack.h`,
 `cfg/pack.h`). A changed HAL header (`llk_lib/hal/`) is reported in `degraded`: its effect
-shows at its callers, which the scope leaves out.
+shows at its callers, which the scope leaves out, so compare unscoped runs.
 
 ### Coverage: 8 of 9 classes have a committed checker (14 checkers — the NoC class has 4, `mmio-race` has 2, plus cross-cutting `mop-replay` and `hal-coverage`)
 Only `instruction-latency` has no committed checker (its surface is the SFPU files
@@ -139,8 +145,9 @@ their surface lives*:
                                    #   or LLK_SFPI=<dir> for one installed elsewhere.
 ./run.sh --kernel-tier-status      # probe the kernel-tier capability ("available"/"unavailable")
 extractor/build.sh                 # optional: build the extractor manually
-python3 tests/test_checks.py       # hermetic unit tests (no clang/repo needed)
-python -m pytest tests/            # same suite via pytest (pytest.ini pins the rootdir)
+python3 tests/test_checks.py       # hermetic unit tests (no clang/repo needed); CI runs these
+python -m pytest tests/            # the same plus test_hal_effects.py, which runs the built
+                                   #   extractor on a small HAL (skipped when it is not built)
 ```
 
 The `/*-audit` skills invoke `run.sh` in their "Recall preflight", so simply
@@ -154,9 +161,10 @@ its pre-enumerated worklist.
 
 ## Updating when signatures change
 
-A new, renamed or changed `hal::` function → `hal.py` (`HANDLERS`, `_PAIRS` or
-`NO_EFFECT`; read the definition first). A new one shows up as `HAL_CALL_UNMODELED`; a
-changed body does not (`KNOWN_GAPS.md` L17).
+A new, renamed, removed or changed `hal::` function needs no edit. `hal.py` changes only with
+the hardware's side: `DECIDING` when a check starts to read another instruction operand, the
+address branches in `Call.access` for a new MMIO window, `HEADERS` for another arch. If a
+`hal-coverage` finding says `asm:`, teach `readAsm` in `hal_effects.h` that instruction.
 
 For everything else open `registry.py` — it is organized by concept with an `EDIT HERE` banner:
 - new cfg-pointer accessor → add to `CFG_POINTER_PRODUCERS`
@@ -198,7 +206,7 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    unexpectedly: that is a silent coverage hole for that class, not "no bug".
    Headers are parsed as C++20 with sfpi-gcc's `(u)int32_t`: the real build is C++17 plus
    the C++20 class-type template parameters the HAL needs, which clang has only in C++20.
-   Files that fail today: WH 11 of 73, BH 73 of 185, QSR 17 of 76. Many are not SFPU files:
+   Files that fail today: WH 11 of 73, BH 71 of 185, QSR 17 of 76. Many are not SFPU files:
    an LLK header fails with the SFPU header it includes, and its own facts are still kept.
 4. **cfg-word-overlap** partitions `Config` vs `ThreadConfig` by the write
    instruction (`SETC16` → `ThreadConfig`, every other write → `Config`; THCON is
@@ -206,7 +214,7 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    fields that don't resolve to an ADDR32 are reported `UNRESOLVED`. Whether a
    shared word actually races (bit-disjoint masking, mutex/semaphore ordering,
    value-invariance) is deferred.
-5. **Blackhole HAL** calls that `hal-coverage` lists, and the gaps L16-L18 in
+5. **Blackhole HAL** calls that `hal-coverage` lists, and the gaps L16, L18 and L19 in
    `KNOWN_GAPS.md`.
 6. **Quasar** is validated. Its config-write idiom is `cfg_rmw(FIELD_RMW, …)`
    (the `_RMW` composite is captured at the preprocessor level so the field
@@ -221,7 +229,7 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
 Counts below are from a run on the LLK sources of commit `df72b2599d0` (2026-12-30); they
 move with the tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
 
-- `hal-coverage`: BH 62.
+- `hal-coverage`: BH 28 (17 operands, 11 calls that no compiled instance makes).
 - `mmio-race` (`NO_LOCAL_ORDERING`/`LOCALLY_ORDERED`): WH 90 = 67/23, BH 166 = 117/49,
   incl. WH `_llk_unpack_A_`→`LOCALLY_ORDERED` and the
   `THCON_SEC*_REG3_Base_address` writes in the unguarded WH configure fns
