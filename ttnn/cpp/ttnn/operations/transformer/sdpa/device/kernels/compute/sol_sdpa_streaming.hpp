@@ -1425,31 +1425,25 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     st.v_wait_tiles = kKvSlotTiles;
 
 #if EXP_APPROX_MODE
-    if (apply_col_bias) {
-        // Use accurate Quad-14 SFPU exp on the sparse approx branch (~9% of tiles at 15s) with -22 octave shift
-        // so P_ap = 2^-22 * exp(...) = 64 * 2^-28 * exp(...) matches exact Schraudolph's 2^-28 scale
-        // without Schraudolph's +/-3% piecewise-linear ripple on 64-token pooled blocks.
-        st.use_exact_exp = true;
-#ifdef ARCH_BLACKHOLE
-        // 177-cyc/tile LUT exp2 with a -22 octave bias (mode 4) instead of the 225-cyc Quad-14.
-        st.use_lut_exp = true;
-        PACK((sol_exp_packthread_init<scale_fp32>(4u)));
-#else
-        sol_exp_21f_packthread_init<scale_fp32>(0x42d2u);
-#endif
-    } else {
-        st.use_exact_exp = false;
-        st.use_lut_exp = false;
-        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-        PACK({
-            constexpr uint32_t kExpOctavesExact = 28;
-            constexpr float exp_c_exact = 32500.818359375f - 256.0f * kExpOctavesExact;
-            constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
+    // Low precision: both branches use the 64.5-cyc/tile chained Schraudolph exp. The exact branch is scaled by
+    // 2^-28; the approx branch by 2^-22 = 64 * 2^-28, which is its +ln(64) pooled-block weight.
+    st.use_exact_exp = false;
+    st.use_lut_exp = false;
+    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+    PACK({
+        constexpr float exp_c_exact = 32500.818359375f - 256.0f * 28.0f;
+        constexpr float exp_c_approx = 32500.818359375f - 256.0f * 22.0f;
+        constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
+        constexpr uint32_t exp_c_approx_bits = __builtin_bit_cast(uint32_t, exp_c_approx);
+        if (apply_col_bias) {
+            TTI_SFPLOADI(0, 0xA, exp_c_approx_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, exp_c_approx_bits >> 16);
+        } else {
             TTI_SFPLOADI(0, 0xA, exp_c_exact_bits & 0xFFFF);
             TTI_SFPLOADI(0, 0x8, exp_c_exact_bits >> 16);
-            TTI_SFPCONFIG(0, 13, 0);
-        })
-    }
+        }
+        TTI_SFPCONFIG(0, 13, 0);
+    })
 #else
 #ifdef ARCH_BLACKHOLE
     // Both branches use the 177-cyc/tile LUT exp2; the approx branch's x64 weight is the +6 exponent bias (mode 3).
