@@ -9,7 +9,11 @@
 #   run_test.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [FILE ...] [OPTIONS]
 #
 # Commands:
-#   count     Count test variants (collection-only; outputs integer to stdout)
+#   count     Count the variants of whole files, without compiling or opening a
+#             device; --k and --test-id do not narrow it. Prints the compile
+#             (ELF) item count to stdout, and both that and the consumer
+#             (runtime) item count, with all test IDs, to stderr. With --perf
+#             each item still expands over its run types.
 #   compile   Run compile-producer step (parallel, no flock needed)
 #   simulate  Run the consumer step (flock-serialised; serial, except --perf
 #             on silicon, which uses --dist loadgroup -n <consumer-jobs>).
@@ -26,9 +30,11 @@
 # Optional:
 #   --maxfail  N      Stop after N failures (simulate/run; default: 10, or no limit
 #                     with --perf). 0 means no limit; use it for verification.
-#   --k        EXPR   pytest -k filter expression
-#   --op       OP     SFPU op filter for --perf sweeps (pytest --op; repeatable)
-#   --test-id  ID     Full parametrize ID for a single variant run
+#   --k        EXPR   pytest -k filter, applied to compile and simulate alike. Matches
+#                     substrings and ignores case: Int32 also selects UInt32.
+#   --op       OP     SFPU op filter for --perf sweeps, a MathOperation name (pytest
+#                     --op; repeatable; applies to count too)
+#   --test-id  ID     A single variant, as FILE::FUNCTION[ID]; count prints the IDs
 #                     (single-quotes, brackets, commas are safe — no escaping needed)
 #   --port     PORT   Deprecated, ignored
 #   --timeout  SECS   pytest --timeout ceiling (default: 600)
@@ -39,7 +45,8 @@
 #   --lock-timeout N  Seconds to wait for the lock (default: 900)
 #   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH
 #                     (default: /proj_sw/user_dev/$USER/tt-umd-simulators/build/emu-<arch>-1x3)
-#   --speed-of-light  Pass pytest --speed-of-light (compile-time formats / SOL path).
+#   --speed-of-light  Compile the runtime parameters as constants. The nightly LLK perf
+#                     run measures this build; the PR and merge perf gates do not.
 #   --perf            Perf sweep with CI's build: selects -m perf (and
 #                     --mode perf for SFPU sweep modules), sets
 #                     TT_LLK_DISABLE_ASSERTS=1 for Wormhole/Blackhole and =0
@@ -56,7 +63,8 @@
 #   --run-tag  TAG    Perf report directory name, perf_data/runs/<TAG>
 #                     (sets PERF_RUN_TAG; default local-<utc timestamp>-<pid>;
 #                     an existing report directory is refused, again under the
-#                     lock, which only serialises runs sharing that lock)
+#                     lock, which only serialises runs sharing that lock).
+#                     Must match [A-Za-z0-9][A-Za-z0-9._-]*
 #   --keep-runs N     Perf run directories to retain (sets PERF_KEEP_RUNS;
 #                     default 10; 0 keeps all). Raise it for A/B or repeat series.
 #   --consumer-jobs N Silicon consumer parallelism in --perf mode (default: 15,
@@ -65,7 +73,9 @@
 #   --dump-perf-counters
 #                     Also write raw counter values (<module>.counters.csv).
 #   --keep-asserts    In --perf mode, keep LLK_ASSERT compiled in. This is the
-#                     Quasar default and differs from Wormhole/Blackhole CI.
+#                     Quasar default and differs from Wormhole/Blackhole CI. ELFs
+#                     with and without asserts are distinct, so simulate cannot
+#                     reuse the other kind.
 #   --no-split        Skip compile-producer step; run pytest --run-simulator without
 #                     --compile-consumer (combined compile+run in one pytest invocation).
 #                     Use for issue-solver tests that don't pre-build ELFs.
