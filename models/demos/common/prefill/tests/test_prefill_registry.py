@@ -52,7 +52,7 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
     device = spec.device_params()
     assert device["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
     assert device["fabric_router_config"].max_packet_payload_size_bytes == packet
-    for width in spec.widths:
+    for width in spec.slots:
         env = spec.env(width)
         assert all(isinstance(v, str) for v in env.values())
         assert env["PREFILL_MODEL"] == model and env["PREFILL_LAYER_ACK_D2H"] == "1"
@@ -67,7 +67,7 @@ def test_two_stage_profile(model, monkeypatch, expect_error):
         ]
         for rank in (0, 1):
             params = spec.params(rank, width)
-            assert params.mesh_shape == (4, 4) and params.num_users == spec.slots
+            assert params.mesh_shape == (4, 4) and params.num_users == spec.slots[width]
             assert params.use_trace and params.chunk_size == 2560 and params.max_seq_len == 1_064_960
             hf = adapter.load_hf_config()
             eager = replace(params, use_trace=False)

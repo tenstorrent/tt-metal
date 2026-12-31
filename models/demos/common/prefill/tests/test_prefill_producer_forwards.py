@@ -787,7 +787,7 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
     prefixes = dict.fromkeys(tokens, 0)
 
     batches = fixed_forwards([cut] * slots)
-    assert len(batches) == slots * 410 // width
+    assert len(batches) == math.ceil(slots * 410 / width)
     for pushes in batches:
         # Validate all 410 scheduled chunks per slot. Pack the first and last forwards, where
         # owner selection and the two different partial lengths affect the wire payload.
@@ -797,6 +797,9 @@ def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
             continue
         chunks, rows = payload(wire, pushes, tokens, prefixes)
         for c, lane in zip(chunks, rows, strict=True):
+            if c.is_empty:
+                assert pushes is batches[-1] and c == EMPTY_CHUNK and np.all(lane == 1)
+                continue
             n = c.actual_end - c.actual_start
             assert c.actual_start % CHUNK == 0
             assert np.array_equal(lane.reshape(-1)[:n], tokens[c.slot_id][c.actual_start : c.actual_end])
@@ -832,7 +835,7 @@ def test_live_worker_boundaries(name, monkeypatch, tmp_path):
         pytest.fail("Select a real two-stage worker with PREFILL_MODEL")
     stage = get_case(name).STAGE
     width = configure_producer(monkeypatch, stage)
-    lengths = boundary_lengths(stage.slots)
+    lengths = boundary_lengths(stage.slots[width])
     traces = os.getenv("PREFILL_PRODUCER_SLOT_TRACES") or ",".join(_boundary_prompts(tmp_path, lengths))
     with stage_wire(name, width) as wire:
         batches = boundary_forwards(wire, lengths, traces)
@@ -846,8 +849,8 @@ def test_live_worker_boundaries(name, monkeypatch, tmp_path):
     monkeypatch.setattr(producer._ChunkRetireClock, "on_ack", record)
     monkeypatch.setattr("sys.argv", ["prefill_producer"])
     for key, value in dict(
-        NUM_USERS=stage.slots,
-        PRODUCER_MAX_REQUESTS=stage.slots,
+        NUM_USERS=stage.slots[width],
+        PRODUCER_MAX_REQUESTS=stage.slots[width],
         PRODUCER_WARMUP_CHUNKS=0,
         PRODUCER_SLOT_TRACES=traces,
         PRODUCER_INTERLEAVE="round_robin",

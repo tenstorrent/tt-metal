@@ -21,7 +21,7 @@ class StageProfile:
 
     name: str
     layers: tuple[int, int]
-    slots: int
+    slots: dict[int, int]  # User slots by forward width, excluding scratch.
     planes: int
     relay: bool
     verify: bool
@@ -29,7 +29,6 @@ class StageProfile:
     small_l1: int
     capacity: int
     gate: str
-    widths: tuple[int, ...] = (1,)
 
     def device_params(self, **overrides):
         from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_x_device_params
@@ -46,7 +45,7 @@ class StageProfile:
         return pytest.param((4, 4), device, *values, id=f"{self.name}-4x4-{id}", marks=(*marks, topology))
 
     def manifest(self, width=1):
-        if width not in self.widths:
+        if width not in self.slots:
             raise ValueError(f"{self.name} has no F{width} manifest")
         suffix = "_packed" if width > 1 else ""
         return Path(__file__).resolve().parents[2] / "tt/runners/manifests" / f"{self.name}_4x4{suffix}.json"
@@ -85,7 +84,7 @@ class StageProfile:
 
 
 def stage_widths():
-    return [(name, width) for name in TWO_STAGE_MODELS for width in get_case(name).STAGE.widths]
+    return [(name, width) for name in TWO_STAGE_MODELS for width in get_case(name).STAGE.slots]
 
 
 def token_slab(mesh, base, width, *, tp_deduped=False, dtype=None, layout=None):

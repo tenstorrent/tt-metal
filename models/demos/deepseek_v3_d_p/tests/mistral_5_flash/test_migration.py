@@ -28,7 +28,7 @@ def test_layout_geometry(cfg, depth):
             assert {chip for chip, _ in address_pattern(lay, i)} == set(range(16))
 
 
-@pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64])
+@pytest.mark.parametrize("users", [1, 3, 16, 31, 32, 63, 64, 77, 78])
 @pytest.mark.parametrize("width", [1, 4])
 def test_allocation_and_capacity_agree(users, width, expect_error, cfg):
     lay = KvLayout(cfg, range(52), 1048576, users)
