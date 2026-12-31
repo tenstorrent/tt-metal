@@ -4,7 +4,11 @@
 
 #include "tt_metal/distributed/pcie_core_writer.hpp"
 
+#include <pthread.h>
+
+#include <atomic>
 #include <exception>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
@@ -24,6 +28,11 @@ std::mutex PCIeCoreWriter::cluster_mutex_;
 std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::shared_cluster_;
 
 namespace {
+
+// The KMD keeps one vote per open handle, and a fork() child shares this process's handles. After a fork, neither
+// process knows whether the other still writes, so neither drops a vote.
+std::atomic<bool> handles_shared_by_fork = false;
+void mark_handles_shared_by_fork() { handles_shared_by_fork = true; }
 
 struct ChipPowerVote {
     int chip_id;
@@ -51,6 +60,9 @@ std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cl
                 return;  // a new writer claimed the chip again first
             }
             votes->erase(slot);  // frees the vote's control block, and with it this deleter's cluster reference
+        }
+        if (handles_shared_by_fork) {
+            return;
         }
         try {
             cluster->get_tt_device(released_chip)->set_power_state(tt::umd::PowerState::LOW);
@@ -120,6 +132,10 @@ std::unique_ptr<tt::umd::IoWindow> create_posted_window(
 std::shared_ptr<tt::umd::Cluster> PCIeCoreWriter::get_or_create_cluster() {
     std::lock_guard lock(cluster_mutex_);
     if (!shared_cluster_) {
+        static std::once_flag atfork_registered;
+        std::call_once(atfork_registered, [] {
+            pthread_atfork(nullptr, mark_handles_shared_by_fork, mark_handles_shared_by_fork);
+        });
         // No target_devices: it's a no-op for SILICON, so the ctor discovers all visible PCIe chips.
         // low_power skips discovery's power claim, but building each chip still claims it, so drop those claims:
         // each writer claims only its own chip (hold_chip_power). tenstorrent/tt-umd#4449 makes this loop unneeded.
