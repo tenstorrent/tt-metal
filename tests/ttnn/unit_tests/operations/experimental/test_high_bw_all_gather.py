@@ -15,7 +15,7 @@ import pytest
 import torch
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_perf_in_debug
 from models.common.ci_failure import assert_perf_gate
 from tests.ttnn.unit_tests.operations.high_power import require_high_power
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program
@@ -1554,6 +1554,7 @@ def test_high_bw_all_gather_galaxy_8x4_axis_ring_regression(mesh_device):
     indirect=True,
 )
 @pytest.mark.parametrize("mesh_device", [(4, 1)], indirect=True)
+@skip_perf_in_debug()
 def test_high_bw_all_gather_quietbox_ci_perf(mesh_device):
     """QuietBox perf gate: 4x1 ring and 2D torus at 55K and 512K targets."""
     if not _is_physical_quietbox(mesh_device):

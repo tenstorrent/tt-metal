@@ -43,7 +43,7 @@ from ttnn.operations.transformer_golden import torch_sdpa_reference
 
 import ttnn
 from models.common.ci_failure import assert_perf_gate
-from models.common.utility_functions import skip_with_llk_assert, skip_with_watcher
+from models.common.utility_functions import skip_perf_in_debug, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import is_high_power
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import bounded_blockcyclic_positions, sliding_capacity_tokens
 
@@ -6663,8 +6663,7 @@ else:
     RING_JOINT_PERF_CHECK_CONFIGS,
     ids=[f"{cfg[0]}-q{cfg[1]}-k{cfg[2]}-ring{cfg[3]}" for cfg in RING_JOINT_PERF_CHECK_CONFIGS],
 )
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 # Galaxy only: the gate guards the exabox.tenstorrent.com/power=14kw label. QuietBox reports a
 # sub-130W TDP, so an unconditional gate skipped every ring-4 entry below on every CI run.
 @pytest.mark.skipif(
@@ -6728,8 +6727,7 @@ def test_ring_joint_attention_perf_check(
     )
 
 
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 def test_ring_mla_perf_better_than_separate_v_ring_joint():
     """Profile ring_mla against the existing separate-V MLA ring joint path and require a speedup."""
     model_name = "mla_100k"
@@ -9229,8 +9227,7 @@ else:
     RING_MLA_CHUNKED_PERF_CHECK_CONFIGS,
     ids=[f"{cfg[0]}-q{cfg[1]}-k{cfg[2]}-ring{cfg[3]}" for cfg in RING_MLA_CHUNKED_PERF_CHECK_CONFIGS],
 )
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 # Galaxy only: the gate guards the exabox.tenstorrent.com/power=14kw label. QuietBox reports a
 # sub-130W TDP, so an unconditional gate skipped every ring-4 entry below on every CI run.
 @pytest.mark.skipif(
@@ -9303,8 +9300,7 @@ def test_ring_mla_chunked_perf_check(model_name, q_chunk_size, k_chunk_size, rin
     MINIMAX3_GQA_CHUNKED_PERF_CHECK_CONFIGS,
     ids=[f"{cfg[0]}-q{cfg[1]}-k{cfg[2]}-ring{cfg[3]}" for cfg in MINIMAX3_GQA_CHUNKED_PERF_CHECK_CONFIGS],
 )
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 def test_ring_joint_attention_minimax3_gqa_chunked_perf_check(
     model_name, q_chunk_size, k_chunk_size, ring_size_expected, expected_util
 ):
@@ -9362,8 +9358,7 @@ def test_ring_joint_attention_minimax3_gqa_chunked_perf_check(
 
 
 @pytest.mark.timeout(600)
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 def test_ring_joint_attention_minimax3_gqa_rotated_q_perf():
     """Guard the GQA rotated-Q speedup for Minimax3 q32/k512 on QuietBox.
 
@@ -9503,8 +9498,7 @@ GEMMA4_CHUNKED_PERF_CHECK_CONFIGS = {
 
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("perf_config", GEMMA4_CHUNKED_PRODUCTION_PERF_CONFIGS, ids=gemma4_built_tuning_id)
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 @pytest.mark.skipif(
     MESH_CONFIG.is_galaxy and not is_high_power(),
     reason="galaxy perf job requires a high-power (>=130W TDP) host; guards the exabox.tenstorrent.com/power=14kw label",
@@ -9602,8 +9596,7 @@ GPT_OSS_CHUNKED_PERF_CHECK_CONFIGS = [
     GPT_OSS_CHUNKED_PERF_CHECK_CONFIGS,
     ids=[f"gpt-oss-55k-q{q}-k{k}" for q, k, _, _ in GPT_OSS_CHUNKED_PERF_CHECK_CONFIGS],
 )
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 def test_ring_joint_attention_gpt_oss_chunked_sliding_perf_check(q_chunk_size, k_chunk_size, expected_util, margin):
     """Measure the final 5K GPT-OSS Q chunk against its 55K sliding KV cache on the CI target."""
     if MESH_CONFIG.num_devices != 8:

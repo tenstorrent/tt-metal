@@ -25,7 +25,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
+from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_perf_in_debug
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
@@ -280,8 +280,7 @@ def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, expect_erro
 
 @run_for_blackhole("ring_indexer_score_dsa perf requires Blackhole fabric")
 @pytest.mark.requires_host_iommu
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
+@skip_perf_in_debug()
 @pytest.mark.parametrize("mesh_device", RING_PERF_MESHES, ids=RING_PERF_MESH_IDS, indirect=True)
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("kv_len,bounds_source", RING_PERF_CASES)
