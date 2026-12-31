@@ -13,12 +13,14 @@ as the reference's own BFLOAT16 run.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
 
 import ttnn
 from models.experimental.llada15.tt.attention import attention
+from models.experimental.llada15.tt.prompt_kv import PromptKV
 from models.tt_dit.layers.embeddings import Embedding
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from models.tt_dit.layers.module import Module, ModuleList
@@ -75,17 +77,23 @@ FUSED_GATHER = True
 # Reduce ff_out's blocks while the matmul computes the next ones. For attn_out, a smaller matmul, it is slower.
 FUSED_REDUCE_SCATTER = True
 
-# (K block, N block) by activation format and (in, out) width per chip, for 3 rows of tiles per core: qkv_proj, up_gate
-# and ff_out on the fused ops' 11x8 cores. attn_out runs on all cores; its BFLOAT16 blocks are in the table above.
+# (K block, N block) by rows, activation format and (in, out) width per chip: qkv_proj, up_gate and ff_out on the fused
+# ops' 11x8 cores, attn_out on all cores. 768 rows is the whole sequence; attn_out's BFLOAT16 blocks for it are in the
+# table above. 256 rows is the fast mode's short step, where ff_out runs on all cores too; swept with BFLOAT16.
+_SHORT_BLOCKS = {(4096, 3072): (8, 6), (4096, 6144): (8, 6), (3072, 4096): (8, 4), (1024, 4096): (2, 12)}
 BLOCKS = {
-    ttnn.bfloat16: {(4096, 3072): (8, 9), (4096, 6144): (4, 18), (3072, 4096): (4, 6)},
-    ttnn.bfloat8_b: {(4096, 3072): (8, 9), (4096, 6144): (16, 18), (3072, 4096): (8, 4), (1024, 4096): (4, 12)},
+    768: {
+        ttnn.bfloat16: {(4096, 3072): (8, 9), (4096, 6144): (4, 18), (3072, 4096): (4, 6)},
+        ttnn.bfloat8_b: {(4096, 3072): (8, 9), (4096, 6144): (16, 18), (3072, 4096): (8, 4), (1024, 4096): (4, 12)},
+    },
+    256: {ttnn.bfloat16: _SHORT_BLOCKS, ttnn.bfloat8_b: _SHORT_BLOCKS},
 }
 
 # The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
 HEAD_1D = True
 
-# RoPE and attention in one program, always with FP32 registers. Off: TTNN's ops, with the registers of sdpa_fp32.
+# RoPE and attention in one program, always with FP32 registers. Off, and in a forward with ``prompt_kv``, because the
+# program does not give out keys and values: TTNN's ops, with the registers of sdpa_fp32.
 FUSED_ATTENTION = True
 
 # Finite, so that a row with every key masked cannot produce NaN.
@@ -118,14 +126,17 @@ def _compute_config(mesh_device, fidelity, *, packer_l1_acc=False, fp32=True):
     )
 
 
-def _blocks(layer, dtype) -> dict[str, int] | None:
-    """Swept block sizes for 3 rows of tiles per core. Subblocks: DST holds 4 tiles of 32 bits or 8 of 16."""
-    blocks = BLOCKS.get(dtype, {}).get(tuple(layer.weight.data.padded_shape)[-2:])
-    if blocks is None:
+def _blocks(layer, x: ttnn.Tensor) -> dict[str, int] | None:
+    """Block sizes for x @ the layer's weight, or None if they were not swept."""
+    grid = x.device().compute_with_storage_grid_size()
+    rows = x.shape[-2]
+    blocks = BLOCKS.get(rows, {}).get(x.dtype, {}).get(tuple(layer.weight.data.padded_shape)[-2:])
+    if (grid.x, grid.y) != (11, 10) or blocks is None:
         return None
-    k, n = blocks
-    subblock_w = 1 if layer.compute_config.fp32_dest_acc_en or n % 2 else 2
-    return {"M_block_size": 3, "K_block_size": k, "N_block_size": n, "subblock_h": 3, "subblock_w": subblock_w}
+    m, (k, n) = rows // 256, blocks  # tile rows over 8 rows of cores
+    dst_tiles = 4 if layer.compute_config.fp32_dest_acc_en else 8
+    subblock_w = next(w for w in range(dst_tiles // m, 0, -1) if n % w == 0)
+    return {"M_block_size": m, "K_block_size": k, "N_block_size": n, "subblock_h": m, "subblock_w": subblock_w}
 
 
 def _linear_args(precision, mesh_device, ccl_manager, mesh_axis, *, fp32=None):
@@ -148,10 +159,11 @@ def _matmul(layer, x: ttnn.Tensor, *, dtype=None, memory_config=None) -> ttnn.Te
     """x @ the weight of a tt_dit parallel linear layer, without the layer's collectives. Keeps x's dtype by default."""
     weight = layer.weight.data
     grid = x.device().compute_with_storage_grid_size()
-    config = get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid)
-    blocks = _blocks(layer, x.dtype)
-    if x.dtype != ttnn.bfloat16 and blocks and (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768:
+    blocks = _blocks(layer, x)
+    if blocks and (x.shape[-2], x.dtype) != (768, ttnn.bfloat16):  # those are for the fused ops only
         config = ttnn.MinimalMatmulConfig(**blocks, compute_with_storage_grid_size=grid)
+    else:
+        config = get_matmul_config(x.padded_shape[-2], weight.padded_shape[-2], weight.padded_shape[-1], grid)
     return ttnn.experimental.minimal_matmul(
         input_tensor=x,
         weight_tensor=weight,
@@ -193,11 +205,9 @@ def _head_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
 def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     """x, split by width over the mesh axis, @ the weight of a column-parallel layer."""
     ccl, axis = layer.ccl_manager, layer.mesh_axis
-    blocks = _blocks(layer, x.dtype)
-    grid = x.device().compute_with_storage_grid_size()
+    blocks = _blocks(layer, x)
     ring = ccl.get_topology(axis) == ttnn.Topology.Ring
-    swept = (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and blocks is not None
-    if not (FUSED_GATHER and ring and swept):
+    if not (FUSED_GATHER and ring and blocks):
         x = ccl.all_gather_persistent_buffer(
             x, dim=3, mesh_axis=axis, use_hyperparams=True, memory_config=ACTIVATION_MEMORY
         )
@@ -230,10 +240,9 @@ def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
 def _fused_matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     """``_matmul_reduce_scatter`` as one op, for the shapes it was swept on."""
     ccl, axis = layer.ccl_manager, layer.mesh_axis
-    grid = x.device().compute_with_storage_grid_size()
     ring = ccl.get_topology(axis) == ttnn.Topology.Ring
-    blocks = _blocks(layer, x.dtype)
-    if not (FUSED_REDUCE_SCATTER and ring and (grid.x, grid.y) == (11, 10) and x.shape[-2] == 768 and blocks):
+    blocks = _blocks(layer, x)
+    if not (FUSED_REDUCE_SCATTER and ring and x.shape[-2] == 768 and blocks):
         return _matmul_reduce_scatter(layer, x)
     config = ttnn.MinimalMatmulConfig(**blocks, compute_with_storage_grid_size=ttnn.CoreCoord(11, 8))
     return ttnn.experimental.minimal_matmul_strided_reduce_scatter_async(
@@ -260,12 +269,14 @@ def _fused_matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
 
 def _matmul_reduce_scatter(layer, x: ttnn.Tensor) -> ttnn.Tensor:
     """Output projection of a sub-layer: its input and output are split by width."""
+    # The buffers persist. A second set in L1, for the fast mode's short step, would reach into the attention program's.
+    memory_config = ACTIVATION_MEMORY if x.shape[-2] == 768 else ttnn.DRAM_MEMORY_CONFIG
     return layer.ccl_manager.reduce_scatter(
         _matmul(layer, x),
         dim=3,
         mesh_axis=layer.mesh_axis,
         use_persistent_buffer=True,
-        memory_config=ACTIVATION_MEMORY,
+        memory_config=memory_config,
         hyperparams=REDUCE_SCATTER,
     )
 
@@ -328,9 +339,16 @@ class LLaDAAttention(Module):
             state["qkv_proj.weight"] = torch.cat([state.pop(name) for name in names])
             prepare_chunked_linear_output(state, prefix="qkv_proj", device_count=self._num_devices, chunks=3)
 
-    def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        mask: ttnn.Tensor | None = None,
+        prompt_kv: PromptKV | None = None,
+    ):
         qkv = _gather_matmul(self.qkv_proj, x)
-        if FUSED_ATTENTION:
+        if FUSED_ATTENTION and prompt_kv is None:
             x = attention(
                 qkv,
                 num_heads=self._num_local_heads,
@@ -359,6 +377,8 @@ class LLaDAAttention(Module):
             )
             for t in (q, k)
         )
+        if prompt_kv is not None:
+            k, v = prompt_kv.join(k, v)
         x = ttnn.transformer.scaled_dot_product_attention(
             q,
             k,
@@ -415,9 +435,16 @@ class LLaDABlock(Module):
         update = ttnn.typecast(update, ttnn.float32, memory_config=ACTIVATION_MEMORY)
         return ttnn.add(x, update, memory_config=ACTIVATION_MEMORY)
 
-    def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        mask: ttnn.Tensor | None = None,
+        prompt_kv: PromptKV | None = None,
+    ):
         normalized = self.attn_norm.forward(x, dtype=self._activation_dtype, memory_config=ACTIVATION_MEMORY)
-        update = self.attn.forward(normalized, rope=rope, mask=mask)
+        update = self.attn.forward(normalized, rope=rope, mask=mask, prompt_kv=prompt_kv)
         x = self._add(x, update)
         normalized = self.ff_norm.forward(x, dtype=self._activation_dtype, memory_config=ACTIVATION_MEMORY)
         update = self.mlp.forward(normalized)
@@ -484,10 +511,13 @@ class LLaDATransformer(Module):
         rope: tuple[ttnn.Tensor, ttnn.Tensor],
         mask: ttnn.Tensor | None = None,
         gen_length: int = 256,
+        prompt_kv: Sequence[PromptKV] | None = None,
     ) -> ttnn.Tensor:
-        if mask is not None and not FUSED_ATTENTION:
+        """With ``prompt_kv`` (one per layer), ``ids`` may be the generated positions alone, with their rows of ``rope`` and
+        ``mask``: the prompt's keys and values then come from the last forward over the whole sequence."""
+        if mask is not None and (prompt_kv is not None or not FUSED_ATTENTION):
             mask = ttnn.to_memory_config(mask, ttnn.DRAM_MEMORY_CONFIG)  # once for all blocks: SDPA refuses L1
         x = self.embed(ids)
-        for block in self.blocks:
-            x = block.forward(x, rope=rope, mask=mask)
+        for i, block in enumerate(self.blocks):
+            x = block.forward(x, rope=rope, mask=mask, prompt_kv=prompt_kv[i] if prompt_kv else None)
         return self.lm_head.forward(x, rows=gen_length)
