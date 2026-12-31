@@ -265,7 +265,7 @@ def machine(env=None) -> str:
 
         env = shared_provider().active_env
     try:
-        cluster_type = env.cluster_type if env is not None else ttnn.cluster.get_cluster_type()
+        cluster_type = env.get_cluster_type() if env is not None else ttnn.cluster.get_cluster_type()
         return str(cluster_type).split(".")[-1]
     except Exception:  # noqa: BLE001
         return "unknown"

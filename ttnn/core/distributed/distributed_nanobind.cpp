@@ -36,7 +36,7 @@
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
-#include <tt-metalium/experimental/metal_env_properties.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -882,10 +882,10 @@ void py_module(nb::module_& mod) {
             "get_num_available_devices",
             &MetalEnv::get_num_available_devices,
             "Return the number of available devices in this environment.")
-        .def_prop_ro(
-            "cluster_type",
-            [](const MetalEnv& env) { return tt::tt_metal::experimental::get_cluster_type(env); },
-            "Type of the cluster in this environment, as a ttnn.cluster.ClusterType.")
+        .def(
+            "get_cluster_type",
+            &MetalEnv::get_cluster_type,
+            "Return the type of the cluster in this environment, as a ttnn.cluster.ClusterType.")
         .def(
             "get_device_properties",
             &MetalEnv::get_device_properties,

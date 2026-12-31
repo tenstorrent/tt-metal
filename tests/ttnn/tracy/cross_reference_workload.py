@@ -75,7 +75,7 @@ def main():
 
     if os.environ.get("REQUIRE_GALAXY") == "1":
         try:
-            cluster_type = env.cluster_type
+            cluster_type = env.get_cluster_type()
             is_galaxy = cluster_type in (
                 ttnn.cluster.ClusterType.GALAXY,
                 ttnn.cluster.ClusterType.TG,

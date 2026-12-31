@@ -36,17 +36,24 @@ def test_cluster_get_cluster_type(default_context_process):
     )
 
 
-# The MetalEnv gives serialize_cluster_descriptor a cluster; without one it creates the process-default context.
-def test_cluster_serialize_descriptor(metal_env):
+# ttnn.cluster.serialize_cluster_descriptor() still reads the process-default context until
+# MetalEnv.serialize_cluster_descriptor() lands in follow-up branch vlad/metalenv-serialize-cluster-descriptor.
+def test_cluster_serialize_descriptor(default_context_process):
     """Test cluster descriptor serialization"""
-    try:
-        descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
-        assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
-        assert len(descriptor_path) > 0, "Expected non-empty path"
-        print(f"Cluster descriptor saved to: {descriptor_path}")
-    except Exception as e:
-        # Non-critical, might not be available in all environments
-        pytest.skip(f"Cluster descriptor serialization not available: {e}")
+    print(
+        default_context_process(
+            """
+            import os
+            import ttnn
+
+            descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
+            assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
+            assert len(descriptor_path) > 0, "Expected non-empty path"
+            assert os.path.isfile(descriptor_path), f"Expected serialized file at {descriptor_path}"
+            print(f"Cluster descriptor saved to: {descriptor_path}")
+            """
+        )
+    )
 
 
 def _has_no_access(address, size):

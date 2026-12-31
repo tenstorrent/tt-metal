@@ -75,6 +75,7 @@ def _is_in_ttnn_tests(item):
         return False
 
 
+@pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_collection_modifyitems(config, items):
     if not config.option.collectonly:
         has_ttnn = any(_is_in_ttnn_tests(item) for item in items)
@@ -87,6 +88,8 @@ def pytest_collection_modifyitems(config, items):
                 "importing non-tests/ttnn/ modules can already initialize the process-default context and claim "
                 "devices. Run them in separate pytest invocations."
             )
+
+    yield
 
     if not ttnn.CONFIG.enable_fast_runtime_mode:
         return

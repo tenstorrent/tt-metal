@@ -20,7 +20,7 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def _skip_unsupported_cluster(metal_env_provider):
-    if metal_env_provider.current().cluster_type != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY:
+    if metal_env_provider.current().get_cluster_type() != ttnn.cluster.ClusterType.BLACKHOLE_GALAXY:
         pytest.skip("H2DStreamService is only supported on Blackhole Galaxy")
 
 

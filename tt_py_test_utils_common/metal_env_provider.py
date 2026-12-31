@@ -208,7 +208,7 @@ def get_num_pcie_devices(env=None):
 def get_cluster_type(env=None):
     import ttnn
 
-    return ttnn.cluster.get_cluster_type() if env is None else env.cluster_type
+    return ttnn.cluster.get_cluster_type() if env is None else env.get_cluster_type()
 
 
 # TODO: Remove this when TG clusters are deprecated.

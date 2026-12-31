@@ -20,7 +20,7 @@ pytestmark = [
 
 @pytest.fixture(autouse=True)
 def _skip_unsupported_cluster(metal_env_provider):
-    if metal_env_provider.current().cluster_type not in _D2H_SUPPORTED_CLUSTER_TYPES:
+    if metal_env_provider.current().get_cluster_type() not in _D2H_SUPPORTED_CLUSTER_TYPES:
         pytest.skip("D2HStreamService sweeps are only run on Blackhole Galaxy clusters (#47750)")
 
 

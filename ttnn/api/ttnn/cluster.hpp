@@ -17,7 +17,7 @@ namespace cluster {
 
 [[deprecated(
     "Reads the process-default context. This is deprecated and will be removed. Replace with "
-    "tt::tt_metal::experimental::get_cluster_type(env) with a MetalEnv.")]]
+    "tt::tt_metal::MetalEnv::get_cluster_type().")]]
 tt::tt_metal::ClusterType get_cluster_type();
 std::string serialize_cluster_descriptor();
 

@@ -26,6 +26,7 @@ def test_metal_env_mock_queries():
     assert env.is_mock_device
     assert env.get_num_available_devices() == 1
     assert env.get_num_pcie_devices() >= 0
+    assert env.get_cluster_type() == ttnn.cluster.ClusterType.N150
 
     props = env.get_device_properties()
     assert "wormhole" in props.arch_name.lower()
@@ -605,3 +606,60 @@ def test_create_system_mesh_table_deprecation_warning(monkeypatch):
 
     assert ".. deprecated:: 0.86" in (ttnn.open_device.__doc__ or "")
     assert ".. deprecated:: 0.86" in (ttnn.create_mesh_device.__doc__ or "")
+
+
+def test_mixed_ttnn_and_non_ttnn_suite_rejected_even_with_k_filter(tmp_path):
+    """Mixing tests/ttnn/ and outside files must fail before -k/-m deselection strips the outside tests."""
+    import subprocess
+    import sys
+
+    outside_test = tmp_path / "test_outside.py"
+    outside_test.write_text("def test_outside():\n    assert True\n")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "--no-header",
+            "-k",
+            "test_metal_env_mock_queries",
+            __file__,
+            str(outside_test),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == int(pytest.ExitCode.USAGE_ERROR), result.stdout + result.stderr
+    assert "Cannot mix collected test files from tests/ttnn/" in (result.stdout + result.stderr)
+
+
+def test_pow_int_collect_only_with_llk_asserts_does_not_create_metal_env():
+    """Collecting test_pow_int.py with TT_METAL_LLK_ASSERTS=1 must not construct a MetalEnv."""
+    import subprocess
+    import sys
+
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", ".."))
+    pow_int_test = os.path.join(repo_root, "tests", "ttnn", "unit_tests", "operations", "eltwise", "test_pow_int.py")
+    env = dict(os.environ, TT_METAL_LLK_ASSERTS="1")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, pytest; "
+                "from tt_py_test_utils_common.metal_env_provider import shared_provider; "
+                "rc = pytest.main(['--collect-only', '-q', sys.argv[1]]); "
+                "assert rc == 0, rc; "
+                "assert shared_provider().active_env is None"
+            ),
+            pow_int_test,
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
