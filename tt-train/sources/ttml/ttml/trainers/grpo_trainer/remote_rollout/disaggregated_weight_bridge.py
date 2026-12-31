@@ -44,13 +44,13 @@ import logging
 import threading
 import time
 import urllib.error
-import urllib.request
 import weakref
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, Tuple, runtime_checkable
 
 import ttnn
 
+from .http_client import HttpStatusError, http_json, wait_for_http_health
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -162,11 +162,6 @@ def _is_terminal_settled_response(
     return payload.get("status") in terminal_statuses
 
 
-def _direct_opener() -> urllib.request.OpenerDirector:
-    """Open URLs without ``HTTP_PROXY``. Cluster runners proxy loopback and return 403."""
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def _is_connection_refused(exc: BaseException) -> bool:
     """Return True when ``exc`` proves the TCP connection was refused before reaching the server."""
     if isinstance(exc, ConnectionRefusedError) or getattr(exc, "errno", None) == errno.ECONNREFUSED:
@@ -182,45 +177,11 @@ def wait_for_transfer_service(
     transfer_url: str, *, timeout_s: float = 120.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
     """Poll ``GET {transfer_url}/health`` until HTTP 200."""
-    timeout_f = float(timeout_s)
-    poll_f = float(poll_interval_s)
-    if timeout_f < 0:
-        raise ValueError(f"timeout_s must be >= 0, got {timeout_s!r}")
-    if poll_f < 0:
-        raise ValueError(f"poll_interval_s must be >= 0, got {poll_interval_s!r}")
-
-    base = transfer_url.rstrip("/")
-    deadline = time.monotonic() + timeout_f
-    last_err: Optional[str] = None
-
-    while True:
-        remaining = deadline - time.monotonic()
-        probe_timeout = min(5.0, max(0.01, remaining)) if timeout_f > 0 else 5.0
-        try:
-            req = urllib.request.Request(f"{base}/health", method="GET")
-            with _direct_opener().open(req, timeout=probe_timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                if resp.status == 200:
-                    if not body.strip():
-                        return {"status": "ok"}
-                    try:
-                        parsed = json.loads(body)
-                    except json.JSONDecodeError:
-                        return {"status": body.strip()}
-                    return parsed if isinstance(parsed, dict) else {"status": parsed}
-                last_err = f"HTTP {resp.status}: {body}"
-        except http.client.InvalidURL:
-            raise
-        except (urllib.error.URLError, OSError, http.client.BadStatusLine, http.client.IncompleteRead) as exc:
-            last_err = str(exc)
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(poll_f, remaining))
-
-    raise TimeoutError(
-        f"Transfer service at {base} did not become healthy within {timeout_s}s (last error: {last_err})"
+    return wait_for_http_health(
+        transfer_url,
+        service_name="Transfer service",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
     )
 
 
@@ -360,20 +321,18 @@ class HttpTransferServiceClient:
         if receiver_id:
             payload["receiver"] = receiver_id
 
-        req = urllib.request.Request(
-            f"{self.transfer_url}/migrate",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         try:
-            with _direct_opener().open(req, timeout=self.http_timeout_s) as resp:
-                resp_text = resp.read().decode("utf-8", errors="replace")
-                http_status = resp.status
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
+            resp_json = http_json(
+                f"{self.transfer_url}/migrate",
+                payload,
+                method="POST",
+                timeout_s=self.http_timeout_s,
+                expected_status=200,
+                strict_json=True,
+            )
+        except HttpStatusError as exc:
             try:
-                err_json: Any = json.loads(err_body) if err_body.strip() else None
+                err_json: Any = json.loads(exc.body) if exc.body.strip() else None
             except json.JSONDecodeError:
                 err_json = None
             is_settled = _is_terminal_settled_response(
@@ -381,39 +340,18 @@ class HttpTransferServiceClient:
                 migration_id=migration_id,
                 terminal_statuses=_TERMINAL_FAILURE_STATUSES,
             )
-            if not is_settled and exc.code in _PRE_DISPATCH_HTTP_STATUSES:
+            if not is_settled and exc.status in _PRE_DISPATCH_HTTP_STATUSES:
                 explicit_unsettled = isinstance(err_json, dict) and err_json.get("settled") is False
                 id_mismatch = isinstance(err_json, dict) and not _response_matches_migration_id(err_json, migration_id)
                 is_settled = not explicit_unsettled and not id_mismatch
-            raise TransferMigrationError(
-                f"POST {self.transfer_url}/migrate (migration_id={migration_id}) "
-                f"failed with HTTP {exc.code}: {err_body}",
-                settled=is_settled,
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-            raise TransferMigrationError(
-                f"POST {self.transfer_url}/migrate (migration_id={migration_id}) transport error: {exc}",
-                settled=_is_connection_refused(exc) or isinstance(exc, http.client.InvalidURL),
-            ) from exc
-
-        if not resp_text.strip():
-            resp_json: Any = {}
-        else:
-            try:
-                resp_json = json.loads(resp_text)
-            except json.JSONDecodeError as exc:
-                raise TransferMigrationError(
-                    f"POST {self.transfer_url}/migrate (migration_id={migration_id}) returned invalid JSON "
-                    f"(HTTP {http_status}): {resp_text[:200]!r}",
-                    settled=False,
-                ) from exc
-
-        if not isinstance(resp_json, dict):
-            raise TransferMigrationError(
-                f"POST {self.transfer_url}/migrate (migration_id={migration_id}) returned non-object JSON "
-                f"(HTTP {http_status}): {resp_json!r}",
-                settled=False,
+            raise TransferMigrationError(str(exc), settled=is_settled) from exc
+        except RuntimeError as exc:
+            cause = exc.__cause__
+            is_settled = cause is not None and (
+                _is_connection_refused(cause) or isinstance(cause, http.client.InvalidURL)
             )
+            raise TransferMigrationError(str(exc), settled=is_settled) from exc
+
         if not _response_matches_migration_id(resp_json, migration_id):
             raise TransferMigrationError(
                 f"Weight migration {migration_id} response migrationId mismatch: {resp_json}",
@@ -424,14 +362,14 @@ class HttpTransferServiceClient:
                 f"Weight migration {migration_id} reported settled=False: {resp_json}",
                 settled=False,
             )
-        if http_status != 200 or resp_json.get("status") != "SUCCESSFUL":
+        if resp_json.get("status") != "SUCCESSFUL":
             is_settled = _is_terminal_settled_response(
                 resp_json,
                 migration_id=migration_id,
                 terminal_statuses=_TERMINAL_FAILURE_STATUSES,
             )
             raise TransferMigrationError(
-                f"Weight migration {migration_id} failed at {self.transfer_url} (HTTP {http_status}): {resp_json}",
+                f"Weight migration {migration_id} failed at {self.transfer_url}: {resp_json}",
                 settled=is_settled,
             )
         return resp_json
@@ -456,30 +394,19 @@ class HttpTransferServiceClient:
             remaining = deadline - time.monotonic()
             probe_timeout = min(5.0, max(0.01, remaining)) if timeout_f > 0 else 5.0
             try:
-                req = urllib.request.Request(url, method="GET")
-                with _direct_opener().open(req, timeout=probe_timeout) as resp:
-                    body = resp.read().decode("utf-8", errors="replace")
-                    if resp.status == 200:
-                        parsed = json.loads(body) if body.strip() else {}
-                        if _is_terminal_settled_response(parsed, migration_id=migration_id):
-                            return True
-            except http.client.InvalidURL:
-                raise
-            except urllib.error.HTTPError as exc:
-                if exc.code in (404, 405):
+                parsed = http_json(url, method="GET", timeout_s=probe_timeout, expected_status=200, strict_json=True)
+                if _is_terminal_settled_response(parsed, migration_id=migration_id):
+                    return True
+            except HttpStatusError as exc:
+                if exc.status in (404, 405):
                     raise RuntimeError(
                         f"Transfer service at {self.transfer_url} does not expose GET /migrations/{migration_id} "
-                        f"(HTTP {exc.code}); stop the transfer service and call "
+                        f"(HTTP {exc.status}); stop the transfer service and call "
                         f"abandon_unsettled_migration(confirmed_stopped=True) to clear the fence."
                     ) from exc
-            except (
-                urllib.error.URLError,
-                TimeoutError,
-                OSError,
-                http.client.HTTPException,
-                json.JSONDecodeError,
-            ):
-                pass
+            except RuntimeError as exc:
+                if isinstance(exc.__cause__, http.client.InvalidURL):
+                    raise exc.__cause__
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -732,7 +659,6 @@ class DisaggregatedWeightSender:
         self._unsettled_migration_id = None
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = time.perf_counter() - t_start
-
         total_bytes = self.summary.total_bytes
         rpc_gbps = (total_bytes / 1e9) / migrate_rpc_s if migrate_rpc_s > 0 else 0.0
         effective_gbps = (total_bytes / 1e9) / total_s if total_s > 0 else 0.0
