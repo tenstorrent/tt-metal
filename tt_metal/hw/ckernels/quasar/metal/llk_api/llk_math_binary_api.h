@@ -14,6 +14,12 @@
  * LLK ELTWISE BINARY
  *************************************************************************/
 
+/// ELWADD/ELWSUB into the Dest operand skips the Dest->SrcA move with a 16-bit Dest.
+template <EltwiseBinaryType eltwise_binary_type, EltwiseBinaryReuseDestType binary_reuse_dest>
+constexpr bool eltwise_binary_reuse_move_free =
+    binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA && !DST_ACCUM_MODE &&
+    (eltwise_binary_type == EltwiseBinaryType::ELWADD || eltwise_binary_type == EltwiseBinaryType::ELWSUB);
+
 /**
  * @brief Initialize FPU to perform an elementwise binary operation where Output = SrcA [+, -, *] SrcB.
  * Derives the tensor shape from operand_A to support non-default tile dimensions.
@@ -60,7 +66,11 @@ inline void llk_math_eltwise_binary_init(
 
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(alu_format_a, alu_format_b);
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        _llk_math_eltwise_binary_init_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
+        _llk_math_eltwise_binary_init_<
+            eltwise_binary_type,
+            effective_math_fidelity,
+            binary_reuse_dest,
+            eltwise_binary_reuse_move_free<eltwise_binary_type, binary_reuse_dest>>(
             init_format_a, init_format_b, tensor_shape_A, acc_to_dest);
     } else {
         static_assert(
@@ -104,7 +114,11 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
 
     WAYPOINT("MBIW");
     if constexpr (src_b_bcast_type == BroadcastType::NONE) {
-        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
+        _llk_math_eltwise_binary_<
+            eltwise_binary_type,
+            effective_math_fidelity,
+            binary_reuse_dest,
+            eltwise_binary_reuse_move_free<eltwise_binary_type, binary_reuse_dest>>(
             dst_index, ckernel::DEFAULT_TENSOR_SHAPE);
     } else {
         static_assert(
@@ -157,7 +171,11 @@ inline void llk_math_eltwise_binary(
         const std::uint32_t operand_id = get_operand_id(operand_A);
         const ckernel::TensorShape tensor_shape_A = get_operand_tensor_shape(operand_id);
         constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
-        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(dst_index, tensor_shape_A);
+        _llk_math_eltwise_binary_<
+            eltwise_binary_type,
+            effective_math_fidelity,
+            binary_reuse_dest,
+            eltwise_binary_reuse_move_free<eltwise_binary_type, binary_reuse_dest>>(dst_index, tensor_shape_A);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,

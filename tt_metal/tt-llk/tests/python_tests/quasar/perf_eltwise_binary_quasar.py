@@ -18,7 +18,6 @@ from helpers.tile_shape import construct_tile_shape
 from quasar.test_eltwise_binary_quasar import (
     ELTWISE_FORMATS,
     eltwise_binary_dest_acc,
-    eltwise_binary_direct_indexing,
     eltwise_binary_tile_dimensions,
 )
 from quasar.test_eltwise_binary_quasar import test_eltwise_binary as run_eltwise_binary
@@ -43,20 +42,12 @@ PERF_ELTWISE_FORMATS = ELTWISE_FORMATS + _PERF_MIXED_FORMATS
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=True),
     dest_acc=eltwise_binary_dest_acc,
-    enable_direct_indexing=lambda formats, mathop, math_fidelity, dest_sync: eltwise_binary_direct_indexing(
-        formats,
-        mathop,
-        math_fidelity,
-        dest_sync,
-        is_perf=True,
-    ),
     tile_dimensions=runtime(
-        lambda formats, mathop, math_fidelity, dest_sync, enable_direct_indexing: eltwise_binary_tile_dimensions(
+        lambda formats, mathop, math_fidelity, dest_sync: eltwise_binary_tile_dimensions(
             formats,
             mathop,
             math_fidelity,
             dest_sync,
-            enable_direct_indexing,
             is_perf=True,
         )
     ),
@@ -81,7 +72,6 @@ def test_perf_eltwise_binary_quasar(
     input_dimensions,
     acc_to_dest,
     tile_dimensions,
-    enable_direct_indexing,
     run_types,
     loop_factor,
     is_perf,
@@ -95,7 +85,6 @@ def test_perf_eltwise_binary_quasar(
         input_dimensions,
         acc_to_dest,
         tile_dimensions,
-        enable_direct_indexing,
         run_types=run_types,
         loop_factor=loop_factor,
         is_perf=is_perf,

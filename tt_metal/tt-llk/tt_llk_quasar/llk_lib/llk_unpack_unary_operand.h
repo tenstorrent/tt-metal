@@ -231,7 +231,7 @@ inline void _llk_unpack_unary_operand_transpose_mop_config_(const std::uint32_t 
  * @details Uses UNPACR_FACE_INC with per-face NOP dvalid for the MOVD-filled source register.
  * For DEST_TO_SRCA: SrcA is zeroed with its dvalid set (the zero-clear NOP of the unused unpacker engine) and SrcB is unpacked from CB, whatever the Dest
  * width. The math thread chooses what happens next from its own ALU config: a move-free ELWADD/ELWSUB (16-bit Dest, see
- * _llk_math_eltwise_binary_reuse_dest_move_free_selected_) accumulates SrcB into Dest on that zero SrcA with no move, and every other DEST_TO_SRCA op
+ * REUSE_MOVE_FREE of _llk_math_eltwise_binary_init_) accumulates SrcB into Dest on that zero SrcA with no move, and every other DEST_TO_SRCA op
  * (ELWMUL, a 32-bit Dest, acc_to_dest) overwrites the zeros with MOVD2A. The clear adds no ordering the move does not already have, so one unpack serves
  * both math paths and the unpack needs no Dest width.
  * For DEST_TO_SRCB: SrcB is filled by MOVD2B (gets dummy dvalid NOP), SrcA is unpacked from CB.
@@ -254,7 +254,7 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
 
     // Dummy dvalid NOP for the source register filled by MOVD2B (DEST_TO_SRCB).
     // DEST_TO_SRCA zeroes SrcA instead, whatever the Dest width: a move-free ELWADD/ELWSUB (16-bit Dest, chosen by the math thread, see
-    // _llk_math_eltwise_binary_reuse_dest_move_free_selected_) accumulates SrcB into Dest on the zeros, and every other DEST_TO_SRCA op overwrites them with MOVD2A.
+    // REUSE_MOVE_FREE of _llk_math_eltwise_binary_init_) accumulates SrcB into Dest on the zeros, and every other DEST_TO_SRCA op overwrites them with MOVD2A.
     const std::uint32_t nop_op =
         (reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA)
             ? nop_insn_for_unused_unpacker_engine<CB_UNP>()

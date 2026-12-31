@@ -45,7 +45,6 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
-    ENABLE_DIRECT_INDEXING,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
@@ -99,19 +98,17 @@ def runs_tile_shape_paths(
     mathop,
     math_fidelity,
     dest_sync,
-    enable_direct_indexing,
     *,
     is_perf=False,
 ):
-    """Whether a variant also runs on partial tiles and with direct indexing.
+    """Whether a variant also runs on partial tiles.
 
-    Full 32x32 tiles without direct indexing keep the complete matrix. The tile-shape and
-    direct-indexing paths depend on dest width, LoFi vs HiFi phases and accumulation, so a
+    Full 32x32 tiles keep the complete matrix. The tile-shape paths depend on dest width, LoFi vs HiFi phases and accumulation, so a
     representative slice of the matrix covers them.
 
     Perf times partial tiles on the rows WH/BH perf also times: Float16_b add, the
     same-format Float16_b multiply, Float32 add, Float32 HiFi3 and HiFi4 multiply, and
-    Int8 -> Int32 add and subtract. Direct indexing stays on the Float16_b add row.
+    Int8 -> Int32 add and subtract.
     """
     if dest_sync != DestSync.Half:
         return False
@@ -127,7 +124,7 @@ def runs_tile_shape_paths(
         mixed_float_pair = (input_format == DataFormat.Float32) != (
             formats.output_format == DataFormat.Float32
         )
-        if enable_direct_indexing or mixed_float_pair:
+        if mixed_float_pair:
             return False
     if math_fidelity in (MathFidelity.HiFi3, MathFidelity.HiFi4):
         # Float32 is the only swept input format that keeps HiFi fidelities on Quasar. HiFi3
@@ -136,39 +133,14 @@ def runs_tile_shape_paths(
     if math_fidelity != MathFidelity.LoFi:
         return False
     if input_format == DataFormat.Float32:
-        # The 32-bit Dest add, without direct indexing.
-        return mathop == MathOperation.Elwadd and not enable_direct_indexing
+        # The 32-bit Dest add.
+        return mathop == MathOperation.Elwadd
     if is_perf:
         # Float16_b add returned above. Int8 multiply stays on full tiles, as on WH/BH.
         if input_format == DataFormat.Int8:
             return mathop in (MathOperation.Elwadd, MathOperation.Elwsub)
         return input_format == DataFormat.Float16_b and mathop == MathOperation.Elwmul
-    lofi_formats = (
-        (DataFormat.Float16_b,)
-        if enable_direct_indexing
-        else (DataFormat.Float16_b, DataFormat.Int8)
-    )
-    return input_format in lofi_formats
-
-
-def eltwise_binary_direct_indexing(
-    formats,
-    mathop,
-    math_fidelity,
-    dest_sync,
-    *,
-    is_perf=False,
-):
-    if runs_tile_shape_paths(
-        formats,
-        mathop,
-        math_fidelity,
-        dest_sync,
-        True,
-        is_perf=is_perf,
-    ):
-        return [False, True]
-    return [False]
+    return input_format in (DataFormat.Float16_b, DataFormat.Int8)
 
 
 def eltwise_binary_tile_dimensions(
@@ -176,7 +148,6 @@ def eltwise_binary_tile_dimensions(
     mathop,
     math_fidelity,
     dest_sync,
-    enable_direct_indexing,
     *,
     is_perf=False,
 ):
@@ -185,20 +156,15 @@ def eltwise_binary_tile_dimensions(
         mathop,
         math_fidelity,
         dest_sync,
-        enable_direct_indexing,
         is_perf=is_perf,
     ):
         return [(32, 32)]
     # 16x32 reduces to the same 2-face, 16-row path as 32x16 on this kernel.
     tile_sizes = [dims for dims in SUPPORTED_TILE_SIZES if dims != (16, 32)]
     # 2/4/8x32 differ from 1x32 only in unpack/pack face stride and descriptor y_dim; their math
-    # matches 1x32, so they run on one math combo (Elwadd, no direct indexing) per format and dest_acc.
+    # matches 1x32, so they run on one math combo (Elwadd) per format and dest_acc.
     # Perf keeps the same filter; the mixed perf-only pairs are checked at 32x32 only.
-    if (
-        mathop != MathOperation.Elwadd
-        or enable_direct_indexing
-        or formats not in ELTWISE_FORMATS
-    ):
+    if mathop != MathOperation.Elwadd or formats not in ELTWISE_FORMATS:
         tile_sizes = [
             dims for dims in tile_sizes if dims not in ((2, 32), (4, 32), (8, 32))
         ]
@@ -258,20 +224,12 @@ ELTWISE_FORMATS = (
     math_fidelity=lambda formats, mathop: get_valid_math_fidelities(formats, mathop),
     dest_sync=lambda: quasar_dest_sync_modes(is_perf=False),
     dest_acc=eltwise_binary_dest_acc,
-    enable_direct_indexing=lambda formats, mathop, math_fidelity, dest_sync: eltwise_binary_direct_indexing(
-        formats,
-        mathop,
-        math_fidelity,
-        dest_sync,
-        is_perf=False,
-    ),
     tile_dimensions=runtime(
-        lambda formats, mathop, math_fidelity, dest_sync, enable_direct_indexing: eltwise_binary_tile_dimensions(
+        lambda formats, mathop, math_fidelity, dest_sync: eltwise_binary_tile_dimensions(
             formats,
             mathop,
             math_fidelity,
             dest_sync,
-            enable_direct_indexing,
             is_perf=False,
         )
     ),
@@ -295,7 +253,6 @@ def test_eltwise_binary(
     input_dimensions,
     acc_to_dest,
     tile_dimensions,
-    enable_direct_indexing,
     run_types,
     loop_factor,
     boot_mode=BootMode.DEFAULT,
@@ -382,7 +339,6 @@ def test_eltwise_binary(
             MATH_OP(mathop=mathop),
             DEST_SYNC(dest_sync),
             ACC_TO_DEST(acc_to_dest),
-            ENABLE_DIRECT_INDEXING(enable_direct_indexing),
             # This kernel is a plain binary op: no broadcast and no dest reuse. Stated here so
             # the perf CSV carries the same columns as the other eltwise binary families.
             BROADCAST_TYPE(BroadcastType.None_),
@@ -509,7 +465,6 @@ def test_eltwise_binary_float32_quasar(
         input_dimensions,
         acc_to_dest,
         (32, 32),
-        False,
         [PerfRunType.L1_TO_L1],
         1,
     )
@@ -544,7 +499,6 @@ def test_eltwise_binary_dest_depth_quasar(
         input_dimensions,
         False,
         (32, 32),
-        False,
         [PerfRunType.L1_TO_L1],
         1,
     )
@@ -575,7 +529,6 @@ def test_eltwise_binary_nx16_quasar(
         input_dimensions,
         False,  # acc_to_dest
         tile_dimensions,
-        False,  # enable_direct_indexing
         [PerfRunType.L1_TO_L1],
         1,
     )
@@ -615,7 +568,6 @@ def test_eltwise_binary_run_twice_quasar(
         input_dimensions,
         False,
         (32, 32),
-        False,
         [PerfRunType.L1_TO_L1],
         1,
         run_twice=True,
@@ -663,7 +615,6 @@ def test_eltwise_binary_reinit_quasar(
         input_dimensions,
         False,
         (32, 32),
-        False,
         [PerfRunType.L1_TO_L1],
         1,
         run_twice=True,
@@ -704,7 +655,6 @@ def test_eltwise_binary_lofi_reinit_quasar(
         input_dimensions,
         False,
         (32, 32),
-        False,
         [PerfRunType.L1_TO_L1],
         1,
         lofi_between_runs=True,

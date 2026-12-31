@@ -205,7 +205,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // formats. Float16 and Float32 are their own Dest source format.
                     _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(dest_src_format, dest_src_format);
                 }
-                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(src_a_format, src_b_format, tensor_shape);
+                constexpr bool REUSE_MOVE_FREE = REUSE_DEST_TYPE == EltwiseBinaryReuseDestType::DEST_TO_SRCA && !is_fp32_dest_acc_en &&
+                                                 (ELTWISE_BINARY_OP == EltwiseBinaryType::ELWADD || ELTWISE_BINARY_OP == EltwiseBinaryType::ELWSUB);
+                _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, REUSE_MOVE_FREE>(src_a_format, src_b_format, tensor_shape);
                 for (int block = 0; block < num_blocks; block++)
                 {
                     for (int n = 0; n < num_tiles_accum; n++)
@@ -213,7 +215,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         for (int tile = 0; tile < tiles_in_block; tile++)
                         {
                             const int global_tile_idx = block * tiles_in_block + tile;
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE>(global_tile_idx, tensor_shape);
+                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, MATH_FIDELITY, REUSE_DEST_TYPE, REUSE_MOVE_FREE>(global_tile_idx, tensor_shape);
                         }
                     }
                 }

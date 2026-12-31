@@ -47,7 +47,7 @@ inline void llk_math_eltwise_binary_init(const std::uint32_t acc_to_dest = 0) {
 
 /**
  * @brief Dest tile `dst_index` = SrcA [op] SrcB (broadcast per the init). clear_fp32_dst_acc: unused on Quasar.
- * @tparam math_fidelity: Same value as the init; the LLK asserts on a HiFi / LoFi mismatch.
+ * @tparam math_fidelity: Same value as the init; nothing checks that they match.
  */
 template <
     ckernel::experimental::LLKMemDescriptor DESC_A,
