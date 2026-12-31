@@ -664,7 +664,11 @@ def presets() -> list[Preset]:
 
 
 def get_preset(name: str) -> Preset:
-    """The preset registered as *name*; ``ValueError`` naming the registered ones when there is none."""
+    """The preset registered as *name* (loading plug-ins first); ``ValueError`` naming the registered ones when there
+    is none."""
+    from .plugins import load_plugins
+
+    load_plugins()
     with _lock:
         _load_builtins()
         if isinstance(name, str) and name in _PRESETS:
@@ -675,7 +679,10 @@ def get_preset(name: str) -> Preset:
 
 def find_presets(model: str, device_type: str, method: str, *, strategy: Optional[str] = None) -> list[Preset]:
     """The presets that train *model* (a hub id, or a local directory: ``Preset.covers``) on *device_type* with
-    *method* (``lora`` or ``full``), optionally filtered to *strategy*."""
+    *method* (``lora`` or ``full``), optionally filtered to *strategy* (loading plug-ins first)."""
+    from .plugins import load_plugins
+
+    load_plugins()
     wanted_device = device_type.strip().lower()
     wanted_strategy = strategy.strip() if strategy is not None else None
     return [

@@ -786,15 +786,30 @@ def test_a_plugin_registers_its_presets(registry, tmp_path, monkeypatch):
         "for path in sorted((Path(__file__).parent / 'presets').glob('*.yaml')):\n"
         "    register_preset(path)\n"
     )
+    name_get = f"bringup_get_{uuid.uuid4().hex[:8]}"
+    (tmp_path / "presets_get").mkdir()
+    preset_get = {**PRESET, "preset": {**PRESET["preset"], "name": "test/plugin-get-lora"}}
+    (tmp_path / "presets_get" / "two.yaml").write_text(yaml.safe_dump(preset_get))
+    (tmp_path / f"{name_get}.py").write_text(
+        "from pathlib import Path\n"
+        "from ttml.jobs import register_preset\n"
+        "register_preset(Path(__file__).parent / 'presets_get' / 'two.yaml')\n"
+    )
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
-        # Standalone apply_preset discovers plug-ins from TTML_JOBS_PLUGINS without an explicit load_plugins() call.
+        # Standalone find_presets() discovers plug-ins from TTML_JOBS_PLUGINS without an explicit load_plugins() call.
         monkeypatch.setenv("TTML_JOBS_PLUGINS", name)
+        found = find_presets("org/model", "p150", "lora", strategy="sft")
+        assert [p.name for p in found] == ["test/two-devices-lora"]
         merged = apply_preset("test/two-devices-lora", _job())
         assert merged["transformer_config"]["runner_type"] == "memory_efficient"
-        assert get_preset("test/two-devices-lora").source.endswith("one.yaml")
+
+        # Standalone get_preset() also discovers plug-ins from TTML_JOBS_PLUGINS directly.
+        monkeypatch.setenv("TTML_JOBS_PLUGINS", name_get)
+        assert get_preset("test/plugin-get-lora").source.endswith("two.yaml")
     finally:
         sys.modules.pop(name, None)
+        sys.modules.pop(name_get, None)
 
 
 def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsys, expect_error):
