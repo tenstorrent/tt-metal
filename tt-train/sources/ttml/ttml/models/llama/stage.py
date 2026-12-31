@@ -7,6 +7,8 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import ttml
+import ttnn
+from ttml.common.utils import validate_positive_int
 from ttml.distributed.pipeline import StagePartition
 from ttml.modules import ModuleDict
 
@@ -95,6 +97,19 @@ class LlamaStage(_LlamaBase):
 
         if config.weight_tying == WeightTyingType.Enabled and self.has_embedding:
             self.tok_emb.weight = self.fc.weight
+
+    def activation_spec(self, micro_batch_size: int, seq_len: int) -> ttnn.TensorSpec:
+        """Hidden states and their gradients share this spec at every pipeline boundary."""
+        micro_batch_size = validate_positive_int(micro_batch_size, what="micro_batch_size")
+        seq_len = validate_positive_int(seq_len, what="seq_len")
+        if seq_len > self.config.max_position_embeddings:
+            raise ValueError(f"seq_len={seq_len} exceeds max_position_embeddings={self.config.max_position_embeddings}")
+        return ttnn.TensorSpec(
+            shape=ttnn.Shape((micro_batch_size, 1, seq_len, self.config.hidden_size)),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            buffer_type=ttnn.BufferType.DRAM,
+        )
 
     @property
     def num_chunks(self) -> int:
