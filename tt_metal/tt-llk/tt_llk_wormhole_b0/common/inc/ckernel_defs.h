@@ -419,6 +419,15 @@ enum class BinaryOp : std::uint8_t
     DEQUANT_INT8              = 60,
     // _float_to_int32_positive_ on raw fp32 words (in0 -> out), the conversion inside the pow kernels.
     FLOAT_TO_INT32_POSITIVE = 61,
+    // The <op>_bw_tile backward kernels: x in Dest tile idst, grad in idst + 1, result in place. Blackhole's values.
+    ACOS_BW        = 101,
+    ASIN_BW        = 102,
+    ASINH_BW       = 103,
+    ELU_BW         = 106,
+    HARDSIGMOID_BW = 112,
+    HARDSWISH_BW   = 113,
+    LOGIT_BW       = 121,
+    SIGMOID_BW     = 128,
 };
 
 enum class PackMode : std::uint8_t
