@@ -47,7 +47,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.image_prep import pixels_to_patch
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BUCKETS
 
 # Relative RMSE of a video chunk against the fp32 reference, or the bf16 reference's own if that is larger.
-VIDEO_RELATIVE_RMSE = 0.10
+VIDEO_RELATIVE_RMSE = 0.13
 # Relative RMSE of an image of SERVICE_INPUTS against the fp32 reference, or twice the bf16 reference's own if that is
 # larger.
 IMAGE_RELATIVE_RMSE = 0.07

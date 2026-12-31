@@ -373,6 +373,7 @@ def test_full_size_model_trace(mesh_device, config, reference, saved, image_grid
 @CI
 @RING_TRACE
 @REAL
+@pytest.mark.timeout(600)  # estimate for the CI Galaxy
 def test_model_trace_perf(mesh_device, config, reference):
     """The full model traced as the service traces it, timed in every bucket on its PERF_CASES. For time only: no saved
     outputs, no output checks. Asserts each time per replay (the encoder trace, then the merge-and-project trace of the
