@@ -32,6 +32,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .http_client import http_json
 
 VALID_PROTOCOLS = ("auto", "sglang", "openai")
+RESOLVED_PROTOCOLS = ("sglang", "openai")
 
 _GENERATION_ENDPOINT_SUFFIXES = (
     "/v1/chat/completions",
@@ -62,9 +63,19 @@ def resolve_protocol(worker_url: str, protocol: str = "auto") -> str:
     kind = str(protocol).lower().strip()
     if kind not in VALID_PROTOCOLS:
         raise ValueError(f"Unsupported protocol={protocol!r}; expected one of {VALID_PROTOCOLS}")
+    is_openai_endpoint = trimmed.endswith(("/v1/completions", "/v1"))
+    is_sglang_endpoint = trimmed.endswith("/generate")
+    if kind == "openai" and is_sglang_endpoint:
+        raise ValueError(
+            f"Conflicting worker_url={worker_url!r} and protocol='openai': URL targets SGLang /generate endpoint."
+        )
+    if kind == "sglang" and is_openai_endpoint:
+        raise ValueError(
+            f"Conflicting worker_url={worker_url!r} and protocol='sglang': URL targets OpenAI /v1 endpoint."
+        )
     if kind != "auto":
         return kind
-    if trimmed.endswith("/v1/completions") or trimmed.endswith("/v1"):
+    if is_openai_endpoint:
         return "openai"
     return "sglang"
 
@@ -118,8 +129,9 @@ def build_generate_request(
     }
     if "top_k" in sampling_params and sampling_params["top_k"] is not None:
         payload["top_k"] = int(sampling_params["top_k"])
-    if sampling_params.get("stop"):
-        payload["stop"] = list(sampling_params["stop"])
+    stop = sampling_params.get("stop")
+    if stop:
+        payload["stop"] = [stop] if isinstance(stop, str) else list(stop)
     if sampling_params.get("stop_token_ids"):
         payload["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]
     return url, payload, resolved
@@ -191,6 +203,29 @@ def parse_generate_response(
     return output_ids, logprobs, version
 
 
+def _parse_logprob_entry(
+    value: Any,
+    *,
+    idx: int,
+    endpoint: str,
+    mask_null_logprobs: bool,
+) -> Tuple[float, float, bool]:
+    """Parse one token logprob into ``(logprob, loss_mask_value, is_masked)``."""
+    if isinstance(value, bool):
+        raise RuntimeError(f"{endpoint} invalid logprob at index {idx}: {value!r}")
+    if value is None:
+        if not mask_null_logprobs:
+            raise RuntimeError(
+                f"{endpoint} received null logprob at token index {idx} "
+                "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
+            )
+        return 0.0, 0.0, True
+    try:
+        return float(value), 1.0, False
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"{endpoint} invalid logprob at index {idx}: {value!r}") from exc
+
+
 def _parse_generate_response_impl(
     resp: Dict[str, Any],
     *,
@@ -200,7 +235,11 @@ def _parse_generate_response_impl(
     if not isinstance(resp, dict):
         raise RuntimeError(f"Expected JSON object response, got {type(resp).__name__}")
 
-    if protocol == "sglang":
+    kind = str(protocol).lower().strip()
+    if kind not in RESOLVED_PROTOCOLS:
+        raise ValueError(f"Unsupported response protocol={protocol!r}; expected one of {RESOLVED_PROTOCOLS}")
+
+    if kind == "sglang":
         if "output_ids" not in resp or not isinstance(resp["output_ids"], list):
             raise RuntimeError(f"/generate response missing list field 'output_ids': {resp!r}")
         output_ids = [_parse_int_not_bool(t, field_name="output_ids[]") for t in resp["output_ids"]]
@@ -222,7 +261,7 @@ def _parse_generate_response_impl(
         has_masked = False
         for idx, item in enumerate(raw_lps):
             if isinstance(item, (list, tuple)):
-                if len(item) < 1 or isinstance(item[0], bool):
+                if len(item) < 1:
                     raise RuntimeError(f"/generate invalid logprob entry at index {idx}: {item!r}")
                 if len(item) >= 2 and item[1] is not None:
                     tok_id = _parse_int_not_bool(item[1], field_name=f"output_token_logprobs[{idx}][1]")
@@ -230,33 +269,15 @@ def _parse_generate_response_impl(
                         raise RuntimeError(
                             f"/generate token_id mismatch at index {idx}: logprob token {tok_id} != output_ids[{idx}] {output_ids[idx]}"
                         )
-                if item[0] is None:
-                    if not mask_null_logprobs:
-                        raise RuntimeError(
-                            f"/generate received null logprob at token index {idx} "
-                            "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
-                        )
-                    logprobs.append(0.0)
-                    loss_mask.append(0.0)
-                    has_masked = True
-                else:
-                    logprobs.append(float(item[0]))
-                    loss_mask.append(1.0)
+                raw_lp = item[0]
             else:
-                if isinstance(item, bool):
-                    raise RuntimeError(f"/generate invalid scalar logprob at index {idx}: {item!r}")
-                if item is None:
-                    if not mask_null_logprobs:
-                        raise RuntimeError(
-                            f"/generate received null logprob at token index {idx} "
-                            "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
-                        )
-                    logprobs.append(0.0)
-                    loss_mask.append(0.0)
-                    has_masked = True
-                else:
-                    logprobs.append(float(item))
-                    loss_mask.append(1.0)
+                raw_lp = item
+            lp, mask_val, masked = _parse_logprob_entry(
+                raw_lp, idx=idx, endpoint="/generate", mask_null_logprobs=mask_null_logprobs
+            )
+            logprobs.append(lp)
+            loss_mask.append(mask_val)
+            has_masked = has_masked or masked
 
         raw_ver = meta.get("weight_version")
         if raw_ver is None:
@@ -331,20 +352,12 @@ def _parse_generate_response_impl(
     loss_mask = []
     has_masked = False
     for idx, x in enumerate(raw_token_lps):
-        if isinstance(x, bool):
-            raise RuntimeError(f"/v1/completions invalid logprob at index {idx}: {x!r}")
-        if x is None:
-            if not mask_null_logprobs:
-                raise RuntimeError(
-                    f"/v1/completions received null logprob at token index {idx} "
-                    "(forced or rewritten non-sampled token); cannot train on unmasked null logprobs"
-                )
-            logprobs.append(0.0)
-            loss_mask.append(0.0)
-            has_masked = True
-        else:
-            logprobs.append(float(x))
-            loss_mask.append(1.0)
+        lp, mask_val, masked = _parse_logprob_entry(
+            x, idx=idx, endpoint="/v1/completions", mask_null_logprobs=mask_null_logprobs
+        )
+        logprobs.append(lp)
+        loss_mask.append(mask_val)
+        has_masked = has_masked or masked
 
     meta = resp.get("meta_info") if isinstance(resp.get("meta_info"), dict) else {}
     nvext = resp.get("nvext") if isinstance(resp.get("nvext"), dict) else choice.get("nvext")
@@ -390,24 +403,3 @@ def generate_tokens_with_mask(
     )
     resp = http_json(url, payload, method="POST", timeout_s=timeout_s, strict_json=True)
     return parse_generate_response_with_mask(resp, protocol=resolved)
-
-
-def generate_tokens(
-    worker_url: str,
-    input_ids: Sequence[int],
-    sampling_params: Dict[str, Any],
-    *,
-    protocol: str = "auto",
-    model_name: Optional[str] = None,
-    timeout_s: float = 300.0,
-) -> Tuple[List[int], List[float], int]:
-    """Send one completion request and parse ``(output_ids, logprobs, weight_version)``."""
-    url, payload, resolved = build_generate_request(
-        worker_url,
-        input_ids,
-        sampling_params,
-        protocol=protocol,
-        model_name=model_name,
-    )
-    resp = http_json(url, payload, method="POST", timeout_s=timeout_s, strict_json=True)
-    return parse_generate_response(resp, protocol=resolved)

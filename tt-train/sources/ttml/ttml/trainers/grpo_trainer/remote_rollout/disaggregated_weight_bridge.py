@@ -30,7 +30,7 @@ Rollout side (:class:`DisaggregatedWeightReceiver`):
 from __future__ import annotations
 
 import errno
-import http.client
+import json
 import logging
 import time
 import urllib.error
@@ -39,7 +39,7 @@ from typing import Any, Dict, List, Mapping, Optional, Protocol, Sequence, runti
 
 import ttnn
 
-from .http_client import http_json, wait_for_http_health
+from .http_client import HttpStatusError, http_json, wait_for_http_health
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -236,19 +236,24 @@ class HttpTransferServiceClient:
                 expected_status=200,
                 strict_json=True,
             )
+        except HttpStatusError as exc:
+            try:
+                err_json = json.loads(exc.body) if exc.body.strip() else {}
+            except json.JSONDecodeError:
+                err_json = {}
+            if exc.status == 202:
+                # HTTP 202 Accepted implies asynchronous execution; stay fail-closed unless explicitly settled.
+                is_settled = isinstance(err_json, dict) and err_json.get("settled") is True
+            else:
+                is_settled = not (isinstance(err_json, dict) and err_json.get("settled") is False)
+            raise TransferMigrationError(str(exc), settled=is_settled) from exc
         except RuntimeError as exc:
             cause = exc.__cause__
-            if isinstance(cause, urllib.error.HTTPError):
-                msg_compact = str(exc).replace(" ", "")
-                is_settled = '"settled":false' not in msg_compact
-            elif (
-                cause is None
-                or _is_connection_refused(cause)
-                or not isinstance(cause, (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException))
-            ):
-                is_settled = True
-            else:
-                is_settled = False
+            is_settled = (
+                (cause is not None and _is_connection_refused(cause))
+                or isinstance(cause, json.JSONDecodeError)
+                or (cause is None and "non-object JSON" in str(exc))
+            )
             raise TransferMigrationError(str(exc), settled=is_settled) from exc
 
         if resp_json.get("settled") is False:
@@ -295,14 +300,15 @@ class HttpTransferServiceClient:
                 status = parsed.get("status")
                 if settled is True or (settled is not False and status in ("SUCCESSFUL", "FAILED", "CANCELLED")):
                     return True
-            except RuntimeError as exc:
-                cause = exc.__cause__
-                if isinstance(cause, urllib.error.HTTPError) and cause.code in (404, 405):
+            except HttpStatusError as exc:
+                if exc.status in (404, 405):
                     raise RuntimeError(
                         f"Transfer service at {self.transfer_url} does not expose GET /migrations/{migration_id} "
-                        f"(HTTP {cause.code}); stop the transfer service and call "
+                        f"(HTTP {exc.status}); stop the transfer service and call "
                         f"abandon_unsettled_migration(confirmed_stopped=True) to clear the fence."
-                    ) from cause
+                    ) from exc
+            except RuntimeError:
+                pass
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:

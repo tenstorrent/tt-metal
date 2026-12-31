@@ -43,13 +43,13 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple, Union, runtime_checkable
+from typing import Any, Dict, List, Mapping, Optional, Protocol, Tuple, runtime_checkable
 
 from ttml.common.utils import repeat_interleave
 
 from .disaggregated_weight_bridge import DisaggregatedWeightSender, WeightTransferStats
 from .http_client import http_json, wait_for_http_health
-from .http_rollout_codec import generate_tokens_with_mask, resolve_protocol, service_root_url
+from .http_rollout_codec import _parse_int_not_bool, generate_tokens_with_mask, resolve_protocol, service_root_url
 
 logger = logging.getLogger(__name__)
 
@@ -80,6 +80,11 @@ class WeightSyncClient(Protocol):
     integer ``wire_version`` attribute (such as :class:`HttpSyncStats`).
     """
 
+    @property
+    def committed_version(self) -> Optional[Tuple[int, int]]:
+        """Most recently committed ``(logical_version, wire_version)`` pair, or ``None``."""
+        ...
+
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
         """Push ``hf_dict`` for logical ``version`` and return the committed ``wire_version`` or stats."""
         ...
@@ -87,6 +92,11 @@ class WeightSyncClient(Protocol):
     def close(self) -> None:
         """Release any resources held by the weight-sync transport."""
         ...
+
+
+def _check_control_response(endpoint: str, resp: Dict[str, Any]) -> None:
+    if resp.get("status") == "error" or resp.get("ok") is False:
+        raise RuntimeError(f"{endpoint} reported failure: {resp!r}")
 
 
 def _extract_wire_version(result: Any) -> int:
@@ -143,6 +153,13 @@ class DisaggregatedHttpWeightSync:
         self._last_wire_version: int = 0
         self.sync_history: List[HttpSyncStats] = []
 
+    @property
+    def committed_version(self) -> Optional[Tuple[int, int]]:
+        """Most recently committed ``(logical_version, wire_version)`` pair, or ``None``."""
+        if not self._pushed_once:
+            return None
+        return (self._last_logical_version, self._last_wire_version)
+
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
         """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
@@ -159,28 +176,33 @@ class DisaggregatedHttpWeightSync:
             strict_json=True,
         )
         pause_s = time.perf_counter() - t0
+        # Check error payload before entering try so a rejected pause never triggers a spurious resume.
+        _check_control_response("/pause_generation", pause_resp)
 
         commit_attempted = False
         wire_version = version
         try:
-            raw_slot = pause_resp.get("landing_slot")
-            if isinstance(raw_slot, bool) or raw_slot is None:
-                raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
-            landing_slot = int(raw_slot)
+            landing_slot = _parse_int_not_bool(
+                pause_resp.get("landing_slot"), field_name="/pause_generation landing_slot"
+            )
+            if landing_slot < 0:
+                raise RuntimeError(
+                    f"/pause_generation returned negative 'landing_slot': {landing_slot!r} ({pause_resp!r})"
+                )
 
-            if not self._pushed_once:
-                remote_ver = pause_resp.get("weight_version")
-                if remote_ver is not None:
-                    if isinstance(remote_ver, bool):
-                        raise RuntimeError(f"/pause_generation returned invalid bool 'weight_version': {pause_resp!r}")
-                    pending_offset = max(0, int(remote_ver) + 1 - version)
-                else:
-                    pending_offset = 0
-            else:
-                pending_offset = self._version_offset
-                if version + pending_offset <= self._last_wire_version:
-                    pending_offset = self._last_wire_version + 1 - version
-            wire_version = version + pending_offset
+            raw_remote_ver = pause_resp.get("weight_version")
+            remote_ver: Optional[int] = (
+                None
+                if raw_remote_ver is None
+                else _parse_int_not_bool(raw_remote_ver, field_name="/pause_generation weight_version")
+            )
+            candidates = [version + self._version_offset]
+            if self._pushed_once:
+                candidates.append(self._last_wire_version + 1)
+            if remote_ver is not None:
+                candidates.append(remote_ver + 1)
+            wire_version = max(candidates)
+            pending_offset = wire_version - version
 
             transfer_stats = self.weight_sender.send_weights(hf_dict, dst_slot=landing_slot)
 
@@ -192,8 +214,7 @@ class DisaggregatedHttpWeightSync:
                 method="POST",
                 timeout_s=self._request_timeout_s,
             )
-            if commit_resp.get("status") == "error" or commit_resp.get("ok") is False:
-                raise RuntimeError(f"/commit_weights reported failure: {commit_resp!r}")
+            _check_control_response("/commit_weights", commit_resp)
             commit_s = time.perf_counter() - t0
 
             # Record committed version immediately so post-commit failures never reuse wire_version.
@@ -209,8 +230,7 @@ class DisaggregatedHttpWeightSync:
                 method="POST",
                 timeout_s=self._request_timeout_s,
             )
-            if flush_resp.get("status") == "error" or flush_resp.get("ok") is False:
-                raise RuntimeError(f"/flush_cache reported failure: {flush_resp!r}")
+            _check_control_response("/flush_cache", flush_resp)
             flush_s = time.perf_counter() - t0
         except BaseException:
             if not commit_attempted:
@@ -236,12 +256,13 @@ class DisaggregatedHttpWeightSync:
             raise
 
         t0 = time.perf_counter()
-        http_json(
+        resume_resp = http_json(
             f"{self.control_url}/resume_generation",
             {},
             method="POST",
             timeout_s=self._request_timeout_s,
         )
+        _check_control_response("/resume_generation", resume_resp)
         resume_s = time.perf_counter() - t0
 
         total_s = time.perf_counter() - t_all
@@ -306,6 +327,10 @@ class HttpRolloutClient:
     ) -> None:
         if weight_sync is not None and weight_sender is not None:
             raise ValueError("Pass either weight_sync or weight_sender, not both")
+        if weight_sync is not None and control_url is not None:
+            raise ValueError(
+                "Pass control_url directly on weight_sync rather than on HttpRolloutClient when weight_sync is supplied"
+            )
         if isinstance(num_generations, bool) or not isinstance(num_generations, int) or num_generations < 1:
             raise ValueError(f"num_generations must be an int >= 1, got {num_generations!r}")
         if (
@@ -320,23 +345,25 @@ class HttpRolloutClient:
             raise ValueError(f"max_workers must be an int >= 1, got {max_workers!r}")
 
         self.worker_url = worker_url.rstrip("/")
-        self._worker_root_url = service_root_url(self.worker_url)
-        self.control_url = (control_url or self._worker_root_url).rstrip("/")
         self.protocol = resolve_protocol(self.worker_url, protocol)
         self.model_name = model_name
 
-        if weight_sync is None and weight_sender is not None:
-            weight_sync = DisaggregatedHttpWeightSync(
-                weight_sender=weight_sender,
-                worker_url=self.worker_url,
-                control_url=self.control_url,
-                request_timeout_s=float(request_timeout_s),
-            )
+        if weight_sync is None:
+            resolved_control_url = (control_url or service_root_url(self.worker_url)).rstrip("/")
+            if weight_sender is not None:
+                weight_sync = DisaggregatedHttpWeightSync(
+                    weight_sender=weight_sender,
+                    worker_url=self.worker_url,
+                    control_url=resolved_control_url,
+                    request_timeout_s=float(request_timeout_s),
+                )
+            self.control_url: Optional[str] = resolved_control_url
+        else:
+            self.control_url = getattr(weight_sync, "control_url", None)
+
         self.weight_sync: Optional[WeightSyncClient] = weight_sync
         self.weight_sender: Optional[DisaggregatedWeightSender] = (
-            weight_sender
-            if weight_sender is not None
-            else (weight_sync.weight_sender if isinstance(weight_sync, DisaggregatedHttpWeightSync) else None)
+            weight_sender if weight_sender is not None else getattr(weight_sync, "weight_sender", None)
         )
 
         self._num_generations = num_generations
@@ -416,6 +443,16 @@ class HttpRolloutClient:
             )
         return completions, token_logprobs, batch_version, loss_mask
 
+    def _sync_committed_version_from_transport(self) -> None:
+        committed = getattr(self.weight_sync, "committed_version", None)
+        if committed is None:
+            return
+        logical_v, wire_v = committed
+        self._last_logical_version = logical_v
+        self._last_wire_version = wire_v
+        self._version_offset = wire_v - logical_v
+        self._pushed_once = True
+
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> Any:
         """Delegate weight push for logical ``version`` to :attr:`weight_sync`."""
         if self.weight_sync is None:
@@ -426,11 +463,7 @@ class HttpRolloutClient:
         try:
             result = self.weight_sync.send_weights(hf_dict, version=version)
         except BaseException:
-            if isinstance(self.weight_sync, DisaggregatedHttpWeightSync) and self.weight_sync._pushed_once:
-                self._version_offset = self.weight_sync._version_offset
-                self._last_logical_version = self.weight_sync._last_logical_version
-                self._last_wire_version = self.weight_sync._last_wire_version
-                self._pushed_once = True
+            self._sync_committed_version_from_transport()
             raise
 
         wire_version = _extract_wire_version(result)

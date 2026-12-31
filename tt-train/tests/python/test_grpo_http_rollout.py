@@ -9,8 +9,9 @@ from __future__ import annotations
 import http.client
 import json
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 import pytest
@@ -29,8 +30,6 @@ from ttml.trainers.grpo_trainer.remote_rollout import (
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import (
     SyncRemoteRolloutBatchSource,
 )
-
-pytestmark = pytest.mark.requires_device
 
 
 def _device() -> ttnn.MeshDevice:
@@ -59,7 +58,9 @@ def _make_tiny_llama() -> Llama:
     )
 
 
-def test_http_client_json_and_error_handling(expect_error):
+def test_http_client_json_and_error_handling(monkeypatch, expect_error):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
     recorded: List[Tuple[str, str, bytes]] = []
 
     class _Handler(BaseHTTPRequestHandler):
@@ -68,7 +69,10 @@ def test_http_client_json_and_error_handling(expect_error):
 
         def do_GET(self) -> None:  # noqa: N802
             recorded.append(("GET", self.path, b""))
-            if self.path == "/get_json":
+            if self.path == "/health":
+                body = json.dumps({"status": "ok"}).encode("utf-8")
+                self.send_response(200)
+            elif self.path == "/get_json":
                 body = json.dumps({"ok": True}).encode("utf-8")
                 self.send_response(200)
             elif self.path == "/empty":
@@ -108,21 +112,31 @@ def test_http_client_json_and_error_handling(expect_error):
 
     srv, thread, base_url = _serve_http(_Handler)
     try:
+        # Both http_json and wait_for_http_health bypass HTTP_PROXY for loopback URLs.
         assert http_client.http_json(f"{base_url}/get_json", method="get") == {"ok": True}
         assert http_client.http_json(f"{base_url}/echo", payload=None, method="post") == {}
         assert http_client.http_json(f"{base_url}/echo", {"a": 1}, method="POST") == {"a": 1}
         assert http_client.http_json(f"{base_url}/empty", method="GET") == {}
         assert http_client.http_json(f"{base_url}/plain", method="GET") == {"raw": "cache flushed"}
+        assert http_client.wait_for_http_health(base_url, timeout_s=2.0, poll_interval_s=0.01) == {"status": "ok"}
 
         with expect_error(RuntimeError, "invalid JSON"):
             http_client.http_json(f"{base_url}/plain", method="GET", strict_json=True)
         with expect_error(RuntimeError, "non-object JSON"):
             http_client.http_json(f"{base_url}/non_dict", method="GET")
-        with expect_error(RuntimeError, "Unexpected HTTP 202"):
+        try:
             http_client.http_json(f"{base_url}/accepted", method="GET")
+            raise AssertionError("Expected HttpStatusError for HTTP 202")
+        except http_client.HttpStatusError as exc:
+            assert exc.status == 202
+            assert exc.body == '{"queued": true}'
         assert http_client.http_json(f"{base_url}/accepted", method="GET", expected_status=202) == {"queued": True}
-        with expect_error(RuntimeError, "HTTP 500"):
+        try:
             http_client.http_json(f"{base_url}/fail", {"x": 1}, method="POST")
+            raise AssertionError("Expected HttpStatusError for HTTP 500")
+        except http_client.HttpStatusError as exc:
+            assert exc.status == 500
+            assert exc.body == "server error"
         with expect_error(ValueError, "timeout_s"):
             http_client.http_json(f"{base_url}/get_json", method="GET", timeout_s=0)
         with expect_error((ValueError, http.client.InvalidURL), "port"):
@@ -130,6 +144,51 @@ def test_http_client_json_and_error_handling(expect_error):
 
         assert recorded[0] == ("GET", "/get_json", b"")
         assert recorded[1] == ("POST", "/echo", b"{}")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_http_transfer_service_client_migrate_fencing():
+    """HttpTransferServiceClient.migrate() stays fail-closed on HTTP 202 and whitespace JSON."""
+    response_cfg: Dict[str, Any] = {"status": 202, "body": b'{"settled": false}'}
+
+    class _MigrateHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            _ = self.rfile.read(n) if n else b""
+            body = response_cfg["body"]
+            self.send_response(response_cfg["status"])
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv, thread, base_url = _serve_http(_MigrateHandler)
+    try:
+        client = bridge.HttpTransferServiceClient(base_url, http_timeout_s=5.0)
+        cases = [
+            (202, b'{"settled": false}', False),
+            (202, b'{"status": "ACCEPTED"}', False),
+            (202, b'{"settled": true}', True),
+            (500, b'{"settled":\nfalse}', False),
+            (500, b'{"settled":\tfalse}', False),
+            (400, b'{"detail": {"settled": false}}', True),
+            (500, b"boom", True),
+        ]
+        for idx, (status_code, body, expected_settled) in enumerate(cases, start=1):
+            response_cfg["status"] = status_code
+            response_cfg["body"] = body
+            try:
+                client.migrate(session_id=1, migration_id=idx, src_slot=0, dst_slot=0)
+                raise AssertionError(f"Expected TransferMigrationError for status={status_code} body={body!r}")
+            except bridge.TransferMigrationError as exc:
+                assert exc.settled is expected_settled, (
+                    f"status={status_code} body={body!r}: expected settled={expected_settled}, got {exc.settled}"
+                )
     finally:
         srv.shutdown()
         srv.server_close()
@@ -204,7 +263,7 @@ def test_http_rollout_codec_sglang_and_openai_validation(expect_error):
     url, payload, kind = http_rollout_codec.build_generate_request(
         "http://127.0.0.1:8000",
         [1, 2, 3],
-        {"max_new_tokens": 8, "temperature": 0.7, "top_k": 16, "top_p": 0.9, "n": 1},
+        {"max_new_tokens": 8, "temperature": 0.7, "top_k": 16, "top_p": 0.9, "n": 1, "stop": "<|im_end|>"},
         protocol="openai",
         model_name="llama-test",
     )
@@ -212,6 +271,41 @@ def test_http_rollout_codec_sglang_and_openai_validation(expect_error):
     assert payload["prompt"] == [1, 2, 3]
     assert payload["max_tokens"] == 8
     assert payload["model"] == "llama-test"
+    # Single-string stop sequence must stay intact (not split into individual characters).
+    assert payload["stop"] == ["<|im_end|>"]
+
+    _, payload_stop_list, _ = http_rollout_codec.build_generate_request(
+        "http://127.0.0.1:8000/v1",
+        [1, 2],
+        {"max_new_tokens": 4, "stop": ["<|end|>", "\n"]},
+        protocol="auto",
+    )
+    assert payload_stop_list["stop"] == ["<|end|>", "\n"]
+
+    # Conflicting endpoint + protocol combinations are rejected explicitly.
+    with expect_error(ValueError, "Conflicting"):
+        http_rollout_codec.build_generate_request(
+            "http://127.0.0.1:8000/generate", [1, 2], {"max_new_tokens": 4}, protocol="openai"
+        )
+    with expect_error(ValueError, "Conflicting"):
+        http_rollout_codec.build_generate_request(
+            "http://127.0.0.1:8000/v1", [1, 2], {"max_new_tokens": 4}, protocol="sglang"
+        )
+    with expect_error(ValueError, "Conflicting"):
+        http_rollout_codec.build_generate_request(
+            "http://127.0.0.1:8000/v1/completions", [1, 2], {"max_new_tokens": 4}, protocol="sglang"
+        )
+
+    # Response protocol is validated (case-insensitive, rejecting 'auto' / unknown).
+    assert http_rollout_codec.parse_generate_response(
+        {"output_ids": [10], "meta_info": {"output_token_logprobs": [[-0.2, 10]], "weight_version": 1}},
+        protocol="SGLANG",
+    ) == ([10], [-0.2], 1)
+    for bad_proto in ("auto", "unknown"):
+        with expect_error(ValueError, "Unsupported response protocol"):
+            http_rollout_codec.parse_generate_response({"output_ids": []}, protocol=bad_proto)
+        with expect_error(ValueError, "Unsupported response protocol"):
+            http_rollout_codec.parse_generate_response_with_mask({"output_ids": []}, protocol=bad_proto)
 
     out_ids, lps, ver = http_rollout_codec.parse_generate_response(
         {
@@ -261,7 +355,8 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
     lock = threading.Lock()
     seen_calls: List[Tuple[str, str]] = []
     seen_requests: List[Dict[str, Any]] = []
-    mode = {"protocol": "sglang", "version_mode": "uniform"}
+    mode: Dict[str, Any] = {"protocol": "sglang", "version_mode": "uniform", "null_lp_mode": "none", "hold_s": 0.0}
+    concurrency = {"in_flight": 0, "max_in_flight": 0}
 
     class _WorkerHandler(BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
@@ -280,33 +375,45 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
             n = int(self.headers.get("Content-Length", "0") or "0")
             body = json.loads(self.rfile.read(n).decode("utf-8"))
             with lock:
+                concurrency["in_flight"] += 1
+                if concurrency["in_flight"] > concurrency["max_in_flight"]:
+                    concurrency["max_in_flight"] = concurrency["in_flight"]
                 seen_calls.append(("POST", self.path))
                 seen_requests.append(body)
                 req_idx = len(seen_requests)
-            wver = 0 if mode["version_mode"] == "uniform" else (0 if req_idx % 2 == 1 else 1)
+            try:
+                if mode["hold_s"] > 0:
+                    time.sleep(mode["hold_s"])
+                wver = 0 if mode["version_mode"] == "uniform" else (0 if req_idx % 2 == 1 else 1)
 
-            if self.path == "/generate":
-                p0 = int(body["input_ids"][0])
-                out_ids = [p0 + 10, p0 + 11, p0 + 12, p0 + 13]
-                resp = {
-                    "output_ids": out_ids,
-                    "meta_info": {
-                        "output_token_logprobs": [[-0.25 * (i + 1), tok] for i, tok in enumerate(out_ids)],
-                        "weight_version": wver,
-                    },
-                }
-            else:
-                p0 = int(body["prompt"][0])
-                out_ids = [p0 + 20, p0 + 21]
-                resp = {
-                    "choices": [{"token_ids": out_ids, "logprobs": {"token_logprobs": [-0.1, -0.2]}}],
-                    "nvext": {"weight_version": wver},
-                }
-            raw = json.dumps(resp).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+                if self.path == "/generate":
+                    p0 = int(body["input_ids"][0])
+                    out_ids = [p0 + 10, p0 + 11, p0 + 12, p0 + 13]
+                    lps_entries: List[List[Any]] = [[-0.25 * (i + 1), tok] for i, tok in enumerate(out_ids)]
+                    if mode["null_lp_mode"] == "mixed" and p0 == 1:
+                        lps_entries[0][0] = None
+                    resp = {
+                        "output_ids": out_ids,
+                        "meta_info": {
+                            "output_token_logprobs": lps_entries,
+                            "weight_version": wver,
+                        },
+                    }
+                else:
+                    p0 = int(body["prompt"][0])
+                    out_ids = [p0 + 20, p0 + 21]
+                    resp = {
+                        "choices": [{"token_ids": out_ids, "logprobs": {"token_logprobs": [-0.1, -0.2]}}],
+                        "nvext": {"weight_version": wver},
+                    }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            finally:
+                with lock:
+                    concurrency["in_flight"] -= 1
 
     srv, thread, base_url = _serve_http(_WorkerHandler)
     try:
@@ -364,6 +471,21 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
         assert np.all(scored.rollout.logprobs[:, 4:] == 0.0)
         assert scored.rewards.shape == (4,)
 
+        # End-to-end mixed-batch null logprobs -> loss_mask through HttpRolloutClient and SyncRemoteRolloutBatchSource.
+        mode["null_lp_mode"] = "mixed"
+        masked_batches = list(src)
+        assert len(masked_batches) == 1
+        masked_rollout = masked_batches[0].rollout
+        assert masked_rollout.loss_mask is not None
+        assert masked_rollout.loss_mask.shape == (4, 6)
+        # Rows 0-1 (prompt [1, 2]) had null logprob at token 0; rows 2-3 (prompt [3, 4]) had no nulls.
+        assert np.allclose(masked_rollout.loss_mask[0], [0.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        assert np.allclose(masked_rollout.loss_mask[1], [0.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        assert np.allclose(masked_rollout.loss_mask[2], [1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        assert np.allclose(masked_rollout.loss_mask[3], [1.0, 1.0, 1.0, 1.0, 0.0, 0.0])
+        assert masked_rollout.logprobs[0, 0] == 0.0
+        mode["null_lp_mode"] = "none"
+
         # Mixed versions within a single sync batch must raise.
         mode["version_mode"] = "mixed"
         with expect_error(RuntimeError, "mixed weight versions"):
@@ -386,7 +508,10 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
         assert mask is None
         assert seen_calls[-1] == ("POST", "/v1/completions")
 
-        # max_workers caps in-flight concurrent generation requests.
+        # max_workers caps in-flight concurrent generation requests (verified via handler concurrency counter).
+        concurrency["in_flight"] = 0
+        concurrency["max_in_flight"] = 0
+        mode["hold_s"] = 0.05
         capped_client = http_rollout_client.HttpRolloutClient(
             worker_url=base_url,
             weight_sender=None,
@@ -400,12 +525,15 @@ def test_http_rollout_client_generation_via_sync_remote_rollout_batch_source(exp
         assert len(lps) == 6
         assert ver == 0
         assert mask is None
+        assert 1 <= concurrency["max_in_flight"] <= 2
+        mode["hold_s"] = 0.0
     finally:
         srv.shutdown()
         srv.server_close()
         thread.join(timeout=5.0)
 
 
+@pytest.mark.requires_device
 def test_http_rollout_client_sync_with_real_llama_warm_worker_and_cadence(tmp_path):
     device = _device()
     model = None
@@ -529,6 +657,7 @@ def test_http_rollout_client_sync_with_real_llama_warm_worker_and_cadence(tmp_pa
             thr.join(timeout=5.0)
 
 
+@pytest.mark.requires_device
 def test_http_rollout_client_error_recovery_and_post_commit_flush_safety(tmp_path, expect_error):
     device = _device()
     model = None
@@ -698,7 +827,6 @@ def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
         max_completion_length=4,
     )
     assert c.control_url == "http://127.0.0.1:8000"
-    assert c._worker_root_url == "http://127.0.0.1:8000"
 
     # Fractional float weight_version / token_ids are rejected instead of truncated.
     with expect_error(RuntimeError, "Expected integer"):
@@ -717,14 +845,18 @@ def test_http_rollout_codec_service_root_and_strict_parsing(expect_error):
             protocol="openai",
         )
 
-    # Contradictory token IDs across choice.token_ids and logprobs.token_ids fail closed.
+    # Contradictory token IDs across choice.token_ids, logprobs.token_ids, and logprobs.tokens fail closed.
     with expect_error(RuntimeError, "contradictory token IDs"):
         http_rollout_codec.parse_generate_response(
             {
                 "choices": [
                     {
-                        "token_ids": [10, 11],
-                        "logprobs": {"token_ids": [10, 99], "token_logprobs": [-0.1, -0.2]},
+                        "token_ids": [37],
+                        "logprobs": {
+                            "token_ids": [88],
+                            "tokens": ["token_id:88"],
+                            "token_logprobs": [-1.0],
+                        },
                     }
                 ],
                 "weight_version": 1,
@@ -763,10 +895,20 @@ def test_http_rollout_client_pluggable_weight_sync(expect_error):
         def __init__(self) -> None:
             self.calls: List[Tuple[int, List[str]]] = []
             self.closed = False
+            self._committed: Optional[Tuple[int, int]] = None
+            self.fail_after_commit = False
+
+        @property
+        def committed_version(self) -> Optional[Tuple[int, int]]:
+            return self._committed
 
         def send_weights(self, hf_dict: Any, *, version: int) -> int:
             self.calls.append((version, sorted(hf_dict.keys())))
-            return version + 10
+            wire_v = version + 10
+            self._committed = (version, wire_v)
+            if self.fail_after_commit:
+                raise RuntimeError("post-commit cache flush failed")
+            return wire_v
 
         def close(self) -> None:
             self.closed = True
@@ -824,6 +966,19 @@ def test_http_rollout_client_pluggable_weight_sync(expect_error):
         _, _, ver2, _ = client.remote_generate([[1, 2, 3]])
         assert ver2 == 1
 
+        # Post-push version mismatch in remote_generate() fails closed.
+        active_wire_version["v"] = 10
+        with expect_error(RuntimeError, "expected 1"):
+            client.remote_generate([[1, 2, 3]])
+
+        # Post-commit failure reconciles committed_version via the public WeightSyncClient property.
+        sync_impl.fail_after_commit = True
+        with expect_error(RuntimeError, "post-commit cache flush failed"):
+            client.send_weights({"w": 3}, version=2)
+        assert client._last_logical_version == 2
+        assert client._last_wire_version == 12
+        assert client._version_offset == 10
+
         client.shutdown()
         assert sync_impl.closed is True
 
@@ -836,6 +991,199 @@ def test_http_rollout_client_pluggable_weight_sync(expect_error):
                 num_generations=1,
                 max_completion_length=4,
             )
+
+        # Passing control_url alongside weight_sync is rejected to avoid silent config drift.
+        with expect_error(ValueError, "control_url"):
+            http_rollout_client.HttpRolloutClient(
+                worker_url=f"{base_url}/v1/completions",
+                weight_sync=sync_impl,
+                control_url=base_url,
+                num_generations=1,
+                max_completion_length=4,
+            )
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        thread.join(timeout=5.0)
+
+
+def test_disaggregated_http_weight_sync_v1_url_and_state_machine_edge_cases(expect_error):
+    """Pure-host tests for /v1 root stripping, pause/resume error payloads, float checks, and lost commit replies."""
+    events: List[Tuple[str, str, Any]] = []
+    state: Dict[str, Any] = {"mode": "ok", "wire_version": 0, "slot": 0}
+
+    class _StubSender:
+        def __init__(self) -> None:
+            self.closed = False
+            self.calls: List[int] = []
+
+        def send_weights(self, hf_dict: Any, *, dst_slot: int) -> bridge.WeightTransferStats:
+            self.calls.append(dst_slot)
+            return bridge.WeightTransferStats(
+                migration_id=len(self.calls),
+                dst_slot=dst_slot,
+                total_bytes=1024,
+                num_chunks=1,
+                pad_copy_s=0.001,
+                migrate_rpc_s=0.001,
+                total_s=0.002,
+                rpc_gbps=1.0,
+                effective_gbps=0.5,
+                response={"status": "SUCCESSFUL"},
+            )
+
+        def close(self) -> None:
+            self.closed = True
+
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return None
+
+        def do_GET(self) -> None:  # noqa: N802
+            events.append(("GET", self.path, None))
+            body = json.dumps({"status": "ok"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_POST(self) -> None:  # noqa: N802
+            n = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(n).decode("utf-8")) if n else {}
+            events.append(("POST", self.path, body))
+            mode = state["mode"]
+
+            if self.path == "/pause_generation":
+                if mode == "pause_error_no_slot":
+                    resp: Dict[str, Any] = {"status": "error", "detail": "already paused after failed flush"}
+                elif mode == "pause_ok_false_with_slot":
+                    resp = {"ok": False, "landing_slot": 0, "detail": "paused by operator"}
+                elif mode == "pause_float_slot":
+                    resp = {"status": "ok", "landing_slot": 1.9, "weight_version": state["wire_version"]}
+                elif mode == "pause_float_version":
+                    resp = {"status": "ok", "landing_slot": 0, "weight_version": 2.5}
+                else:
+                    resp = {
+                        "status": "ok",
+                        "landing_slot": 1 - state["slot"],
+                        "weight_version": state["wire_version"],
+                    }
+            elif self.path == "/commit_weights":
+                state["slot"] = int(body["slot"])
+                state["wire_version"] = int(body["weight_version"])
+                if mode == "drop_commit_reply":
+                    # Simulate server applying the commit and dropping the TCP connection before replying.
+                    self.close_connection = True
+                    return
+                resp = {"status": "ok", "weight_version": state["wire_version"]}
+            elif self.path == "/flush_cache":
+                resp = {"status": "ok"}
+            elif self.path == "/resume_generation":
+                if mode == "resume_error":
+                    resp = {"status": "error", "detail": "worker stuck paused"}
+                elif mode == "resume_ok_false":
+                    resp = {"ok": False, "detail": "cannot resume"}
+                else:
+                    resp = {"status": "ok"}
+            else:
+                raw = b"not found"
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            raw = json.dumps(resp).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv, thread, base_url = _serve_http(_Handler)
+    try:
+        v1_url = f"{base_url}/v1"
+
+        # 1. /v1 worker URL strips suffix for /health and all disaggregated sync control/flush endpoints.
+        assert http_rollout_client.wait_for_worker_ready(v1_url, timeout_s=5.0, poll_interval_s=0.01) == {
+            "status": "ok"
+        }
+        assert events == [("GET", "/health", None)]
+        events.clear()
+
+        stub_sender = _StubSender()
+        sync = http_rollout_client.DisaggregatedHttpWeightSync(
+            weight_sender=stub_sender,  # type: ignore[arg-type]
+            worker_url=v1_url,
+        )
+        stats0 = sync.send_weights({"w": 1}, version=0)
+        assert stats0.wire_version == 1
+        assert sync.committed_version == (0, 1)
+        assert [(m, p) for m, p, _ in events] == [
+            ("POST", "/pause_generation"),
+            ("POST", "/commit_weights"),
+            ("POST", "/flush_cache"),
+            ("POST", "/resume_generation"),
+        ]
+
+        # 2. /pause_generation HTTP 200 error payloads raise before try: (no migrate, no spurious resume).
+        for pause_mode in ("pause_error_no_slot", "pause_ok_false_with_slot"):
+            events.clear()
+            prev_calls = len(stub_sender.calls)
+            state["mode"] = pause_mode
+            with expect_error(RuntimeError, "/pause_generation reported failure"):
+                sync.send_weights({"w": 2}, version=1)
+            assert [(m, p) for m, p, _ in events] == [("POST", "/pause_generation")]
+            assert len(stub_sender.calls) == prev_calls
+
+        # 3. Float landing_slot and weight_version are rejected rather than truncated by int().
+        for float_mode in ("pause_float_slot", "pause_float_version"):
+            events.clear()
+            state["mode"] = float_mode
+            with expect_error(RuntimeError, "Expected integer"):
+                sync.send_weights({"w": 2}, version=1)
+            assert [(m, p) for m, p, _ in events] == [
+                ("POST", "/pause_generation"),
+                ("POST", "/resume_generation"),
+            ]
+
+        # 4. /resume_generation HTTP 200 error payloads raise instead of returning silently while paused.
+        for resume_mode in ("resume_error", "resume_ok_false"):
+            events.clear()
+            state["mode"] = resume_mode
+            with expect_error(RuntimeError, "/resume_generation reported failure"):
+                sync.send_weights({"w": 2}, version=1)
+            assert [(m, p) for m, p, _ in events] == [
+                ("POST", "/pause_generation"),
+                ("POST", "/commit_weights"),
+                ("POST", "/flush_cache"),
+                ("POST", "/resume_generation"),
+            ]
+
+        # 5. Dropped connection mid-/commit_weights after _pushed_once=True leaves worker paused and
+        #    retry incorporates remote weight_version from /pause_generation to avoid version collision.
+        committed_before_drop = sync.committed_version
+        assert committed_before_drop is not None
+        expected_dropped_wire = max(
+            2 + (committed_before_drop[1] - committed_before_drop[0]), state["wire_version"] + 1
+        )
+
+        events.clear()
+        state["mode"] = "drop_commit_reply"
+        with expect_error(RuntimeError, "transport error"):
+            sync.send_weights({"w": 3}, version=2)
+        assert [(m, p) for m, p, _ in events] == [
+            ("POST", "/pause_generation"),
+            ("POST", "/commit_weights"),
+        ]
+        # Server applied expected_dropped_wire, while client did not advance committed_version.
+        assert state["wire_version"] == expected_dropped_wire
+        assert sync.committed_version == committed_before_drop
+
+        events.clear()
+        state["mode"] = "ok"
+        stats_retry = sync.send_weights({"w": 3}, version=2)
+        assert stats_retry.wire_version == expected_dropped_wire + 1
+        assert sync.committed_version == (2, expected_dropped_wire + 1)
     finally:
         srv.shutdown()
         srv.server_close()

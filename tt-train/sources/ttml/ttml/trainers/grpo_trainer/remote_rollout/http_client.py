@@ -14,6 +14,15 @@ import urllib.request
 from typing import Any, Dict, Optional
 
 
+class HttpStatusError(RuntimeError):
+    """Raised by :func:`http_json` when the server responds with an unexpected HTTP status."""
+
+    def __init__(self, message: str, *, status: int, body: str) -> None:
+        super().__init__(message)
+        self.status = int(status)
+        self.body = body
+
+
 def _direct_opener() -> urllib.request.OpenerDirector:
     """Open URLs without ``HTTP_PROXY``. Cluster runners proxy loopback and return 403."""
     return urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -30,8 +39,10 @@ def http_json(
 ) -> Dict[str, Any]:
     """Send an HTTP request with an optional JSON body and decode a JSON object response.
 
-    Raises :class:`RuntimeError` on non-``expected_status`` responses, transport
-    errors, non-object JSON payloads, or (when ``strict_json=True``) invalid JSON.
+    Raises :class:`HttpStatusError` (a :class:`RuntimeError` subclass carrying
+    ``.status`` and ``.body``) on non-``expected_status`` responses, and
+    :class:`RuntimeError` on transport errors, non-object JSON payloads, or
+    (when ``strict_json=True``) invalid JSON.
     """
     method_norm = str(method).strip().upper()
     if not method_norm:
@@ -49,12 +60,20 @@ def http_json(
             status = int(resp.status)
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {exc.code} from {method_norm} {url}: {body}") from exc
+        raise HttpStatusError(
+            f"HTTP {exc.code} from {method_norm} {url}: {body}",
+            status=int(exc.code),
+            body=body,
+        ) from exc
     except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         raise RuntimeError(f"{method_norm} {url} transport error: {exc}") from exc
 
     if status != int(expected_status):
-        raise RuntimeError(f"Unexpected HTTP {status} (expected {expected_status}) from {method_norm} {url}: {raw}")
+        raise HttpStatusError(
+            f"Unexpected HTTP {status} (expected {expected_status}) from {method_norm} {url}: {raw}",
+            status=status,
+            body=raw,
+        )
 
     if not raw.strip():
         return {}
