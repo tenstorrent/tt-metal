@@ -582,23 +582,31 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
     bool& pv_replay_loaded,
     uint32_t& pk_w,
     bool& l1_acc_on) {
+    // Row mode (fp32 DEST, kDst = 4 < 2 * DHt): one P row-tile x all DHt V columns per DEST half. Per k-tile the
+    // unpacker then reads 1 P + DHt V tiles with one context round trip, instead of 2 x (1 P + pv_w V) with two.
+    constexpr bool kRowMode = (pv_w < DHt) && (DHt <= compute_kernel_lib::DEST_AUTO_LIMIT);
+    constexpr uint32_t mm_ct = kRowMode ? DHt : pv_w;
+    constexpr uint32_t mm_rt = kRowMode ? 1u : Sq_chunk_t;
+    constexpr uint32_t n_iter = kRowMode ? Sq_chunk_t : DHt / pv_w;
     if (!pv_replay_loaded) {
-        sol_pv_mm_setup(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
+        sol_pv_mm_setup(cb_qkt_im, cb_v_in, false, mm_ct, mm_rt, w);
         pv_replay_loaded = true;
         pv_stride = w;
     } else if (pv_stride == 0u) {
         // Returning from S5 sub_bcast_cols: replay buffer [16, 32) is untouched, only reinit addrmods & unpack.
-        sol_pv_mm_reinit_no_replay(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
+        sol_pv_mm_reinit_no_replay(cb_qkt_im, cb_v_in, false, mm_ct, mm_rt, w);
         pv_stride = w;
     } else if (pv_stride != w) {
         // Consecutive S6 member with different kt_dim w: MATH addrmods & replay are already valid, only update UNPACK.
-        UNPACK((llk_unpack_AB_matmul_init(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w)));
+        UNPACK((llk_unpack_AB_matmul_init(cb_qkt_im, cb_v_in, false, mm_ct, mm_rt, w)));
         pv_stride = w;
     }
-    const bool blocked = should_use_blocked_pack_width(pv_w);
-    const uint32_t want = blocked ? pv_w : 1u;
+    const bool blocked = should_use_blocked_pack_width(mm_ct);
+    const uint32_t want = blocked ? mm_ct : 1u;
     const uint32_t out_row0 = slot * Sq_chunk_t;
-    for (uint32_t v0 = 0; v0 < DHt; v0 += pv_w) {
+    for (uint32_t it = 0; it < n_iter; ++it) {
+        const uint32_t p_row = kRowMode ? it * w : 0u;
+        const uint32_t v0 = kRowMode ? 0u : it * pv_w;
         tile_regs_acquire();
         uint32_t col = 0;
         for (uint32_t s = 0; s < n_runs; ++s) {
@@ -607,12 +615,12 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
                 sol_matmul_block(
                     cb_qkt_im,
                     cb_v_in,
-                    off_g + col + t,
+                    off_g + p_row + col + t,
                     (static_cast<uint32_t>(run_cols[s]) + t) * DHt + v0,
                     0,
                     false,
-                    pv_w,
-                    Sq_chunk_t,
+                    mm_ct,
+                    mm_rt,
                     w);
             }
             col += rw;
@@ -627,13 +635,13 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
             PACK((llk_pack_reconfig_l1_acc(acc ? 1 : 0)));
             l1_acc_on = acc;
         }
-        for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-            const uint32_t idx = (out_row0 + r) * DHt + v0;
+        for (uint32_t r = 0; r < mm_rt; ++r) {
+            const uint32_t idx = (out_row0 + (kRowMode ? it : r)) * DHt + v0;
             if (blocked) {
-                pack_tile<true>(r * pv_w, cb_prev_out, idx);
+                pack_tile<true>(r * mm_ct, cb_prev_out, idx);
             } else {
-                for (uint32_t c = 0; c < pv_w; ++c) {
-                    sdpa_pack_tile_ooo(r * pv_w + c, cb_prev_out, idx + c);
+                for (uint32_t c = 0; c < mm_ct; ++c) {
+                    sdpa_pack_tile_ooo(r * mm_ct + c, cb_prev_out, idx + c);
                 }
             }
         }
