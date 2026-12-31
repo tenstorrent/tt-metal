@@ -20,23 +20,11 @@ from chunk_sched import short, tray_of  # noqa: E402
 
 DONE_S = 60  # a launch takes about two seconds
 WORDS = 16  # result words a core
-BDF_LINE = re.compile(r"\s+(\d+):\s*[\"']?([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])\b")
 HALT = re.compile(r"Chip (\d+) core .*?BRISC halted on .*")
 
 
 class Stuck(Exception):
     """a chip, by its number in the mesh, that did not end a launch"""
-
-
-def bdfs_of(descriptor):
-    """{metal id: PCI address}, the chip_pci_bdfs section of a UMD cluster descriptor (yaml)"""
-    out = {}
-    for ln in descriptor.partition("chip_pci_bdfs:")[2].splitlines()[1:]:
-        m = BDF_LINE.match(ln)
-        if not m:
-            break  # the next section
-        out[int(m[1])] = m[2]
-    return out
 
 
 def name(bdf):
@@ -92,8 +80,10 @@ def l1_tensor(ttnn, mesh, span, rows, cols, dtype, layout):
 def run(tag, check, ttnn, mesh, wall_s, beat):
     """check(ttnn, mesh, bdfs, wall_s, beat) on an open mesh, whether a chip failed; ends the process when a chip hung or a
     core halted. tag: what the check's own FAIL and WARN lines start with"""
-    with open(ttnn.cluster.serialize_cluster_descriptor()) as f:
-        by_id = bdfs_of(f.read())
+    import yaml
+
+    with open(ttnn.cluster.serialize_cluster_descriptor()) as f:  # BaseLoader: 0000:01:00.0 stays text
+        by_id = {int(k): v for k, v in yaml.load(f, yaml.BaseLoader)["chip_pci_bdfs"].items()}
     bdfs = [by_id[i] for i in mesh.get_device_ids()]
     try:
         return bool(check(ttnn, mesh, bdfs, wall_s, beat))
