@@ -1407,8 +1407,8 @@ Built make_plan_s1(const PlanInputs& in, PlanOverrides ov) {
             const bool path_ok = (dr_req != 0 && g1.P <= DEST_RES_MAX_P) || uniform_kblock(g1, fidelity, half_ok, ov);
             // The two regions stream every W window twice. That pays off where it makes the core block DEST-resident. A
             // plain plan that already is gains only the busiest core's tile, so the regions stay out where reading a
-            // window twice takes longer than its math. Measured at N 7168, ring: without the regions -3 to -36 % on
-            // HiFi2 and HiFi3 (6.96 us of reads, 4.55 and 6.83 us of math), +1 to +2 % on HiFi4 (9.10 us).
+            // window twice takes longer than its math. Measured at N 3584 and 7168, ring, CM 2: without the regions -3 to
+            // -36 % on HiFi2 and HiFi3 (6.96 us of reads, 4.55 and 6.83 us of math), +1 to +5 % on HiFi4 (9.10 us).
             const double read_twice = 2.0 * g0.CN * sol.kb * t_w / FEED_READ_BPS;
             const double window_math = static_cast<double>(g0.P) * sol.kb * cycles_per_tile(fidelity) / AICLK_HZ;
             const bool plain_better = dr_req != 0 && g0.P <= DEST_RES_MAX_P && read_twice > window_math;
