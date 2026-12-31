@@ -256,16 +256,29 @@ SOL_SDPA_HOT bool route_slot_from_proxy(
                 // Software-pipelined: issue the next word's L1 load (~8 cyc latency) before this word's compare.
                 // The final iteration reads row 1 word 0 of the same face (in bounds, unused).
                 uint32_t w_next = ptr[0];
-                for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
-                    const uint32_t w = w_next;
-                    w_next = ptr[i + 1u];
-                    const int32_t s0 = static_cast<int32_t>(w << 16) >> 16;
-                    const int32_t o0 = s0 ^ ((s0 >> 31) & 0x7FFFu);
-                    const uint32_t p0 = static_cast<uint32_t>(static_cast<uint32_t>(o0 - lo) < limit);
-                    const int32_t s1 = static_cast<int32_t>(w) >> 16;
-                    const int32_t o1 = s1 ^ ((s1 >> 31) & 0x7FFFu);
-                    const uint32_t p1 = static_cast<uint32_t>(static_cast<uint32_t>(o1 - lo) < limit);
-                    half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                if (lo > 0) {
+                    // Positive threshold: a negative score (sign bit set, raw half >= 0x8000) always fails the
+                    // unsigned range check on the raw bits, so the ordered-XOR map is not needed (bit-exact).
+                    const uint32_t ulo = static_cast<uint32_t>(lo);
+                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                        const uint32_t w = w_next;
+                        w_next = ptr[i + 1u];
+                        const uint32_t p0 = static_cast<uint32_t>(((w & 0xFFFFu) - ulo) < limit);
+                        const uint32_t p1 = static_cast<uint32_t>(((w >> 16) - ulo) < limit);
+                        half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                    }
+                } else {
+                    for (uint32_t i = 0u; i < kFaceRowWords; ++i) {
+                        const uint32_t w = w_next;
+                        w_next = ptr[i + 1u];
+                        const int32_t s0 = static_cast<int32_t>(w << 16) >> 16;
+                        const int32_t o0 = s0 ^ ((s0 >> 31) & 0x7FFFu);
+                        const uint32_t p0 = static_cast<uint32_t>(static_cast<uint32_t>(o0 - lo) < limit);
+                        const int32_t s1 = static_cast<int32_t>(w) >> 16;
+                        const int32_t o1 = s1 ^ ((s1 >> 31) & 0x7FFFu);
+                        const uint32_t p1 = static_cast<uint32_t>(static_cast<uint32_t>(o1 - lo) < limit);
+                        half_bits |= (p0 | (p1 << 1)) << (2u * i);
+                    }
                 }
                 score_bits |= half_bits << (half ? 16u : 0u);
             }
