@@ -29,6 +29,7 @@ on:
           - flux.1-dev
           - flux.2-dev
           - wan-2.2-t2v
+          - minimax-h3
           - wan-2.2-i2v
           - ltx-2.3-pro-t2v
           - ltx-2.3-fast-t2v
