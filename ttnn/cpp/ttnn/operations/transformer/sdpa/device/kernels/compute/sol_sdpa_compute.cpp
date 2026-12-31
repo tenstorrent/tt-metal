@@ -279,13 +279,13 @@ void kernel_main() {
 #if defined(PROFILE_KERNEL) && (PROFILE_KERNEL != 0)
     DeviceTimestampedData("C_STEP1", sol_sdpa_compute::g_sol_cprof.step1);
     DeviceTimestampedData("C_STEP3", sol_sdpa_compute::g_sol_cprof.step3);
+    DeviceTimestampedData("C_WAIT_K", sol_sdpa_compute::g_sol_cprof.wait_k);
     DeviceTimestampedData("C_S1", sol_sdpa_compute::g_sol_cprof.s1);
+    DeviceTimestampedData("C_S2", sol_sdpa_compute::g_sol_cprof.s2);
+    DeviceTimestampedData("C_S2B", sol_sdpa_compute::g_sol_cprof.s2b);
+    DeviceTimestampedData("C_S3_S4", sol_sdpa_compute::g_sol_cprof.s3_s4);
     DeviceTimestampedData("C_S5_S6", sol_sdpa_compute::g_sol_cprof.s5_s6);
-    DeviceTimestampedData("C_1A", sol_sdpa_compute::g_sol_cprof.d_1a);
-    DeviceTimestampedData("C_1B", sol_sdpa_compute::g_sol_cprof.d_1b);
-    DeviceTimestampedData("C_PLANW", sol_sdpa_compute::g_sol_cprof.d_planw);
-    DeviceTimestampedData("C_BIAS", sol_sdpa_compute::g_sol_cprof.d_bias);
-    DeviceTimestampedData("C_APSM", sol_sdpa_compute::g_sol_cprof.d_apsm);
-    DeviceTimestampedData("C_KCW", sol_sdpa_compute::g_sol_cprof.d_kcw);
+    DeviceTimestampedData("C_S6B", sol_sdpa_compute::g_sol_cprof.s6b);
+    DeviceTimestampedData("C_SUBGRPS", sol_sdpa_compute::g_sol_cprof.subgrps);
 #endif
 }
