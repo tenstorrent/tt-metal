@@ -12,7 +12,10 @@
 
 namespace tt::tt_metal {
 
-TEST_F(LLKBlackholeSingleCardFixture, TopkPackSuppliedIndices) {
+TEST_F(LLKMeshDeviceSingleCardFixture, TopkPackSuppliedIndices) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "This gtest covers Blackhole and Wormhole only";
+    }
     constexpr std::uint32_t tile_elements = tt::constants::TILE_HW;
     constexpr std::uint32_t block_tiles = 4;
     constexpr std::uint32_t padding = 0xff80ffffu;

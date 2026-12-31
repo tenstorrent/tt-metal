@@ -6,7 +6,7 @@
 from dataclasses import dataclass
 
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import ELEMENTS_PER_TILE
 from helpers.llk_params import DestAccumulation, DestSync
@@ -15,7 +15,7 @@ from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import DEST_SYNC, TILE_COUNT, TemplateParameter
 
-pytestmark = [skip_for_quasar, skip_for_wormhole]
+pytestmark = skip_for_quasar
 
 PACKED_PADDING = 0xFF80FFFF
 SENTINEL_ID = 0xFFFFFFFF

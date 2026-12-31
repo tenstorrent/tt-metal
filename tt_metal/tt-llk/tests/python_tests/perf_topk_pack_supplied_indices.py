@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_topk_pack_supplied_indices import (
@@ -12,7 +12,7 @@ from test_topk_pack_supplied_indices import (
     test_topk_pack_supplied_indices as _test_topk_pack_supplied_indices,
 )
 
-pytestmark = [skip_for_quasar, skip_for_wormhole]
+pytestmark = skip_for_quasar
 
 
 @pytest.mark.perf
