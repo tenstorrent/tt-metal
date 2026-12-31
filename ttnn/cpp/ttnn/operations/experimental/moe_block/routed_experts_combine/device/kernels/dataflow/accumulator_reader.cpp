@@ -639,5 +639,6 @@ void kernel_main() {
     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_meta))[0] = 0xFFFFFFFF;
     cb_push_back(cb_meta, 1);
     misc[ALBASE] = lbase + n_local;
+    noc_async_write_barrier();  // added for the d29-rr hang test: covers the inline writes when n_rows == 0
     noc_async_atomic_barrier();
 }
