@@ -6654,7 +6654,7 @@ else:
         # (model_name, q_chunk_size, k_chunk_size, ring_size, expected_util, margin)
         # 4-device ring (QuietBox, sp=4 tp=1)
         ("wan2_2_1xGLX", 288, 512, 4, 68.5, DEFAULT_PERF_MARGIN),
-        ("mla_100k", 160, 320, 4, 62.5, DEFAULT_PERF_MARGIN),
+        ("mla_100k", 160, 320, 4, 63.15, DEFAULT_PERF_MARGIN),
     ]
 
 
@@ -9373,7 +9373,7 @@ def test_ring_joint_attention_minimax3_gqa_rotated_q_perf():
     if MESH_CONFIG.is_galaxy or MESH_CONFIG.sp_size != 4 or MESH_CONFIG.sdpa_cores != 100:
         pytest.skip("GQA rotated-Q performance threshold is calibrated for QuietBox ring-4 with 100 SDPA cores")
 
-    expected_util = 33.26
+    expected_util = 33.65
     model = MINIMAX3_GQA_CHUNKED_MODEL_CONFIGS["minimax3_55k"]
     chunk_size = CHUNKED_PREFILL_CHUNK_SIZE
     perf_chunk = CHUNKED_PREFILL_N_CHUNKS - 1
