@@ -29,14 +29,15 @@ template <
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
 __attribute__((noinline)) void llk_unpack_A_init(
-    [[maybe_unused]] const std::uint32_t transpose_of_faces = 0,
-    [[maybe_unused]] const std::uint32_t within_face_16x16_transpose = 0,
+    const std::uint32_t transpose_of_faces = 0,
+    const std::uint32_t within_face_16x16_transpose = 0,
     const std::uint32_t l1_base = 0) {
     static_assert(
         !acc_to_dest && binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,
         "Quasar 2.0 llk_unpack_A_init: no Dest accumulation or Dest reuse.");
     LLK_ASSERT(
-        transpose_of_faces == 0 && within_face_16x16_transpose == 0, "Quasar 2.0 llk_unpack_A_init: no transpose");
+        transpose_of_faces == within_face_16x16_transpose && (BType == BroadcastType::NONE || !transpose_of_faces),
+        "Quasar 2.0 llk_unpack_A_init: full transpose (faces and within faces) only, and not with a broadcast");
     if constexpr (BType != BroadcastType::NONE) {
         static_assert(
             ckernel::experimental::llk_fpu_operand_format<DESC.format, is_fp32_dest_acc_en>(),
@@ -69,8 +70,13 @@ __attribute__((noinline)) void llk_unpack_A_init(
         // legacy does).
         _llk_unpack_configure_unary_<p_unpacr::UNP_B>(DESC.format);
     }
-    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*TRANSPOSE_EN*/, is_fp32_dest_acc_en>(
-        bfd, DESC.shape, 1 /*num_tiles*/);
+    if (transpose_of_faces) {
+        _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true /*TRANSPOSE_EN*/, is_fp32_dest_acc_en>(
+            bfd, DESC.shape, 1 /*num_tiles*/);
+    } else {
+        _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false /*TRANSPOSE_EN*/, is_fp32_dest_acc_en>(
+            bfd, DESC.shape, 1 /*num_tiles*/);
+    }
     ckernel::experimental::llk_detail::tdma_guard_set_base<ckernel::experimental::llk_detail::UNP0>(l1_base);
 }
 

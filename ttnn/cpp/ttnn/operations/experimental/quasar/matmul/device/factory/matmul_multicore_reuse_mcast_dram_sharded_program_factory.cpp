@@ -407,18 +407,8 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
         if (fused_activation.value().op_type == UnaryOpType::RELU) {
             mm_kernel_defines["PACK_RELU"] = "1";
         } else {
-            TT_FATAL(
-                !is_quasar,
-                "Quasar DRAM-sharded matmul fused activation only supports RELU (packer); packer-thread SFPU "
-                "activations (SFPU_ACTIVATION) are not supported.");
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
         }
-    }
-    if (packer_l1_acc_en) {
-        mm_kernel_defines["PACKER_L1_ACC"] = "1";
-    }
-    if (fp32_dest_acc_en) {
-        mm_kernel_defines["FP32_DEST_ACC_EN"] = "1";
     }
     mm_kernel_in1_sender_writer_defines["OUT_SHARDED"] = "1";
     mm_kernel_in1_sender_writer_defines["SKIP_MCAST"] = "1";

@@ -359,12 +359,6 @@ ttnn::device_operation::ProgramArtifacts MatmulMultiCoreReuseOptimizedProgramFac
     }
 
     std::map<std::string, std::string> mm_kernel_defines;
-    if (packer_l1_acc_en) {
-        mm_kernel_defines["PACKER_L1_ACC"] = "1";
-    }
-    if (fp32_dest_acc_en) {
-        mm_kernel_defines["FP32_DEST_ACC_EN"] = "1";
-    }
     if (in1_transpose_tile) {
         mm_kernel_defines["IN1_TRANSPOSE_TILE"] = "1";
     }

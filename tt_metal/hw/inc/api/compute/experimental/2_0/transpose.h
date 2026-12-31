@@ -7,6 +7,7 @@
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
+#include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
 #include "experimental/2_0/llk_math_unary_datacopy.h"
@@ -19,7 +20,7 @@
 // =====================================================================================================
 // Id-free (2.0) transpose: transposes one input tile into DST through SrcA (the unpacker transposes faces and
 // within each face, then an FPU A2D datacopy; 8-bit integer formats use the int-FPU reconstruct). Takes a single
-// input LLKOperand (format + tile geometry as NTTPs). Blackhole only.
+// input LLKOperand (format + tile geometry as NTTPs). Legal formats come from the arch's llk_transpose_supported.
 //
 // Dest-only transpose (both architectures): transpose_dest_init / transpose_dest_tile transpose a tile that already
 // sits in Dest, in place, at the kernel's Dest width (DST_ACCUM_MODE). It is the route for a format the unpacker
@@ -39,19 +40,19 @@ namespace experimental {
 
 namespace detail {
 
-// Legality: the arch's llk_transpose_supported names the formats its unpacker transposes on the way into SrcA (none
-// where the 2.0 wrapper has no transpose). Only 16-row faces, 1 or 4 per tile, are transposed (_llk_unpack_A_init_).
-template <DataFormat Format, TensorShape Shape>
+// Legality: the arch's llk_transpose_supported names the formats, the forms and the face counts its unpacker
+// transposes on the way into SrcA. Only 16-row faces, 1 or 4 per tile (Quasar: 4), are transposed.
+template <DataFormat Format, TensorShape Shape, bool transpose_of_faces = true>
 constexpr void transpose_check() {
     static_assert(
         Shape.face_r_dim == 16 && Shape.face_c_dim == 16 &&
             (Shape.total_num_faces() == 1 || Shape.total_num_faces() == 4),
         "transpose: the unpacker transposes only 16x16 faces, 1 or 4 per tile (32x32 or 16x16 tiles).");
     static_assert(
-        llk_transpose_supported<Format, DST_ACCUM_MODE>(),
-        "transpose: not supported for this format on this architecture (llk_transpose_supported in its llk_formats.h). "
-        "For a format that unpacks straight to Dest: copy_direct_to_dest_block under one "
-        "experimental::tile_regs_borrow, then transpose_dest_tile.");
+        llk_transpose_supported<Format, DST_ACCUM_MODE, transpose_of_faces, Shape.total_num_faces()>(),
+        "transpose: this format, transpose_of_faces = false, or a 16x16 tile is not supported on this architecture "
+        "(see llk_transpose_supported in its llk_formats.h). For a format that unpacks straight to Dest: "
+        "copy_direct_to_dest_block under one experimental::tile_regs_borrow, then transpose_dest_tile.");
 }
 
 }  // namespace detail
@@ -66,23 +67,23 @@ constexpr void transpose_check() {
  * Any format the arch's llk_transpose_supported accepts (see its llk_formats.h). Any other format is rejected at
  * compile time; one that unpacks straight to Dest goes there instead (copy_direct_to_dest_block under one
  * experimental::tile_regs_borrow) and is transposed with transpose_dest_tile (see the file header). 32x32 or 16x16
- * tiles only (16-row faces, 1 or 4 faces).
+ * tiles only (16-row faces, 1 or 4 faces); Quasar: 32x32 only.
  *
  * transpose_of_faces = false: every 16x16 face is transposed in place and the faces keep their positions (the legacy
- * copy_init(cb, transpose = 0, transpose_within_16x16_face = true)). transpose_tile / transpose_block then run
- * that form; the next init of unpacker A ends it.
+ * copy_init(cb, transpose = 0, transpose_within_16x16_face = true)); transpose_tile / transpose_block then run that
+ * form until the next init of unpacker A. Rejected at compile time where llk_transpose_supported does not take it.
  *
- * | Param Type | Name                | Description                                                  | Type        | Valid Range                | Required |
- * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|
- * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)                | bool        | {true, false}              | False    |
- * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | llk_transpose_supported    | True     |
- * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16               | True     |
- * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand  | N/A                        | True     |
+ * | Param Type | Name                | Description                                                  | Type        | Valid Range                  | Required |
+ * |------------|---------------------|--------------------------------------------------------------|-------------|------------------------------|----------|
+ * | Template   | transpose_of_faces  | Also swap the faces (the full tile transpose)                | bool        | {true, false}                | False    |
+ * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | llk_transpose_supported      | True     |
+ * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16 (Quasar: 32x32) | True     |
+ * | Function   | src                 | The source L1 operand (format + shape + base address)        | LLKOperand  | N/A                          | True     |
  */
 // clang-format on
 template <bool transpose_of_faces = true, DataFormat Format, TensorShape Shape>
-ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
-    detail::transpose_check<Format, Shape>();
+ALWI void transpose_init(LLKOperand<Format, Shape> src) {
+    detail::transpose_check<Format, Shape, transpose_of_faces>();
     // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
     // 0xE): both 8-bit integer formats need the int-FPU (ELWADD) A2D reconstruct path.
     constexpr bool is_8bit_int =
@@ -92,7 +93,8 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
             DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE>(transpose_of_faces, true /*within_face_16x16_transpose*/)));
+            EltwiseBinaryReuseDestType::NONE>(
+        transpose_of_faces, true /*within_face_16x16_transpose*/, src.l1_address)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
@@ -110,8 +112,8 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
  * | Param Type | Name                | Description                                                   | Type        | Valid Range                                    | Required |
  * |------------|---------------------|---------------------------------------------------------------|-------------|------------------------------------------------|----------|
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument)  | DataFormat  | llk_transpose_supported                        | True     |
- * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)          | TensorShape | 32x32, 16x16                                   | True     |
- * | Function   | src                 | The source L1 operand (format + shape + base address)         | LLKOperand  | N/A                                            | True     |
+ * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)          | TensorShape | 32x32, 16x16 (Quasar: 32x32)                   | True     |
+ * | Function   | src                 | The source L1 operand (format + shape + base address)        | LLKOperand  | N/A                                            | True     |
  * | Function   | itile               | Index of the tile A within `src`, relative to its base address| uint32_t    | N/A                                            | True     |
  * | Function   | idst                | Index of the tile in DST REG for the result B                 | uint32_t    | Must be less than the acquired size of DST REG | True     |
  */

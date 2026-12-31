@@ -169,24 +169,26 @@ def _legacy(family, in0_block_w):
                 fused_activation=None,
             ),
         )
-    if family == "mcast_1d_in0":
+    if family in ("mcast_1d_in0", "mcast_1d_in0_untilize"):
+        h = 2 if family == "mcast_1d_in0_untilize" else 1  # _untilize: a row-major output, one 2-tile-high subblock
         return (
-            TILE,
+            h * TILE,
             4 * TILE,
             8 * TILE,
             1,
             qsr_cpp.MatmulMultiCoreReuseMultiCast1DProgramConfig(
                 compute_with_storage_grid_size=ttnn.CoreCoord(4, 1),
                 in0_block_w=in0_block_w,
-                out_subblock_h=1,
+                out_subblock_h=h,
                 out_subblock_w=2,
-                out_block_h=1,
+                out_block_h=h,
                 out_block_w=2,
-                per_core_M=1,
+                per_core_M=h,
                 per_core_N=2,
                 fuse_batch=True,
                 fused_activation=None,
                 mcast_in0=True,
+                untilize_out=family == "mcast_1d_in0_untilize",
             ),
         )
     if family == "mcast_1d_in1":
@@ -248,6 +250,8 @@ def _run_legacy(device, family, in0_dtype, in1_dtype, out_dtype, in0_block_w=2, 
     torch.manual_seed(0)
     a, b = torch.randn(1, batch, M, K), torch.randn(1, batch, K, N)
     kwargs = dict(program_config=config, dtype=out_dtype, compute_kernel_config=_compute_config(device, **compute))
+    if family == "mcast_1d_in0_untilize":  # the op gives a row-major output spec only to a sharded output
+        kwargs["memory_config"] = ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG
     golden = mx_round_trip(a, in0_dtype) @ mx_round_trip(b, in1_dtype)
     if bias:
         bias_t = torch.randn(1, 1, 1, N)
@@ -271,7 +275,7 @@ def test_legacy_mx_in_mx_out(device, family, dtype):
     _run_legacy(device, family, dtype, dtype, dtype)
 
 
-@pytest.mark.parametrize("family", LEGACY_FAMILIES)
+@pytest.mark.parametrize("family", LEGACY_FAMILIES + ["mcast_1d_in0_untilize"])
 def test_legacy_mx_in_bf16_out(device, family):
     _run_legacy(device, family, ttnn.mxint8, ttnn.mxint8, ttnn.bfloat16)
 

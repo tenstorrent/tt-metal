@@ -320,7 +320,7 @@ XFAIL: dict[str, dict[str, str]] = {
         "46_1x1x8x128_bf16_ws-l1_851e02": "DRAM-sharded matmul lacks in0 multi-shard blocks (in0_block_w > in0 shard width)",
         "00_1x1x32x64_mxfp8_ws-l1_48aeff": _DMK,
         "01_1x1x32x64_mxfp8_ws-l1_9115e4": _DMK,
-        "12_1x1x1x64_bf16_i-l1_c9f03e": "Quasar 1D matmul fuses only RELU (SILU is an SFPU activation)",
+        "12_1x1x1x64_bf16_i-l1_c9f03e": "the reference (_ref_matmul) ignores program_config.fused_activation (SILU); the device output matches silu",
         "18_1x1x1x32_mxfp8_ws-l1_431a89": "MXFP8 output magnitude 0.968x the reference (outside 1 +/- 0.02)",
         "19_1x1x16x64_mxfp8_ws-l1_4c5a9f": "1D matmul: local DFB cb_in0 has a producer but no consumer on an idle node",
     },

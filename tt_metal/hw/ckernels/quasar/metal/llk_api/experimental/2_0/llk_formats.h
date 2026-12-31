@@ -77,11 +77,11 @@ constexpr bool llk_direct_path_format() {
     return is_fp32_dest_acc_en && F == DataFormat::Float32;
 }
 
-// 2.0 transpose_init / transpose_tile / transpose_block: no format. The 2.0 unpack-A init here does not program the
-// unpacker's transpose, so the build stops instead of the kernel copying its tiles untransposed.
-template <DataFormat F, bool is_fp32_dest_acc_en>
+// 2.0 transpose_init / transpose_tile / transpose_block: a Src-path format on a four-face tile, faces and within
+// faces together (the unpacker has only that transpose; transpose_of_faces = false or a one-face tile stops the build).
+template <DataFormat F, bool is_fp32_dest_acc_en, bool transpose_of_faces = true, std::uint32_t num_faces = 4>
 constexpr bool llk_transpose_supported() {
-    return false;
+    return transpose_of_faces && num_faces == 4 && llk_src_path_format<F, is_fp32_dest_acc_en>();
 }
 
 // Dest-only transpose (transpose_dest_*): both forms at either Dest width.
