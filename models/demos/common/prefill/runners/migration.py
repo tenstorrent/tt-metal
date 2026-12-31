@@ -285,8 +285,9 @@ def _build_device_map(mesh_device, mesh_shape, host_rows: tuple[int, int]) -> li
 
 
 def local_device_map(mesh_device) -> dict[tuple[int, int], int]:
-    """Map fabric nodes on this mesh to UMD chip IDs for reading a local migration table."""
-    return {(m, c): u for m, c, u in _build_device_map(mesh_device, tuple(mesh_device.shape))}
+    """Map a stage entirely on this host to its UMD chip IDs for local state readback."""
+    shape = tuple(mesh_device.shape)
+    return {(m, c): u for m, c, u in _build_device_map(mesh_device, shape, (0, shape[0]))}
 
 
 def rank_scoped_device_map_path(path: str, rank: int, num_ranks: int) -> str:
