@@ -27,6 +27,7 @@ namespace {
 
 struct ChipPowerVote {
     int chip_id;
+    bool voted = false;  // set once the HIGH vote is in
 };
 
 // Holds the chip at full power until the last writer to it is gone. The KMD keeps one vote per open handle, and this
@@ -35,19 +36,22 @@ struct ChipPowerVote {
 std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cluster>& cluster, int chip_id) {
     static auto* mutex = new std::mutex();
     static auto* votes = new std::unordered_map<int, std::weak_ptr<ChipPowerVote>>();
-    std::lock_guard lock(*mutex);
-    if (auto vote = (*votes)[chip_id].lock()) {
-        return vote;
-    }
-    cluster->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::HIGH);
+    // Allocated before taking the lock: if the allocation throws, shared_ptr runs the deleter at once.
     std::shared_ptr<ChipPowerVote> vote(new ChipPowerVote{chip_id}, [cluster](ChipPowerVote* released) {
         const int released_chip = released->chip_id;
+        const bool voted = released->voted;
         delete released;
-        std::lock_guard lock(*mutex);
-        if (!(*votes)[released_chip].expired()) {
-            return;  // a new writer claimed the chip again first
+        if (!voted) {
+            return;
         }
-        votes->erase(released_chip);  // frees the vote's control block, and with it this deleter's cluster reference
+        std::lock_guard lock(*mutex);
+        const auto slot = votes->find(released_chip);
+        if (slot != votes->end()) {
+            if (!slot->second.expired()) {
+                return;  // a new writer claimed the chip again first
+            }
+            votes->erase(slot);  // frees the vote's control block, and with it this deleter's cluster reference
+        }
         try {
             cluster->get_tt_device(released_chip)->set_power_state(tt::umd::PowerState::LOW);
         } catch (const std::exception& e) {
@@ -55,7 +59,14 @@ std::shared_ptr<ChipPowerVote> hold_chip_power(const std::shared_ptr<tt::umd::Cl
                 tt::LogMetal, "PCIeCoreWriter: releasing chip {}'s power vote failed: {}", released_chip, e.what());
         }
     });
-    (*votes)[chip_id] = vote;
+    std::lock_guard lock(*mutex);
+    std::weak_ptr<ChipPowerVote>& slot = (*votes)[chip_id];
+    if (auto existing = slot.lock()) {
+        return existing;
+    }
+    cluster->get_tt_device(chip_id)->set_power_state(tt::umd::PowerState::HIGH);
+    vote->voted = true;
+    slot = vote;
     return vote;
 }
 
