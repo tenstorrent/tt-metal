@@ -76,8 +76,10 @@ class ModelProvider(Protocol):
             None for non-HF providers using ``tt`` checkpoints.
         exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need. Such a
             provider also gives, with no device, ``hf_source_dir`` (the HF directory whose config and tokenizer files
-            an ``hf`` checkpoint copies) and ``hf_spec(parameter_names)``, which ``ttml.jobs.export`` writes a
-            ``tt`` checkpoint by.
+            an ``hf`` checkpoint copies) and ``hf_spec(parameter_names=None)`` (must accept ``None``, matching
+            ``ModelClass.hf_spec(config, parameter_names=None)`` — ``ttml.jobs.export`` passes ``None`` for
+            ``trainable_only`` LoRA DCP states whose index holds only adapter keys, and passes checkpoint parameter
+            names for full fine-tunes).
     """
 
     tokenizer: Any
@@ -276,8 +278,8 @@ class HfModelProvider:
     def hf_source_dir(self) -> str:
         return self.directory
 
-    def hf_spec(self, parameter_names: Any) -> Any:
-        """The declarative HF spec for this model's parameters, from its config, with no device."""
+    def hf_spec(self, parameter_names: Any = None) -> Any:
+        """The declarative HF spec for this model's parameters (accepting ``None``), from its config, with no device."""
         return self.spec.model_cls.hf_spec(self.spec.config, parameter_names)
 
     def build(self) -> BuiltModel:

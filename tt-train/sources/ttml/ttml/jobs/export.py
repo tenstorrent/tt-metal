@@ -180,6 +180,7 @@ def _export_lora_checkpoint(
         raise ValueError(f"{state} header.{IDENTITY} has invalid lora.dropout (expected float, got {raw_dropout!r})")
     return peft.export_peft_from_checkpoint(
         state,
+        # trainable_only LoRA states only store adapter keys (no base parameter names), so hf_spec takes None.
         provider.hf_spec(None),
         out_dir,
         base_model,
