@@ -78,8 +78,8 @@ FUSED_REDUCE_SCATTER = True
 # (K block, N block) by activation format and (in, out) width per chip, for 3 rows of tiles per core: qkv_proj, up_gate
 # and ff_out on the fused ops' 11x8 cores. attn_out runs on all cores; its BFLOAT16 blocks are in the table above.
 BLOCKS = {
-    ttnn.bfloat16: {(4096, 3072): (8, 9), (4096, 6144): (4, 6), (3072, 4096): (4, 6)},
-    ttnn.bfloat8_b: {(4096, 3072): (8, 9), (4096, 6144): (4, 18), (3072, 4096): (8, 4), (1024, 4096): (4, 12)},
+    ttnn.bfloat16: {(4096, 3072): (8, 9), (4096, 6144): (4, 18), (3072, 4096): (4, 6)},
+    ttnn.bfloat8_b: {(4096, 3072): (8, 9), (4096, 6144): (16, 18), (3072, 4096): (8, 4), (1024, 4096): (4, 12)},
 }
 
 # The LM head is limited by reading its weights: let every core read its own columns, and keep the logits in L1.
@@ -221,6 +221,7 @@ def _gather_matmul(layer, x: ttnn.Tensor) -> ttnn.Tensor:
         num_workers_per_link=4,
         num_buffers_per_channel=24,
         chunks=1,
+        use_mcast=True,  # one multicast per block; relayed from core to core, the matmul waits for its weights
         fuse_swiglu=getattr(layer, "fuse_swiglu", False),
         memory_config=ACTIVATION_MEMORY,
     )[0]
