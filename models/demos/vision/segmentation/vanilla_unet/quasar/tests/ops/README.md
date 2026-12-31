@@ -22,8 +22,8 @@ Blackhole every call but conv2d runs on the device. When such a case runs:
 - it raises another error: failed, something else broke;
 - it runs: checked like any other case, so it passes once the Quasar op supports the call.
 
-A case passes when the device output has PCC >= 0.99 with the host output and differs from it by at
-most 10% of the host's largest value (integers: exactly).
+A case passes when the device output has the host output's shape, dtype, layout and memory config, has
+PCC >= 0.99 with it and differs from it by at most 10% of the host's largest value (integers: exactly).
 
 ## Run
 
@@ -49,7 +49,7 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=1,0 VANILLA_UNET_HOST_OPS=conv2d \
 #    TT_METAL_QUASAR_NOC_API_VERSION=2 included: ttsim has no SFPLOADMACRO, and DFB implicit sync hangs under v1),
 #    and without its VANILLA_UNET_HOST_OPS: a case whose call sites it names is skipped
 unset VANILLA_UNET_HOST_OPS
-python models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/run_op_tests.py
+OP_TESTS_CASE_TIMEOUT=1800 python models/demos/vision/segmentation/vanilla_unet/quasar/tests/ops/run_op_tests.py
 ```
 
 Some of the cases, or one case, with the ttsim or Blackhole variables of step 3 or 4. Through
@@ -95,10 +95,9 @@ hold them, and each test file's docstring states them. The script replaces every
 `run_op_tests.py` takes pytest's arguments. It runs pytest in a child process: ttsim aborts the
 process on a feature it lacks, and the case that did it fails with ttsim's error line while a new
 child goes on with the next cases. ttsim also waits forever for a hung kernel (its runs leave `TT_METAL_OPERATION_TIMEOUT_SECONDS` at 0): a case that
-runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. A slower
-case needs a larger `OP_TESTS_CASE_TIMEOUT`. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there): the
-first program after the device is closed and opened again in one process hangs on ttsim, and the device
-fixture does that between cases. A job runner with a time limit takes a long ttsim run split with
+runs `OP_TESTS_CASE_TIMEOUT` seconds (default 600 on ttsim, off on silicon) is killed and fails as a hang. The
+first conv2d (`builder_668`) takes about 570 s on ttsim, more when many runs share the host: hence the 1800 s of step 4. On ttsim each case runs in a process of its own (`OP_TESTS_ONE_PER_PROCESS`, default 1 there), so
+its result does not depend on the cases before it. A job runner with a time limit takes a long ttsim run split with
 `-k` (`-k 'test_a or test_c'`, then the rest).
 
 ## Status

@@ -1,7 +1,7 @@
 # Vanilla UNet Quasar per-op tests on blackhole
 
 All 34 cases: 18 passed, 0 xfail, 0 failed, 16 skipped, 0 not run.
-Last run: 2026-12-17, commit e443980929b + uncommitted changes in quasar/, grid end 1,0, `-k test_max_pool2d or test_conv_transpose2d`, 8 cases; the others keep their result from an earlier run.
+Last run: 2026-12-31, commit 182c02402fc6 + uncommitted changes in quasar/, grid end 1,0, all 34 cases.
 
 - passed: the device output matches the host output.
 - xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.

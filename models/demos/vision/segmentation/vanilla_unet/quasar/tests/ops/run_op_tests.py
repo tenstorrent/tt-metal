@@ -11,8 +11,8 @@ child fails with the last error line it printed, and a new child goes on with th
 A hung kernel waits forever unless TT_METAL_OPERATION_TIMEOUT_SECONDS is set, which ttsim runs leave at 0
 (no timeout) as simulated ops are slow: a case that runs OP_TESTS_CASE_TIMEOUT seconds (default 600 on
 ttsim, off elsewhere) is killed the same way and fails as a hang.
-On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere):
-there the first program after a device is closed and opened again in the same process hangs.
+On ttsim each case gets a process of its own (OP_TESTS_ONE_PER_PROCESS, default 1 on ttsim, 0 elsewhere),
+so its result does not depend on the cases before it.
 
 OP_TESTS_DONE_FILE=<file> keeps the list of cases run in that file: a run with the same file skips them.
 
@@ -44,8 +44,7 @@ FALLBACK_MODULE = "models.demos.vision.segmentation.vanilla_unet.quasar.tt.tt_ho
 _PORT = os.path.dirname(os.path.dirname(HERE))
 # ttsim runs go without an operation timeout, so a hung kernel waits forever there.
 _CASE_TIMEOUT = float(os.environ.get("OP_TESTS_CASE_TIMEOUT", "600" if os.environ.get("TT_METAL_SIMULATOR") else "0"))
-# ttsim hangs on the first program after the device is closed and opened again in one process, which the
-# function-scoped device fixture does between cases.
+# A case in a process of its own does not depend on the cases before it.
 _ONE_PER_PROCESS = (
     os.environ.get("OP_TESTS_ONE_PER_PROCESS", "1" if os.environ.get("TT_METAL_SIMULATOR") else "0") == "1"
 )
@@ -66,7 +65,8 @@ _ROOT = _checkout_root(HERE) + os.sep
 
 
 class _Results:
-    """The result of each test case: passed, xfail, failed or skipped, why, and the device op it called.
+    """The result of each test case: passed, xfail, failed or skipped, why, the device op it called, and the
+    commit and simulator it ran on.
 
     Kept in STATUS_<platform>.json across runs, so a run of some cases (-k, or a run split to fit a
     job time limit) updates those and keeps the others' last result. Saved after each case: a killed
@@ -101,16 +101,21 @@ class _Results:
         if changes.stdout.strip():
             self.commit += " + uncommitted changes in quasar/"
         self.simulator = _simulator()
+        self.build = ", ".join(filter(None, (self.commit, self.simulator)))
 
     def _saved(self):
         if not os.path.exists(self.state):
             return {}
         with open(self.state) as stream:
-            # A result saved before the device op was recorded has none.
-            return {nodeid: (*case, "")[:3] for nodeid, case in json.load(stream).items()}
+            # A result saved before the device op or the build was recorded has none.
+            return {nodeid: (*case, "", "")[:4] for nodeid, case in json.load(stream).items()}
 
     def record(self, nodeid, case):
-        self.cases[nodeid] = self.updates[nodeid] = case
+        # A build error names kernels by their path in the cache of whoever ran the case.
+        cache = os.environ.get("TT_METAL_CACHE", "").rstrip("/")
+        if cache:
+            case = [re.sub(re.escape(cache) + r"(?![\w.-])", "<TT_METAL_CACHE>", text) for text in case]
+        self.cases[nodeid] = self.updates[nodeid] = (*case, self.build)
 
     def pytest_itemcollected(self, item):
         self.collected.add(item.nodeid)
@@ -142,8 +147,9 @@ class _Results:
             outcome, why = "failed", _why(crash.message if crash is not None else str(report.longrepr))
         else:
             outcome, why = "passed", ""
-        # The first result that is not a pass: a teardown error must not hide the call's failure.
-        if report.nodeid not in self.not_passed:
+        # The first result that is not a pass, so that a teardown error does not hide the call's failure; a failure
+        # after an xfail or a skip still counts.
+        if report.nodeid not in self.not_passed or (outcome == "failed" and self.cases[report.nodeid][0] != "failed"):
             self.record(report.nodeid, (outcome, why, _device_op(_case(report.nodeid)[0])))
         if outcome != "passed":
             self.not_passed.add(report.nodeid)
@@ -291,7 +297,7 @@ def _diagnosis(platform, op, device_op, case, why):
     """The area and the cause and fix of the first entry of triage.json whose platform, op, case and error
     pattern the failure matches; an entry gives only the keys it matches on."""
     for entry in _triage():
-        if entry.get("platform", platform) != platform or entry.get("case", case) != case:
+        if entry.get("platform", platform) != platform or case not in entry.get("cases", [case]):
             continue
         if entry.get("op", op) not in (op, device_op) or not re.search(entry.get("error", ""), why):
             continue
@@ -303,16 +309,21 @@ def _diagnosis(platform, op, device_op, case, why):
 def _report(results):
     # A case without a result: a killed or crashed run stopped before it.
     cases = {
-        nodeid: ("not run", "no result; the run stopped before it, see its log", "") for nodeid in results.collected
+        nodeid: ("not run", "no result; the run stopped before it, see its log", "", "") for nodeid in results.collected
     }
     cases.update(results.cases)
-    counts = collections.Counter(outcome for outcome, _, _ in cases.values())
+    counts = collections.Counter(outcome for outcome, *_ in cases.values())
     by_op = collections.defaultdict(collections.Counter)
     device_ops = collections.defaultdict(set)
-    for nodeid, (outcome, _, device_op) in cases.items():
+    for nodeid, (outcome, _, device_op, _) in cases.items():
         by_op[_case(nodeid)[0]][outcome] += 1
         if device_op:
             device_ops[_case(nodeid)[0]].add(device_op)
+    others = collections.Counter(
+        build or "a build not recorded"
+        for outcome, _, _, build in cases.values()
+        if outcome != "not run" and build != results.build
+    )
     run = [
         datetime.date.today().isoformat(),
         f"commit {results.commit}",
@@ -332,6 +343,7 @@ def _report(results):
             if len(results.ran) >= len(cases)
             else f"{len(results.ran)} cases; the others keep their result from an earlier run."
         ),
+        *(f"{count} cases ran on another build: {build}." for build, count in sorted(others.items())),
         "",
         "- passed: the device output matches the host output.",
         "- xfail: the device op raised the error it raised in the recorded run, a known Quasar gap.",
@@ -354,7 +366,7 @@ def _report(results):
     ]
     not_passed = sorted(
         (device_op or _case(nodeid)[0], _case(nodeid)[1], nodeid, outcome, why)
-        for nodeid, (outcome, why, device_op) in cases.items()
+        for nodeid, (outcome, why, device_op, _) in cases.items()
         if outcome in ("failed", "xfail", "not run")
     )
     if not_passed:
@@ -503,7 +515,11 @@ def main(pytest_args):
         ran = _lines(done)
     print(f"Results in {os.path.join(HERE, f'STATUS_{platform}.md')}")
     if _ONE_PER_PROCESS:
-        # Every child stops after its case, which pytest reports as an interruption: the results tell.
+        # The last child finds no case left; any other end is an error outside the cases, as a test file that
+        # does not import.
+        if code not in (pytest.ExitCode.OK, pytest.ExitCode.NO_TESTS_COLLECTED) or not ran:
+            return code or pytest.ExitCode.NO_TESTS_COLLECTED
+        # Every other child stops after its case, which pytest reports as an interruption: the results tell.
         cases = _Results(platform, pytest_args).cases
         failed = any(cases.get(nodeid, ("failed",))[0] == "failed" for nodeid in ran)
         return pytest.ExitCode.TESTS_FAILED if failed else pytest.ExitCode.OK

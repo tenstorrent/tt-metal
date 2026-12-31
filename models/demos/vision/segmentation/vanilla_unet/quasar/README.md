@@ -45,13 +45,13 @@ VANILLA_UNET_HOST_FALLBACK=1 VANILLA_UNET_HOST_OPS=conv2d \
     pytest -sv models/demos/vision/segmentation/vanilla_unet/quasar/tests/pcc/test_unet_model.py
 ```
 
-Output PCC on a Blackhole P100, 1x3x480x640, `VANILLA_UNET_HOST_FALLBACK=1 VANILLA_UNET_HOST_OPS=conv2d`
+Output PCC on a Blackhole P150, 1x3x480x640, `VANILLA_UNET_HOST_FALLBACK=1 VANILLA_UNET_HOST_OPS=conv2d`
 (threshold 0.977, as the Blackhole test):
 
 | Grid | 4 levels | `VANILLA_UNET_NUM_LAYERS=1` |
 |---|---|---|
 | 11x10 | 0.99857 | not run |
-| 2x1 | 0.99831 | 0.99970 |
+| 2x1 | 0.99832 | 0.99970 |
 
 On 2x1 no op but conv2d runs on the host. On 11x10 the first upconv (`conv_transpose2d` at `tt/model.py:102`)
 falls back: its bfloat16 buffers clash with L1 (`Statically allocated dataflow buffers ... clash with L1
@@ -72,26 +72,22 @@ export TT_METAL_OPERATION_TIMEOUT_SECONDS=0              # no timeout (the defau
 export TT_METAL_DISABLE_SFPLOADMACRO=1 TT_METAL_QUASAR_NOC_API_VERSION=2
 export TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE=3,2     # end of the worker grid, which starts at [2, 2] on Quasar: a 2x1 grid
 export VANILLA_UNET_NUM_LAYERS=1 VANILLA_UNET_HOST_FALLBACK=1
-# On the host: the calls whose output is wrong on ttsim ("max diff" in tests/ops/STATUS_ttsim.md): a wrong
-# output raises nothing, so it does not fall back
-export VANILLA_UNET_HOST_OPS=max_pool2d@model.py:136
+unset VANILLA_UNET_HOST_OPS                            # every op runs on the device
 # --timeout=0: one simulated conv takes minutes, past pytest.ini's 300 s for the whole test
 pytest -sv --timeout=0 models/demos/vision/segmentation/vanilla_unet/quasar/tests/pcc/test_unet_model.py 2>&1 | tee vanilla_unet_qsr.log
 grep -A50 "ops that ran on the host" vanilla_unet_qsr.log
 ```
 
-Measured on ttsim 7e1b7027 (2 cores, 1 level, 1x3x480x640): the test passes with PCC 0.99962 in about 15
-minutes, `max_pool2d` at `model.py:136` the only op on the host. With that pool on the device the run
-completes with PCC 0.43: its 2x2 window gets channels wrong on ttsim (tests/ops/STATUS_ttsim.md).
+Measured on ttsim d93a4c5e (2 cores, 1 level, 1x3x480x640): the test passes with PCC 0.99962 in about 45
+minutes, with no op on the host; the exit report is then absent.
 
-A call site keeps its line number only while the model's code does: after a change, take the list again
-(the call sites of the failed cases in `STATUS_ttsim.md`); an entry no call matched is listed at exit. A run that still stops on an op without
-falling back, a hang or a crash, names an op to add to `VANILLA_UNET_HOST_OPS` for the next run; that op
-goes in the list of Quasar gaps too:
+A run that stops on an op without falling back, a hang or a crash, names an op to add to
+`VANILLA_UNET_HOST_OPS` for the next run, and so does a failed case in `tests/ops/STATUS_ttsim.md`: a wrong
+output raises nothing to fall back from. That op goes in the list of Quasar gaps too:
 
 ```sh
-# A conv2d that hangs at builder.py:668: every conv2d on the host, beside the list above.
-VANILLA_UNET_HOST_OPS=$VANILLA_UNET_HOST_OPS,conv2d \
+# A conv2d that hangs at builder.py:668: every conv2d on the host.
+VANILLA_UNET_HOST_OPS=conv2d \
     pytest -sv --timeout=0 models/demos/vision/segmentation/vanilla_unet/quasar/tests/pcc/test_unet_model.py
 ```
 
@@ -113,6 +109,5 @@ at `[0, 0]` on Blackhole: two cores are `3,2` on Quasar and `1,0` on Blackhole.
 
 `tests/ops/` holds a test per op, generated from a recorded model run (1x3x480x640, 4 levels, 2 cores):
 each distinct call alone, the Quasar op against the host op. 34 cases in 7 files; on Blackhole 18 pass and
-16 (conv2d) are skipped, on ttsim 30 pass and the 4 `max_pool2d` cases fail (2x2 window: only the first
-16-channel face of each 32-channel tile is right). How to run and regenerate them, and their last results on Blackhole and ttsim:
+16 (conv2d) are skipped, on ttsim all 34 pass. How to run and regenerate them, and their last results on Blackhole and ttsim:
 [tests/ops/README.md](tests/ops/README.md).

@@ -133,11 +133,14 @@ def _run(name, device, args, kwargs, where, device_error=None):
             raise
     outputs = result if isinstance(result, (tuple, list)) else (result,)
     # conv2d's output dims and weights are lists; the outputs to check are its tensors.
-    outputs = [ttnn.to_torch(output) for output in outputs if isinstance(output, ttnn.Tensor)]
+    outputs = [output for output in outputs if isinstance(output, ttnn.Tensor)]
+    # The next op in the model takes the output as it is placed: the host op must place it as the device op does.
+    specs = [(output.dtype, output.layout, output.memory_config()) for output in outputs]
+    outputs = [ttnn.to_torch(output) for output in outputs]
     for tensor in _tensors([args, list(kwargs.values()), result]):
         if ttnn.is_tensor_storage_on_device(tensor) and tensor.is_allocated():
             ttnn.deallocate(tensor)
-    return outputs, torch_args, torch_kwargs
+    return outputs, specs, torch_args, torch_kwargs
 
 
 def _valid(name, i, args, kwargs, host, dev):
@@ -189,9 +192,11 @@ def _mismatch(host, dev):
 def check_call(name, device, args, kwargs, device_error=None):
     """``qttnn.<name>(*args, **kwargs)`` on the device matches the host op. ``device_error``: the
     reason the op raised on the device in the recorded run; the same error again is an xfail."""
-    expected, _, _ = _run(name, device, args, kwargs, "host")
-    actual, torch_args, torch_kwargs = _run(name, device, args, kwargs, "device", device_error)
+    expected, host_specs, _, _ = _run(name, device, args, kwargs, "host")
+    actual, dev_specs, torch_args, torch_kwargs = _run(name, device, args, kwargs, "device", device_error)
     assert len(actual) == len(expected), f"{len(actual)} device outputs, {len(expected)} host outputs"
+    for i, (host_spec, dev_spec) in enumerate(zip(host_specs, dev_specs)):
+        assert host_spec == dev_spec, f"output {i}: host {host_spec}, device {dev_spec}"
     for i, (host, dev) in enumerate(zip(expected, actual)):
         host, dev = _valid(name, i, torch_args, torch_kwargs, host, dev)
         assert host.shape == dev.shape, f"output {i}: host {tuple(host.shape)}, device {tuple(dev.shape)}"
