@@ -292,7 +292,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
             .tile_format_metadata = rows == TILE_DIM ? std::nullopt : std::optional<Tile>(Tile({rows, TILE_DIM})),
         };
     };
-    const std::uint32_t in_rows = io.in_tile_rows, out_rows = io.out_tile_rows;
+    const std::uint32_t out_rows = io.out_tile_rows;
 
     std::vector<std::shared_ptr<distributed::MeshBuffer>> in_bufs, out_bufs;
     ProgramRunArgs params;
@@ -301,6 +301,7 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     for (std::size_t i = 0; i < io.inputs.size(); ++i) {
         const std::string dfb = "in" + std::to_string(i);
         const tt::DataFormat fmt = in_format(i);
+        const std::uint32_t in_rows = io.in_tile_rows;
         const std::uint32_t tiles = io.inputs[i].size() / tile_halves(fmt, in_rows);
         if (io.lta) {
             const MeshTensor& t = make_tensor(dfb, tiles, fmt == tt::DataFormat::Float32);

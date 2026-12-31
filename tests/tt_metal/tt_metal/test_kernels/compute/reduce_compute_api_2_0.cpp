@@ -7,8 +7,12 @@
 // tiles_per_out, block. block = 0: each output accumulates tiles_per_out data tiles into DST 0 (reduce_tile at a fixed
 // idst). block = 1: tiles_per_out data tiles reduce each into its own DST slot (reduce_block), tiles_per_out outputs
 // per step.
+// block = 2 (dim COL): the column reduce with tilize-on-unpack. Every in0 entry is one row-major block, tiles_per_out
+// tiles wide; reduce_tilize_init / reduce_tilize_block reduce it into tiles_per_out DST slots, and the plain pack
+// packs the whole DST tiles (row 0 holds the result) as one out0 entry. Quasar only.
 // tail = 1: no reduce_uninit; one more data tile is then copied and packed whole with the plain 2.0 copy and pack
-// inits, so that pack init is what clears the reduce edge mask.
+// inits, so that pack init is what clears the reduce edge mask. With block = 2 the copy follows the reduce with
+// tilize: its own init programs the unpacker.
 // relu_before = 1: a pack init with the packer ReLU runs before reduce_init; the reduce must not pack through it.
 
 #include <cstdint>
@@ -37,6 +41,7 @@ void kernel_main() {
     constexpr ReduceDim D = DIMS[dim];
     constexpr std::uint32_t num_out = get_arg(args::num_out);
     constexpr std::uint32_t n = get_arg(args::tiles_per_out);
+    constexpr bool tilize = get_arg(args::block) == 2;
     constexpr bool block = get_arg(args::block) != 0;
     constexpr bool tail = get_arg(args::tail) != 0;
     constexpr bool relu_before = get_arg(args::relu_before) != 0;
@@ -56,31 +61,54 @@ void kernel_main() {
     if constexpr (relu_before) {
         ex::pack_init<ex::Relu::Zero>(out.template back<Out>());
     }
-    ex::reduce_init<P, D, dense>(
-        data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
-    for (std::uint32_t s = 0; s < steps; ++s) {
-        data.wait_front(n);
-        out.reserve_back(packed);
-        ckernel::tile_regs_acquire();
-        if constexpr (block) {
-            ex::reduce_block<P, D, n>(
-                data.template front<Data>(),
-                scaler.template front<Scaler>(),
-                0 /*start_itile*/,
-                0 /*itile_scaler*/,
-                0 /*start_idst*/);
-        } else {
-            for (std::uint32_t i = 0; i < n; ++i) {
-                ex::reduce_tile<P, D>(
-                    data.template front<Data>(), scaler.template front<Scaler>(), i, 0 /*itile_scaler*/, 0 /*idst*/);
-            }
+    static_assert(!tilize || D == ReduceDim::REDUCE_COL, "block = 2 is the column reduce");
+    if constexpr (tilize) {
+        for (std::uint32_t s = 0; s < steps; ++s) {
+            data.wait_front(1);
+            out.reserve_back(1);
+            ex::reduce_tilize_init<P, n, dense>(data.template front<Data>(), scaler.template front<Scaler>());
+            ckernel::tile_regs_acquire();
+            ex::reduce_tilize_block<P, n>(
+                data.template front<Data>(), scaler.template front<Scaler>(), 0 /*itile_scaler*/, 0 /*start_idst*/);
+            ckernel::tile_regs_commit();
+            ckernel::tile_regs_wait();
+            ex::pack_init(out.template back<Out>());
+            ex::pack_block<n, 1>(out.template back<Out>(), 0 /*ifrom_dst*/);
+            ckernel::tile_regs_release();
+            out.push_back(1);
+            data.pop_front(1);
         }
-        ckernel::tile_regs_commit();
-        ckernel::tile_regs_wait();
-        ex::pack_block<packed, 1>(out.template back<Out>(), 0 /*ifrom_dst*/);
-        ckernel::tile_regs_release();
-        out.push_back(packed);
-        data.pop_front(n);
+    } else {
+        ex::reduce_init<P, D, dense>(
+            data.template front<Data>(), scaler.template front<Scaler>(), out.template back<Out>());
+        for (std::uint32_t s = 0; s < steps; ++s) {
+            data.wait_front(n);
+            out.reserve_back(packed);
+            ckernel::tile_regs_acquire();
+            if constexpr (block) {
+                ex::reduce_block<P, D, n>(
+                    data.template front<Data>(),
+                    scaler.template front<Scaler>(),
+                    0 /*start_itile*/,
+                    0 /*itile_scaler*/,
+                    0 /*start_idst*/);
+            } else {
+                for (std::uint32_t i = 0; i < n; ++i) {
+                    ex::reduce_tile<P, D>(
+                        data.template front<Data>(),
+                        scaler.template front<Scaler>(),
+                        i,
+                        0 /*itile_scaler*/,
+                        0 /*idst*/);
+                }
+            }
+            ckernel::tile_regs_commit();
+            ckernel::tile_regs_wait();
+            ex::pack_block<packed, 1>(out.template back<Out>(), 0 /*ifrom_dst*/);
+            ckernel::tile_regs_release();
+            out.push_back(packed);
+            data.pop_front(n);
+        }
     }
     if constexpr (tail) {
         data.wait_front(1);
@@ -96,7 +124,7 @@ void kernel_main() {
         ckernel::tile_regs_release();
         out.push_back(1);
         data.pop_front(1);
-    } else {
+    } else if constexpr (!tilize) {
         ex::reduce_uninit();
     }
     scaler.pop_front(1);

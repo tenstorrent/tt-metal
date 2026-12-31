@@ -73,8 +73,8 @@ inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) 
 }
 
 /**
- * @brief TEN-4746 guard for id-free ops (debug only): a TDMA on `engine` disarms every waited/reserved DFB of this
- * thread whose ring holds the base the engine's init programmed. The guard arms per DFB id in the wait/reserve and
+ * @brief TEN-4746 guard for id-free ops (debug only): a TDMA disarms every waited/reserved DFB of this thread whose
+ * ring holds `bd_base`. The guard arms per DFB id in the wait/reserve and
  * checks it in the pop/push; an id-free op knows only its descriptor, and a DFB's descriptor is based inside its
  * ring: at the ring base (tc_slots[0], what front() / back() name) or at one entry (get_read_ptr() /
  * get_write_ptr(), for an entry front() / back() cannot name). So the address range of this thread's tile-counter
@@ -86,11 +86,9 @@ inline void tdma_guard_check_base([[maybe_unused]] const std::uint32_t bd_base) 
  * that owns the ring's first slot): the thread is not told where that memory starts.
  * Also claims the kernel for the 2.0 API (llk_compute_api_claim.h).
  */
-template <TdmaEngine engine>
-inline void tdma_guard_note() {
+inline void tdma_guard_note_base([[maybe_unused]] const std::uint32_t bd_base) {
     LLK_COMPUTE_API_CLAIM(2_0, legacy);  // every 2.0 unpack / pack op passes here; emits no code
 #if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
-    const std::uint32_t bd_base = tdma_bd_base[engine];
     std::uint32_t armed = llk_tdma_guard::armed_mask();
     for (std::uint32_t dfb = 0; armed != 0; ++dfb, armed >>= 1) {
         if (armed & 1) {
@@ -104,6 +102,16 @@ inline void tdma_guard_note() {
             }
         }
     }
+#endif
+}
+
+/** @brief tdma_guard_note_base at the base `engine`'s last init programmed. */
+template <TdmaEngine engine>
+inline void tdma_guard_note() {
+#if defined(ENABLE_LLK_ASSERT_ONLY) || defined(ENABLE_LLK_ASSERT)
+    tdma_guard_note_base(tdma_bd_base[engine]);
+#else
+    tdma_guard_note_base(0);
 #endif
 }
 #endif

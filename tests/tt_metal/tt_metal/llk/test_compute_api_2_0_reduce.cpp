@@ -5,11 +5,14 @@
 // 2.0 compute API reduce, Quasar2_0 and Blackhole2_0 (reduce_init / reduce_tile / reduce_block / reduce_uninit) with
 // Float16_b L1 at 16-bit Dest: data in DFB in0, one scaler tile in DFB in1. Checked against a host float reference: the
 // reduced column (ROW), row (COL) or element (SCALAR) of each output tile, zero elsewhere (the packer edge mask). Test
-// names: <dim>_<pool>_<tile|block><tiles per output>, e.g. row_max_tile2. Quasar only: _fp32: 32-bit Dest and Float32
+// names: <dim>_<pool>_<tile|block><tiles per output>, e.g. row_max_tile2. Quasar only: _tilize<block>: the column
+// reduce with tilize-on-unpack (reduce_tilize_init / _block) of row-major data, <block> tiles per row, and
+// _then_copy: a plain copy of one more tile after it; _fp32: 32-bit Dest and Float32
 // output; _no_uninit: the kernel skips reduce_uninit, then copies and packs one more data tile, which must come out
 // whole (the pack init clears the reduce edge mask); _mxint8 / _mxfp8p / _mxfp8r / _mxint2 / _f32in: the data's L1
 // format (scaler Float16_b for MX data, Float32 for Float32 data); _mxout: the output is packed in the data's MX
-// format; _dense: reduce_init's dense_tiles with 1x32 output tiles, each holding the reduced row.
+// format; _dense: dense_tiles (reduce_init or reduce_tilize_init) with 1x32 output tiles, each holding
+// the reduced row.
 
 #include <algorithm>
 #include <cmath>
@@ -35,6 +38,7 @@ struct ReduceCase {
     tt::DataFormat fmt = tt::DataFormat::Float16_b;  // data L1 format
     bool mx_out = false;                             // output packed in fmt (an MX format)
     bool dense = false;                              // dense_tiles: 1x32 output tiles (dim COL)
+    bool tilize = false;                             // reduce_tilize of row-major data, n tiles per row (dim COL)
     bool relu_before = false;                        // a pack init with the packer ReLU runs before reduce_init
 };
 
@@ -42,9 +46,17 @@ std::string reduce_case_name(const ::testing::TestParamInfo<ReduceCase>& info) {
     const ReduceCase& c = info.param;
     static const char* dims[] = {"row", "col", "scalar"};
     static const char* pools[] = {"max", "sum", "avg"};
-    return std::string(dims[c.dim]) + "_" + pools[c.pool] + (c.block ? "_block" : "_tile") + std::to_string(c.n) +
-           (c.fp32 ? "_fp32" : "") + (c.no_uninit ? "_no_uninit" : "") + fmt_suffix(c.fmt) +
-           (c.mx_out ? "_mxout" : "") + (c.dense ? "_dense" : "") + (c.relu_before ? "_after_relu" : "");
+    const char* form = c.block ? "_block" : "_tile";
+    const char* after = "";
+    if (c.tilize) {
+        form = "_tilize";
+    }
+    if (c.no_uninit) {
+        after = c.tilize ? "_then_copy" : "_no_uninit";
+    }
+    return std::string(dims[c.dim]) + "_" + pools[c.pool] + form + std::to_string(c.n) + (c.fp32 ? "_fp32" : "") +
+           after + fmt_suffix(c.fmt) + (c.mx_out ? "_mxout" : "") + (c.dense ? "_dense" : "") +
+           (c.relu_before ? "_after_relu" : "");
 }
 
 // Host reference: output tile o reduces data tiles [o * n, (o + 1) * n) (tile mode) or tile o alone (block mode).
@@ -101,6 +113,58 @@ std::vector<ReduceCase> reduce_cases() {
     };
 }
 
+// reduce_tilize: every in0 entry is `rows` row-major rows of n tiles;
+// output tile t of an entry holds, in its row 0, the reduce of column tile t over those rows.
+void run_reduce_tilize_case(distributed::MeshDevice& device, const ReduceCase& c) {
+    const std::uint32_t rows = TILE_DIM, width = c.n * TILE_DIM, steps = c.num_out / c.n;
+    const float scaler = c.pool == AVG ? 1.0f / rows : 1.0f;
+    ProgramIo io;
+    io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/reduce_compute_api_2_0.cpp";
+    io.ct_args = {
+        {"pool", c.pool},
+        {"dim", c.dim},
+        {"num_out", c.num_out},
+        {"tiles_per_out", c.n},
+        {"block", 2},
+        {"tail", c.no_uninit},
+        {"relu_before", c.relu_before}};
+    const std::uint32_t tail = c.no_uninit ? TILE_ELEMS : 0;  // one more in0 entry (n = 1), copied to one more out tile
+    const std::uint32_t elems = steps * rows * width + tail;
+    Operand data = random_operand(c.fmt, (elems + TILE_ELEMS - 1) / TILE_ELEMS, 316 + 7 * c.pool + c.n);
+    data.l1.resize(elems);
+    if (c.pool == MAX) {  // all negative: a max that sees anything but the data or -inf (the fill) comes out wrong
+        for (std::uint32_t i = 0; i < elems; ++i) {
+            data.l1[i] |= 0x8000;
+            data.vals[i] = -std::fabs(data.vals[i]);
+        }
+    }
+    io.inputs = {data.l1, Tiles(c.n * TILE_ELEMS, float_to_bf16(scaler))};
+    io.entry_tiles = c.n;  // one row-major block, one scaler entry and one packed block per step
+    io.in_depth = {2, 1};
+    io.out_depth = {2};
+    io.out_tiles = {c.num_out + tail / TILE_ELEMS};
+    const std::uint32_t out_elems = c.dense ? TILE_DIM : TILE_ELEMS;  // dense: 1x32 output tiles (no tail then)
+    if (c.dense) {
+        io.out_tile_rows = 1;
+    }
+    const Tiles got = run_program(device, io)[0];
+    ASSERT_EQ(got.size(), c.num_out * out_elems + tail);
+    for (std::uint32_t i = 0; i < tail; ++i) {  // the copied tile, bit for bit
+        ASSERT_EQ(got[c.num_out * TILE_ELEMS + i], data.l1[elems - tail + i]) << "copied tile, element " << i;
+    }
+    for (std::uint32_t o = 0; o < c.num_out; ++o) {
+        for (std::uint32_t col = 0; col < TILE_DIM; ++col) {
+            float want = c.pool == MAX ? -INFINITY : 0.0f;
+            for (std::uint32_t r = 0; r < rows; ++r) {
+                const float v = data.vals[(o / c.n) * rows * width + r * width + (o % c.n) * TILE_DIM + col];
+                want = c.pool == MAX ? std::max(want, v) : want + v * scaler;
+            }
+            const float g = bf16_to_float(got[o * out_elems + (c.dense ? col : tile_elem(0, col))]);
+            ASSERT_NEAR(g, want, 0.08f + 0.02f * std::fabs(want)) << "output tile " << o << " column " << col;
+        }
+    }
+}
+
 // Quasar only: a 32-bit Dest with Float32 output, a reduce without reduce_uninit (the next pack init clears the
 // edge mask through the Quasar packer-mode tracker), and MX / Float32 data (what the legacy Quasar reduce takes): MX
 // data packed back to MX (16-bit and 32-bit Dest), MX data against a Float16_b scaler on the swapped-operand path (row
@@ -109,6 +173,10 @@ std::vector<ReduceCase> quasar_reduce_cases() {
     constexpr tt::DataFormat MXINT8 = tt::DataFormat::MxInt8, MXFP8P = tt::DataFormat::MxFp8P,
                              MXFP8R = tt::DataFormat::MxFp8R, F32 = tt::DataFormat::Float32;
     std::vector<ReduceCase> cases = reduce_cases();
+    cases.push_back({.dim = COL, .pool = MAX, .n = 1, .num_out = 2, .tilize = true});  // pool: max over sticks
+    cases.push_back({.dim = COL, .pool = AVG, .n = 2, .num_out = 4, .tilize = true});
+    cases.push_back({.dim = COL, .pool = AVG, .n = 2, .num_out = 4, .dense = true, .tilize = true});      // 1x32 out
+    cases.push_back({.dim = COL, .pool = MAX, .n = 1, .num_out = 2, .no_uninit = true, .tilize = true});  // then a copy
     cases.push_back({ROW, MAX, false, 2, 2, /*fp32=*/true});
     cases.push_back({ROW, SUM, false, 1, 2, /*fp32=*/false, /*no_uninit=*/true});
     cases.push_back({COL, MAX, false, 2, 2, false, false, MXINT8, /*mx_out=*/true});
@@ -123,6 +191,10 @@ std::vector<ReduceCase> quasar_reduce_cases() {
 }
 
 void run_reduce_case(distributed::MeshDevice& device, const ReduceCase& c) {
+    if (c.tilize) {
+        run_reduce_tilize_case(device, c);
+        return;
+    }
     const float scaler = c.pool == AVG ? 1.0f / TILE_DIM : 1.0f;
     ProgramIo io;
     io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/reduce_compute_api_2_0.cpp";

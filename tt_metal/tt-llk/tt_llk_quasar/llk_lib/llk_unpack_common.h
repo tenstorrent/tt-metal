@@ -194,6 +194,19 @@ inline void _llk_unpack_set_srcB_dummy_valid_()
 }
 
 /**
+ * @brief No-op unpack: waits for SrcA to be clear, then issues one UNPACR_NOP on unpacker A.
+ *
+ * Reads nothing from L1 and writes no Src register or Dest. It is a real unpacker TDMA op: callers use it to order a
+ * tile pop after its wait on a buffer whose data is not read (TEN-4746). The NOP is a pure delay and leaves SrcA
+ * alone.
+ */
+inline void _llk_unpack_nop_()
+{
+    TTI_STALLWAIT(p_stall::STALL_UNPACK, 0, 0, p_stall::SRCA_CLR);
+    TTI_UNPACR_NOP(p_unpacr::UNP_A, 0, 0, 0, p_unpacr::UNP_CLRSRC_ZERO, p_unpacr::UNP_NOP);
+}
+
+/**
  * @brief Returns the NOP Tensix instruction for unused unpacker engine
  *
  * Zeros the opposite Src register and sets its dvalid (used when ELWADD needs both SrcA and SrcB).

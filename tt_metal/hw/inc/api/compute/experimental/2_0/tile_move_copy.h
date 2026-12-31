@@ -238,5 +238,22 @@ ALWI void copy_direct_to_dest_block(
     detail::copy_block<true, ct_dim * rt_dim>(src, start_in_tile_index, start_dst_tile_index);
 }
 
+// clang-format off
+/**
+ * No-op unpack: an unpacker op that reads nothing from L1 and writes no Src register or Dest. Use it between
+ * wait_front and pop_front on a buffer whose tiles are not read, e.g. to release a self-looped output block or a
+ * scaler that no op read: Quasar needs an unpacker op between every wait and pop (TEN-4746). Not needed when a real
+ * unpack (copy, reduce, matmul, ...) of the buffer already ran in between. No init. Blackhole: emits nothing.
+ *
+ * | Param Type | Name | Description                                             | Type       | Valid Range | Required |
+ * |------------|------|---------------------------------------------------------|------------|-------------|----------|
+ * | Function   | op   | The waited buffer (e.g. DataflowBuffer::front); not read | LLKOperand | N/A         | True     |
+ */
+// clang-format on
+template <DataFormat Format, TensorShape Shape>
+ALWI void unpack_nop(LLKOperand<Format, Shape> op) {
+    UNPACK((llk_unpack_nop(op.l1_address)));
+}
+
 }  // namespace experimental
 }  // namespace ckernel

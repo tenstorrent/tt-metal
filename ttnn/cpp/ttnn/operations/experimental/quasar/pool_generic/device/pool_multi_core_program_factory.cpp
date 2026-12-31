@@ -1215,8 +1215,6 @@ ttnn::device_operation::ProgramArtifacts pool2d_create_program_artifacts(
         {"in_nblocks_c", in_nblocks_c},
         {"max_sticks_for_reduction", params.max_rows_for_reduction},
         {"one_scalar_per_core", static_cast<uint32_t>(one_scalar_per_core)},
-        {"is_output_tiled", static_cast<uint32_t>(is_output_tiled)},
-        {"is_output_block_format", static_cast<uint32_t>(is_output_block_format)},
         {"max_tiles_per_reduction", params.MAX_TILES_PER_REDUCTION},
         // [DEBUG scratch->out] unused by the kernel (it reserves/pushes one scratch entry per stick).
         {"scratch_npages", (output_shard_shape[1] / tt::constants::FACE_WIDTH) * tt::constants::TILE_HEIGHT},
