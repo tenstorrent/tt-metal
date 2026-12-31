@@ -268,6 +268,9 @@ constexpr bool kSolFuseExact = get_named_compile_time_arg_val("neg_identity_tile
 #else
 constexpr bool kSolFuseExact = false;
 #endif
+// Fused groups hold K through exp and P@V. On the ring (K from the ring transport) releasing K before the trailing
+// P@V measured faster; single chip (K multicast across all cores) measured faster releasing it with V.
+constexpr bool kSolFusedEarlyKPop = get_named_compile_time_arg_val("ring_size") > 1;
 
 // Blackhole SFPLOADMACRO lossless exp(v * scale) * 2^shift on TRISC2 (PACK thread).
 // Hybrid exact/approx dispatch (works identically for FP32 and BF16 DEST since S5 only packs to BF16 cb_qkt_im):
@@ -1763,21 +1766,19 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                     if constexpr (kSolFuseExact) {
                         if (fused) {
                             // DEST[r][c] += max_tile[slot, r] @ (-1 column)^T = -m_old[row] on every column.
-                            // One row per call (rt=1) keeps the unpacker in reuse-A mode with stride 1 over cb_max_in.
+                            // kt_dim = 1 strides the reuse-A unpack over the consecutive per-row max tiles.
                             // The -1 tile sits in SrcA with an all-zero mantissa, so phase 0 alone is exact
                             // (the host only enables the fused path with a HiFi matmul fidelity).
                             if constexpr (MM_THROTTLE == 0) {
-                                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
-                                    sol_matmul_block_phase0(
-                                        cb_max_in,
-                                        cb_col_identity,
-                                        static_cast<uint32_t>(slots[g]) * Sq_chunk_t + r,
-                                        1u,
-                                        st.uu_tiles + r * cw,
-                                        cw,
-                                        1u,
-                                        1u);
-                                }
+                                sol_matmul_block_phase0(
+                                    cb_max_in,
+                                    cb_col_identity,
+                                    static_cast<uint32_t>(slots[g]) * Sq_chunk_t,
+                                    1u,
+                                    st.uu_tiles,
+                                    cw,
+                                    Sq_chunk_t,
+                                    1u);
                             } else {
                                 sol_matmul_block(
                                     cb_max_in,
@@ -1807,6 +1808,12 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
             st.n_done = g + 1;
         }
         if (fused) {
+            if constexpr (kSolFusedEarlyKPop) {
+                // Every QK^T is issued: release K before the trailing P@V so the Reader can start the next K.
+                if (is_last_group) {
+                    CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+                }
+            }
             s5_flush(st, true);
         } else {
             sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);
@@ -1822,7 +1829,9 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
             }
             if (is_last_group) {
-                CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+                if constexpr (!kSolFusedEarlyKPop) {
+                    CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
+                }
                 CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
             }
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_sum_in>();
