@@ -228,12 +228,14 @@ static __attribute__((noinline, noclone)) void sol_exp_packthread_init(const uin
     constexpr uint32_t kFmt = 0u;    // MOD0_FMT_SRCB: auto FP32 or BF16 per ALU_ACC_CTRL_SFPU_Fp32_enabled
     constexpr uint32_t kNegVa = 1u;  // SFPMAD_MOD1_NEGATE_VA
 
-    if (bias_mode == 0u) {
-        // Exact branch: 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
+    if (bias_mode == 0u || bias_mode == 3u) {
+        // 2-segment SFPLUTFP32 + SFPLOADMACRO (11 insns / 2 vectors = 176 + 8/num_tiles cyc/tile).
+        // Exponent bias 127 (mode 0, exact branch) or 105 (mode 3, LoFi approx branch: 2^-22 scale).
         // LREG0 = (a1<<16)|a0, LREG4 = (c1<<16)|c0 loaded once per batch; LREG11 stays -1.0f.
         constexpr uint32_t kBiasExactBits = __builtin_bit_cast(uint32_t, 127.0f);
+        constexpr uint32_t kBiasLoFiApproxBits = __builtin_bit_cast(uint32_t, 105.0f);
         load_cfg32(p_sfpu::LREG12, kInvLn2ScaledBits);
-        load_cfg32(p_sfpu::LREG14, kBiasExactBits);
+        load_cfg32(p_sfpu::LREG14, bias_mode == 0u ? kBiasExactBits : kBiasLoFiApproxBits);
 
         // InstructionTemplate[0..3] (selectors 4..7):
         //   T0 (4): MAD    z = LREG12 * macroVD + LREG14 -> macroVD
@@ -1420,25 +1422,30 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     st.v_wait_tiles = kKvSlotTiles;
 
 #if EXP_APPROX_MODE
-    // Low precision: both branches use the 64.5-cyc/tile chained Schraudolph exp. The exact branch is scaled by
-    // 2^-28; the approx branch by 2^-22 = 64 * 2^-28, which is its +ln(64) pooled-block weight.
-    st.use_exact_exp = false;
-    st.use_lut_exp = false;
-    exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
-    PACK({
-        constexpr float exp_c_exact = 32500.818359375f - 256.0f * 28.0f;
-        constexpr float exp_c_approx = 32500.818359375f - 256.0f * 22.0f;
-        constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
-        constexpr uint32_t exp_c_approx_bits = __builtin_bit_cast(uint32_t, exp_c_approx);
-        if (apply_col_bias) {
-            TTI_SFPLOADI(0, 0xA, exp_c_approx_bits & 0xFFFF);
-            TTI_SFPLOADI(0, 0x8, exp_c_approx_bits >> 16);
-        } else {
+    if (apply_col_bias) {
+        // Approx branch: 177-cyc/tile LUT exp2 with a -22 octave bias (2^-22 = 64 * 2^-28 matches the exact
+        // branch's Schraudolph 2^-28 scale). Quad-14 (225 cyc) was more accurate than needed for the LP bar; the
+        // chained Schraudolph (64.5 cyc) is not accurate enough (RMSE/std 0.054 > 0.05 on approx_band, job 343056).
+        st.use_exact_exp = true;
+#ifdef ARCH_BLACKHOLE
+        st.use_lut_exp = true;
+        PACK((sol_exp_packthread_init<scale_fp32>(3u)));
+#else
+        sol_exp_21f_packthread_init<scale_fp32>(0x42d2u);
+#endif
+    } else {
+        st.use_exact_exp = false;
+        st.use_lut_exp = false;
+        exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
+        PACK({
+            constexpr uint32_t kExpOctavesExact = 28;
+            constexpr float exp_c_exact = 32500.818359375f - 256.0f * kExpOctavesExact;
+            constexpr uint32_t exp_c_exact_bits = __builtin_bit_cast(uint32_t, exp_c_exact);
             TTI_SFPLOADI(0, 0xA, exp_c_exact_bits & 0xFFFF);
             TTI_SFPLOADI(0, 0x8, exp_c_exact_bits >> 16);
-        }
-        TTI_SFPCONFIG(0, 13, 0);
-    })
+            TTI_SFPCONFIG(0, 13, 0);
+        })
+    }
 #else
 #ifdef ARCH_BLACKHOLE
     // Lossless: the approx branch keeps the 0.04%-error Quad-14 (the 0.76% LUT fails RMSE <= 0.01 on
