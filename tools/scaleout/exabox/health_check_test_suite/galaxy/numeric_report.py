@@ -64,7 +64,7 @@ def collect(paths):
             a = chips.setdefault(
                 key,
                 dict(
-                    pci=c.get("pci"),
+                    pci=key,
                     ubb=c.get("ubb"),
                     dev=c.get("dev"),
                     checks=0,

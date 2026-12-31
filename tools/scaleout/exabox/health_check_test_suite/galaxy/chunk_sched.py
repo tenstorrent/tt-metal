@@ -920,7 +920,7 @@ def report(rows):
         for r in caps:
             out.append(
                 nc.line(r, r.get("pci") or "?", r.get("tray") or "?", r.get("op_name") or "heavy")
-                if r.get("pci")
+                if "pci" in r
                 else f"NUMERIC-CAPTURE off: {r.get('error', '?')}"
             )
     lost = lost_chunks(rows)

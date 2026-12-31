@@ -33,6 +33,8 @@ from diag.verdict import verdict_lines  # noqa: E402
 from test_diag_resets import drop_tray, fake_sysfs  # noqa: E402
 
 CHIP = "0000:46:00.0 (UBB2/U6)"
+# metal numbers trays 3 and 4 the other way round than /dev/tenstorrent
+OPENING = "Opening local chip ids/PCIe ids: {13, 16}/[13, 24] and remote chip ids {}\n"
 OK = "2026-11-29 10:00:00 end open opened 4x8, gathered and closed in 31.2 s\n"
 
 
@@ -58,7 +60,7 @@ class TestJudgeOpen(unittest.TestCase):
 
     def test_a_non_zero_exit_quotes_the_mesh_line(self):
         real = "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core virtual core (0,0) to become active again. Try resetting the board\n"
-        c = judge_open(1, "noise\n" + real, False, 370, self.root)
+        c = judge_open(1, OPENING + real, False, 370, self.root)
         self.assertEqual(c.status, FAIL)
         self.assertIn("exit 1: " + real.strip(), c.details)
         self.assertTrue(c.data["core_open_timeout"])
@@ -71,32 +73,24 @@ class TestJudgeOpen(unittest.TestCase):
             f"{other}, mesh r0 c2: NUMERIC FAIL DRAM: 3 words read wrong\n"
             "MESH 4x8 open_mesh_device 4x8: RuntimeError: Device 13: Timed out while waiting for active ethernet core\n"
         )
-        c = judge_open(1, out, False, 370, self.root)
+        c = judge_open(1, OPENING + out, False, 370, self.root)
         self.assertEqual(c.status, FAIL)
         self.assertEqual(c.parts, sorted([other, self.chip]))
 
-    def test_a_minor_number_gap_does_not_shift_the_device_id(self):
-        root = self.aux / "gap"
-        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
-            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
-            (root / "pci" / bdf).mkdir(parents=True)
-            cls.mkdir(parents=True)
-            (cls / "device").symlink_to(root / "pci" / bdf)
-        # UMD numbers the chips in minor order, skipping the gap: Device 2 is the third chip
-        out = "Device 2: Timed out while waiting for active ethernet core"
-        self.assertEqual(end_open.open_timeout_chips(out, root), [format_bdf("0000:43:00.0")])
+    def test_the_opens_own_line_maps_the_timed_out_device_id(self):
+        out = "Device 16: Timed out while waiting for active ethernet core"
+        self.assertEqual(end_open.open_timeout_chips(OPENING + out, self.root), [format_bdf(resets.EXPECTED_BDFS[24])])
+        self.assertEqual(end_open.open_timeout_chips(out, self.root), [])  # the id alone names no chip
 
-    def test_fabric_open_chip_label_maps_through_the_same_gap_numbering(self):
+    def test_fabric_open_names_a_chip_from_the_cluster_descriptor(self):
         from diag import fabric_open
 
-        root = self.aux / "gap"
-        for minor, bdf in ((0, "0000:41:00.0"), (2, "0000:42:00.0"), (3, "0000:43:00.0")):
-            cls = root / "class" / "tenstorrent" / f"tenstorrent!{minor}"
-            (root / "pci" / bdf).mkdir(parents=True)
-            cls.mkdir(parents=True)
-            (cls / "device").symlink_to(root / "pci" / bdf)
-        with mock.patch.object(fabric_open, "SYS", root):
-            self.assertEqual(fabric_open.chip_label(2, 0, 1), f"{format_bdf('0000:43:00.0')}, mesh r0 c1")
+        desc = self.aux / "cluster.yaml"
+        desc.write_text("chip_pci_bdfs:\n  2: 0000:43:00.0\n")
+        ttnn = mock.Mock()
+        ttnn.cluster.serialize_cluster_descriptor.return_value = str(desc)
+        self.assertEqual(fabric_open.chip_label(ttnn, 2, 0, 1), f"{format_bdf('0000:43:00.0')}, mesh r0 c1")
+        self.assertEqual(fabric_open.chip_label(ttnn, 3, 0, 1), "device id 3, mesh r0 c1")
 
     def test_a_wall_that_stopped_early_warns_and_does_not_fail(self):
         c = judge_open(0, "NUMERIC WARN DRAM wall stopped: RuntimeError: x\n" + OK, False, 370)

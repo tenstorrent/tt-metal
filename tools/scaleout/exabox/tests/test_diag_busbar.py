@@ -43,6 +43,9 @@ qc = busbar._quiet_clock()  # the parts' own quiet check, whose arc_send the qui
 REAL_RUN = subprocess.run
 STORED_VDD_MIN = busbar.stored_vdd_min  # the stage tests stub it
 BDFS = [expected_bdf(t, a) for t in range(1, 5) for a in range(1, 9)]
+# UMD's chip-open line pairs metal device ids with /dev/tenstorrent numbers in order. Metal 7 opens /dev 6, not /dev 7,
+# so a reader that took the metal id as the /dev number would name the wrong chip.
+OPENING = "Opening local chip ids/PCIe ids: {5, 7}/[5, 6] and remote chip ids {}\n"
 
 
 class BusbarCase(SensorCase):
@@ -414,7 +417,7 @@ class TestStage(BusbarCase):
     def test_numeric_fault_fails_naming_the_chip_and_its_stored_vdd_min(self):
         chip = format_bdf(BDFS[5])
         self.vdd_min = {chip: 760, format_bdf(BDFS[6]): 700}
-        self.loads["didt"] = "print('Device 5 output differs from the other chips')"
+        self.loads["didt"] = f"print({OPENING!r}); print('Device 5 output differs from the other chips')"
         _, by = self.run_stage(STEPS)
         self.assertEqual(by["busbar_numeric"].status, FAIL)
         self.assertEqual(by["busbar_numeric"].parts, [chip])
@@ -440,7 +443,10 @@ class TestStage(BusbarCase):
         self.assertTrue(any(ROWS["F01"].do.replace("that tray", "UBB2") in line for line in verdict_lines(report)))
 
     def test_hang_is_captured_before_the_load_is_stopped(self):
-        self.loads["didt"] = "import time; print('Start sync device id: 6', flush=True); time.sleep(60)"
+        # metal id 7 opens /dev/tenstorrent 6, so the hung chip is BDFS[6]
+        self.loads[
+            "didt"
+        ] = f"print({OPENING!r}, flush=True); import time; print('Start sync device id: 7', flush=True); time.sleep(60)"
         alive = []
         with mock.patch.multiple(
             busbar, BRINGUP_S=0.5, HANG_GRACE_S=0, capture_events=lambda *a: alive.append(True)
@@ -801,8 +807,8 @@ class TestStage(BusbarCase):
     def test_numeric_fault_carries_the_load_clock(self):
         clk = self.sys / "class" / "tenstorrent" / "tenstorrent!5" / "tt_aiclk"
         self.loads["didt"] = (
-            f"import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); open({str(clk)!r}, 'w').write('800')"
-            "; print('Device 5 output differs from the other chips')"
+            f"print({OPENING!r}); import time; open({str(clk)!r}, 'w').write('1350'); time.sleep(1.5); "
+            f"open({str(clk)!r}, 'w').write('800'); print('Device 5 output differs from the other chips')"
         )
         _, by = self.run_stage(STEPS[:1])
         chip = format_bdf(BDFS[5])
