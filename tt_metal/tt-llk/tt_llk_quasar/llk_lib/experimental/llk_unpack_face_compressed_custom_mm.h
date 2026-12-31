@@ -292,7 +292,6 @@ inline void _llk_unpack_face_compressed_custom_mm_(
         _llk_unpack_face_compressed_custom_mm_(
             base_address_in1, base_address_meta, kt_dim, ct_dim, row_start_l1_tile_idx_0 /*start_l1_tile_idx_0*/, src_b_shape);
     };
-    // The row loop both versions share: it holds the asserts on rt_dim and on the stride.
     _llk_unpack_compressed_custom_mm_rt_dim_loop_(start_l1_tile_idx_0, rt_dim, row_stride_tiles_0, execute_row);
 }
 
