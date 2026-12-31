@@ -118,6 +118,7 @@ void kernel_main() {
     const uint32_t mailbox_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::MAILBOX_ADDR);
     const uint32_t out_hi_addr = get_common_arg_val<uint32_t>(mrs_args::writer_common::OUT_HI_ADDR);
     namespace core_word = mrs_args::core_word;
+    mrs::set_chip(mrs_args::writer_common::TABLE);
     const uint32_t core = get_arg_val<uint32_t>(mrs_args::writer_rt::CORE);
     const uint32_t i_r = core & core_word::W_FIELD_MASK;
     const uint32_t i_c = (core >> core_word::W_I_C_SHIFT) & core_word::W_FIELD_MASK;

@@ -4,9 +4,10 @@
 // matmul_reduce_scatter — the host-built piece table, decoded the same way by every matmul-core kernel.
 //
 // The words are compiled in (define MRS_TABLE) where every chip has the same table, as on a ring: the host sends the
-// common args on every call, once per rectangle of a kernel group. Otherwise (a line) they are common runtime args, from
-// a kernel-specific base T0:
-//   T0 + 2p     piece p word 0: owner | chunk_m << 8 | chunk_n << 16 | act << 24 | fill << 26 | rot << 27
+// common args on every call, once per rectangle of a kernel group. Otherwise (a line) they are common runtime args,
+// from a kernel-specific base T0:
+//   T0 + 2p     piece p word 0: owner (positions after this chip, modulo the group) | chunk_m << 8 | chunk_n << 16 |
+//   act << 24 | fill << 26 | rot << 27
 //                 act: 0 = send East, 1 = send West, 2 = store (owner piece); fill = first piece of its
 //                 shared-operand region (the resident K-prefix is multicast there, re-credited later); rot
 //                 (balanced_blocks) = the core column that takes the piece's first +1 column (column remainder
@@ -40,6 +41,18 @@ constexpr uint32_t table_base(uint32_t common_arg) { return common_arg; }
 inline uint32_t table_word(uint32_t idx) { return get_common_arg_val<uint32_t>(idx); }
 #endif
 
+// Rotations that differ per chip (define MRS_ROT): one word per piece, 5 bits for each chip position. A kernel calls
+// set_chip(common arg slot of the chip's position) before it reads a piece.
+#ifdef MRS_ROT
+constexpr uint32_t ROT_WORDS[] = {MRS_ROT};
+inline uint32_t rot_shift = 0;
+inline void set_chip(uint32_t common_arg) { rot_shift = 5 * get_common_arg_val<uint32_t>(common_arg); }
+inline uint32_t piece_rot(uint32_t, uint32_t p) { return (ROT_WORDS[p] >> rot_shift) & 0x1F; }
+#else
+inline void set_chip(uint32_t) {}
+inline uint32_t piece_rot(uint32_t w0, uint32_t) { return (w0 >> 27) & 0x1F; }
+#endif
+
 inline Piece read_piece(uint32_t t0, uint32_t p) {
     const uint32_t w0 = table_word(t0 + 2 * p);
     const uint32_t w1 = table_word(t0 + 2 * p + 1);
@@ -54,7 +67,7 @@ inline Piece read_piece(uint32_t t0, uint32_t p) {
         (w1 >> 3) & 0x1,
         (w1 >> 8) & 0xFFF,
         (w1 >> 20) & 0xFFF,
-        (w0 >> 27) & 0x1F};
+        piece_rot(w0, p)};
 }
 
 // part i of n tiles cut into k balanced parts

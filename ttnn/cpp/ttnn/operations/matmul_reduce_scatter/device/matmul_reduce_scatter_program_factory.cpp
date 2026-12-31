@@ -190,12 +190,15 @@ std::vector<std::pair<uint32_t, const planner::MatmulCore*>> mrs_port_list(
     return out;
 }
 
-std::vector<uint32_t> mrs_table(const std::vector<planner::Piece>& pieces, const planner::Half& half) {
+// The owner is stored relative to the chip at group position pos (of G), so on a ring it is the same on every chip.
+std::vector<uint32_t> mrs_table(
+    const std::vector<planner::Piece>& pieces, const planner::Half& half, uint32_t pos, uint32_t G) {
     std::vector<uint32_t> words;
     words.reserve((pieces.size() * mrs_args::piece_word::WORDS_PER_PIECE) + half.rows.size() + half.cols.size());
     for (const auto& pc : pieces) {
         TT_FATAL(pc.rot < 32, "matmul_reduce_scatter: piece rotation: 5 bits");
-        const uint32_t w0 = pc.o | (pc.cm << 8) | (pc.cn << 16) | (pc.act << 24) | (pc.fill << 26) | (pc.rot << 27);
+        const uint32_t w0 =
+            ((pc.o + G - pos) % G) | (pc.cm << 8) | (pc.cn << 16) | (pc.act << 24) | (pc.fill << 26) | (pc.rot << 27);
         auto w1 = static_cast<uint32_t>(pc.arrs.size());
         for (uint32_t i = 0; i < pc.arrs.size(); ++i) {
             w1 |= pc.arrs[i].d << (2 + i);
@@ -633,15 +636,61 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
     for (const uint32_t h : live) {
         const auto& half = plan.halves[h];
         const auto& pieces = sched[h];
-        std::vector<uint32_t> table = mrs_table(pieces, half);
+        const auto G = static_cast<uint32_t>(plan.chips.size());
+        std::vector<uint32_t> table = mrs_table(pieces, half, pos, G);
         // The same table on every chip (a ring) is compiled into the kernels: common args are sent again on every call,
         // once per rectangle of a kernel group's cores, and a diagonal of stream senders makes many rectangles.
+        // Rotations follow the owner's absolute position, so they may differ per chip: then the table holds none and
+        // MRS_ROT has one word per piece, 5 bits for each chip, which the kernels look up with the chip's position.
         KernelDescriptor::Defines table_defines;
-        if (std::all_of(plan.chips.begin(), plan.chips.end(), [&](const auto& chip) {
-                return mrs_table(chip[h], half) == table;
-            })) {
+        constexpr uint32_t rot_shift = 27, rot_bits = 5, rot_chips = 32 / rot_bits;
+        constexpr uint32_t no_rot = (1u << rot_shift) - 1;
+        const size_t NP = pieces.size();
+        std::vector<std::vector<uint32_t>> tables;
+        tables.reserve(G);
+        for (uint32_t p = 0; p < G; ++p) {
+            tables.push_back(mrs_table(plan.chips[p][h], half, p, G));
+        }
+        bool compiled = true, same_rot = true;
+        for (const auto& other : tables) {
+            compiled = compiled && other.size() == table.size();
+            for (size_t i = 0; compiled && i < table.size(); ++i) {
+                const bool piece_word0 = i < 2 * NP && i % 2 == 0;
+                compiled = piece_word0 ? (other[i] & no_rot) == (table[i] & no_rot) : other[i] == table[i];
+                same_rot = same_rot && other[i] == table[i];
+            }
+        }
+        compiled = compiled && (same_rot || G <= rot_chips);
+        std::vector<uint32_t> reader_table = table;
+        if (compiled) {
+            std::vector<uint32_t> rots;
+            if (!same_rot) {
+                for (size_t i = 0; i < NP; ++i) {
+                    uint32_t word = 0;
+                    for (uint32_t p = 0; p < G; ++p) {
+                        word |= (tables[p][2 * i] >> rot_shift) << (rot_bits * p);
+                    }
+                    rots.push_back(word);
+                    table[2 * i] &= no_rot;
+                }
+                table_defines.emplace_back("MRS_ROT", fmt::format("{}", fmt::join(rots, ",")));
+            }
+            for (uint32_t p = 0; p < G; ++p) {  // what the kernels of chip p read back is that chip's table
+                for (size_t i = 0; i < table.size(); ++i) {
+                    uint32_t word = table[i];
+                    if (!rots.empty() && i < 2 * NP && i % 2 == 0) {
+                        word |= ((rots[i / 2] >> (rot_bits * p)) & 0x1F) << rot_shift;
+                    }
+                    TT_FATAL(
+                        word == tables[p][i], "matmul_reduce_scatter: compiled piece table, chip {} word {}", p, i);
+                }
+            }
             table_defines.emplace_back("MRS_TABLE", fmt::format("{}", fmt::join(table, ",")));
+            reader_table.clear();  // the reader has the chip's position in reader_common::CHIP
             table.clear();
+            if (!same_rot) {
+                table.push_back(static_cast<uint32_t>(pos));  // the writer's and compute's TABLE slot
+            }
         }
         // Compile-time args hold only what every chip shares: a value that follows the chip's position (the arrivals of
         // a line's end and middle chips differ) belongs in the piece table, or the chips cannot run one merged program
@@ -702,6 +751,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 {"tile_bytes", bf16_tb},
                 {"narrow", plan.narrow},
                 {"merge", plan.merge},
+                {"chips", G},
             });
             reader.defines = table_defines;
             if (plan.ms > 1) {
@@ -719,7 +769,8 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
                 common.push_back(scratch_buf);        // reader_common::SCRATCH_ADDR
                 common.push_back(arrived_addr[0]);    // reader_common::LANDED0
                 common.push_back(arrived_addr[1]);    // reader_common::LANDED1
-                common.append(table);                 // reader_common::TABLE
+                common.push_back(static_cast<uint32_t>(pos));  // reader_common::CHIP
+                common.append(reader_table);                   // reader_common::TABLE
                 reader.emplace_common_runtime_args(common);
             }
             reader.config = DataMovementConfigDescriptor{
@@ -813,7 +864,7 @@ ProgramDescriptor PieceProgramFactory::create_descriptor(
             writer.config = DataMovementConfigDescriptor{
                 .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = noc_mode};
             TT_FATAL(
-                reader.common_runtime_args.size() == mrs_args::reader_common::COUNT_FIXED + table.size() &&
+                reader.common_runtime_args.size() == mrs_args::reader_common::COUNT_FIXED + reader_table.size() &&
                     writer.common_runtime_args.size() == mrs_args::writer_common::COUNT_FIXED + table.size(),
                 "matmul_reduce_scatter: common argument layout out of sync with matmul_reduce_scatter_args.hpp");
             readers[h].push_back(std::move(reader));

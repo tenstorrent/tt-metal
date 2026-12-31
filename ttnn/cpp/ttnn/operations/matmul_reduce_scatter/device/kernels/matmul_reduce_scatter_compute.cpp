@@ -229,6 +229,7 @@ void kernel_main() {
     static_assert(!merge || (dest_res > 0 && NP >= 2), "first-pass merge: DEST-resident plans with >= 2 pieces");
     // the pending-finish machinery: a finish lag, or the merge's piece 1 waiting for its arrival
     constexpr bool lagged = finish_lag > 0 || merge;
+    mrs::set_chip(mrs_args::compute_common::TABLE);
     const uint32_t core = get_arg_val<uint32_t>(mrs_args::compute_rt::CORE);
     const uint32_t i_r = core & mrs_args::core_word::FIELD_MASK;
     const uint32_t i_c = (core >> mrs_args::core_word::I_C_SHIFT) & mrs_args::core_word::FIELD_MASK;

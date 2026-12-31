@@ -49,8 +49,10 @@ constexpr uint32_t W_INDEX_SHIFT = 16;  // + 8 d
 
 namespace reader_common {
 // LANDED0 / LANDED1: the cores' arrival counter of stream 0 / 1 (global semaphore addresses, per-mesh state)
-// TABLE: piece table + chunk table follow, unless they are compiled in (MRS_TABLE)
-enum : uint32_t { STREAM_ADDR, SCRATCH_ADDR, LANDED0, LANDED1, TABLE, COUNT_FIXED = TABLE };
+// CHIP: this chip's position in its group (the table's owners are relative to it)
+// TABLE: piece table + chunk table follow, unless they are compiled in (MRS_TABLE); then the writer and compute have
+// the chip's position there if the rotations differ per chip (MRS_ROT)
+enum : uint32_t { STREAM_ADDR, SCRATCH_ADDR, LANDED0, LANDED1, CHIP, TABLE, COUNT_FIXED = TABLE };
 }  // namespace reader_common
 namespace reader_rt {
 enum : uint32_t { CORE, COUNT };  // core_word

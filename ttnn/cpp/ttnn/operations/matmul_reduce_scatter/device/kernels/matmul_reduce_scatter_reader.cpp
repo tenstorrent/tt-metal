@@ -85,6 +85,13 @@ void kernel_main() {
 
     const uint32_t stream_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::STREAM_ADDR);
     const uint32_t scratch_addr = get_common_arg_val<uint32_t>(mrs_args::reader_common::SCRATCH_ADDR);
+    constexpr uint32_t chips = get_named_compile_time_arg_val("chips");
+    const uint32_t chip = get_common_arg_val<uint32_t>(mrs_args::reader_common::CHIP);
+    mrs::set_chip(mrs_args::reader_common::CHIP);
+    auto owner_of = [chip](const mrs::Piece& pc) {  // the table holds the owner relative to this chip
+        const uint32_t o = pc.o + chip;
+        return o >= chips ? o - chips : o;
+    };
     namespace core_word = mrs_args::core_word;
     const uint32_t core = get_arg_val<uint32_t>(mrs_args::reader_rt::CORE);
     const uint32_t i_r = core & core_word::FIELD_MASK;
@@ -168,7 +175,7 @@ void kernel_main() {
         noc_async_read_set_trid(trid_of(w));
 #ifndef MRS_ABLATE_DRAM         // perf ablation: stub the DRAM reads, keep the multicast
         if constexpr (sd_m2) {  // A window: CM rows x kb, row-major; global row (the owner picks the row block)
-            const uint32_t grow = pc.o * blk_rows + blk.row0;
+            const uint32_t grow = owner_of(pc) * blk_rows + blk.row0;
             for (uint32_t i = 0; i < blk.vm; ++i) {
                 for (uint32_t kk = 0; kk < kb; ++kk) {
                     noc_async_read(
@@ -178,7 +185,7 @@ void kernel_main() {
                 }
             }
         } else {  // W window: kb rows x CN (narrow: x vn), row-major; global column (the owner picks the block)
-            const uint32_t gcol = pc.o * blk_cols + blk.col0;
+            const uint32_t gcol = owner_of(pc) * blk_cols + blk.col0;
             const uint32_t rs = narrow ? blk.vn : CN;
             for (uint32_t kk = 0; kk < kb; ++kk) {
                 for (uint32_t j = 0; j < blk.vn; ++j) {
@@ -190,7 +197,7 @@ void kernel_main() {
                 if constexpr (fold) {
                     if (blk.has_rem) {  // the remainder column, at window column vn
                         noc_async_read(
-                            stream_acc.get_noc_addr((b * kb + kk) * Nt + pc.o * blk_cols + blk.rem_col),
+                            stream_acc.get_noc_addr((b * kb + kk) * Nt + owner_of(pc) * blk_cols + blk.rem_col),
                             dst + (kk * rs + blk.vn) * t_stream,
                             t_stream);
                     }
@@ -410,7 +417,7 @@ void kernel_main() {
         noc_async_read_set_trid(trid_of(w));
 #ifndef MRS_ABLATE_DRAM  // perf ablation: stub the DRAM reads, keep the multicast
         if constexpr (sd_m2) {
-            const uint32_t grow = pc.o * blk_rows + blk.row0;
+            const uint32_t grow = owner_of(pc) * blk_rows + blk.row0;
             const uint32_t oe = mine.o1 < blk.vm ? mine.o1 : blk.vm;
             for (uint32_t i = mine.o0; i < oe; ++i) {
                 for (uint32_t kk = mine.n0; kk < mine.n1; ++kk) {
@@ -421,7 +428,7 @@ void kernel_main() {
                 }
             }
         } else {
-            const uint32_t gcol = pc.o * blk_cols + blk.col0;
+            const uint32_t gcol = owner_of(pc) * blk_cols + blk.col0;
             const uint32_t ne = mine.n1 < blk.vn ? mine.n1 : blk.vn;
             const uint32_t rs = narrow ? blk.vn : CN;
             for (uint32_t kk = mine.o0; kk < mine.o1; ++kk) {
