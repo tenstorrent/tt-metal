@@ -19,6 +19,7 @@ import torch
 
 import ttnn
 from models.experimental.llada15.tt.attention import attention
+from models.experimental.llada15.tt.residual_norm import ResidualNorm
 from models.tt_dit.layers.embeddings import Embedding
 from models.tt_dit.layers.linear import ColParallelLinear, RowParallelLinear, prepare_chunked_linear_output
 from models.tt_dit.layers.module import Module, ModuleList
@@ -82,6 +83,9 @@ HEAD_1D = True
 
 # RoPE and attention in one program, for BFLOAT16 activations and FP32 registers.
 FUSED_ATTENTION = True
+
+# Add an update to the residual and normalize the sum in one program, on a ring of four P150 chips.
+FUSED_NORM = True
 
 # Finite, so that a row with every key masked cannot produce NaN.
 MASKED = -(2.0**127)
@@ -385,12 +389,35 @@ class LLaDAMLP(Module):
         return _fused_matmul_reduce_scatter(self.ff_out, _gather_matmul(self.up_gate, x))
 
 
-class LLaDABlock(Module):
-    """Pre-norm block. Input and output FLOAT32, split by width."""
+def _residual_norm(config: LLaDAConfig, *, mesh_device, ccl_manager, mesh_axis: int) -> ResidualNorm | None:
+    """The fused residual add and norm, or None where only the separate ops run."""
+    shape = (1, 1, 768, config.d_model // mesh_device.shape[mesh_axis])
+    topology = ccl_manager.get_topology(mesh_axis)
+    if FUSED_NORM and mesh_axis == 1 and ResidualNorm.supports(mesh_device, topology, ccl_manager.num_links, shape):
+        return ResidualNorm(mesh_device, epsilon=config.rms_norm_eps)
+    return None
 
-    def __init__(self, config: LLaDAConfig, *, mesh_device, ccl_manager, mesh_axis: int = 1) -> None:
+
+class LLaDABlock(Module):
+    """Pre-norm block. Input and output FLOAT32, split by width.
+
+    ``residual_norm``: the instance that all blocks of a model share. A block on its own makes one.
+    """
+
+    def __init__(
+        self,
+        config: LLaDAConfig,
+        *,
+        mesh_device,
+        ccl_manager,
+        mesh_axis: int = 1,
+        residual_norm: ResidualNorm | None = None,
+    ) -> None:
         super().__init__()
         parallel = {"mesh_device": mesh_device, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
+        self._ccl_manager = ccl_manager
+        self._mesh_axis = mesh_axis
+        self._residual_norm = residual_norm or _residual_norm(config, **parallel)
         self._activation_dtype = config.precision.activations
         self.attn_norm = DistributedRMSNorm(config.d_model, norm_eps=config.rms_norm_eps, **parallel)
         self.attn = LLaDAAttention(config, **parallel)
@@ -407,13 +434,44 @@ class LLaDABlock(Module):
         update = ttnn.typecast(update, ttnn.float32, memory_config=ACTIVATION_MEMORY)
         return ttnn.add(x, update, memory_config=ACTIVATION_MEMORY)
 
-    def forward(self, x: ttnn.Tensor, *, rope: tuple[ttnn.Tensor, ttnn.Tensor], mask: ttnn.Tensor | None = None):
-        normalized = self.attn_norm.forward(x, dtype=self._activation_dtype, memory_config=ACTIVATION_MEMORY)
-        update = self.attn.forward(normalized, rope=rope, mask=mask)
+    def _norm(self, norm: DistributedRMSNorm, x: ttnn.Tensor) -> ttnn.Tensor:
+        return norm.forward(x, dtype=self._activation_dtype, memory_config=ACTIVATION_MEMORY)
+
+    def _add_and_norm(self, x: ttnn.Tensor, update: ttnn.Tensor, norm: DistributedRMSNorm, *, stay: bool):
+        """x + update, and that sum normalized. With ``stay`` only another call can take the sum, see ResidualNorm."""
+        fused, axis = self._residual_norm, self._mesh_axis
+        if fused and fused.supports(
+            x.device(), self._ccl_manager.get_topology(axis), self._ccl_manager.num_links, update.shape
+        ):
+            return fused(
+                x,
+                update,
+                weight=norm.weight.data,
+                dtype=self._activation_dtype,
+                stay=stay,
+                memory_config=ACTIVATION_MEMORY,
+            )
         x = self._add(x, update)
-        normalized = self.ff_norm.forward(x, dtype=self._activation_dtype, memory_config=ACTIVATION_MEMORY)
+        return x, self._norm(norm, x)
+
+    def forward(
+        self,
+        x: ttnn.Tensor,
+        *,
+        rope: tuple[ttnn.Tensor, ttnn.Tensor],
+        mask: ttnn.Tensor | None = None,
+        normalized: ttnn.Tensor | None = None,
+        next_norm: DistributedRMSNorm | None = None,
+    ):
+        """The block's output. With ``next_norm``, also that output normalized by it: ``x`` and ``normalized`` of the next block."""
+        if normalized is None:
+            normalized = self._norm(self.attn_norm, x)
+        update = self.attn.forward(normalized, rope=rope, mask=mask)
+        x, normalized = self._add_and_norm(x, update, self.ff_norm, stay=next_norm is not None)
         update = self.mlp.forward(normalized)
-        return self._add(x, update)
+        if next_norm is None:
+            return self._add(x, update)
+        return self._add_and_norm(x, update, next_norm, stay=True)
 
 
 class LLaDALMHead(Module):
@@ -457,7 +515,10 @@ class LLaDATransformer(Module):
         super().__init__()
         parallel = {"mesh_device": mesh_device, "mesh_axis": mesh_axis, "ccl_manager": ccl_manager}
         self.wte = Embedding(config.vocab_size, config.d_model, device=mesh_device, mesh_axis=mesh_axis)
-        self.blocks = ModuleList(LLaDABlock(config, **parallel) for _ in range(config.n_layers))
+        residual_norm = _residual_norm(config, **parallel) if config.n_layers else None
+        self.blocks = ModuleList(
+            LLaDABlock(config, residual_norm=residual_norm, **parallel) for _ in range(config.n_layers)
+        )
         self.lm_head = LLaDALMHead(config, **parallel)
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
@@ -478,6 +539,11 @@ class LLaDATransformer(Module):
         gen_length: int = 256,
     ) -> ttnn.Tensor:
         x = self.embed(ids)
-        for block in self.blocks:
-            x = block.forward(x, rope=rope, mask=mask)
+        blocks, normalized = list(self.blocks), None
+        for block, following in zip(blocks, blocks[1:]):
+            x, normalized = block.forward(
+                x, rope=rope, mask=mask, normalized=normalized, next_norm=following.attn_norm
+            )
+        if blocks:
+            x = blocks[-1].forward(x, rope=rope, mask=mask, normalized=normalized)
         return self.lm_head.forward(x, rows=gen_length)
