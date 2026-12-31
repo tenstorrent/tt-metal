@@ -1805,10 +1805,6 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
             st.n_done = g + 1;
         }
         if (fused) {
-            // Every QK^T is issued: release K before the trailing P@V so the Reader can start the next batch's K.
-            if (is_last_group) {
-                CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
-            }
             s5_flush(st, true);
         } else {
             sol_s1_flush<Sq_chunk_t, cb_qkt_im, kDst, kMaxGroupSlots>(st);
@@ -1824,6 +1820,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                 sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
             }
             if (is_last_group) {
+                CircularBuffer(cb_kt_in).pop_front(kKvSlotTiles);
                 CircularBuffer(cb_v_in).pop_front(kKvSlotTiles);
             }
             sdpa_maybe_pack_reconfig_data_format<cb_prev_out, cb_sum_in>();
