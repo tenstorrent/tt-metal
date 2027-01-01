@@ -17,7 +17,8 @@ A config selects SFT when its ``training_config`` has an ``sft_config`` block:
         eval_on_end: true         # and after the last
 
 Unknown keys in it are refused. ``SFTStrategy`` registers with :mod:`ttml.jobs.strategies` so :class:`TrainingJob`
-orchestrates SFT through the generic strategy contract.
+orchestrates SFT through the generic strategy contract. :mod:`ttml.jobs.sft_data` holds the built-in SFT dataset
+providers (``sst2``, ``alpaca``, ``custom``) and their prompt templates.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ from ..config import (
     run_settings_from_block,
     training_block,
 )
+from .. import sft_data  # noqa: F401 -- registers the sst2, alpaca and custom dataset providers
 from ..data import DataSettings, build_dataset_provider, check_dataset_options, load_examples
 from ..device import plan_mesh
 from ..model import ModelSettings, build_model_provider, check_model_options
@@ -525,6 +527,12 @@ class SFTStrategy:
         )
         # Re-check after building the dataset provider in case it mutated tokenizer.pad_token_id.
         _pad_token_id(tokenizer, vocab_size=vocab_size)
+        if config.checkpoint is not None:
+            from ..checkpoint import _read_dataset_metadata
+
+            _read_dataset_metadata(data_provider)
+            if checkpoints is not None:
+                checkpoints.dataset = data_provider
         examples = load_examples(
             data_provider,
             config.data,
@@ -548,6 +556,7 @@ class SFTStrategy:
                     provider_name=config.model.provider,
                     run_config=run_cfg,
                 )
+                checkpoints.dataset = data_provider
                 resume_path = checkpoints.find_resume(total_steps)
             elif resume_path is not None:
                 checkpoints.warn_if_finished(resume_path, total_steps)
