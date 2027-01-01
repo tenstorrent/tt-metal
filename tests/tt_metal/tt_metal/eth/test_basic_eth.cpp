@@ -931,6 +931,17 @@ TEST_F(BlackholeSingleCardFixture, ActiveEthCoreRecoversFromHungKernel) {
         read_eth_fw_stages(env, device().impl().get_devices()[0], core, HalProgrammableCoreType::ACTIVE_ETH)[0],
         STAGE_KERNEL);
 
+    // Programs may write all of this memory, so the core must recover without it
+    const auto& hal = env.get_hal();
+    const auto* device_0 = device().impl().get_devices()[0];
+    env.get_cluster().write_core(
+        device_0->id(),
+        device_0->ethernet_core_from_logical_core(core),
+        std::vector<uint32_t>(
+            hal.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED) / sizeof(uint32_t),
+            0xdeadbeef),
+        hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED));
+
     devices_.clear();
     id_to_device_.clear();
     ASSERT_NO_THROW(create_devices());
