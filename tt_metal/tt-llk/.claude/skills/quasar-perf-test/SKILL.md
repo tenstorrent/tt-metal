@@ -20,9 +20,8 @@ skill. For Quasar work:
 2. Read its Quasar reference,
    `.claude/skills/perf-test/references/quasar.md`, for what differs on
    Quasar: the `_PERF_AXES` harness, `PERF_RUN_TYPES_QUASAR`,
-   `select_perf_tile_sizes()` and `generate_perf_input_dimensions()`, wait
-   masks, `set_up_dest_dvalid_per_thread`, and the known Quasar stand-in
-   counts.
+   `select_perf_tile_sizes()` and `generate_perf_input_dimensions()`, the
+   semaphore Dest hand-over, wait masks, and the known Quasar stand-in counts.
 
 Axis, argument and CSV column names: `perf-test`, "Canonical axis names".
 

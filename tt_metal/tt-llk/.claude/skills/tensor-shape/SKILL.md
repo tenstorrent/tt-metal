@@ -35,27 +35,18 @@ For metal-layer propagation after signature changes, also read `.claude/referenc
 
 Plumb `TensorShape` through an LLK op (lib → metal API → tests/fuser):
 
-1. Replace `face_r_dim` / `num_faces` (and similar) with `ckernel::TensorShape`.
-2. Include `tensor_shape.h` + the matching `tensor_shape_coverage_{unpack|math|pack}.h`.
-3. Add `LLK_VALIDATE_TENSOR_SHAPE_{UNPACK|MATH|PACK}("_llk_foo_...", tensor_shape)` — **string literal** name; **no** API registry edit in `coverage.h`.
-4. Prefer `num_faces_r_dim` / `num_faces_c_dim` for new logic; keep flat `total_num_faces()` only when intentionally preserving old mop behavior.
-5. Update WH + BH together; Quasar only when in scope.
-6. Metal wrappers: `get_operand_tensor_shape(operand_id)`.
-7. Tests/fuser: `make_tensor_shape` / `cpp_tensor_shape`; never legacy helper for 32×16.
+Follow "Converting an LLK LIB Entry Point", "Converting the Metal LLK API Wrapper" and
+"Tests & Fuser" in the reference.
 
 ### coverage
 
 Discover or regenerate TRISC allowlists:
 
-1. Do **not** add a per-API enum entry.
-2. Run discovery with `TT_LLK_DISABLE_ASSERTS=1` + DPRINT, then:
-   `helpers/tensor_shape_coverage_parser.py harvest|emit|summary`
-3. New shape → named `TENSOR_SHAPE_FR*_NF*` in `tensor_shape_coverage.h` if needed + TRISC predicate update via emit.
-4. New harvestable `fn_name` → add to `MATH_FUNCTIONS` / `UNPACK_FUNCTIONS` in the parser only.
+Follow "Coverage Model" and its "Discovery workflow" in the reference.
 
 ### review
 
-Apply the **Review Checklist** in `.claude/references/tensor-shape.md`. Especially correct the misconception that every new API must be listed in `coverage.h` — coverage is TRISC-scoped; call sites only need the validate macro + string literal.
+Apply the **Review Checklist** in `.claude/references/tensor-shape.md`. Especially correct the misconception that every new API must be listed in `coverage.h` ("Myth vs reality").
 
 ## Key Files
 

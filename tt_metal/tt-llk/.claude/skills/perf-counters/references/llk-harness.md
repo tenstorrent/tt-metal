@@ -49,19 +49,10 @@ export TT_LLK_DISABLE_ASSERTS=1       # what Wormhole / Blackhole perf CI uses; 
 
 From `tt_metal/tt-llk` (do not call the pytest phases by hand; see `.claude/CLAUDE.md`):
 
-```bash
-# wall clock
-bash .claude/scripts/run_test.sh run --worktree "$PWD" --arch blackhole \
-  --test perf_eltwise_binary.py --perf --run-tag eb
-
-# counters, as a separate sweep
-bash .claude/scripts/run_test.sh run --worktree "$PWD" --arch blackhole \
-  --test perf_eltwise_binary.py --perf --perf-counters --dump-perf-counters --run-tag eb-cnt
-```
-
-The run ends with `RUN_LLK_TESTS_PERF_REPORT === perf_data/runs/<tag>`.
-`--speed-of-light` builds match the nightly; never mix those rows with normal
-rows.
+The wall-clock run and the separate counter run are in [SKILL.md](../SKILL.md),
+"LLK level". A run ends with `RUN_LLK_TESTS_PERF_REPORT === perf_data/runs/<tag>`.
+`--speed-of-light` builds match the nightly LLK perf run (`llk-perf.yaml`), not
+the perf gates; never mix those rows with normal rows.
 
 Counter options:
 
@@ -97,7 +88,8 @@ show full commands.
   zones do not overlap across threads.
 - On Wormhole and Blackhole the rendezvous uses `semaphore::PACK_DONE` and
   `semaphore::UNPACK_OPERAND_SYNC`; a measured kernel must not use them
-  (`barrier.h` poisons both names there).
+  (`tests/helpers/include/barrier.h` poisons both names there). On Quasar it uses
+  semaphores 8 to 11. The code is the same in both builds.
 
 ## Run types and windows
 
@@ -114,9 +106,6 @@ show full commands.
 - The pack thread arms the counters for every run type. They are armed before
   the zone start and frozen after the zone end, so the counter window is longer
   than the wall-clock zone.
-- The rendezvous uses the `PACK_DONE` and `UNPACK_OPERAND_SYNC` semaphores on
-  Wormhole and Blackhole (3 threads) and semaphores 8 to 11 on Quasar (4 threads),
-  the same code in both builds (`tests/helpers/include/barrier.h`).
 - RISC-V PMC windows are per TRISC, inside the rendezvous. NoC and router
   windows cover the whole launch (marker `LAUNCH`).
 
@@ -164,17 +153,12 @@ Metric formulas: `tt_metal/tt-llk/tools/python/tt_llk_perf/metrics.py`.
 
 ## Pitfalls
 
-- Windows under about 1k cycles are not reliable; raise `LOOP_FACTOR`.
-- `pack_l1_acc` and `pack_untilize` land on one of two levels per binary (up
-  to about 31 %) by code layout; check both before calling a regression.
 - Never guard `PERF_RUN_TYPE` with `#ifndef`.
 - `--logging-level DEBUG` or `TRACE` recompiles with debug prints and perturbs
   the timing.
 - "no zone returned counter data" means not measured, not zero.
 - Converting a `ZONE_SCOPED` to `START_PERF_MEASURE` moves the NC baseline.
 - Asserts on or off changes the code; match the CI setting.
-- RISC-V PMC capture adds a few L1 requests in short zones; NoC host polls add
-  slave reads to every `LAUNCH` row.
 
 ## Arch support
 

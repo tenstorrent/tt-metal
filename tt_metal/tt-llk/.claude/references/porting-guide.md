@@ -91,12 +91,13 @@ Grep (case-insensitive) for "{partial_name}" in tt_llk_{target_arch}/instruction
 
 ## Step 3: Map Constructs
 
-### Instruction Macros
+### Config Writes
 
-Check which macro style the target uses:
+Check which config write style the target uses:
 ```
 Grep (count mode) for "TTI_WRCFG" in tt_llk_{target_arch}/llk_lib/ (*.h files)
 Grep (count mode) for "TTI_REG2FLOP" in tt_llk_{target_arch}/llk_lib/ (*.h files)
+Grep (count mode) for "cfg_rmw|cfg_reg_rmw|RMWCIB" in tt_llk_{target_arch}/llk_lib/ (*.h files)
 ```
 
 ### Template Types
@@ -109,12 +110,6 @@ Grep for "ckernel_template|ckernel_unpack_template" in tt_llk_{target_arch}/llk_
 
 ```
 Grep (files only) for "load_replay_buf|replay" in tt_llk_{target_arch}/llk_lib/ (*.h files)
-```
-
-### Config Writes
-
-```
-Grep for "TTI_STALLWAIT.*TTI_WRCFG|TTI_REG2FLOP" in tt_llk_{target_arch}/llk_lib/ (*.h files)
 ```
 
 ---
@@ -157,7 +152,7 @@ Grep for "TensorShape|tensor_shape" in tt_llk_quasar/llk_lib/llk_{type}_{op}*.h
 - Exists in both but different meaning → **Follow target**
 
 ### Init/Uninit Symmetry
-For every HW register `_init_` modifies, document how `_uninit_` restores the default. This prevents reconfig escapes.
+For every HW register `_init_` modifies, document how `_uninit_` restores the default (transient-state exception: `common-errors.md`, Reconfig Escape). This prevents reconfig escapes.
 
 ### Format Paths
 Check which data format paths exist on the target:
@@ -184,4 +179,4 @@ Grep for "DataFormat|data_format|is_32_bit|is_fp32" in tt_llk_{target_arch}/llk_
 2. **Wrong instruction macro type** — TTI_ (immediate) vs TT_OP_ (encoding) confusion
 3. **Missing init/uninit symmetry** — Causes reconfig escapes in test suites
 4. **Wrong file on Quasar** — Quasar uses semantic naming, not letter-based
-5. **Boolean instead of constant** — Use explicit constants (e.g., `p_unpacr_nop::CLR_SRC_NEGINF`), not boolean expressions
+5. **Boolean instead of constant** — Use the target's named constant, not a boolean expression (`common-errors.md`)

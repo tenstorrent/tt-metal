@@ -28,6 +28,11 @@ struct FlatLayoutOptions {
     // h's data format after gate/up (h_local on the gate/up cores, the down cores' h CB, the h chain between them):
     // bf16 (else bfp8, the default). Doubles h's L1 a buffer.
     bool h_bf16 = false;
+    // Down cores in teams of this many, each multiplying a slice of the down projection's K (the intermediate axis) and
+    // summing over the team: kAutoDownProjectionKSplit (the default) the plan's choice from the shape, 1 none. It
+    // changes the packed weights; a split needs row-major y.
+    static constexpr uint32_t kAutoDownProjectionKSplit = 0;
+    uint32_t down_projection_k_split = kAutoDownProjectionKSplit;
 
     // the tile bytes of x / h in these formats
     uint32_t x_tile() const { return tt::tile_size(x_bf16 ? tt::DataFormat::Float16_b : tt::DataFormat::Bfp8_b); }
@@ -50,11 +55,11 @@ struct FlatRoutedExpertParams {
     bool x_packed = false;            // indexed BFP8 rows from dispatch, independent of the compute tile format
     bool weights_bf8 = false;         // weight tiles bfp8 (else bfp4)
     uint32_t activation = 0;          // expert_activation::Kind: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU
-    uint32_t pin = 1;          // pinning: the hot expert's chunk in sub-blocks (expert_schedule.hpp; 0: no pinning)
-    bool y_row_major = false;  // y as row-major bf16 [rows, H] (else bfp8 tiles); no effect on the plan
+    uint32_t pin = 1;         // pinning: the hot expert's chunk in sub-blocks (expert_schedule.hpp; 0: no pinning)
+    bool y_row_major = true;  // y as row-major bf16 [rows, H] (else bfp8 tiles); no effect on the plan
     // down projection accumulated in fp32 DEST in a full-sync DST (else bf16 DEST, whose ties-away rounding over
     // K = I inflates y by ~3-4% with bfp4 weights); no effect on the plan
-    bool down_fp32 = false;
+    bool down_fp32 = true;
     // the expert matmuls' fidelity (MathFidelity: 0 LoFi, 2 HiFi2, 3 HiFi3, 4 HiFi4): LoFi is exact for bfp4 weights,
     // bfp8 weights need HiFi2; no effect on the plan
     uint32_t math_fidelity = 0;

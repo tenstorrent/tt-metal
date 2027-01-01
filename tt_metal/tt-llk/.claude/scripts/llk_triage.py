@@ -33,14 +33,15 @@ block.
 
 Mailbox semantics (per kernel thread):
   0xA3  host reset sentinel — `reset_mailboxes` writes this before the
-        test. The launch sequence (in both BRISC-boot and TRISC-boot
-        modes) writes RESET_VAL to all kernel mailboxes BEFORE calling
-        `clear_trisc_soft_reset()` to release the TRISCs. So a mailbox
-        still reading 0xA3 implies the writer (BRISC firmware in
-        BRISC-boot mode, or the Unpack TRISC in TRISC-boot mode) never
-        executed that block — and therefore the TRISC for this mailbox
-        is still in soft-reset and cannot be running kernel code. The
-        failure is in the launch path, not the kernel itself.
+        test, in TRISC-boot mode only. The Unpack TRISC writes RESET_VAL
+        to all kernel mailboxes BEFORE calling `clear_trisc_soft_reset()`
+        to release the other TRISCs. So a mailbox still reading 0xA3
+        implies the Unpack TRISC never executed that block, and the other
+        TRISCs are still in soft-reset and cannot be running kernel code.
+        The failure is in the launch path, not the kernel itself.
+        In BRISC-boot mode (the Wormhole/Blackhole default) the host does
+        not write it: if BRISC never ran, the mailboxes keep the values of
+        the previous launch.
   0x00  RESET_VAL — written at kernel entry by BRISC (BRISC boot mode)
         or by the Unpack TRISC (TRISC boot mode). The kernel passed the
         entry point. It may still be running, or it may have wedged
@@ -68,7 +69,7 @@ from dataclasses import asdict
 
 KERNEL_COMPLETE = 0xFF
 KERNEL_STARTED = 0x00  # RESET_VAL written by BRISC/TRISC at kernel entry
-HOST_RESET = 0xA3  # written by reset_mailboxes() before each test
+HOST_RESET = 0xA3  # written by reset_mailboxes() before each TRISC-boot test
 KERNEL_THREAD_MAILBOXES = {"Unpacker", "Math", "Packer", "Sfpu"}
 
 # Maps each kernel-thread mailbox name to the RISC core that runs it.
@@ -287,10 +288,8 @@ def _print_mailbox_state(
                 elif tag == "UNKNOWN":
                     unknown.append(mb.name)
             else:
-                # Host↔BRISC protocol slot (command buffer, counter, bread). These
-                # hold protocol values, not kernel-completion sentinels — printing
-                # them is useful for diagnosing the launch path, but classifying
-                # them against KERNEL_COMPLETE would be misleading.
+                # Not a kernel-thread mailbox, so not a completion sentinel. The
+                # current Mailboxes enums have only kernel-thread mailboxes.
                 print(
                     f"  {mb.name:<14} @ 0x{mb.value:08X}  =  0x{val:08X}  (BRISC protocol)"
                 )
@@ -339,7 +338,7 @@ def main() -> int:
     parser.add_argument(
         "--location",
         default="0,0",
-        help="Tensix logical location 'row,col' (default: 0,0 — matches TestConfig)",
+        help="Tensix logical location 'x,y' (default: 0,0 — matches TestConfig)",
     )
     parser.add_argument(
         "--device-id",

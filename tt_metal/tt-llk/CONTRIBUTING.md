@@ -1,127 +1,42 @@
-# 📘 Rules of Engagement: Submodule Repository Changes
+# 📘 Rules of Engagement: Changing LLKs
 
-This repository (`tt-llk`) is **consumed by another repository** (`tt-metal`) as a git submodule. The following rules aim to ensure safe and coordinated development across both projects.
-
-## ✅ General Principles
-
-- This repository is **used as a git submodule** by `tt-metal`.
-- **Prefer backward compatibility** when possible, but breaking changes are acceptable when properly coordinated.
-- **Breaking changes must be coordinated** with `tt-metal` maintainers before being merged here.
+`tt-llk` lives in the `tt-metal` repository at `tt_metal/tt-llk/`. An LLK change and the `tt-metal` code it affects go in **one pull request**; there is no submodule pointer to update and no separate uplift.
 
 ## 🔒 Breaking Changes
-
-### What Is a Breaking Change?
 
 A breaking change is any change that:
 
 - Removes or alters public APIs, interfaces, or headers.
 - Changes existing behavior in a non-backward-compatible way.
 - Adds new build/runtime dependencies.
-- Modifies file structure or exported symbols relied on by the `tt-metal` repo.
+- Modifies file structure or exported symbols that code outside `tt_metal/tt-llk/` relies on.
 
-### Breaking Change Workflow
+**Prefer backward compatibility** when possible. Breaking changes are acceptable when they are coordinated:
 
 1. **Localize the impact**
    - Favor additive over destructive changes.
    - If a destructive change is necessary, introduce it in a way that requires minimal modifications to the existing code. If larger or additional destructive changes are needed, split them into separate pull requests.
 
 2. **Communicate early**
-   - Notify maintainers from the `tt-metal` repo.
-   - Provide context: what will break, why the change is needed, and provide an estimated timeline.
-   - Allow time for feedback and coordination before implementing changes.
+   - Tell the owners of the affected code what will break, why the change is needed, and when.
+   - Allow time for feedback before implementing the change.
 
-3. **Test with the `tt-metal` repo first**
-   - Open a **pull request in the tt-metal** that:
-     - Points to your branch in the submodule.
-     - Adapts `tt-metal` codebase to the breaking change.
-     - Passes **all CI checks** using that branch:
-         - [All post-commit checks](https://github.com/tenstorrent/tt-metal/actions/workflows/all-post-commit-workflows.yaml)
-         - [Sanity tests](https://github.com/tenstorrent/tt-metal/actions/workflows/sanity-tests.yaml)
-         - [L2 nightly tests](https://github.com/tenstorrent/tt-metal/actions/workflows/tt-metal-l2-nightly.yaml) (run fast-dispatch, slow-dispatch, cpp-unit-tests)
-         - [Device perf tests](https://github.com/tenstorrent/tt-metal/actions/workflows/perf-device-models.yaml)
-         - For the last 2, you can selectively run them only on BH or only on WH, or both, depending on your changes by passing string to architecture field (at the top).
-         - If your change is affecting ttnn operations, additional checks might be required by the maintainers.
+3. **Adapt `tt-metal` in the same pull request**
+   - Update the layers that use the changed LLK: the LLK API, the Compute API, and TTNN operations that include LLK headers directly. The checklist is in [metal-integration.md](.claude/references/metal-integration.md).
 
-4. **Merge only after validation**
-   - Do **not merge** the change into the submodule's main branch until:
-     - The `tt-metal` PR is **approved**.
-     - **All checks are passing**.
-     - Reviewers from both repositories have approved your changes.
-     - Merge tt-llk change with `[skip uplift]` added to the PR name, to prevent triggering automatic uplift. This reduces stress on the runners, since we know we're merging a breaking change that would cause failure on metal side.
-
-## 🔁 Submodule Update Guidelines
-
-- Never update the submodule pointer in the `tt-metal` to an **untested** or **unstable** commit.
-- Submodule updates must reference a **compatible and validated** commit on `main` branch.
-
-## 🚫 Anti-Patterns
-
-Avoid the following:
-
-- Merging breaking changes to the submodule **before verifying compatibility**.
-- Leaving the submodule pointer in a detached or unverified state.
-- Introducing broad interface changes without notifying the maintainers.
-
-## 📣 Summary
-
-| Step        | Action                                                                |
-|-------------|-----------------------------------------------------------------------|
-| 🔍 Plan     | Discuss breaking changes and tag downstream maintainers               |
-| 🧪 Test     | Open a PR in the tt-metal repo using your submodule branch            |
-| ✅ Validate | Ensure CI is green and the PR is approved in the tt-metal repo        |
-| 🔀 Merge    | Only merge to submodule main after successful validation and approval |
-
-## 🧪 Running tt-metal Integration Tests
-
-You can run integration tests in the `tt-metal` repository directly from your `tt-llk` pull request using GitHub labels. This is useful for testing your changes against the full `tt-metal` test suite without manually creating a PR in the `tt-metal` repository.
-
-### Available Test Labels
-
-Add one or more of these labels to your pull request to trigger the corresponding tests:
-
-- **`metal-post-commit-tests`** - **Smart detection** - Automatically determines which tests to run based on your file changes:
-  - If you modify files in `tt_llk_blackhole/`, runs Blackhole integration tests
-  - If you modify files in `tt_llk_wormhole_b0/`, runs Wormhole integration tests
-  - If you modify both directories, runs both test suites
-  - If no relevant changes detected, skips testing
-
-### How It Works
-
-1. **Add a label** to your pull request (see labels above)
-2. **Automatic branch handling**:
-   - For **fork PRs**: The system automatically mirrors your branch to the main repository
-   - For **internal PRs**: Uses your branch directly
-3. **Test execution**: Triggers the appropriate test suite in the `tt-metal` repository
-4. **Results**: You'll receive a comment on your PR with:
-   - Test configuration details
-   - Direct link to the running tests
-   - Status updates
-
-### When to Use Post-Commit Tests
-
-- **Before merging breaking changes** - Validate compatibility with `tt-metal`
-- **Testing new features** - Ensure your changes work in the full system
-- **Debugging issues** - Reproduce problems in the complete environment
-
-### Manual Testing Alternative
-
-For more control, you can still manually:
-
-1. Create a PR in `tt-metal` that points to your `tt-llk` branch
-2. Run the desired test workflows manually
-3. Review detailed results and logs
-
-The automated integration tests are a convenience feature - manual testing in `tt-metal` remains the authoritative validation method for breaking changes.
-
----
-
-By following this process, we ensure safe evolution of shared code while minimizing disruption for downstream projects.
+4. **Test before merging**
+   - The PR and merge gates run automatically. For a breaking change, also run the workflows that cover the affected code on your branch:
+     - [Sanity tests](https://github.com/tenstorrent/tt-metal/actions/workflows/sanity-tests.yaml)
+     - [L2 nightly tests](https://github.com/tenstorrent/tt-metal/actions/workflows/tt-metal-l2-nightly.yaml)
+     - [Device perf tests](https://github.com/tenstorrent/tt-metal/actions/workflows/perf-device-models.yaml)
+   - If your change affects TTNN operations, maintainers might require additional checks.
+   - Merge only when all checks pass and the owners of the affected code have approved.
 
 ---
 
 # 🛠️ Development Standards
 
-Beyond submodule coordination, this repository follows standard development practices for code quality and consistency.
+`tt-llk` follows standard development practices for code quality and consistency.
 
 ## 🤝 Code of Conduct
 
