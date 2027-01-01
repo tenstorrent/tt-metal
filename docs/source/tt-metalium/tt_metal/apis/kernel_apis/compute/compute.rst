@@ -194,6 +194,7 @@ Trigonometric functions
   sin_tile
   cos_tile
   asin_tile
+  asin_bw_tile
   atan_tile
   acos_tile
   acosh_tile
