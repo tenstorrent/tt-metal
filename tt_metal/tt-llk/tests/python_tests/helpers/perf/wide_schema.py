@@ -339,6 +339,7 @@ DB_SCHEMA = [
     Column("to_lo", "int64", True, "configuration"),
     Column("topk", "int64", True, "configuration"),
     Column("transpose_of_faces", "bool", True, "configuration"),
+    Column("apply_extra_scale", "bool", True, "configuration"),
     Column("eps_bits", "int64", True, "configuration"),
     Column("extra_scale_bits", "int64", True, "configuration"),
     Column("full_sort", "bool", True, "configuration"),

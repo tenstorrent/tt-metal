@@ -15,7 +15,8 @@ Semantics (the DeepSeek biased gate)
 * The default returns the ORIGINAL score; `scores_include_bias=True` returns the
   BIASED score. The selected payload travels in HI16 alongside the expert id in LO16.
 * With `normalize`, each winner score is rescaled by
-  `scale / (sum_of_selected_payload_scores + eps)`.
+  `scale / (sum_of_selected_payload_scores + eps)`, and `do_extra_scale`
+  multiplies `scale` by `extra_scale` first.
 * `generate_indices=False` preserves a caller-supplied mapping. The test fixture
   seeds `id ^ 0x8055`, covering both non-identity indices and the hot/cold bit flag.
 
@@ -97,6 +98,7 @@ from helpers.golden_generators import (
     TILE_DIM,
     MoeGateTopkGolden,
     get_golden_generator,
+    truncate_to_bfloat16,
 )
 from helpers.llk_params import DestAccumulation, DestSync, format_dict
 from helpers.param_config import parametrize
@@ -119,6 +121,8 @@ NUM_RESULT_TILES = 2  # winner scores, winner indices
 
 EPS_BITS = 0x00000000  # 0.0f -- all scores are positive so the sum never vanishes
 SCALE_BITS = 0x3F800000  # 1.0f
+# 2.5f: not a power of two, so a missing or doubled extra scale changes the mantissa.
+EXTRA_SCALE_BITS = 0x40200000
 INDEX_MAPPING_MASK = 0x8055  # permuted index with the hot/cold flag set
 
 # Winner rows each path emits, whatever num_selected_experts asked for.
@@ -314,6 +318,24 @@ def test_sfpu_generic_moe_gate_biased_scores_multiple_faces(
     )
 
 
+@skip_for_quasar
+@parametrize(
+    num_selected_experts=[4, 12],
+    scores_include_bias=[False, True],
+)
+def test_sfpu_generic_moe_gate_extra_scale(num_selected_experts, scores_include_bias):
+    """do_extra_scale folds extra_scale into the normalize scale on both paths."""
+    _check_moe_gate(
+        num_selected_experts,
+        full_sort=True,
+        normalize=True,
+        zero_tail=True,
+        scores_include_bias=scores_include_bias,
+        spread_biased_scores=True,
+        do_extra_scale=True,
+    )
+
+
 def _check_moe_gate(
     num_selected_experts,
     full_sort,
@@ -324,6 +346,7 @@ def _check_moe_gate(
     generate_indices=True,
     spread_biased_scores=False,
     negative_keys=False,
+    do_extra_scale=False,
     *,
     is_perf=False,
     perf_report=None,
@@ -394,6 +417,11 @@ def _check_moe_gate(
         ]
     )
     src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=torch_format)
+    extra_scale_bits = (
+        EXTRA_SCALE_BITS
+        if do_extra_scale
+        else MOE_GATE_NORMALIZE_PARAMS.extra_scale_bits  # the 1.0f identity
+    )
 
     outcome = execute_llk(
         is_perf=is_perf,
@@ -414,9 +442,14 @@ def _check_moe_gate(
                     full_sort=full_sort,
                     generate_indices=generate_indices,
                     scores_include_bias=scores_include_bias,
+                    apply_extra_scale=do_extra_scale,
                 ),
                 MOE_GATE_TOPK_STIMULUS(spread_biased_scores=spread_biased_scores),
-                MOE_GATE_NORMALIZE_PARAMS(eps_bits=EPS_BITS, scale_bits=SCALE_BITS),
+                MOE_GATE_NORMALIZE_PARAMS(
+                    eps_bits=EPS_BITS,
+                    scale_bits=SCALE_BITS,
+                    extra_scale_bits=extra_scale_bits,
+                ),
             ],
             runtimes=[TILE_COUNT(1)],
             variant_stimuli=StimuliConfig(
@@ -461,7 +494,11 @@ def _check_moe_gate(
     is_top16_path = num_selected_experts > TOP8_WINNERS
 
     golden_generator = get_golden_generator(MoeGateTopkGolden)
-    scale = _bits_to_float(SCALE_BITS)
+    # The kernel multiplies scale by extra_scale in fp32 before it scales the reciprocal.
+    scale = torch.tensor(
+        _bits_to_float(SCALE_BITS) * _bits_to_float(extra_scale_bits),
+        dtype=torch.float32,
+    ).item()
     eps = _bits_to_float(EPS_BITS)
     payload = biased if scores_include_bias else scores
     golden_positions, _ = golden_generator(
@@ -500,13 +537,15 @@ def _check_moe_gate(
         eps=eps,
         scale=scale,
     )
-    if scores_include_bias and not normalize:
+    if normalize:
+        # The fp32 weight is truncated on the store to the 16-bit Dest; with an fp32-accurate
+        # reciprocal every weight equals the truncated golden, so a less accurate one shows.
+        torch.testing.assert_close(
+            got_scores, truncate_to_bfloat16(expected_paired), rtol=0, atol=0
+        )
+    elif scores_include_bias:
         # Copying the BF16 payload through the paired sort is exact.
         torch.testing.assert_close(got_scores, expected_paired, rtol=0, atol=0)
-    elif scores_include_bias:
-        # Account for reciprocal approximation and BF16 store rounding while
-        # requiring each paired weight to match independently of correlation.
-        torch.testing.assert_close(got_scores, expected_paired, rtol=1 / 64, atol=0)
     else:
         assert passed_test(
             expected_paired, got_scores, formats.output_format, print_errors=True

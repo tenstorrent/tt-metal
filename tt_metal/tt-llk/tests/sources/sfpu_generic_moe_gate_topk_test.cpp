@@ -220,7 +220,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                      MOE_GATE_ZERO_TAIL,
                      MOE_GATE_FULL_SORT,
                      MOE_GATE_GENERATE_INDICES,
-                     false /* do_extra_scale */,
+                     MOE_GATE_DO_EXTRA_SCALE,
                      MOE_GATE_SCORES_INCLUDE_BIAS),
                     MOE_GATE_SCORES_DST_TILE,
                     VectorMode::RC_custom,
