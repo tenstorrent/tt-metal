@@ -42,6 +42,7 @@ import ttnn
 
 from ....utils.dbcache import DBCacheConfig
 from ....utils.dbcache_runner import DBCache
+from ....utils.tensor import from_torch
 
 if TYPE_CHECKING:
     from .transformer_minimax_h3 import MiniMaxH3Transformer3DModel
@@ -181,8 +182,9 @@ def valid_rows_mask(sequence_length: int, pad_to: int) -> torch.Tensor:
 
 class H3StepCache:
     """One `_denoise` call's step cache: built before the loop, `forward` in place of the transformer for every
-    step, `release` after the loop. The change is measured under `diff_mask` (bucketed) or on the leading
-    `diff_rows` of every shard (dynamic length); give one of them."""
+    step, `release` after the loop. It measures the change where the module docstring says: on the leading
+    `measured_rows` of every shard with `dynamic_length`, else under the `valid_rows_mask` of the packed rows,
+    which it uploads here (sharded on `sp_axis`) and frees in `release`."""
 
     def __init__(
         self,
@@ -191,19 +193,25 @@ class H3StepCache:
         *,
         mesh_device: ttnn.MeshDevice,
         steps: int,
-        path: str,
-        diff_mask: ttnn.Tensor | None = None,
-        diff_rows: int | None = None,
+        sequence_length: int,
+        pad_to: int,
+        sp_factor: int,
+        sp_axis: int,
+        dynamic_length: bool,
     ) -> None:
-        if (diff_mask is None) == (diff_rows is None):
-            raise ValueError("H3StepCache measures the change under a mask or on a row count: give one of them")
         self.setting = setting
         self.steps = int(steps)
-        self.path = path
-        self._mask = diff_mask
-        self._rows = diff_rows
+        self.path = "dynamic" if dynamic_length else "bucketed"
         self._dbcache = DBCache([transformer], setting.config(), devices=[mesh_device], name="minimax_h3")
         self._released = False
+        self._rows: int | None = None
+        self._mask: ttnn.Tensor | None = None
+        if dynamic_length:
+            self._rows = measured_rows(sequence_length, pad_to, sp_factor)
+        else:
+            self._mask = from_torch(
+                valid_rows_mask(sequence_length, pad_to), device=mesh_device, mesh_axes=[None, None, sp_axis, None]
+            )
 
     def forward(self, **inputs: Any) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """One step: what `transformer(**inputs)` returns, blocks 1.. skipped when the cache decides so."""

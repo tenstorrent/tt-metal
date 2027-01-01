@@ -91,9 +91,7 @@ from ...models.transformers.minimax_h3.step_cache_minimax_h3 import (
     STEP_CACHE_ENV,
     H3StepCache,
     StepCacheSetting,
-    measured_rows,
     resolve_step_cache_setting,
-    valid_rows_mask,
 )
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -3379,16 +3377,16 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 "the step cache does not serve a VSA forward: its rows are permuted, so the rows it would measure "
                 "are not the packed sequence's; run the request dense or without the cache"
             )
-        if self.dynamic_length:
-            rows = measured_rows(sequence_length, rung, self.sp_factor)
-            return H3StepCache(
-                transformer, setting, mesh_device=self.mesh_device, steps=steps, path="dynamic", diff_rows=rows
-            )
-        mask = from_torch(
-            valid_rows_mask(sequence_length, rung), device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None]
-        )
         return H3StepCache(
-            transformer, setting, mesh_device=self.mesh_device, steps=steps, path="bucketed", diff_mask=mask
+            transformer,
+            setting,
+            mesh_device=self.mesh_device,
+            steps=steps,
+            sequence_length=sequence_length,
+            pad_to=rung,
+            sp_factor=self.sp_factor,
+            sp_axis=self.sp_axis,
+            dynamic_length=self.dynamic_length,
         )
 
     def _denoise(

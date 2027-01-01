@@ -114,8 +114,8 @@ class _PassThroughTracer:
 
 def _load_modules():
     """`(dbcache, dbcache_runner, step_cache_minimax_h3)`: by their real names under pytest in the tree, else by path
-    under those names with stand-ins for what they import at load time (`torch`, `ttnn`, the tracer), none of
-    which stays in `sys.modules` afterwards."""
+    under those names with stand-ins for what they import at load time (`torch`, `ttnn`, the tracer, the tensor
+    upload), none of which stays in `sys.modules` afterwards."""
     if __package__ and not S.AS_SCRIPT and not os.environ.get("C2S_NO_TTNN"):
         try:
             return tuple(importlib.import_module(name) for name in MODULE_NAMES)
@@ -133,6 +133,10 @@ def _load_modules():
         "torch": _stub_module("torch"),
         "ttnn": _stub_module("ttnn", Tensor=type("Tensor", (), {})),
         "models.tt_dit.utils.tracing": _stub_module("models.tt_dit.utils.tracing", Tracer=_PassThroughTracer),
+        # The mask upload (`from_torch`): the host mask as it is, until a test patches its own in.
+        "models.tt_dit.utils.tensor": _stub_module(
+            "models.tt_dit.utils.tensor", from_torch=lambda mask, **kwargs: mask
+        ),
     }
     touched = [*packages, *stand_ins, *MODULE_NAMES]
     saved = {name: sys.modules.get(name) for name in touched}
@@ -466,7 +470,8 @@ def _calls(function: ast.FunctionDef) -> list[str]:
 
 def test_source_claims_about_the_hook():
     """Mode off is the plain path: the pipeline's loop calls the transformer itself unless a cache was opened, the
-    cache is opened after the preamble and released in the loop's `finally`, the warm-up gets none; the
+    cache is opened after the preamble and released in the loop's `finally`, the warm-up gets none, the cache makes
+    its own measure (the row count, or the mask it uploads) and frees what it made; the
     transformer's `forward` is `prologue`, `run_blocks` over every block and `epilogue` in that order, `run_blocks`
     (the runner's protocol method, untraced itself) runs the traced block loop and copies a partial result out of
     the CCL buffers, and the cache hands the transformer itself to the shared runner; the mixin records every
@@ -481,7 +486,9 @@ def test_source_claims_about_the_hook():
     assert "step_cache.release()" in text and "step_cache.report()" in text
     opened = _function(pipeline, "MiniMaxH3Pipeline", "_open_step_cache")
     opened_text = ast.unparse(opened)
-    assert "self._warming" in opened_text and "measured_rows(" in opened_text and "valid_rows_mask(" in opened_text
+    assert "self._warming" in opened_text and "H3StepCache(" in opened_text
+    assert "dynamic_length=self.dynamic_length" in opened_text and "sp_axis=self.sp_axis" in opened_text
+    assert "measured_rows" not in opened_text and "valid_rows_mask" not in opened_text
     assert "trace_denoise" in opened_text and "using_distributed_env" in opened_text
     assert "vsa_geometry is not None" in opened_text
     call = _function(pipeline, "MiniMaxH3Pipeline", "__call__")
@@ -506,6 +513,10 @@ def test_source_claims_about_the_hook():
     assert "range(start, end)" in ast.unparse(loop)
     cache_source = (TRANSFORMERS / "step_cache_minimax_h3.py").read_text(encoding="utf-8")
     assert "DBCache([transformer]" in cache_source and "class _CachedTransformer" not in cache_source
+    cache_module = ast.parse(cache_source)
+    made = ast.unparse(_function(cache_module, "H3StepCache", "__init__"))
+    assert "measured_rows(" in made and "valid_rows_mask(" in made and "from_torch(" in made
+    assert "ttnn.deallocate(self._mask)" in ast.unparse(_function(cache_module, "H3StepCache", "release"))
 
     mixin = ast.parse(_source("pipeline_minimax_h3_c2s"))
     stage_denoise = _function(mixin, "MiniMaxH3C2SMixin", "_denoise")
@@ -676,31 +687,48 @@ def test_runner_row_cut_keeps_padding_garbage_out_of_the_measure():
 def test_h3_step_cache_object_report_and_release():
     """`H3StepCache` over the fabricated transformer: `forward` takes the transformer's keyword inputs (with
     `traced=False`, which it drops; True is refused), the report carries the knobs, the path, the counts and the
-    change by step (None where none was measured), `release` frees once."""
+    change by step (None where none was measured), `release` frees once. The object measures where the path says:
+    on the last shard's valid rows floored to a tile with `dynamic_length` (a shard under a tile is refused), else
+    under the packed-rows mask it uploads itself, sharded on `sp_axis`, and frees with its buffers."""
     _need_torch()
     _, runner, sc = _modules()
     setting = sc.step_cache_setting(PRESET)
     ops = _FakeOps()
-    model = _FakeTransformer([1.0] * 8, 4, 4)
-    with _patched(runner, ttnn=ops, Tracer=_PassThroughTracer), _patched(sc, ttnn=ops):
-        raises(lambda: sc.H3StepCache(model, setting, mesh_device=None, steps=8, path="dynamic"))
-        cache = sc.H3StepCache(model, setting, mesh_device=None, steps=8, path="dynamic", diff_rows=4)
+    rows = 32  # one tile: the dynamic path's row cut is tile-aligned
+    model = _FakeTransformer([1.0] * 8, rows, rows)
+    uploaded = []
+
+    def upload(mask, **kwargs):
+        uploaded.append((mask, kwargs))
+        return mask
+
+    with _patched(runner, ttnn=ops, Tracer=_PassThroughTracer), _patched(sc, ttnn=ops, from_torch=upload):
+        geometry = dict(mesh_device=None, sequence_length=rows, pad_to=rows, sp_factor=1, sp_axis=1)
+        cache = sc.H3StepCache(model, setting, steps=8, dynamic_length=True, **geometry)
         for step in range(8):
-            cache.forward(hidden=torch.full((1, 1, 4, 2), float(step)), step=step, traced=False)
-        raises(lambda: cache.forward(hidden=torch.zeros(1, 1, 4, 2), step=8, traced=True), RuntimeError, "untraced")
+            cache.forward(hidden=torch.full((1, 1, rows, 2), float(step)), step=step, traced=False)
+        raises(lambda: cache.forward(hidden=torch.zeros(1, 1, rows, 2), step=8, traced=True), RuntimeError, "untraced")
         report = cache.report()
         assert report["cached_steps"] == [4, 5, 7] and (report["computed"], report["cached"]) == (5, 3)
         assert {k: report[k] for k in PRESET} == PRESET and report["source"] == "kwarg"
-        assert (report["path"], report["measure_rows"], report["steps"]) == ("dynamic", 4, 8)
+        assert (report["path"], report["measure_rows"], report["steps"]) == ("dynamic", rows, 8)
         assert report["diff_by_step"][:4] == [None] * 4 and report["diff_by_step"][4] == 0.0
         assert report["diff_by_step"][6] is None  # the cap: computed without a measure
         assert "reused 3 of 8 steps [4, 5, 7]" in cache.summary_line()
+        assert uploaded == []  # the dynamic path measures on a row count: no mask
         freed = ops.freed
         cache.release()
         cache.release()
         assert ops.freed > freed
-        mask = torch.ones(1, 1, 4, 1)
-        masked = sc.H3StepCache(model, setting, mesh_device=None, steps=2, path="bucketed", diff_mask=mask)
+        # The warm-up's forced lengths leave the last shard under a tile: refused before anything is made.
+        short = dict(geometry, sequence_length=100, pad_to=256, sp_factor=8)
+        raises(lambda: sc.H3StepCache(model, setting, steps=8, dynamic_length=True, **short), match="at least 32 rows")
+        bucketed = dict(geometry, sequence_length=40, pad_to=64)
+        masked = sc.H3StepCache(model, setting, steps=2, dynamic_length=False, **bucketed)
+        assert (masked.report()["path"], masked.report()["measure_rows"]) == ("bucketed", None)
+        [(mask, kwargs)] = uploaded
+        assert tuple(mask.shape) == (1, 1, 64, 1) and mask.flatten().tolist() == [1.0] * 40 + [0.0] * 24
+        assert kwargs == {"device": None, "mesh_axes": [None, None, 1, None]}
         before = ops.freed
         masked.release()
         assert ops.freed == before + 1  # no step ran, so no buffers were made: the mask alone
