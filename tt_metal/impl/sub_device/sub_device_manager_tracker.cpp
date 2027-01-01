@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <type_traits>
 #include <unordered_map>
@@ -23,6 +24,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "dispatch/dispatch_query_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/sub_device/sub_device_impl.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
@@ -124,6 +126,9 @@ void SubDeviceManagerTracker::load_sub_device_manager(SubDeviceManagerId sub_dev
     auto sub_device_manager = sub_device_managers_.find(sub_device_manager_id);
     TT_FATAL(sub_device_manager != sub_device_managers_.end(), "Sub device manager does not exist");
     this->reset_sub_device_state(sub_device_manager->second);
+    // Another thread's allocation at a given address, through another mesh over the same chips, may be reading this
+    // mesh's allocator and which manager is loaded.
+    const std::lock_guard<std::mutex> placement_lock(cross_allocator_placement_mutex());
     const auto& default_allocator = default_sub_device_manager_->allocator(SubDeviceId{0});
     default_allocator->reset_allocator_size(BufferType::L1);
     // Reserve the full bottom-up span through the shifted sub-device regions:

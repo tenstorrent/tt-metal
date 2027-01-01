@@ -23,7 +23,7 @@
 // Each range is checked and taken in one step, so threads that place at the same time through different MeshDevices
 // over the same chips never get overlapping ones. A buffer without an address and a PrefetcherPipeSpace are not
 // covered: either can still be put, then or later, over a range taken here through another allocator. So can the L1 of
-// a sub-device manager loaded later on another MeshDevice.
+// a sub-device manager loaded later on another MeshDevice or, for a per-core buffer, on any.
 //
 // A MeshDevice stops counting once its last reference is dropped, before its queues have drained. Don't drop one with
 // work in flight while another thread allocates at given addresses over its chips.

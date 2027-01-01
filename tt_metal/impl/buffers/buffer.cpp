@@ -765,11 +765,7 @@ void BufferImpl::allocate_impl(Buffer& self) {
 
         if (requested_address_.has_value() || !requested_per_core_addresses_.empty()) {
             // The chips' memory is also tracked by the other allocators over it (the chips' own, every MeshDevice
-            // spanning them), whose L1 and DRAM this allocator does not hold, so pass them in. Sub-device allocators
-            // own L1 none of them reports, so a placement cannot be checked while a sub-device manager is loaded.
-            TT_FATAL(
-                device_->get_active_sub_device_manager_id() == device_->get_default_sub_device_manager_id(),
-                "Allocation at a given address does not support a loaded sub-device manager");
+            // spanning them), whose L1 and DRAM this allocator does not hold, so pass them in.
             const CrossAllocatorPlacement placement(*device_, allocator_);
             address_ = allocator_->allocate_buffer(&self, placement.others());
             requested_address_.reset();

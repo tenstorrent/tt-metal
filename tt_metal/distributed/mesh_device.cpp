@@ -1092,6 +1092,8 @@ void MeshDeviceImpl::refresh_compute_grid() {
         sub_device_manager_tracker_->get_active_sub_device_manager_id() ==
             sub_device_manager_tracker_->get_default_sub_device_manager_id(),
         "The compute grid can only change while the default sub-device manager is active");
+    // Another thread's allocation at a given address looks up this mesh's allocator through the sub-devices.
+    const std::lock_guard<std::mutex> placement_lock(cross_allocator_placement_mutex());
     sub_device_manager_tracker_->get_default_sub_device_manager()->reset_full_grid_sub_devices(full_grid_sub_devices());
 }
 

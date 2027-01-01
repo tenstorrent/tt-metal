@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <exception>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -40,6 +41,8 @@
 #include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/mesh/sub_device.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
 #include <tt-metalium/observability/capture_hooks.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -239,6 +242,14 @@ std::array<int, 3> place_concurrently(const First& first, const Second& second) 
     return rounds;
 }
 constexpr std::array<int, 3> kOneEachRound{0, kConcurrentRounds, 0};
+
+// Sets the fast dispatch flag for one scope, which a mesh needs to load or clear a sub-device manager.
+struct FastDispatchFlag {
+    FastDispatchFlag() { MetalContext::instance().rtoptions().set_fast_dispatch(true); }
+    ~FastDispatchFlag() { MetalContext::instance().rtoptions().set_fast_dispatch(false); }
+    FastDispatchFlag(const FastDispatchFlag&) = delete;
+    FastDispatchFlag& operator=(const FastDispatchFlag&) = delete;
+};
 
 // Another mesh over `mesh`'s chip, with many buffers from `place`. A placement through an allocator made earlier reads
 // this one's after the others', which leaves time for another placement in between.
@@ -828,6 +839,35 @@ TEST_F(AddressedAllocationTest, SubmeshesAreMadeAndClosedBetweenPlacements) {
     };
     const auto submesh = during_a_placement([&] { return mesh.create_submesh(distributed::MeshShape(1, 1)); });
     EXPECT_TRUE(during_a_placement([&] { return submesh->close(); }));
+}
+
+// A sub-device manager loaded on a mesh refuses every placement over its chips, and another thread loads or clears one
+// only between placements.
+TEST_F(AddressedAllocationTest, SubDeviceManagersChangeBetweenPlacements) {
+    auto& mesh = *this->devices_[0];
+    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
+    auto* device = mesh.impl().get_devices()[0];
+    const DeviceAddr base = free_l1(&mesh, 1);
+    const SubDevice sub_device(std::array{CoreRangeSet(CoreRange(kCore0, kCore1))});
+    const SubDeviceManagerId manager = submesh->create_sub_device_manager({sub_device}, /*local_l1_size=*/0);
+
+    // Holds the lock itself: with the manager loaded, a placement is refused before `change` could wait for it.
+    const auto during_a_placement = [](const auto& change) {
+        std::unique_lock<std::mutex> placement_lock(cross_allocator_placement_mutex());
+        auto changed = std::async(std::launch::async, change);
+        // `change` takes a small part of this when nothing holds it up.
+        EXPECT_EQ(changed.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+        placement_lock.unlock();
+        changed.get();
+    };
+    const FastDispatchFlag flag;
+    during_a_placement([&] { submesh->load_sub_device_manager(manager); });
+    for (IDevice* on : std::initializer_list<IDevice*>{submesh.get(), &mesh, device}) {
+        const std::string error = error_of([&] { l1_at(on, base); });
+        EXPECT_TRUE(contains(error, "does not support a loaded sub-device manager")) << error;
+    }
+    during_a_placement([&] { submesh->clear_loaded_sub_device_manager(); });
+    EXPECT_EQ(l1_at(device, base)->address(), base);
 }
 
 // A placement leaves out the allocator of a submesh that another thread closes.

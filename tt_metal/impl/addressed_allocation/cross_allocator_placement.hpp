@@ -15,7 +15,7 @@
 namespace tt::tt_metal {
 
 // The process-wide lock a CrossAllocatorPlacement holds. A chip's list of the meshes over it (Device::meshes()), and
-// whether a listed mesh has an allocator, change only under it.
+// whether a listed mesh has an allocator and a sub-device manager loaded, change only under it.
 // Lock order: a MeshDevice's API lock, this one, an allocator's, its persistent L1 arena's. Under it, no MeshDevice may
 // be destroyed, as its close takes the lock, and nothing may wait for another host.
 std::mutex& cross_allocator_placement_mutex();
