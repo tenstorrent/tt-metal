@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -40,10 +41,15 @@ private:
     static constexpr float quiet_nan = std::numeric_limits<float>::quiet_NaN();
 
     // Architecture: Wormhole's multiply gives a NaN the sign of its product, which the pack stores as an infinity of
-    // that sign; Blackhole gives the positive NaN. Wormhole makes a NaN grad the positive NaN before multiplying.
+    // that sign; Blackhole gives the positive NaN. Wormhole makes a NaN grad the positive NaN before multiplying. The
+    // rows per trip of the row loop differ too.
 
     /// Wormhole only: Blackhole's multiply already gives the positive NaN.
     [[gnu::always_inline]] static void canonicalize_grad(sfpi::vFloat&) {}
+
+    /// Blackhole: eight rows per trip of the row loop, the eltwise default: the rows are replayed from the replay
+    /// buffer instead of issued by the core.
+    static constexpr std::size_t unrolled_rows = 8;
 
 public:
     /**
@@ -81,8 +87,8 @@ public:
         assert_dest_index_valid<sync>(grad);
         SAN_HOOK(unsupported());
 
-        // One row per loop iteration, and the face loop rolled.
-        constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(0).create();
+        // The face loop stays rolled.
+        constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(unrolled_rows).create();
 
         // Loaded once per tile: the row only reads them. Held too, either correction coefficient would add a Wormhole
         // wait per row, and no other constant fits beside the row's values.
