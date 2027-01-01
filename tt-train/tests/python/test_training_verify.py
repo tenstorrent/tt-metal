@@ -1527,7 +1527,7 @@ def test_external_provider_back_to_back_reuse_checks(hf_dir, tmp_path, registrie
     assert "2 jobs (1 aborted mid-step" in checks["back-to-back TrainingJob runs release the device cleanly"].detail
 
 
-def test_verify_records_release_metal_env_failure_and_logits_reshards_fsdp(hf_dir, monkeypatch):
+def test_verify_records_release_metal_env_failure_and_logits_reshards_fsdp(hf_dir, monkeypatch, expect_error):
     """If release_metal_env() fails between --device and --check-reuse, prior checks are returned with a failed
     release check instead of crashing; and _logits() reshards gathered FSDP submodules even when forward raises."""
     import ttml
@@ -1574,7 +1574,7 @@ def test_verify_records_release_metal_env_failure_and_logits_reshards_fsdp(hf_di
         "get_instance",
         lambda: SimpleNamespace(reset_graph=lambda: reset_called.append(True)),
     )
-    with pytest.raises(RuntimeError, match="boom in forward"):
+    with expect_error(RuntimeError, "boom in forward"):
         verify_mod._logits(
             _FakeFsdpModel(), np.array([1, 2], dtype=np.int64), SimpleNamespace(mesh=SimpleNamespace(shape=(1, 1)))
         )
