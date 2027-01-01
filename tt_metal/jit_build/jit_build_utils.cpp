@@ -24,6 +24,7 @@
 
 #include <fcntl.h>
 #include <spawn.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -93,12 +94,17 @@ std::string compiler_version(const std::string& gpp) {
     }
     argv.push_back(nullptr);
 
-    // A private, automatically removed file captures stdout without a pipe buffer limit.
+    // A file in memory captures stdout without a pipe buffer limit. Not std::tmpfile(): it needs space in /tmp.
     // Stderr remains separate so diagnostics cannot become the compiler identity.
     const auto close_file = [](FILE* file) { std::fclose(file); };
-    const std::unique_ptr<FILE, decltype(close_file)> output(std::tmpfile(), close_file);
-    if (!output || fcntl(fileno(output.get()), F_SETFD, FD_CLOEXEC) == -1) {
-        throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(errno)));
+    const int memfd = memfd_create("compiler-version", MFD_CLOEXEC);
+    const std::unique_ptr<FILE, decltype(close_file)> output(memfd == -1 ? nullptr : fdopen(memfd, "w+"), close_file);
+    if (!output) {
+        const int error = errno;
+        if (memfd != -1) {
+            close(memfd);
+        }
+        throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(error)));
     }
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);

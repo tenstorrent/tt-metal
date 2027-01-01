@@ -12,6 +12,9 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include <sched.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "jit_build/jit_build_utils.hpp"
@@ -64,6 +67,29 @@ TEST_F(CompilerVersionTest, CompleteFirstLineCachedAcrossThreads) {
         EXPECT_EQ(result, version);
     }
     EXPECT_EQ(read(compiler_.string() + ".count"), "probe\n");
+}
+
+TEST_F(CompilerVersionTest, WorksWithoutWritableTmp) {
+    const pid_t pid = fork();
+    ASSERT_NE(pid, -1);
+    if (pid == 0) {
+        // An empty read-only /tmp, seen by this child only.
+        if (unshare(CLONE_NEWUSER | CLONE_NEWNS) != 0 || mount("none", "/tmp", "tmpfs", MS_RDONLY, nullptr) != 0) {
+            _exit(77);
+        }
+        try {
+            _exit(utils::compiler_version("cat").empty() ? 1 : 0);
+        } catch (const std::exception&) {
+            _exit(1);
+        }
+    }
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 77) {
+        GTEST_SKIP() << "Cannot create a mount namespace here";
+    }
+    EXPECT_EQ(WEXITSTATUS(status), 0);
 }
 
 TEST_F(CompilerVersionTest, WrapperAndShellMetacharactersAreLiteralArguments) {
