@@ -27,9 +27,6 @@ private:
     static constexpr float quiet_nan = std::numeric_limits<float>::quiet_NaN();
     static constexpr float positive_infinity = std::numeric_limits<float>::infinity();
 
-    // One row per loop iteration; the face loop stays rolled.
-    static constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(0).create();
-
     // Architecture: Wormhole forms 1 / q in software, Blackhole refines its approximate reciprocal. Each keeps the
     // read-only constants its row has registers for in Constants, loaded once per tile.
 
@@ -100,7 +97,8 @@ public:
         // Loaded once per tile: the row only reads them.
         const Constants k = constants();
 
-        eltwise_binary<shape, padding, options>(
+        // Eight rows per loop iteration, the default, which the compiler issues as replays.
+        eltwise_binary<shape, padding>(
             output,
             input,
             grad,
