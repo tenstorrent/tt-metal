@@ -66,7 +66,7 @@ off.
 
 ## Outputs
 
-In `TT_METAL_PROFILER_DIR` or `generated/profiler/.logs/`:
+In `$TT_METAL_PROFILER_DIR/.logs/`, or `generated/profiler/.logs/` if unset:
 
 - `eth_traffic.csv` (per program): device_id, program_id, launch_seq, flags,
   elapsed_ns, eth_x, eth_y, channel, counter, queue, delta.
@@ -92,7 +92,6 @@ for p in eth_counters.per_program(rows, "blackhole", idle): ...
 python -m tt_llk_perf.eth_counters generated/profiler/.logs --arch blackhole
 ```
 
-- Wire bytes = queue words x word size, summed over queues.
 - `TXQ_RESEND_CNT` on the sender and `RXQ_PKT_DROP_CNT` on the receiver usually
   move together; a resend after an ack timeout has no matching drop.
 - On a healthy link, sender and receiver bytes are of the same order, with no

@@ -25,6 +25,7 @@ cannot hold a PEFT linear adapter.
 
 from __future__ import annotations
 
+from ._reader import load_peft
 from ._spec import (
     ADAPTER_CONFIG_NAME,
     ADAPTER_WEIGHTS_NAME,
@@ -35,8 +36,9 @@ from ._spec import (
     lora_targets,
     lora_to_peft,
     peft_keys,
+    peft_to_lora,
 )
-from ._writer import export_peft
+from ._writer import export_peft, export_peft_from_checkpoint
 
 __all__ = [
     "ADAPTER_CONFIG_NAME",
@@ -45,8 +47,11 @@ __all__ = [
     "PEFT_PREFIX",
     "adapter_config",
     "export_peft",
+    "export_peft_from_checkpoint",
+    "load_peft",
     "lora_layers",
     "lora_targets",
     "lora_to_peft",
     "peft_keys",
+    "peft_to_lora",
 ]

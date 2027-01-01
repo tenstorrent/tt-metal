@@ -174,8 +174,8 @@ its count command uses collection-only mode without opening a device:
 Report both values from the labeled summary:
 
 - `elf` is the runtime-only-deduplicated compile-producer pytest-item total.
-- `runtime` is the full consumer pytest-item total (for example,
-  `test_eltwise_binary_quasar.py` can produce 92 items but run 766 IDs).
+- `runtime` is the full consumer pytest-item total, which can be many times
+  `elf`.
   Quasar simulator regression runs every runtime ID, so this is the functional
   sweep execution cost.
 - Under `--perf`, both values count pytest items rather than ELF sets or
