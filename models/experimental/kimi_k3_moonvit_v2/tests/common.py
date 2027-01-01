@@ -33,7 +33,7 @@ from models.experimental.kimi_k3_moonvit_v2.tt.ccl import (
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.device_input import sp_mesh_mapper
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket import Bucket
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import RING_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import TRACE_REGION_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.trace import ModelTraces as _ModelTraces

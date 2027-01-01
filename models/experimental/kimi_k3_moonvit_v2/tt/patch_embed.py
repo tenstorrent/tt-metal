@@ -41,7 +41,6 @@ class TT_Patch_Embed(Module):
             compute_kernel_config=compute_kernel_config,
             # fp32 out: the start of the encoder's fp32 residual stream (vision_block.py).
             output_dtype=ttnn.float32,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         self.pos_emb_weight: torch.Tensor | None = None
 
@@ -74,8 +73,8 @@ class TT_Patch_Embed(Module):
         if patches.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise ValueError(f"patches must be row major, got {patches.layout}")
         tiled = ttnn.to_layout(patches, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        x = self.proj(tiled, op_configs.patch_embed)
+        x = self.proj(tiled, op_configs.patch_embed, op_configs.memory_configs.patch_embed)
         ttnn.deallocate(tiled)
-        out = ttnn.add(x, pos_emb, dtype=ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        out = ttnn.add(x, pos_emb, dtype=ttnn.float32, memory_config=op_configs.memory_configs.residual)
         ttnn.deallocate(x)
         return out

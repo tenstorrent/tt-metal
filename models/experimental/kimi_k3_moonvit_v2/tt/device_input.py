@@ -25,7 +25,7 @@ import torch
 
 import ttnn
 
-from .bucket_config import TILE_SIZE
+from .host_config import TILE_SIZE
 
 # Element type of the staging buffer per device dtype. uint32 is held as int32: the same bits for the values used.
 _STORAGE_DTYPES = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32, ttnn.uint32: torch.int32}

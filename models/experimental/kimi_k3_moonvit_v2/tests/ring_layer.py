@@ -26,7 +26,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     sp_shard,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32, use_sampled_attention
-from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BucketConfig, RING_SIZE
+from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import BucketConfig
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import RING_SIZE
 from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
     MoonViTConfig,
     compute_kernel_config,
@@ -90,6 +91,7 @@ def check_ring_layer(
     reference_call,
     state_prefixes: tuple[str, ...] | None = None,
     input_dtype=ttnn.bfloat16,
+    input_memory_config: ttnn.MemoryConfig,
     kernel_config=compute_kernel_config,
     relative_rmse: float,
     real_rows_from_each_chip: bool,
@@ -97,7 +99,7 @@ def check_ring_layer(
     """`tt_class` (built like `TT_Vision_Attention` with `kernel_config(mesh_device)`, loaded from encoder
     block `layer`, only the keys starting with `state_prefixes` when given) on the ring against
     `reference_call(block, x, cu_seqlens, max_seqlen, rope_freqs_cis)`. The device runs window-ordered rows, padded to
-    `bucket`'s length, with its op configs.
+    `bucket`'s length, with its op configs. `input_memory_config` is where the layer's input sits in the model.
 
     The golden is the fp32 block (`goldens.to_fp32`): by default over every row, compared as a whole in raster order;
     with `real_rows_from_each_chip` (an image with real rows on every chip of the bucket) over `sampled_rows` of each
@@ -129,7 +131,9 @@ def check_ring_layer(
     rope = tt_rope.write(*host_prep.rope_tables(config, t, h, w, bucket.padded_length))
     x_window = host_prep.to_window_order(x, t, h, w, kernel)
     logical_n = logical_length_tensor(mesh_device, n)
-    x_device = sp_shard(x_window, mesh_device, bucket.padded_length, input_dtype)
+    x_device = ttnn.to_memory_config(
+        sp_shard(x_window, mesh_device, bucket.padded_length, input_dtype), input_memory_config
+    )
     out = tt(x_device, rope, logical_n, bucket.op_configs)
     out = sp_gather(out, mesh_device, n)
     if real_rows_from_each_chip:

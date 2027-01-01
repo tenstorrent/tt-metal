@@ -159,7 +159,7 @@ the first rank reads from its stored values and later ranks position their media
    width. Copy from `TtMiniMaxM3VisionEncoder` (`models/demos/minimax_m3/multimodal/encoder.py`: `from_weights_path`,
    `forward`, `read_embeddings`) for a one-chip encoder, or `TT_MoonViT_Vision_Model`
    (`models/experimental/kimi_k3_moonvit_v2/tt/vision_model.py`, with `tt/trace.py` and `tt/device_input.py`) for a
-   multi-chip encoder that pads every item to one shape and replays one trace.
+   multi-chip encoder that pads every item to one of several fixed lengths and replays that length's traces.
 2. **Preprocess.** For each media kind the model takes, match the Hugging Face processor bit for bit, size limits
    included. Put the limits in the kind's prepare method (`prepare_image`, `plan_video`, `prepare_video_segment`) and
    raise `ValueError` there for an item the encoder cannot take. Keep the item as uint8 pixels and leave the float

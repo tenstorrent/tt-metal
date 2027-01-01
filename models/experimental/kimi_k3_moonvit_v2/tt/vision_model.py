@@ -13,7 +13,8 @@ window order and padded on the host to the rows of the shortest bucket that hold
 `bucket.Bucket`; the values are `tests.host_prep.prepare_host_inputs`', built fast by `host_fill`), written split along
 `sp_axis` into the bucket's device inputs, allocated once (`DeviceInput`, so a trace can replay them), run through
 the tower, merger and projector, and gathered back with the padding dropped. The merged tokens come out in the
-reference's order. Weights are replicated and activations are DRAM interleaved.
+reference's order. Weights are replicated, in DRAM; activations are in DRAM or L1
+(`bucket_config.MemoryConfigs`, `patch_merger.py`).
 
 Child names match the reference, so `load_torch_state_dict(reference.state_dict())` loads it, and
 `module.load_cached` caches it.
@@ -87,17 +88,11 @@ class TT_MoonViT_Encoder(Module):
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """`MoonViT3dEncoder.forward`: every block, then the final norm. [1, 1, rows, hidden_size] ->
-        the same shape. Each block's output is freed once the next has read it; `x` is left
-        allocated: the caller owns it."""
-        h = x
+        the same shape. Each block frees its input, and so `x`: the caller hands it over."""
         for block in self.blocks:
-            out = block(h, rope, logical_n, op_configs)
-            if h is not x:
-                ttnn.deallocate(h)
-            h = out
-        out = self.final_layernorm(h)
-        if h is not x:
-            ttnn.deallocate(h)
+            x = block(x, rope, logical_n, op_configs)
+        out = self.final_layernorm(x)
+        ttnn.deallocate(x)
         return out
 
 
@@ -123,9 +118,7 @@ class TT_MoonViT_Vision_Tower(Module):
         """Patch embed, every block and the final norm -> bf16 [1, 1, S/sp, hidden], rows in window order. The same ops
         for a still image and for a video chunk of any t: the rows of every frame are attended to together."""
         embedded = self.patch_embed(patches, pos_emb, op_configs)
-        encoded = self.encoder(embedded, rope, logical_n, op_configs)
-        ttnn.deallocate(embedded)
-        return encoded
+        return self.encoder(embedded, rope, logical_n, op_configs)  # frees the patch embed's output
 
 
 class TT_MoonViT_Vision_Model(Module):

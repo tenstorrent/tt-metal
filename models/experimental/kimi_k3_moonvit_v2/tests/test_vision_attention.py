@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import ttnn
+
 from models.experimental.kimi_k3_moonvit_v2.tests.common import CI, REAL, RING, SAMPLED_LAYERS, SYNTHETIC
 from models.experimental.kimi_k3_moonvit_v2.tests.ring_layer import check_ring_layer
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
@@ -31,6 +33,7 @@ def check_vision_attention(mesh_device, config, reference, layer, bucket, grid, 
         tt_class=TT_Vision_Attention,
         reference_call=lambda block, *args: block.attention_qkvpacked(*args),
         state_prefixes=("wqkv.", "wo."),
+        input_memory_config=ttnn.L1_MEMORY_CONFIG,  # its norm's output (vision_block.py)
         kernel_config=linear_kernel_config,
         relative_rmse=RELATIVE_RMSE,
         **kwargs,

@@ -21,11 +21,8 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     random_patches,
 )
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import REFERENCE_IMAGES
-from models.experimental.kimi_k3_moonvit_v2.tt.model_config import (
-    MoonViTConfig,
-    check_grid,
-    resolve_parallel,
-)
+from models.experimental.kimi_k3_moonvit_v2.tt.host_config import check_grid
+from models.experimental.kimi_k3_moonvit_v2.tt.model_config import MoonViTConfig, resolve_parallel
 
 REFERENCE_CONFIG = Path(__file__).parents[1] / "reference" / "config.json"
 

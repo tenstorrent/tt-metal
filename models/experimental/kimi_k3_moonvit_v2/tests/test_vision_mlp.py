@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import torch
 
+import ttnn
+
 from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     SYNTHETIC,
     REAL,
@@ -43,7 +45,8 @@ def check_vision_mlp(mesh_device, config, reference, layer, bucket, grid) -> Non
     with torch.no_grad():
         golden = reference.vision_tower.encoder.blocks[layer].mlp(rows.real_rows(x))
 
-    out = tt(rows.shard(x, mesh_device), bucket.op_configs)
+    # The MLP reads its norm's output from L1 (vision_block.py).
+    out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device), ttnn.L1_MEMORY_CONFIG), bucket.op_configs)
     assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=RELATIVE_RMSE)
 
 

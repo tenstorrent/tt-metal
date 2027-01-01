@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Device: each `Linear` of the model, built by its production module (block sizes, op, kernel
-config, output dtype and activation as in the model), against the reference `nn.Linear` at the row
+config, output dtype, output memory config and activation as in the model), against the reference `nn.Linear` at the row
 count it sees in the model."""
 
 from __future__ import annotations
@@ -47,7 +47,6 @@ ENCODER_LINEARS = {
     "mlp_fc0": ("mlp.fc0", "mlp.fc0"),
     "mlp_fc1": ("mlp.fc1", "mlp.fc1"),
 }
-L1_INPUT_LINEARS = {"attention.wqkv", "mlp.fc0"}
 EACH_ENCODER_LINEAR = pytest.mark.parametrize("name", ENCODER_LINEARS)
 # Projector linears, by their field of the bucket's `OpConfigs`: reference path and path in `TT_Projector`. They see
 # merged tokens, a quarter of the rows.
@@ -57,6 +56,19 @@ PROJECTOR_LINEARS = {
 }
 EACH_PROJECTOR_LINEAR = pytest.mark.parametrize("name", PROJECTOR_LINEARS)
 
+# The linears' outputs, by their field of the bucket's `MemoryConfigs`.
+OUTPUT_MEMORY_CONFIGS = {
+    "wqkv": "qkv",
+    "wo": "residual_updates",
+    "mlp_fc0": "mlp_hidden",
+    "mlp_fc1": "residual_updates",
+    "projector_fc0": "projector_hidden",
+    "projector_fc1": "projector_output",
+}
+# The inputs of wo and fc1, by their field of the bucket's `MemoryConfigs`. wqkv and fc0 read their norm's output from
+# L1 in every bucket (vision_block.py).
+ENCODER_INPUT_MEMORY_CONFIGS = {"wo": "merged_heads", "mlp_fc1": "mlp_hidden"}
+
 RELATIVE_RMSE = 0.003
 PATCH_EMBED_RELATIVE_RMSE = 0.004
 
@@ -65,10 +77,11 @@ _GELU_APPROXIMATION = {"gelu": "none", "gelu_tanh": "tanh"}
 
 
 def check_linear(
-    mesh_device, tt: Linear, torch_linear, rows: ChipRows, blocks, input_memory_config=ttnn.DRAM_MEMORY_CONFIG
+    mesh_device, tt: Linear, torch_linear, rows: ChipRows, op_configs, name, input_memory_config: ttnn.MemoryConfig
 ) -> None:
-    """`tt` is the production module's linear, run with the bucket's `blocks`; its activation, if any, is applied to
-    the golden too. `input_memory_config` is where its input sits in the model."""
+    """`tt` is the production module's linear, `name` in `op_configs`, run with the bucket's blocks and output memory
+    config; its activation, if any, is applied to the golden too. `input_memory_config` is where its input sits in the
+    model."""
     tt.load_torch_state_dict(torch_linear.state_dict())
 
     x = random_tensor(rows.n, torch_linear.in_features)
@@ -77,7 +90,9 @@ def check_linear(
         if tt.activation_fn is not None:
             golden = F.gelu(golden, approximate=_GELU_APPROXIMATION[tt.activation_fn])
 
-    out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device), input_memory_config), blocks)
+    blocks = getattr(op_configs, name)
+    memory_config = getattr(op_configs.memory_configs, OUTPUT_MEMORY_CONFIGS[name])
+    out = tt(ttnn.to_memory_config(rows.shard(x, mesh_device), input_memory_config), blocks, memory_config)
     if tt.output_chunks is None:
         actual = rows.gather(out, mesh_device)
     else:
@@ -98,11 +113,13 @@ def check_encoder_linear(mesh_device, config, reference, name, bucket, grid) -> 
     )
     torch_linear = reference.vision_tower.encoder.blocks[0].get_submodule(reference_path)
     ((_, h, w),) = grid
-    # wqkv and fc0 read their norm's output from L1 (vision_block.py).
-    input_memory_config = ttnn.L1_MEMORY_CONFIG if tt_path in L1_INPUT_LINEARS else ttnn.DRAM_MEMORY_CONFIG
+    if name in ENCODER_INPUT_MEMORY_CONFIGS:
+        input_memory_config = getattr(bucket.op_configs.memory_configs, ENCODER_INPUT_MEMORY_CONFIGS[name])
+    else:
+        input_memory_config = ttnn.L1_MEMORY_CONFIG
     rows = ChipRows(h * w, bucket.padded_length)
-    blocks = getattr(bucket.op_configs, name)
-    check_linear(mesh_device, attrgetter(tt_path)(block), torch_linear, rows, blocks, input_memory_config)
+    linear = attrgetter(tt_path)(block)
+    check_linear(mesh_device, linear, torch_linear, rows, bucket.op_configs, name, input_memory_config)
 
 
 def check_projector_linear(mesh_device, config, reference, name, bucket, grid) -> None:
@@ -116,8 +133,8 @@ def check_projector_linear(mesh_device, config, reference, name, bucket, grid) -
     )
     ((_, h, w),) = grid
     rows = ChipRows(h * w // config.merge_area, bucket.padded_length // config.merge_area)
-    blocks = getattr(bucket.op_configs, name)
-    check_linear(mesh_device, attrgetter(tt_path)(projector), reference.get_submodule(reference_path), rows, blocks)
+    linear, torch_linear = attrgetter(tt_path)(projector), reference.get_submodule(reference_path)
+    check_linear(mesh_device, linear, torch_linear, rows, bucket.op_configs, name, ttnn.DRAM_MEMORY_CONFIG)
 
 
 def check_patch_embed_linear(mesh_device, config, reference, bucket, grid) -> None:
@@ -137,7 +154,8 @@ def check_patch_embed_linear(mesh_device, config, reference, bucket, grid) -> No
     with torch.no_grad():
         golden = reference.vision_tower.patch_embed.proj(rows.real_rows(pixels)).flatten(1)
 
-    out = tt.proj(rows.shard(host_prep.patch_rows(config, pixels), mesh_device), bucket.op_configs.patch_embed)
+    x = rows.shard(host_prep.patch_rows(config, pixels), mesh_device)
+    out = tt.proj(x, bucket.op_configs.patch_embed, bucket.op_configs.memory_configs.patch_embed)
     assert_quality(golden, rows.gather(out, mesh_device), relative_rmse=PATCH_EMBED_RELATIVE_RMSE)
 
 

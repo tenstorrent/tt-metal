@@ -41,12 +41,11 @@ from typing import NamedTuple, Sequence
 
 import numpy as np
 
-from .bucket_config import TEMPORAL_MERGE_KERNEL_SIZE
+from .host_config import TEMPORAL_MERGE_KERNEL_SIZE, HostConfig
 from .host_fill import run_split
 from .image_prep import ResizePlan, resize_array, resize_plan
-from .model_config import MoonViTConfig
 
-# The processor's video keys (`preprocessor_config.json`), with `bucket_config.TEMPORAL_MERGE_KERNEL_SIZE`: the patch
+# The processor's video keys (`preprocessor_config.json`), with `host_config.TEMPORAL_MERGE_KERNEL_SIZE`: the patch
 # limit of a frame, a video's patch budget, the rate frames are sampled at, the frame cap (none) and how each chunk's
 # start time is written.
 IN_PATCH_LIMIT_EACH_FRAME = 16384
@@ -59,7 +58,7 @@ MAX_FRAMES_PER_VIDEO = 640
 MIN_CHUNK_TOKENS = 39
 
 
-def frame_config(config: MoonViTConfig) -> MoonViTConfig:
+def frame_config(config: HostConfig) -> HostConfig:
     """`config` with the per-frame patch limit in place of the image limit, so `image_prep`'s resize resizes a
     frame."""
     return dataclasses.replace(config, in_patch_limit=IN_PATCH_LIMIT_EACH_FRAME)
@@ -83,7 +82,7 @@ class VideoPlan(NamedTuple):
         return self.frame.grid_h * self.frame.grid_w // 4
 
 
-def plan_video(num_frames: int, fps: float, width: int, height: int, config: MoonViTConfig) -> VideoPlan:
+def plan_video(num_frames: int, fps: float, width: int, height: int, config: HostConfig) -> VideoPlan:
     """Which of `num_frames` source frames of width x height at `fps` frames a second to sample, and how each is
     resized (SGLang's `_plan_k3_video`, with at most `MAX_FRAMES_PER_VIDEO` frames). ValueError for no frames, a
     frame rate that is not positive, or frames under `MIN_CHUNK_TOKENS` tokens."""
@@ -138,9 +137,7 @@ class KimiK3VideoSegment:
     """The video's last segment: its prompt closes the video."""
 
 
-def plan_segments(
-    num_frames: int, fps: float, width: int, height: int, config: MoonViTConfig
-) -> list[KimiK3VideoSegment]:
+def plan_segments(num_frames: int, fps: float, width: int, height: int, config: HostConfig) -> list[KimiK3VideoSegment]:
     """The segments of a video of `num_frames` frames of width x height at `fps` frames a second: `plan_video`'s
     sampled frames in chunks of `TEMPORAL_MERGE_KERNEL_SIZE`, in order. ValueError as `plan_video` raises it."""
     plan = plan_video(num_frames, fps, width, height, config)
@@ -160,7 +157,7 @@ def plan_segments(
     ]
 
 
-def segment_frames(frames: Sequence[np.ndarray], segment: KimiK3VideoSegment, config: MoonViTConfig) -> np.ndarray:
+def segment_frames(frames: Sequence[np.ndarray], segment: KimiK3VideoSegment, config: HostConfig) -> np.ndarray:
     """A segment's decoded frames, each uint8 RGB [height, width, 3] of the video's source size, in the order of
     `segment.frame_indices` -> the segment's grid, uint8 [t, H, W, 3] with (W, H) = `segment.size`. Each frame is
     resized as `image_prep.resize_array` resizes an image, at the per-frame limit, bit for bit, straight into the
