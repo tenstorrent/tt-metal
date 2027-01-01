@@ -240,14 +240,23 @@ def pcie_gate_check(functions: list[PcieFunction]) -> Check:
     return Check(name=f"{ETH_STATUS}pcie_gate", status=PASS, details=details, data=data, ip="pcie")
 
 
-def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
-    """Triage chip id -> PCI address, from /dev/tenstorrent numbering.
+OPEN_LINE = re.compile(r"Opening local chip ids/PCIe ids: \{([0-9, ]*)\}/\[([0-9, ]*)\]")
 
-    The fallback for a read whose device_info table is missing or partial. UMD
-    numbers the chips 0, 1, 2 ... in /dev/tenstorrent order, skipping the gaps a
-    missing chip leaves.
-    """
-    return {chip: bdf for chip, (_, bdf) in enumerate(sorted(dev_bdfs(sys_root).items()))}
+
+def sysfs_chip_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
+    """Triage chip id -> PCI address, for a read whose device_info table is missing
+    or partial: UMD numbers the chips that are there 0, 1, 2 ... by PCI address."""
+    return dict(enumerate(sorted(dev_bdfs(sys_root).values())))
+
+
+def log_chip_bdfs(text: str, nodes: dict[int, str]) -> dict[int, str]:
+    """Metal device id -> PCI address, from UMD's own line in a program's log and dev_bdfs()'s *nodes*. {} without the
+    line: metal does not number the chips in /dev/tenstorrent order, so an id alone names no chip."""
+    ids = OPEN_LINE.findall(text)
+    if not ids:
+        return {}
+    metal, dev = ([int(n) for n in s.split(",") if n.strip()] for s in ids[-1])
+    return {m: nodes[d] for m, d in zip(metal, dev) if d in nodes}
 
 
 def dev_bdfs(sys_root: Path = Path("/sys")) -> dict[int, str]:
@@ -1137,7 +1146,7 @@ def run_eth_status(
     data["chips_mapped_by"] = "device_info"
     if not {l.dev for l in first.links.values()} <= chip_bdfs.keys():
         chip_bdfs = sysfs_chip_bdfs(sys_root)
-        data["chips_mapped_by"] = "/dev/tenstorrent order"
+        data["chips_mapped_by"] = "PCI address order"
     data["chip_bdfs"] = {str(k): v for k, v in sorted(chip_bdfs.items())}
 
     from .links import load_cabling  # here: links pulls in the busbar stage

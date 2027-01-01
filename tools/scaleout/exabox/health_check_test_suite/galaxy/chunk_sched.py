@@ -125,7 +125,12 @@ class HangStop(Exception):
         self.k, self.chips = k, chips
         super().__init__(
             "device timeout in chunk %d verify: %s"
-            % (k, ", ".join("%s (tray %s)" % (c.get("pci"), c.get("tray")) for c in chips))
+            % (
+                k,
+                ", ".join(
+                    "%s (tray %s)" % (c.get("pci") or f"metal{c.get('metal')}", c.get("tray") or "?") for c in chips
+                ),
+            )
         )
 
 
@@ -682,7 +687,7 @@ def ccl_groups(rows, chips, skip=()):
     st = next((r for r in rows if r.get("event") == "setup" and r.get("mesh") and r.get("mesh_ids")), None)
     try:
         nr, nc = (int(x) for x in st["mesh"])
-        pci = {c["metal"]: c["pci"] for c in st.get("chips") or []}
+        pci = {c["metal"]: c.get("pci") or f"metal{c['metal']}" for c in st.get("chips") or []}  # the keys of numeric()
         pos = [pci.get(m) for m in st["mesh_ids"]]
     except (TypeError, ValueError, KeyError):
         return []
@@ -920,7 +925,7 @@ def report(rows):
         for r in caps:
             out.append(
                 nc.line(r, r.get("pci") or "?", r.get("tray") or "?", r.get("op_name") or "heavy")
-                if r.get("pci")
+                if "pci" in r
                 else f"NUMERIC-CAPTURE off: {r.get('error', '?')}"
             )
     lost = lost_chunks(rows)

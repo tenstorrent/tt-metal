@@ -20,7 +20,6 @@ import sys
 import time
 from pathlib import Path
 
-SYS = Path("/sys")
 PATTERNS = (0x0000, 0x5555, 0xAAAA, 0x3F80)  # bf16 bit patterns: zero, alternating bits, 1.0 (none is a NaN)
 TILE = (1024, 1024)  # one pattern tensor per chip: 2 MB
 
@@ -46,14 +45,21 @@ def wrong_chips(torch, want, got_per_chip: list) -> dict[int, int]:
     return wrong
 
 
-def chip_label(device_id, r: int, c: int) -> str:
+def chip_bdfs(ttnn) -> dict[int, str]:
+    """Metal device id -> PCI address."""
+    sys.path.append(str(Path(__file__).resolve().parent.parent / "galaxy"))
+    from numeric_check import cluster_bdfs
+
+    return cluster_bdfs(ttnn)
+
+
+def chip_label(ttnn, device_id, r: int, c: int) -> str:
     """'<BDF> (UBBn/Un)' when the chip's PCI address reads, else 'device id D'; with its mesh position."""
     where = f"mesh r{r} c{c}"
     try:
-        from diag.eth_status import sysfs_chip_bdfs
         from diag.galaxy import format_bdf
 
-        return f"{format_bdf(sysfs_chip_bdfs(SYS)[int(device_id)])}, {where}"
+        return f"{format_bdf(chip_bdfs(ttnn)[int(device_id)])}, {where}"
     except Exception:  # noqa: BLE001 - a label must never fail the check
         return f"device id {device_id}, {where}"
 
@@ -92,19 +98,17 @@ def wall(name: str, secs: float, ttnn, torch, m, R: int, C: int, via_l1: bool) -
     except Exception as e:  # noqa: BLE001
         print(f"NUMERIC WARN {name} wall stopped: {type(e).__name__}: {str(e)[:300]}", flush=True)
     for i, n in sorted(bad.items()):
-        print(f"{chip_label(ids[i], *divmod(i, C))}: NUMERIC FAIL {name}: {n} words read wrong", flush=True)
+        print(f"{chip_label(ttnn, ids[i], *divmod(i, C))}: NUMERIC FAIL {name}: {n} words read wrong", flush=True)
     say(f"{name}: {passes} passes in {time.time() - t0:.0f} s, {len(bad)} chips read wrong")
 
 
 def noc_walk_lines(ttnn, torch, m, secs: float) -> list:
     """galaxy/noc_walk.py's finding lines on the open mesh. Any error is a NUMERIC WARN line, never the open's."""
     try:
-        sys.path.append(str(Path(__file__).resolve().parent.parent / "galaxy"))
+        bdfs = chip_bdfs(ttnn)
         import noc_walk
-        from diag.eth_status import sysfs_chip_bdfs
         from diag.galaxy import format_bdf, parse_bdf_physical
 
-        bdfs = sysfs_chip_bdfs(SYS)
         chips = {}
         for i, did in enumerate(m.get_device_ids()):
             bdf = bdfs.get(int(did))
@@ -188,7 +192,7 @@ def main(argv=None) -> int:
                         v[0, 0, oy + (j * 32) * (ax == 0), ox + (j * 32) * (ax == 1)].item() for j in range(len(want))
                     ]
                     if got != want:
-                        bad.append(f"{chip_label(ids[i], r, c)}: got {got} want {want} (tile element {oy},{ox})")
+                        bad.append(f"{chip_label(ttnn, ids[i], r, c)}: got {got} want {want} (tile element {oy},{ox})")
                         break
             ttnn.deallocate(out)
             if bad:

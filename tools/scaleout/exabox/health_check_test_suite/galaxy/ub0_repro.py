@@ -1906,7 +1906,7 @@ def numeric_report(run, nc):
     for i in bad:
         c = r["chips"][str(i)]
         mark(
-            f"NUMERIC MISMATCH {c['pci']} (tray {c['tray'] or '?'}) chip {c['dev']}: {c['mismatched']}/{c['checks']} checks, "
+            f"NUMERIC MISMATCH {c['pci'] or 'metal' + str(c['metal'])} (tray {c['tray'] or '?'}) chip {c['dev']}: {c['mismatched']}/{c['checks']} checks, "
             f"first at matmul {c['first_iter']}, max abs err {c['max_abs_err']}, NaN {c['nan']}, Inf {c['inf']}"
         )
 

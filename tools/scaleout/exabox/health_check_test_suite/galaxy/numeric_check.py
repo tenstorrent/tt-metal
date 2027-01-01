@@ -15,45 +15,34 @@ start) and compares each chip with the golden output, bit for bit:
   - per chip: checks, mismatched checks, first mismatched iteration, mismatched elements, max abs error, NaN, Inf.
 A mismatch never stops the load: it is counted and reported (numeric_report.py prints the per-chip lines).
 
-Chip naming: metal device id -> PCIe id (/dev/tenstorrent/N) from UMD's 'Opening local chip ids/PCIe ids' log line
--> PCI address -> tray 1-4 (bus & 0xF0, ub0_repro.py's BUS_TO_TRAY).
+Chip naming: metal device id -> PCI address from UMD's cluster descriptor (chip_pci_bdfs) -> /dev/tenstorrent
+number, tray 1-4 (bus & 0xF0, ub0_repro.py's BUS_TO_TRAY).
 """
 import os
 import sys
 
 # the sibling programs, also when run or imported through a link
 sys.path.append(os.path.dirname(os.path.realpath(__file__)))
-import re
 import time
 
-UMD_MAP_RE = re.compile(r"Opening local chip ids/PCIe ids: \{([0-9, ]*)\}/\[([0-9, ]*)\]")
 
+def cluster_bdfs(ttnn):
+    """{metal id: PCI address} from UMD's cluster descriptor; {} when it cannot be read."""
+    try:
+        import yaml
 
-def umd_map_from_text(text):
-    """UMD's 'Opening local chip ids/PCIe ids: {0, 1, ...}/[0, 1, ...]' line -> {logical (metal) id: PCIe id}."""
-    m = None
-    for m in UMD_MAP_RE.finditer(text or ""):
-        pass  # the last open in the log wins
-    if not m:
+        with open(ttnn.cluster.serialize_cluster_descriptor()) as f:  # BaseLoader: 0000:01:00.0 stays text
+            return {int(k): v for k, v in yaml.load(f, yaml.BaseLoader)["chip_pci_bdfs"].items()}
+    except Exception as e:  # noqa: BLE001 - the chips are then named by their metal ids, never by a guess
+        print(f"NUMERIC WARN chips named by metal id only: {type(e).__name__}: {str(e)[:200]}", flush=True)
         return {}
-    lg = [int(v) for v in m.group(1).replace(" ", "").split(",") if v != ""]
-    pc = [int(v) for v in m.group(2).replace(" ", "").split(",") if v != ""]
-    return dict(zip(lg, pc)) if len(lg) == len(pc) else {}
 
 
-def umd_map_from_stdout():
-    """The map from this process's own stdout when it goes to a file; {} otherwise."""
-    for fd in (1, 2):
-        try:
-            p = os.readlink(f"/proc/self/fd/{fd}")
-            if os.path.isfile(p):
-                with open(p, "r", errors="replace") as f:
-                    got = umd_map_from_text(f.read())
-                if got:
-                    return got
-        except OSError:
-            pass
-    return {}
+def name_chips(ttnn, metal_ids, nodes, tray_of):
+    """[dict(metal, dev, pci, tray)] of the chips; nodes: {/dev/tenstorrent number: PCI address}."""
+    bdfs, devs = cluster_bdfs(ttnn), {pci: dev for dev, pci in nodes.items()}
+    pcis = [(i, bdfs.get(i)) for i in metal_ids]
+    return [dict(metal=i, dev=devs.get(pci, "?"), pci=pci, tray=tray_of(pci) if pci else None) for i, pci in pcis]
 
 
 class NumericCheck:
@@ -222,21 +211,14 @@ class NumericCheck:
             )
             return dt
 
-    def result(self, ids, tray_of, umd_map=None):
-        """Per-chip record for the result JSON: mesh index -> metal id -> PCIe id -> PCI address -> tray."""
-        umd_map = umd_map if umd_map is not None else umd_map_from_stdout()
-        src = "umd_log" if umd_map else "assumed_identity"
+    def result(self, ids, tray_of):
+        """Per-chip record for the result JSON: mesh index -> metal id -> PCI address -> /dev number -> tray."""
         chips = {}
-        for i, c in sorted(self.chips.items()):
-            dev = umd_map.get(c["metal"], c["metal"]) if umd_map else c["metal"]
-            pci = ids.get(dev)
-            tray = tray_of(pci) if pci else None
+        names = name_chips(self.ttnn, [c["metal"] for _, c in sorted(self.chips.items())], ids, tray_of)
+        for (i, c), name in zip(sorted(self.chips.items()), names):
             chips[str(i)] = dict(
-                c,
-                dev=dev,
-                pci=pci,
-                tray=tray,
-                ubb=None if tray is None else tray - 1,
+                {**c, **name},
+                ubb=None if name["tray"] is None else name["tray"] - 1,
                 max_abs_err=None if c["max_abs_err"] == float("inf") else round(c["max_abs_err"], 6),
             )
         return dict(
@@ -248,7 +230,7 @@ class NumericCheck:
             checks=len(self.checks),
             check_iters=[c["iter"] for c in self.checks],
             check_s=round(self.spent, 2),
-            map_source=src,
+            map_source="cluster_descriptor" if any(n["pci"] for n in names) else "none",
             golden={str(k): v for k, v in self.golden_info.items()},
             error=self.error,
             chips=chips,

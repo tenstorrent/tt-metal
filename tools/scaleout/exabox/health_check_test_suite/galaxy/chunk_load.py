@@ -327,18 +327,8 @@ bad = nerr = 0
 try:
     ss.arm()
     ids = list(m.get_device_ids())
-    try:
-        from numeric_check import umd_map_from_stdout
-
-        umd = umd_map_from_stdout()
-    except Exception:  # noqa: BLE001
-        umd = {}
     pcis = kmd_pci()
-    chipinfo = []
-    for mid in ids:
-        dev = umd.get(mid, mid) if umd else mid
-        pci = pcis.get(dev)
-        chipinfo.append(dict(metal=mid, dev=dev, pci=pci, tray=cs.tray_of(pci) if pci else None))
+    chipinfo = nck.name_chips(ttnn, ids, pcis, cs.tray_of)
     g = m.compute_with_storage_grid_size()
     GRID = [int(g.x), int(g.y)]  # loc_probe's grid in its own name; never rebound below
     cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(g.x - 1, g.y - 1))})
@@ -937,7 +927,7 @@ try:
         dram_reps=a.dram_reps,
         mesh_ids=ids,
         chips=chipinfo,
-        map_source="umd_log" if umd else "assumed_identity",
+        map_source="cluster_descriptor" if any(c["pci"] for c in chipinfo) else "none",
         visible=os.environ.get("TT_VISIBLE_DEVICES", ""),
         warm_s=round(time.time() - t0, 1),
     )

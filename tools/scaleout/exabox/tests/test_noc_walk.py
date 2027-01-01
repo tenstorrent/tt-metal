@@ -107,7 +107,7 @@ class EndOpenGlue(unittest.TestCase):
     def run_walk(self, **check):
         bdfs = {0: "0000:46:00.0", 1: "0000:86:00.0"}
         with (
-            mock.patch("diag.eth_status.sysfs_chip_bdfs", return_value=bdfs),
+            mock.patch.object(fabric_open, "chip_bdfs", return_value=bdfs),
             mock.patch.object(noc_walk, "noc_check", autospec=True, **check) as nc,
         ):
             return fabric_open.noc_walk_lines(None, None, FakeMesh(), 7), nc

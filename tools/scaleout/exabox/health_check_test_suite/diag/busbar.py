@@ -26,7 +26,7 @@ from .captures import SEL_POWER_RE, _sel_since, capture_events, poll_hsc, sel_li
 from .common import SUITE_DIR, kill_process_group, log, run_group
 from .device_tests import SETUP_ERR, SLOW_DISPATCH, resolve_pytest
 from .end_open import FAIL_LINE
-from .eth_status import dev_bdfs, resolve_triage_python, sysfs_chip_bdfs
+from .eth_status import dev_bdfs, log_chip_bdfs, resolve_triage_python
 from .galaxy import format_bdf, name_chips
 from .hooks import call_hook, capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
@@ -428,7 +428,7 @@ def run_busbar(
 
 
 def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdir=None, quiet_cap_s=None) -> None:
-    bdfs = sysfs_chip_bdfs(sys_root)
+    nodes = dev_bdfs(sys_root)
     _, missing0 = recount_chips(sys_root)
     links0, boot0 = links(sys_root), boot_id()
     sel0 = sel_power_lines(False)
@@ -520,7 +520,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             data[f"tray{t}/{a:#04x}"] = f"{amps:.0f} A" + ("" if vin is None else f", VIN min {vin:.2f} V")
         if status == "hang":
             capture_events(phase, False, logs_dir, datetime.fromtimestamp(t0, timezone.utc))
-            chip = hung_chip(text, bdfs)
+            chip = hung_chip(text, log_chip_bdfs(text, nodes))
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             data["step"] = st.name  # verdict: a tray whose HSC latched in this step caused the hang
@@ -533,7 +533,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             call_hook(hook, "after", st.name, "stopped", logs_dir, False, tt_metal)
             break
         link = any(ln.startswith("LINK FAIL") for ln in part_fails)  # the part judged its mismatches a link fault
-        bad, fault = ({} if link else numeric_faults(text, bdfs)), False
+        bad, fault = ({} if link else numeric_faults(text, log_chip_bdfs(text, nodes))), False
         # a hardware finding wins over a setup error; a hook's load has no command of ours
         hw = name or status == "ok" or bad or part_fails or hardware_error(tail)
         gap = None if hw else setup_gap(cmd, proc, text)
