@@ -1959,23 +1959,29 @@ def test_sort_early_exit_int32_preallocated_indices(device, shape, dim):
 
 
 @pytest.mark.parametrize("index_dtype", [ttnn.uint32, ttnn.int32], ids=["uint32", "int32"])
-def test_sort_widens_mixed_layout_indices_in_their_own_memory(device, index_dtype):
-    """With values in L1 and indices in DRAM, the cast of the indices to 32 bits doesn't take L1: the peak is the one
-    of 16-bit indices, which need no cast."""
+@pytest.mark.parametrize("output_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["out_tile", "out_rm"])
+@pytest.mark.parametrize("values_memory", ["interleaved", "sharded"])
+def test_sort_keeps_dram_indices_out_of_l1(device, values_memory, output_layout, index_dtype):
+    """With values in L1 and indices in DRAM, 32-bit indices take no more L1 than 16-bit ones."""
+    values_mem_cfg = ttnn.L1_MEMORY_CONFIG
+    if values_memory == "sharded":
+        values_mem_cfg = ttnn.create_sharded_memory_config(
+            [1, 1, 512, 512], ttnn.CoreGrid(x=1, y=4), ttnn.ShardStrategy.HEIGHT
+        )
     torch.manual_seed(0)
     x = torch.randn([1, 1, 512, 512]).bfloat16()
 
     def sort_into(dtype):
         tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
-        kwargs = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
-        values = ttnn.from_torch(torch.zeros_like(x), memory_config=ttnn.L1_MEMORY_CONFIG, **kwargs)
+        kwargs = dict(layout=output_layout, device=device)
+        values = ttnn.from_torch(torch.zeros_like(x), memory_config=values_mem_cfg, **kwargs)
         indices = ttnn.from_torch(
             torch.zeros(x.shape, dtype=torch.int32), dtype=dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs
         )
         ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
         ttnn.sort(tt_x, dim=-1, out=(values, indices))
         peak_l1 = ttnn.graph.extract_peak_L1_memory_usage(ttnn.graph.end_graph_capture())
-        assert values.memory_config() == ttnn.L1_MEMORY_CONFIG
+        assert values.memory_config() == values_mem_cfg
         assert indices.memory_config() == ttnn.DRAM_MEMORY_CONFIG
         assert indices.dtype == dtype
         assert_equal(x.sort(-1).values, ttnn.to_torch(values))

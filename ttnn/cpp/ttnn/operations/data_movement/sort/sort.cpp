@@ -447,7 +447,10 @@ std::vector<Tensor> sort(
     // to the sharded config so the output memory layout matches the input.
     if (sort_mem_cfg.is_sharded() && !preallocated_layout_mismatch) {
         results[0] = ttnn::to_memory_config(results[0], sort_mem_cfg);
-        results[1] = ttnn::to_memory_config(results[1], sort_mem_cfg);
+        // An index output with its own memory config is moved there directly, below.
+        if (!index_mem_cfg_override.has_value()) {
+            results[1] = ttnn::to_memory_config(results[1], sort_mem_cfg);
+        }
     }
 
     // If pre-allocated outputs had a different layout from the device op output
@@ -473,7 +476,9 @@ std::vector<Tensor> sort(
         }
         if (sort_mem_cfg.is_sharded()) {
             results[0] = ttnn::to_memory_config(results[0], sort_mem_cfg);
-            results[1] = ttnn::to_memory_config(results[1], sort_mem_cfg);
+            if (!index_mem_cfg_override.has_value()) {
+                results[1] = ttnn::to_memory_config(results[1], sort_mem_cfg);
+            }
         }
     }
 
