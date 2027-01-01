@@ -81,11 +81,12 @@ class TestBusbarPlan(unittest.TestCase):
         self.assertEqual(list(daily), ["part_qb", "part_mix", "part_step", "part_heavy"])
         self.assertEqual(_opt(daily["part_step"], "--numeric-every"), "500")
         self.assertEqual(_opt(daily["part_heavy"], "--heavy-check-each"), "1")
+        self.assertEqual([_opt(daily["part_heavy"], o) for o in ("--l1-read-s", "--math-same-s")], ["8", "10"])
         self.assertLessEqual(sum(s.quiet_s + s.load_s for s in daily.values()), 15 * 60)
 
     def test_every_tier_load_mode_has_a_plan(self):
         self.assertLessEqual({t.load_mode for t in TIERS.values()} - {""}, set(BUSBAR_STEPS))
-        self.assertTrue(all(s.quiet_s <= 1 and s.load_s <= 8 for s in BUSBAR_STEPS["smoke"]))  # seconds each
+        self.assertTrue(all(s.quiet_s <= 1 and s.load_s <= 10 for s in BUSBAR_STEPS["smoke"]))  # seconds each
 
     def test_busbar_plan_picks_smoke_and_appends_the_callers_extra(self):
         extra = '{"name": "x", "quiet_s": 0, "load": "pcie_bw", "load_s": 0}'

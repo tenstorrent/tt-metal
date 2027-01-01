@@ -28,7 +28,8 @@ class Step(NamedTuple):
 # hashes voted across chips), a DIDT step, the CCL mix, the PCIe bandwidth reads, then the galaxy/ programs (parts):
 # qb (two quiet-then-burst cycles), mix (chunks of CCL, matmul, SFPU, DRAM and PCIe load, a math check on every chip
 # in every chunk), step (a quiet then 8-step load bursts, a math check every 500 iterations) and heavy (DIDT ops,
-# then extra ops). Daily runs the parts alone, with mix's chunks at 1, 2 and 3 min: that set holds every step that
+# then extra ops, then two checks of every core: its whole L1 read over and over for ECC errors, and the same matmul
+# on all of them). Daily runs the parts alone, with mix's chunks at 1, 2 and 3 min: that set holds every step that
 # has caught a known fault (tests/test_diag_busbar_plan.py's catch table). Each step starts from a quiet with every
 # chip's AICLK at or under 800 MHz, the HSCs are read every 2 s through the stage, and the chips are recounted after
 # each step. A caller's own loads come through its stage config: busbar_steps in place of these, busbar_extra after
@@ -71,11 +72,12 @@ def _loads(mode: str) -> tuple[Step, ...]:
 
 def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
     """The galaxy/ program steps of *mode*: qb, mix (its chunks *chunks_s* long), step and heavy. Smoke runs each
-    for SMOKE_S; full runs heavy and its extra ops 750 s each."""
+    for SMOKE_S; full runs heavy and its extra ops 750 s each, and the same matmul 60 s."""
     s = (
         lambda plain, full=None: min(SMOKE_S, plain) if mode == "smoke" else full if mode == "full" and full else plain
     )  # noqa: E731
     qq, qb, gap, sq, sb, hv = s(60), s(30), s(10), s(10), s(90), s(90, 750)
+    l1, same = s(8), s(10, 60)
     xs, q = min(s(10, 750), hv), 1 if mode == "smoke" else 10
     chunks = tuple(s(c) for c in chunks_s)
     rows = ("--gap-s", str(gap), "--rows", "{out}/rows.jsonl", "--beat", "{out}/beat")
@@ -102,11 +104,12 @@ def _parts(mode: str, chunks_s: tuple[int, ...]) -> tuple[Step, ...]:
     mix += ("--heavy-cols-rotate", "512,511", *rows)
     heavy = ("chunk_load.py", "--chunk-min", f"{hv / 60:g}", *load("heavy"), "--heavy", DIDT_OPS, "--sfpu-par", "0")
     heavy += ("--heavy-check-each", "1", "--sfpu-vote", "1", "--heavy-x", DIDT_X_OPS, "--heavy-x-s", str(xs), *rows)
+    heavy += ("--l1-read-s", str(l1), "--math-same-s", str(same))
     steps = (
         Step("part_qb", q, "part", 2 * (qq + qb), argv=ub0(qq, qb, "--numeric-every", "-1", "--cycles", "2")),
         Step("part_mix", q, "part", sum(chunks) + gap * len(chunks), argv=mix),
         Step("part_step", q, "part", sq + sb, argv=ub0(sq, sb, "--numeric-every", "500")),
-        Step("part_heavy", q, "part", hv + xs + gap, argv=heavy),
+        Step("part_heavy", q, "part", hv + xs + gap + l1 + same, argv=heavy),
     )
     return tuple(st._replace(argv=(*PART_WRAPPER, *st.argv)) for st in steps)
 

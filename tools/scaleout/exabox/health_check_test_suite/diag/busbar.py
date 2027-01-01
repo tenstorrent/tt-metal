@@ -33,7 +33,7 @@ from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 from .resets import recount_chips
 
 # Checks this stage emits; a step's own check is BUSBAR + its step name.
-PART_WARN_LINE = re.compile(r"\b(?:NUMERIC|CHUNK) WARN\b|\bNUMERIC ERROR\b")
+PART_WARN_LINE = re.compile(r"\b(?:NUMERIC|CHUNK|L1 ECC) WARN\b|\bNUMERIC ERROR\b")
 BUSBAR = "busbar_"
 BUSBAR_BRICK_VOUT = "busbar_brick_vout"
 BUSBAR_CHIP_LOST = "busbar_chip_lost"
@@ -500,7 +500,7 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
         if st.argv and status != "stopped":  # a part's own '<WORD> FAIL' lines
             part_fails = [ln.strip() for ln in text.splitlines() if FAIL_LINE.search(ln)]
             quiet_warns = [ln.strip() for ln in text.splitlines() if "QUIET WARN" in ln]
-            # checks the part could not make or left unread (NUMERIC WARN/ERROR, CHUNK WARN): a clean exit proves less
+            # checks the part could not make or left unread (PART_WARN_LINE): a clean exit proves less
             part_warns = [ln.strip() for ln in text.splitlines() if PART_WARN_LINE.search(ln)]
             if quiet_warns:  # the part's own quiet (chunk_load's): a WARN, like the quiet before it
                 _add(
@@ -520,11 +520,12 @@ def _run_steps(tt_metal, steps, phase, poll, hook, stop, logs_dir, sys_root, gdi
             data[f"tray{t}/{a:#04x}"] = f"{amps:.0f} A" + ("" if vin is None else f", VIN min {vin:.2f} V")
         if status == "hang":
             capture_events(phase, False, logs_dir, datetime.fromtimestamp(t0, timezone.utc))
-            chip = hung_chip(text, bdfs)
+            named = name_chips(ln for ln in text.splitlines() if ln.startswith("HANG EXIT "))  # by the part itself
+            chip = hung_chip(text, bdfs) or ", ".join(named)
             kill_process_group(proc, STOP_GRACE_S)
             why = f"{chip or 'a chip'} hung in {st.name}, access stopped -> CHIP/BOARD (log {log_path})"
             data["step"] = st.name  # verdict: a tray whose HSC latched in this step caused the hang
-            _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=[chip] if chip else [], ip="asic")
+            _add(phase, BUSBAR_HANG, FAIL, why, data=data, parts=named or [chip] if chip else [], ip="asic")
             part_verdict(st, logs_dir, data, why, hung=True)
             call_hook(hook, "after", st.name, "fail", logs_dir, False, tt_metal)
             break

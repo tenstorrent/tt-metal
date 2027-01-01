@@ -336,9 +336,10 @@ class TestLinkFault(PartCase):
         self.assertNotIn("busbar_numeric", by)
 
     def test_a_parts_hang_exit_is_a_hang_and_ends_the_stage(self):
-        step = self.prog("prog.py", "import os\nprint('HANG EXIT chip 3 stopped answering', flush=True); os._exit(3)")
+        step = self.prog("prog.py", "import os\nprint('HANG EXIT c1:00.0 (tray 3) hung', flush=True); os._exit(3)")
         _, by = self.run_stage((step, step._replace(name="p2")))
         self.assertEqual(by["busbar_hang"].status, FAIL)
+        self.assertEqual(by["busbar_hang"].parts, ["0000:c1:00.0 (UBB3/U1)"])
         self.assertNotIn("busbar_p2", by)
 
     def test_past_its_time_a_part_is_hung_only_when_its_beat_stands_still(self):
