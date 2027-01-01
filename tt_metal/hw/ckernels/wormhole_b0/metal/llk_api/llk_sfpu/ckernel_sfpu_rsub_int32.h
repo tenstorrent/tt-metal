@@ -38,15 +38,4 @@ inline void calculate_rsub_int(const uint dst_index_in0, const uint dst_index_in
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-void calculate_rsub_scalar_int32(uint32_t scalar) {
-    // out = scalar - x. The immediate is materialized once (loop-invariant) outside the loop.
-    sfpi::vInt scalar_vec = static_cast<int>(scalar);
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt x = sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>();
-        sfpi::dst_reg[0].mode<sfpi::DataLayout::I32>() = scalar_vec - x;
-        sfpi::dst_reg++;
-    }
-}
-
 }  // namespace ckernel::sfpu

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -29,7 +30,6 @@
 #include "llk_sfpu/ckernel_sfpu_binary_fmod.h"
 #include "llk_sfpu/ckernel_sfpu_binary_max_min.h"
 #include "llk_sfpu/ckernel_sfpu_binary_remainder.h"
-#include "llk_sfpu/ckernel_sfpu_binop_with_unary.h"
 #include "llk_sfpu/ckernel_sfpu_bitwise_not.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
@@ -139,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/binop_scalar.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -720,6 +721,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(polygamma_init<APPROX_MODE>);
     }
+    else if constexpr (OPERATION == SfpuType::add_int32 || OPERATION == SfpuType::sub_int32)
+    {
+        llk::sfpu::BinopScalar::init();
+    }
     else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
     {
         llk::sfpu::Prelu::init();
@@ -896,6 +901,23 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION, is_fp32_dest_acc_en>();
     }
+}
+
+/**
+ * Calls functor with the TensorShape an llk::sfpu op class walks for this test's ITERATIONS and vector_mode.
+ * A test that covers the whole tile in one call passes DEST_TILE_SIZE_VECTORS iterations, which for an op class is
+ * VectorMode::RC at MAX_FACE_VECTORS per face. Any other count is per face and keeps vector_mode.
+ *
+ * @tparam ITERATIONS Number of SFPU iterations, as passed to call_unary_sfpu_operation()
+ * @param vector_mode Faces to walk; ignored when ITERATIONS covers the whole tile
+ * @param functor Reads the shape as decltype(shape)::value
+ */
+template <int ITERATIONS, typename Functor>
+inline __attribute__((always_inline)) void with_op_class_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    constexpr bool WHOLE_TILE         = ITERATIONS == static_cast<int>(llk::sfpu::DEST_TILE_SIZE_VECTORS);
+    constexpr int ITERATIONS_PER_FACE = WHOLE_TILE ? static_cast<int>(llk::sfpu::MAX_FACE_VECTORS) : ITERATIONS;
+    llk::sfpu::detail::with_legacy_shape<ITERATIONS_PER_FACE>(WHOLE_TILE ? VectorMode::RC : vector_mode, std::forward<Functor>(functor));
 }
 
 /**
@@ -1444,13 +1466,16 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 DST_SYNC_MODE, DST_ACCUM_MODE, _relu_min_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, float), dst_index, vector_mode, 5.0f /* threshold */);
         }
     }
-    else if constexpr (OPERATION == SfpuType::add_int32)
+    else if constexpr (OPERATION == SfpuType::add_int32 || OPERATION == SfpuType::sub_int32)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_add_int32, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 5u /* scalar */);
-    }
-    else if constexpr (OPERATION == SfpuType::sub_int32)
-    {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sub_int32, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 5u /* scalar */);
+        constexpr auto MODE = OPERATION == SfpuType::add_int32 ? llk::sfpu::BinopScalarMode::Add : llk::sfpu::BinopScalarMode::Sub;
+        with_op_class_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::BinopScalar::execute<MODE, DataFormat::Int32, DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index, dst_index + SFPU_INPUT_OFFSET, 5u /*scalar*/);
+            });
     }
     else if constexpr (OPERATION == SfpuType::bitwise_not)
     {

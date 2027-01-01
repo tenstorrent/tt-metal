@@ -1130,18 +1130,23 @@ Rsqrt:
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', domains: [{low: -.inf, high: 0.0}, {low: 0.0, high: .inf, ulp: 14750}]}
 ScalarAdd:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, note: 'bh: max 1 ULP, 7 variants / 7k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 9 variants / 17k lanes, on ttsim'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
 ScalarDiv:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0, note: 'bh: max 0 ULP, 6 variants / 6k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 6 variants / 14k lanes, on ttsim'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 6 variants / 6k lanes'}
 ScalarMul:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 9 variants / 17k lanes, on ttsim'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
 ScalarRsub:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 7 variants / 15k lanes, on ttsim'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
 ScalarSub:
 - {input: Float16_b, output: Float16_b, dest: 'No', measured: 1, note: 'bh: max 1 ULP, 7 variants / 7k lanes'}
+- {input: Float16_b, output: Float16_b, dest: 'Yes', measured: 1, note: 'bh: max 1 ULP, 7 variants / 15k lanes, on ttsim'}
 - {input: Float32, output: Float32, dest: 'Yes', measured: 0, note: 'bh: max 0 ULP, 7 variants / 7k lanes'}
 Selu:
 - {input: Float16, output: Float16, dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}

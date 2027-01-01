@@ -238,6 +238,16 @@ const map<std::string, std::map<std::string, std::string>> sfpu_op_to_op_name = 
     {"rsub_unary_r2",
      {{"SFPU_OP_CHAIN_0",
        "binop_with_scalar_tile_init(); rsub_unary_tile<DST_ACCUM_MODE, 2>(0, 0x3F800000u, VectorMode::R);"}}},
+    // The out-of-place form: DEST 1 holds -x and DEST 0 gets 1 + (-x), rsub_unary's golden, over the same rows as
+    // <op>_r2, since 3 rows take a whole group of 4. The second call sees a different input if the first one wrote
+    // DEST 1.
+    {"binop_with_scalar_out_of_place_r2",
+     {{"SFPU_OP_CHAIN_0",
+       "copy_tile(in0_id, 0, 1); negative_tile_init(); negative_tile(1); binop_with_scalar_tile_init(); "
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(3, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "(0, 1, 0x3F800000u); "
+       "binop_with_scalar_tile<ckernel::make_tensor_shape(3, 16, 1, 2), llk::sfpu::BinopScalarMode::Add>"
+       "(0, 1, 0x3F800000u);"}}},
     // The rows forms of the binary and copy DEST ops (ITERATIONS and vector_mode, see eltwise_binary_sfpu.h): the
     // second operand is a copy of the input (add, mul) or its negation (sub, copy_dest) at DEST 1, the result goes
     // to DEST 0 in place; the lanes each form writes are in sfpu_partial_tile_ops, the rest keep the input. Names:
@@ -1061,7 +1071,19 @@ const std::string unary_max_min_int32_scalar_arg =
 constexpr int32_t unary_comp_int32_scalar = -3;
 const std::string unary_comp_int32_scalar_arg = std::to_string(static_cast<uint32_t>(unary_comp_int32_scalar)) + "u";
 
+// Has bits in all three 11-bit chunks Wormhole multiplies by, and most products wrap.
+constexpr int32_t binop_scalar_mul_int32_scalar = -1234567;
+
 const map<std::string, std::map<std::string, std::string>> sfpu_int32_unary_op_to_op_name = {
+    // Out of place, DEST 1 to DEST 0. Clearing the constants Wormhole's integer Mul reads makes it depend on the init.
+    {"binop_with_scalar_mul_int32",
+     {{"SFPU_OP_BINOP_WITH_SCALAR_INCLUDE", "1"},
+      {"SFPU_OP_CHAIN_0",
+       "copy_tile(in0_id, 0, 1); MATH((sfpi::vConstIntPrgm0 = 0)); MATH((sfpi::vConstFloatPrgm2 = 0.0f)); "
+       "binop_with_scalar_tile_init<llk::sfpu::BinopScalarMode::Mul, DataFormat::Int32>(); "
+       "binop_with_scalar_tile<ckernel::DEFAULT_TENSOR_SHAPE, llk::sfpu::BinopScalarMode::Mul, DataFormat::Int32>(0, "
+       "1, " +
+           std::to_string(static_cast<uint32_t>(binop_scalar_mul_int32_scalar)) + "u);"}}},
     {"bitwise_and",
      {{"SFPU_OP_BITWISE_INCLUDE", "1"},
       {"SFPU_OP_CHAIN_0", "bitwise_and_tile_init(); bitwise_and_tile<DataFormat::Int32>(0, 0x70FF00F5u);"}}},
@@ -1148,7 +1170,7 @@ bool is_native_int32_unary_op(const std::string& op_name) {
     return op_name == "eqz_int32" || op_name == "nez_int32" || op_name == "gtz_int32" || op_name == "gez_int32" ||
            op_name == "ltz_int32" || op_name == "lez_int32" || op_name == "unary_eq_int32" ||
            op_name == "unary_ne_int32" || op_name == "unary_gt_int32" || op_name == "unary_ge_int32" ||
-           op_name == "unary_lt_int32" || op_name == "unary_le_int32";
+           op_name == "unary_lt_int32" || op_name == "unary_le_int32" || op_name == "binop_with_scalar_mul_int32";
 }
 
 // Two's-complement Int32 values on both sides of zero, with the extremes planted first and zero / the
@@ -1217,6 +1239,9 @@ int32_t native_int32_unary_result(const std::string& op_name, int32_t x) {
     }
     if (op_name == "unary_le_int32") {
         return x <= s ? 1 : 0;
+    }
+    if (op_name == "binop_with_scalar_mul_int32") {
+        return static_cast<int32_t>(static_cast<uint32_t>(x) * static_cast<uint32_t>(binop_scalar_mul_int32_scalar));
     }
     TT_THROW("Unsupported native Int32 unary op_name in test");
 }
@@ -1298,6 +1323,7 @@ const std::map<std::string, std::pair<std::array<bool, 4>, size_t>> sfpu_partial
     {"sub_unary_r2", {{true, true, false, false}, 2}},
     {"div_unary_r2", {{true, true, false, false}, 2}},
     {"rsub_unary_r2", {{true, true, false, false}, 2}},
+    {"binop_with_scalar_out_of_place_r2", {{true, true, false, false}, 2}},
     {"rsqrt_n1", {{true, false, false, false}, 1}},
     {"add_unary_n1", {{true, false, false, false}, 1}},
     {"mul_unary_n1", {{true, false, false, false}, 1}},
@@ -1364,6 +1390,9 @@ bool is_written_by_partial_tile_op(const std::string& op_name, size_t element_in
 // The op whose golden and inputs a band form of rsqrt_tile or a binop-with-scalar op (<op>_r2, <op>_n1) uses; any
 // other name is its own base.
 std::string band_form_base(const std::string& op_name) {
+    if (op_name == "binop_with_scalar_out_of_place_r2") {
+        return "rsub_unary";
+    }
     for (const char* base : {"rsqrt", "add_unary", "sub_unary", "mul_unary", "div_unary", "rsub_unary"}) {
         if (op_name == std::string(base) + "_r2" || op_name == std::string(base) + "_n1") {
             return base;
@@ -4828,6 +4857,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "sub_unary_r2"),
         std::make_tuple(1, "div_unary_r2"),
         std::make_tuple(1, "rsub_unary_r2"),
+        std::make_tuple(1, "binop_with_scalar_out_of_place_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -5161,6 +5191,7 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_tuple(1, "sub_unary_r2"),
         std::make_tuple(1, "div_unary_r2"),
         std::make_tuple(1, "rsub_unary_r2"),
+        std::make_tuple(1, "binop_with_scalar_out_of_place_r2"),
         std::make_tuple(1, "add_binary_rc1"),
         std::make_tuple(1, "add_binary_rc2"),
         std::make_tuple(1, "add_binary_rc8"),
@@ -5661,6 +5692,28 @@ INSTANTIATE_TEST_SUITE_P(
     [](const testing::TestParamInfo<std::tuple<size_t, std::string>>& info) {
         return std::get<1>(info.param) + "_" + std::to_string(std::get<0>(info.param)) + "tiles";
     });
+
+// Integer Mul through binop_with_scalar_tile. Apart from the suite above, which skips Wormhole and Blackhole, the only
+// architectures with this overload.
+TEST_F(LLKMeshDeviceFixture, TensixSfpuBinopWithScalarMulInt32) {
+    if (arch_ != tt::ARCH::WORMHOLE_B0 && arch_ != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "binop_with_scalar_tile is Wormhole and Blackhole only";
+    }
+    CoreRange core_range({0, 0}, {0, 0});
+    unit_tests::compute::sfpu::SfpuConfig test_config = {
+        .num_tiles = 1,
+        .tile_byte_size = tt::tile_size(tt::DataFormat::Int32),
+        .l1_input_data_format = tt::DataFormat::Int32,
+        .l1_output_data_format = tt::DataFormat::Int32,
+        .cores = CoreRangeSet({core_range}),
+        .sfpu_op = "binop_with_scalar_mul_int32",
+        .approx_mode = false,
+        .unpack_to_dest = true,
+        .en_32bit_dest = true};
+    for (auto& device : this->devices_) {
+        EXPECT_TRUE(unit_tests::compute::sfpu::run_sfpu_int32_unary(*device, test_config));
+    }
+}
 
 // rand / dropout: (num_tiles, op, 32-bit Dest). Checked by property and seed determinism, see
 // run_sfpu_random.
