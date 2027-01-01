@@ -262,19 +262,19 @@ def test_plans_of_the_four_pipelines_with_reference_rows():
 
 
 def test_mask_cache_budget_and_prefix_rule():
-    """`c2s_mask`: a t2va mask is 29.4 MB per chip (32 fit the mixin's budget, as before), a ref2va one 183.5 MB
-    (5 fit); a request's `mask_cache_mb` (decimal MB, as the constant) goes through the same rule: 960 / 1600 /
-    2400 MB hold 5 / 8 / 13 ref2va masks and 32 t2va masks (the ceiling) at every one of them; the prefix of a
-    packed layout is everything ahead of the target video rows, which must be the tail."""
+    """`c2s_mask`: a t2va mask is 29.4 MB per chip (32, the ceiling, fit the mixin's 2 GB budget), a ref2va one
+    183.5 MB (10 fit); a request's `mask_cache_mb` (decimal MB, as the constant) goes through the same rule: 960 /
+    1600 / 2400 MB hold 5 / 8 / 13 ref2va masks and 32 t2va masks (the ceiling) at every one of them; the prefix of
+    a packed layout is everything ahead of the target video rows, which must be the tail."""
     mask = _load("c2s_mask")
     mixin = _module_constants("pipeline_minimax_h3_c2s", ("C2S_MAX_CACHED_MASKS", "C2S_MASK_CACHE_BUDGET_BYTES"))
     t2va = mask.mask_bytes_per_chip(120320, 8, 14)
     ref2va = mask.mask_bytes_per_chip(326656, 8, 14)
     assert t2va == 29_360_128 and ref2va == 183_500_800
     assert mask.mask_cache_entries(t2va, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], mixin["C2S_MAX_CACHED_MASKS"]) == 32
-    assert mask.mask_cache_entries(ref2va, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], mixin["C2S_MAX_CACHED_MASKS"]) == 5
+    assert mask.mask_cache_entries(ref2va, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], mixin["C2S_MAX_CACHED_MASKS"]) == 10
     assert mask.mask_cache_entries(10**12, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], 32) == 1
-    assert mixin["C2S_MASK_CACHE_BUDGET_BYTES"] == 960 * 1_000_000 and mixin["C2S_MAX_CACHED_MASKS"] == 32
+    assert mixin["C2S_MASK_CACHE_BUDGET_BYTES"] == 2_000_000_000 and mixin["C2S_MAX_CACHED_MASKS"] == 32
     for mb, ref_entries in ((960, 5), (1600, 8), (2400, 13)):
         budget = int(mb * 1_000_000)  # the mixin's conversion of the request's MB
         assert mask.mask_cache_entries(ref2va, budget, mixin["C2S_MAX_CACHED_MASKS"]) == ref_entries, mb

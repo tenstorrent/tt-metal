@@ -140,11 +140,11 @@ from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .references import reference_condition_shapes, resolve_num_frames
 from .scheduler import MiniMaxH3Scheduler
 
-# Window masks kept on the device: at most this many, within this per-chip DRAM budget (`mask_cache_entries`: a t2va
-# mask is 29.4 MB at 14 heads, so 32 fit; a ref2va mask 183.5 MB, so 5 do). Least recently used freed first. A
-# request's `mask_cache_mb` replaces the budget (never the ceiling) for the cache it runs with (`_window_mask_cache`).
+# Resident window masks: at most this many, within this per-chip DRAM budget (a request's `mask_cache_mb` replaces it,
+# never the ceiling). Measured: a mask is 29.4 MB at the t2va capacity (32 fit), 183.5 MB with references (10 fit);
+# a 15 s reference request holds 8 (1.47 GB, x1.25 = 2 GB) with 16.5 GB of DRAM left; new prompts miss the cache anyway.
 C2S_MAX_CACHED_MASKS = 32
-C2S_MASK_CACHE_BUDGET_BYTES = 960_000_000
+C2S_MASK_CACHE_BUDGET_BYTES = 2_000_000_000
 
 
 @dataclass

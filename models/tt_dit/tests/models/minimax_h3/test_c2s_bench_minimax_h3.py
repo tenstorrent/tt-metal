@@ -34,7 +34,7 @@ plan by hand, `stage_forwards`, needs neither):
                   the row records what every stage's cache did (`stage_step_cache`)
     windows_fixed one attention window over each full-grid stage (`C2SRequest.windows_fixed`, every mode but off)
     mask_cache_mb the window-mask cache's per-chip DRAM budget in MB (`C2SRequest.mask_cache_mb`, every mode but
-                  off; null = the pipeline's 960 MB constant); a job whose budget gives another entry count than
+                  off; null = the pipeline's 2 GB constant); a job whose budget gives another entry count than
                   the cache has frees the resident masks first (a job's warm and measured passes share the cache)
 
 A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (fl2va) or

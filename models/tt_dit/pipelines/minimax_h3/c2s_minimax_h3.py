@@ -1152,7 +1152,7 @@ class C2SRequest:
       forward's (the plan's or the request's window at that forward; dense when that one is), so a step cache's
       block-0 change is not moved by the window changing between forwards. The coarse stages keep their windows.
     - `mask_cache_mb`: the per-chip DRAM budget of the cache of uploaded window masks, in MB (a number above 0);
-      null = the pipeline module's `C2S_MASK_CACHE_BUDGET_BYTES` (960 MB). The cache holds as many masks of the
+      null = the pipeline module's `C2S_MASK_CACHE_BUDGET_BYTES` (2 GB). The cache holds as many masks of the
       pipeline's mask size as the budget fits (at most `C2S_MAX_CACHED_MASKS`, at least 1); a request whose budget
       gives another count than the cache was made with frees the resident masks and makes the cache anew.
 
