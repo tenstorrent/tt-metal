@@ -216,6 +216,33 @@ def test_perf_eltwise_binary_sfpu_div(
 
 
 @pytest.mark.perf
+@skip_for_quasar
+@parametrize(
+    **_func.ACOS_BW_SWEEP,
+    **_PERF_AXES,
+)
+def test_perf_eltwise_binary_sfpu_acos_bw(
+    perf_report,
+    formats,
+    dest_acc,
+    mathop,
+    run_types,
+    loop_factor,
+    iterations,
+    approx_mode,
+    is_perf,
+):
+    _func.test_eltwise_binary_sfpu_acos_bw(
+        formats,
+        dest_acc,
+        mathop,
+        **_perf_kwargs(
+            perf_report, run_types, loop_factor, iterations, approx_mode, is_perf
+        ),
+    )
+
+
+@pytest.mark.perf
 @parametrize(
     **_distinct_dest_acc(_func.FLOAT_EXTENDED_SWEEP),
     **_PERF_AXES,

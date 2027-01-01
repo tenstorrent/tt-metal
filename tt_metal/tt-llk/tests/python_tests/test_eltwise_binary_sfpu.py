@@ -42,6 +42,7 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import assert_against_contract
 from helpers.sfpu_domains import (
@@ -72,6 +73,7 @@ from helpers.test_variant_parameters import (
     OUT_ZERO_POINT,
     SFPU_BCAST_DIM,
     SFPU_DST_ROUNDING_MODE,
+    SFPU_OUT_OF_PLACE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
     VECTOR_MODE,
@@ -82,6 +84,7 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
+    FACE_C_DIM,
     MAX_FACE_ELEMENTS,
     MAX_TILE_ELEMENTS,
 )
@@ -278,6 +281,8 @@ _OPS_NOT_USING_SHARED_DRIVER: Dict[MathOperation, str] = {
     "and passes a zero-point the shared float driver does not have",
     MathOperation.SfpuRequant: "as SfpuQuant",
     MathOperation.SfpuDequant: "as SfpuQuant; the output tile is Float32",
+    MathOperation.SfpuAcosBw: "the test_eltwise_binary_sfpu_acos_bw tests stage raw bf16 "
+    "words and check every result word against a model of the kernel",
     MathOperation.SfpuQuantUint8: "test_eltwise_binary_sfpu_quant_byte, as SfpuQuant",
     MathOperation.SfpuQuantInt8: "as SfpuQuantUint8",
     MathOperation.SfpuRequantUint8: "as SfpuQuantUint8",
@@ -906,6 +911,286 @@ def sfpu_binary(
 
 
 # =============================================================================
+# Fused BF16 backward kernels (<op>_bw_tile): helpers their tests share. x and grad are raw bf16 words in tiles
+# of a 16-bit Dest, run through sources/sfpu_binary_test.cpp. Each op's model of its kernel's arithmetic sits
+# with that op's tests.
+# =============================================================================
+
+_BF16_SIGN = 0x8000
+_BF16_MAGNITUDE = 0x7FFF
+# +inf, and the exponent field of a bf16 word.
+_BF16_INF = 0x7F80
+_BF16_QNAN = 0x7FC0
+_BF16_SMALLEST_NORMAL = 0x0080
+_BF16_WORDS = 1 << 16
+
+
+def _bf16_as_fp32(words):
+    """bf16 words (uint16) as the fp32 values the SFPU loads them as."""
+    return (np.asarray(words).astype(np.uint32) << 16).view(np.float32)
+
+
+def _bf16_from_srca(words):
+    """bf16 words as SrcA delivers them: a subnormal becomes a zero of its sign."""
+    words = np.asarray(words, dtype=np.uint16)
+    return np.where(
+        (words & _BF16_MAGNITUDE) < _BF16_SMALLEST_NORMAL, words & _BF16_SIGN, words
+    ).astype(np.uint16)
+
+
+def _bf16_packed(words):
+    """Dest words as they come back to L1: a NaN as the infinity of its sign, a zero of either sign as +0."""
+    words = np.asarray(words, dtype=np.uint16)
+    words = np.where(
+        (words & _BF16_MAGNITUDE) > _BF16_INF, (words & _BF16_SIGN) | _BF16_INF, words
+    )
+    return np.where((words & _BF16_MAGNITUDE) == 0, 0, words).astype(np.uint16)
+
+
+def _bf16_round_trip(words):
+    """bf16 words as SrcA delivers them to Dest and the packer writes them back: a zero or subnormal as +0, a NaN as
+    the infinity of its sign."""
+    return _bf16_packed(_bf16_from_srca(words))
+
+
+def _bf16_nearest_even(values):
+    """fp32 values as bf16 words, nearest even."""
+    return (
+        torch.from_numpy(np.asarray(values, dtype=np.float32))
+        .to(torch.bfloat16)
+        .view(torch.int16)
+        .numpy()
+        .view(np.uint16)
+    )
+
+
+def _bf16_cycled(words, count):
+    """*count* words: *words* over and over."""
+    return np.resize(np.array(words, dtype=np.uint16), count)
+
+
+# The tile SFPU_OUT_OF_PLACE writes in each Dest block, as in sources/sfpu_binary_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+# The faces of each tile a vector mode walks.
+_BW_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
+}
+_BW_VECTOR_MODES = list(_BW_FACES)
+# Rows a face walk covers: whole bands of four, so a face of 1 or 2 rows has its band computed.
+_BW_DEST_VECTOR_ROWS = 4
+_BW_VECTORS_PER_BAND = 2
+_BW_PER_FACE_ITERATIONS = 8
+_BW_WHOLE_TILE_ITERATIONS = 32
+
+
+def _bw_walked_lanes(vector_mode, iterations, *, whole_tile_at_32):
+    """The lanes of a tile the binary harness walks: the shape with_legacy_shape maps *vector_mode* and *iterations*
+    to, 32 iterations as 8 per face. *whole_tile_at_32*: the op's harness branch makes 32 iterations one call over
+    the whole tile, whatever *vector_mode* is."""
+    if iterations == _BW_WHOLE_TILE_ITERATIONS:
+        if whole_tile_at_32:
+            return np.full(_ELEMENTS_PER_TILE, True)
+        iterations = _BW_PER_FACE_ITERATIONS
+    rows = _BW_DEST_VECTOR_ROWS * -(-iterations // _BW_VECTORS_PER_BAND)
+    lane = np.arange(_ELEMENTS_PER_TILE)
+    face = lane // MAX_FACE_ELEMENTS
+    row = (lane % MAX_FACE_ELEMENTS) // FACE_C_DIM
+    return np.isin(face, _BW_FACES[vector_mode]) & (row < rows)
+
+
+def _bw_offsets_id(offsets):
+    return "x{:+d}_grad{:+d}".format(*offsets)
+
+
+def _bw_bf16_input_dimensions(tile_cnt):
+    """The [rows, columns] of a buffer of *tile_cnt* tiles: four tiles wide when they divide by four."""
+    tiles_wide = 4 if tile_cnt % 4 == 0 else 1
+    return [
+        DEFAULT_TILE_R_DIM * tile_cnt // tiles_wide,
+        DEFAULT_TILE_C_DIM * tiles_wide,
+    ]
+
+
+def _bw_bf16_blocks(tile_cnt):
+    """(Dest blocks, tiles per block) of a run over *tile_cnt* tiles."""
+    return get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        DestAccumulation.No,
+        _BF16_FORMATS,
+        _bw_bf16_input_dimensions(tile_cnt),
+        TILE_DIMENSIONS,
+    )
+
+
+def _run_bw_bf16_tiles(
+    mathop,
+    tiles,
+    *,
+    iterations=32,
+    vector_mode=VectorMode.RC,
+    out_of_place=None,
+    **run_kwargs,
+):
+    """Run the backward kernel *mathop* on Dest tiles of raw bf16 words (one row of *tiles* per tile); return every
+    tile's words as they come back to L1, or None for a perf run.
+
+    In place, each even tile holds x and the next one grad, and the result replaces x. *out_of_place*, an (x, grad)
+    pair of tile offsets, runs one call per Dest block instead (SFPU_OUT_OF_PLACE): it writes tile _OUT_OF_PLACE_TILE
+    from the tiles that far from it. The words go to L1 as they are: the host's bf16 packer would rewrite every NaN
+    payload.
+    """
+    tile_cnt = tiles.shape[0]
+    input_dimensions = _bw_bf16_input_dimensions(tile_cnt)
+    formats = _BF16_FORMATS
+    dest_acc = DestAccumulation.No
+    num_blocks, num_tiles_in_block = _bw_bf16_blocks(tile_cnt)
+    is_perf = run_kwargs.get("is_perf", False)
+    run_types = _resolve_perf_args(
+        is_perf, run_kwargs.get("perf_report"), run_kwargs.get("run_types")
+    )
+    test_config_kwargs = {
+        "test_name": "sources/sfpu_binary_test.cpp",
+        "formats": formats,
+        "templates": [
+            LOOP_FACTOR(run_kwargs.get("loop_factor", 1)),
+            generate_input_dim(input_dimensions, input_dimensions),
+            MATH_OP(mathop=mathop),
+            APPROX_MODE(run_kwargs.get("approx_mode", ApproximationMode.No)),
+            ITERATIONS(iterations),
+            BROADCAST_TYPE(LlkBroadcastType.None_),
+            SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
+            SFPU_DST_ROUNDING_MODE(),
+            SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(vector_mode),
+        ]
+        # The out-of-place run is functional only: its tile offsets add no perf report column.
+        + (
+            []
+            if out_of_place is None
+            else [compile_only(SFPU_OUT_OF_PLACE(*out_of_place))]
+        ),
+        "runtimes": [
+            TILE_COUNT(tile_cnt),
+            NUM_BLOCKS(num_blocks),
+            NUM_TILES_IN_BLOCK(num_tiles_in_block),
+            NUM_FACES(),
+            ZERO_POINT(0),
+            OUT_ZERO_POINT(0),
+        ],
+        "variant_stimuli": StimuliConfig(
+            np.ascontiguousarray(tiles, dtype=np.uint16).tobytes(),
+            formats.input_format,
+            torch.zeros(_ELEMENTS_PER_TILE, dtype=torch.bfloat16),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt,
+            tile_count_B=1,
+            tile_count_res=tile_cnt,
+        ),
+        "dest_acc": dest_acc,
+        "unpack_to_dest": False,
+        "compile_time_formats": True,
+    }
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
+    )
+    if is_perf:
+        configuration.run(run_kwargs["perf_report"])
+        return None
+
+    configuration.run()
+    raw = configuration.variant_stimuli.collect_raw_result_bytes(
+        TestConfig.TENSIX_LOCATION
+    )
+    return np.frombuffer(raw, dtype=np.uint16).reshape(tile_cnt, _ELEMENTS_PER_TILE)
+
+
+def _run_bw_bf16_pairs(mathop, x_words, grad_words, grad_after=None, **run_kwargs):
+    """Run *mathop* in place on (x, grad) tile pairs of raw bf16 words; return the words of the x tiles, or None for
+    a perf run.
+
+    The grad tiles come back to L1 too. *grad_after*(grad_words), where given, is what the kernel leaves in them, and
+    they are checked against it.
+    """
+    pairs = x_words.size // _ELEMENTS_PER_TILE
+    assert pairs * _ELEMENTS_PER_TILE == x_words.size == grad_words.size
+    tiles = np.empty((pairs, 2, _ELEMENTS_PER_TILE), dtype=np.uint16)
+    tiles[:, 0, :] = x_words.reshape(pairs, _ELEMENTS_PER_TILE)
+    tiles[:, 1, :] = grad_words.reshape(pairs, _ELEMENTS_PER_TILE)
+    words = _run_bw_bf16_tiles(
+        mathop, tiles.reshape(-1, _ELEMENTS_PER_TILE), **run_kwargs
+    )
+    if words is None:
+        return None
+    words = words.reshape(pairs, 2, _ELEMENTS_PER_TILE)
+    if grad_after is not None:
+        assert np.array_equal(
+            words[:, 1, :].reshape(-1), grad_after(grad_words)
+        ), f"{mathop.name}: the grad tiles did not come back as the kernel leaves them"
+    return words[:, 0, :].reshape(-1).copy()
+
+
+def _bw_pair_words(pairs):
+    """The x and grad words of (x, grad) *pairs*, cycled over one tile pair more than they fill and one lane further
+    on each tile pair, so a kernel reading the wrong tile can't pass."""
+    tile_pairs = -(-len(pairs) // _ELEMENTS_PER_TILE) + 1
+    lanes = np.arange(tile_pairs * _ELEMENTS_PER_TILE)
+    index = (lanes + lanes // _ELEMENTS_PER_TILE) % len(pairs)
+    chosen = np.array(pairs, dtype=np.uint16)[index]
+    return chosen[:, 0].copy(), chosen[:, 1].copy()
+
+
+def _bw_expected_tiles(tiles, calls, walked, expected, grad_after=None):
+    """Every tile's words after the kernel ran *calls*, (output, x, grad) tile indices in order, over the *walked*
+    lanes of each tile, as they come back to L1. *expected*(x_words, grad_words) gives the words the op writes;
+    *grad_after*(grad_words), where given, what it leaves in the grad tile."""
+    result = _bf16_from_srca(tiles)
+    for output, x, grad in calls:
+        value = expected(result[x], result[grad])
+        if grad_after is not None:
+            result[grad] = np.where(walked, grad_after(result[grad]), result[grad])
+        result[output] = np.where(walked, value, result[output])
+    return _bf16_packed(result)
+
+
+def _assert_bw_words(name, x_words, grad_words, got, want, other=None):
+    """Every lane of *got* holds its word of *want*, or of *other* where the op allows a second word."""
+    wrong = got != want
+    if other is not None:
+        wrong &= got != other
+    wrong = np.flatnonzero(wrong)
+    assert (
+        wrong.size == 0
+    ), f"{name}: {wrong.size} of {got.size} lanes differ; first " + ", ".join(
+        f"(x {x_words[i]:#06x}, grad {grad_words[i]:#06x}) -> {got[i]:#06x}, want {want[i]:#06x}"
+        for i in wrong[:8]
+    )
+
+
+def _assert_bw_tiles(name, tiles, got, want, other=None):
+    """Every word of *got*, a (tiles, 1024) array, is its word of *want*, or of *other* where the op allows a second
+    word."""
+    wrong = got != want
+    if other is not None:
+        wrong &= got != other
+    wrong = np.argwhere(wrong)
+    assert (
+        wrong.size == 0
+    ), f"{name}: {len(wrong)} of {got.size} words differ; first " + ", ".join(
+        f"tile {t} lane {lane}: {tiles[t, lane]:#06x} -> {got[t, lane]:#06x}, "
+        f"want {want[t, lane]:#06x}"
+        for t, lane in wrong[:8]
+    )
+
+
+# =============================================================================
 # Float ops
 # =============================================================================
 
@@ -1478,6 +1763,283 @@ SILU_GLU_SWEEP = dict(
     mathop=[MathOperation.SfpuSiluGlu],
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
 )
+
+
+# =============================================================================
+# acos_bw_tile: x in the even tile of a pair, grad in the odd one, grad * acos'(x) over x. One
+# whole-tile call per pair, BF16 operands on a 16-bit Dest, as ttnn.acos_bw runs it. The expected
+# words model the kernel's arithmetic and the pack (below), so every lane is compared bit for bit.
+# =============================================================================
+
+ACOS_BW_SWEEP = dict(
+    formats=[_BF16_FORMATS],
+    dest_acc=[DestAccumulation.No],
+    mathop=[MathOperation.SfpuAcosBw],
+)
+_ABW_NEG_QNAN = 0xFFC0
+_ABW_FP32_SIGN = 0x80000000
+_ABW_FP32_MAGNITUDE = 0x7FFFFFFF
+_ABW_FP32_SMALLEST_NORMAL = 0x00800000
+# bf16 keeps the high half of an fp32 word; adding half of the low half rounds the magnitude to
+# nearest, ties away from zero, as the kernel's conversion does.
+_ABW_LOW_HALF_BITS = 16
+_ABW_TIE = 0x8000
+# The kernel's constants: 1 / sqrt(q), q = 1 - x * x, from a seed on q's bits, a polynomial step
+# y * (c * (c + c1) + c0) with c = -q * y * y, and one Newton step.
+_ABW_RSQRT_SEED_BITS = 0x5F1110A0
+_ABW_RSQRT_C1 = np.float32(2.253304958343506)
+_ABW_RSQRT_C0 = np.float32(2.2825186252593994)
+
+
+def _abw_flush(values, tested):
+    """*values* with each lane whose *tested* magnitude is below the smallest normal as a zero of its
+    sign."""
+    bits = values.astype(np.float32).view(np.uint32)
+    with np.errstate(invalid="ignore"):
+        tiny = np.abs(tested) < np.float32(np.finfo(np.float32).tiny)
+    return (
+        np.where(tiny, bits & _ABW_FP32_SIGN, bits).astype(np.uint32).view(np.float32)
+    )
+
+
+def _abw_mad(a, b, c, flush_exact=False):
+    """fp32 a * b + c as SFPMAD forms it: rounded once to nearest even, and a result below the
+    smallest normal stored as a zero of its sign. *flush_exact* tests the exact value against the
+    smallest normal, as Wormhole does; otherwise the rounded one is tested."""
+    a64, b64, c64 = (
+        np.asarray(v, dtype=np.float32).astype(np.float64) for v in (a, b, c)
+    )
+    with np.errstate(all="ignore"):
+        product = a64 * b64  # exact: two 24-bit significands
+        total = product + c64
+        # total + error == product + c exactly (TwoSum).
+        b_virtual = total - product
+        error = (product - (total - b_virtual)) + (c64 - b_virtual)
+        rounded = total.astype(np.float32)
+    # Rounding the float64 sum again can only go wrong where it is exactly halfway between two fp32
+    # values; the exact error then decides.
+    total_bits = total.view(np.uint64)
+    exponent = (total_bits >> np.uint64(52)) & np.uint64(0x7FF)
+    halfway = (
+        np.isfinite(total)
+        & np.isfinite(error)
+        & (error != 0)
+        & (exponent >= 1023 - 126)
+        & ((total_bits & np.uint64((1 << 29) - 1)) == np.uint64(1 << 28))
+    )
+    if halfway.any():
+        down = (
+            (total_bits & ~np.uint64((1 << 29) - 1)).view(np.float64).astype(np.float32)
+        )
+        up = np.nextafter(down, np.copysign(np.float32(np.inf), down))
+        rounded = np.where(
+            halfway, np.where(np.sign(error) == np.sign(total), up, down), rounded
+        )
+    return _abw_flush(rounded, total if flush_exact else rounded)
+
+
+def _abw_products(x_words, grad_words, flush_exact):
+    """The kernel's fp32 grad * acos'(x) before its rounding to bf16, for bf16 words as SrcA
+    delivers them and grad's NaNs already the quiet NaN."""
+    x = _bf16_as_fp32(x_words)
+    grad = _bf16_as_fp32(grad_words)
+    zero = np.zeros(x.shape, dtype=np.float32)
+    one = np.ones(x.shape, dtype=np.float32)
+    with np.errstate(all="ignore"):
+        q = _abw_mad(-x, x, one)
+        seed = (
+            np.uint32(_ABW_RSQRT_SEED_BITS) - (q.view(np.uint32) >> np.uint32(1))
+        ).view(np.float32)
+        c = _abw_mad(-seed, _abw_mad(q, seed, zero), zero)
+        y = _abw_mad(
+            seed,
+            _abw_mad(
+                c,
+                _abw_mad(c, one, np.full_like(x, _ABW_RSQRT_C1)),
+                np.full_like(x, _ABW_RSQRT_C0),
+            ),
+            zero,
+        )
+        one_minus_qyy = _abw_mad(-y, _abw_mad(q, y, zero), one)
+        r = _abw_mad(one_minus_qyy, np.ldexp(y, -1), y)
+        product = _abw_mad(grad, -r, zero, flush_exact)
+    return q, product
+
+
+def _abw_to_bf16(values):
+    """fp32 to bf16 words as convert<vFloat16b>(RoundMode::Nearest) rounds them: to nearest, a tie
+    away from zero."""
+    bits = values.astype(np.float32).view(np.uint32).astype(np.uint64)
+    return ((bits + _ABW_TIE) >> _ABW_LOW_HALF_BITS).astype(np.uint16)
+
+
+def _acos_bw_model(x_words, grad_words, flush_exact, nan_product_word):
+    """The words acos_bw_tile packs for bf16 x and grad words (uint16 arrays).
+
+    A NaN grad reads as the quiet NaN. Where |x| < 1 the result is grad * -r rounded to bf16, r the
+    kernel's 1 / sqrt(1 - x * x), a NaN product as *nan_product_word*. |x| = 1 gives an infinity of
+    the opposite sign to grad, or NaN where grad is zero or NaN; |x| > 1, an infinite x and a NaN x
+    give NaN.
+    """
+    x_words, grad_words = _bf16_from_srca(x_words), _bf16_from_srca(grad_words)
+    grad_words = np.where(
+        (grad_words & _BF16_MAGNITUDE) > _BF16_INF, _BF16_QNAN, grad_words
+    ).astype(np.uint16)
+    q, product = _abw_products(x_words, grad_words, flush_exact)
+    result = np.where(np.isnan(product), nan_product_word, _abw_to_bf16(product))
+    with np.errstate(invalid="ignore"):
+        result = np.where(q < 0, _BF16_QNAN, result)
+        grad_magnitude = grad_words & _BF16_MAGNITUDE
+        pole = np.where(
+            (grad_magnitude == 0) | (grad_magnitude > _BF16_INF),
+            _BF16_QNAN,
+            (~grad_words & _BF16_SIGN) | _BF16_INF,
+        )
+        result = np.where(q == 0, pole, result)
+    result = np.where((x_words & _BF16_INF) == _BF16_INF, _BF16_QNAN, result)
+    return _bf16_packed(result.astype(np.uint16))
+
+
+def _acos_bw_expected(x_words, grad_words):
+    """The words acos_bw_tile packs, and on each lane the other word allowed for it.
+
+    Wormhole flushes a product by its exact value and stores a NaN product as the quiet NaN, on
+    silicon. Blackhole stores the NaN the multiply gives; IEEE leaves its sign, and whether a product
+    just below the smallest normal that rounds up to it is flushed, to the implementation, so either
+    is taken there (ttsim keeps the product and gives +NaN).
+    """
+    if TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE:
+        want = _acos_bw_model(x_words, grad_words, True, _BF16_QNAN)
+        return want, want
+    want = _acos_bw_model(x_words, grad_words, False, _BF16_QNAN)
+    other = _acos_bw_model(x_words, grad_words, True, _ABW_NEG_QNAN)
+    return want, other
+
+
+# Random operands: x mostly inside (-1, 1), some just outside, and grads over a wide range of
+# magnitudes, on this many tile pairs. Half of the x lie within about this much of a pole.
+_ACOS_BW_RANDOM_PAIRS = 16
+_ACOS_BW_X_RANGE = (-1.125, 1.125)
+_ACOS_BW_NEAR_POLE_SHARE = 0.5
+_ACOS_BW_NEAR_POLE_SCALE = 0.02
+_ACOS_BW_GRAD_EXPONENTS = (-40, 41)
+
+
+@skip_for_quasar
+@parametrize(**ACOS_BW_SWEEP)
+def test_eltwise_binary_sfpu_acos_bw(formats, dest_acc, mathop, **run_kwargs):
+    """Random x inside and just outside [-1, 1], half of them near +-1, and random grads."""
+    count = _ACOS_BW_RANDOM_PAIRS * _ELEMENTS_PER_TILE
+    rng = np.random.default_rng(0)
+    near_pole = rng.choice((-1.0, 1.0), count) * (
+        1.0 - rng.exponential(_ACOS_BW_NEAR_POLE_SCALE, count)
+    )
+    x = np.where(
+        rng.random(count) < _ACOS_BW_NEAR_POLE_SHARE,
+        near_pole,
+        rng.uniform(*_ACOS_BW_X_RANGE, count),
+    )
+    grad = rng.normal(0.0, 1.0, count) * np.exp2(
+        rng.integers(*_ACOS_BW_GRAD_EXPONENTS, count)
+    )
+    x_words, grad_words = _bf16_nearest_even(x), _bf16_nearest_even(grad)
+    got = _run_bw_bf16_pairs(
+        MathOperation.SfpuAcosBw, x_words, grad_words, _bf16_round_trip, **run_kwargs
+    )
+    if got is not None:
+        _assert_bw_words(
+            "acos_bw", x_words, grad_words, got, *_acos_bw_expected(x_words, grad_words)
+        )
+
+
+# x: signed zeros, subnormals, the smallest normals, tiny values (1 - x * x rounds to 1 below
+# 2^-12), +-0.5, the poles +-1 with their bf16 neighbours inside and outside, +-2, 2^64 (x * x
+# overflows) and its lower neighbour, the largest finite values, infinities and NaNs (quiet and
+# signalling payloads, both signs).
+_ACOS_BW_EDGE_X = (
+    *(0x0000, 0x8000, 0x0001, 0x8001, 0x007F, 0x807F, 0x0080, 0x8080),
+    *(0x3380, 0xB380, 0x3980, 0xB980, 0x3A00, 0xBA00, 0x3F00, 0xBF00),
+    *(0x3F80, 0xBF80, 0x3F7F, 0xBF7F, 0x3F7E, 0xBF7E, 0x3F81, 0xBF81),
+    *(0x4000, 0xC000, 0x5F80, 0xDF80, 0x5F7F, 0xDF7F),
+    *(0x7F7F, 0xFF7F, 0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7F81, 0xFF81, 0x7FFF, 0xFFFF),
+)
+# grad: signed zeros, subnormals, the smallest normals and 2^-125 (whose products flush or round to
+# the smallest normal), +-1, +-0.5, 5, 2^127 (whose products overflow near the poles), the largest
+# finite values, infinities and NaNs.
+_ACOS_BW_EDGE_GRAD = (
+    *(0x0000, 0x8000, 0x0001, 0x8001, 0x007F, 0x807F, 0x0080, 0x8080, 0x0100, 0x8100),
+    *(0x3F80, 0xBF80, 0x3F00, 0xBF00, 0x40A0, 0x7F00, 0xFF00, 0x7F7F, 0xFF7F),
+    *(0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7F81, 0xFFFF),
+)
+# No bf16 pair makes the fp32 product exactly halfway between two bf16 values, so the rounding's
+# tie rule never shows.
+
+
+def _acos_bw_edge_operands():
+    pairs = list(itertools.product(_ACOS_BW_EDGE_X, _ACOS_BW_EDGE_GRAD))
+    return _bw_pair_words(pairs)
+
+
+@skip_for_quasar
+def test_eltwise_binary_sfpu_acos_bw_edges():
+    """Every pair of edge x and edge grad."""
+    x_words, grad_words = _acos_bw_edge_operands()
+    got = _run_bw_bf16_pairs(
+        MathOperation.SfpuAcosBw, x_words, grad_words, _bf16_round_trip
+    )
+    _assert_bw_words(
+        "acos_bw", x_words, grad_words, got, *_acos_bw_expected(x_words, grad_words)
+    )
+
+
+# Each word of the operand that sweeps is paired with these words of the other, in turn.
+_ACOS_BW_SWEEP_GRADS = {
+    "unit": (0x3F80, 0xBF80),
+    "edges": _ACOS_BW_EDGE_GRAD,
+}
+_ACOS_BW_SWEEP_XS = {
+    "pieces": (
+        0x0000,
+        0x3E80,
+        0xBF00,
+        0x3F7F,
+        0x3F80,
+        0xBF80,
+        0x3F81,
+        0x4000,
+        0x7F80,
+        0x7FC0,
+    ),
+    "edges": _ACOS_BW_EDGE_X,
+}
+
+
+@skip_for_quasar
+@pytest.mark.parametrize("grads", list(_ACOS_BW_SWEEP_GRADS))
+def test_eltwise_binary_sfpu_acos_bw_every_x(grads):
+    """Every bf16 word as x, 64 tile pairs."""
+    x_words = np.arange(_BF16_WORDS, dtype=np.uint32).astype(np.uint16)
+    grad_words = _bf16_cycled(_ACOS_BW_SWEEP_GRADS[grads], _BF16_WORDS)
+    got = _run_bw_bf16_pairs(
+        MathOperation.SfpuAcosBw, x_words, grad_words, _bf16_round_trip
+    )
+    _assert_bw_words(
+        "acos_bw", x_words, grad_words, got, *_acos_bw_expected(x_words, grad_words)
+    )
+
+
+@skip_for_quasar
+@pytest.mark.parametrize("xs", list(_ACOS_BW_SWEEP_XS))
+def test_eltwise_binary_sfpu_acos_bw_every_grad(xs):
+    """Every bf16 word as grad, 64 tile pairs."""
+    grad_words = np.arange(_BF16_WORDS, dtype=np.uint32).astype(np.uint16)
+    x_words = _bf16_cycled(_ACOS_BW_SWEEP_XS[xs], _BF16_WORDS)
+    got = _run_bw_bf16_pairs(
+        MathOperation.SfpuAcosBw, x_words, grad_words, _bf16_round_trip
+    )
+    _assert_bw_words(
+        "acos_bw", x_words, grad_words, got, *_acos_bw_expected(x_words, grad_words)
+    )
 
 
 @skip_for_quasar
