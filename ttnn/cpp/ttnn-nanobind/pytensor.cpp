@@ -1855,7 +1855,8 @@ void pytensor_module(nb::module_& mod) {
         nb::keep_alive<0, 1>(),
         "Allocate per-core SRAM on one device without initializing or uploading any bytes. per_core_addresses, a "
         "dict of each core of the shard grid to its address, places each shard there instead of first fit, and "
-        "raises, naming what holds the range, when any of it is not free.");
+        "raises, naming what holds the range, when any of it is not free. Later tensors keep clear of it, but a "
+        "prefetcher pipe space or the L1 of a sub-device manager can be placed over it.");
     mod.def(
         "experimental_allocate_tensor_on_device_at_address",
         [](const TensorSpec& spec, distributed::MeshDevice& mesh, DeviceAddr address) {
@@ -1866,7 +1867,10 @@ void pytensor_module(nb::module_& mod) {
         nb::arg("address"),
         "Allocate an L1 lockstep or DRAM tensor at one address on every bank of every device of the mesh, instead of "
         "where first fit puts it, without initializing or uploading any bytes. Raises, naming what holds the range, "
-        "when any of it is not free.");
+        "when any of it is not free. Afterwards, only allocations through this mesh and those at a given address keep "
+        "clear of the tensor: one without an address through another MeshDevice over the same devices, such as a "
+        "parent mesh or a submesh, can be placed over it. On a mesh that several hosts share, every one of them must "
+        "make this call with the same address; the others wait for a host that does not make it.");
     mod.def(
         "experimental_to_single_device",
         [](const Tensor& host_tensor,

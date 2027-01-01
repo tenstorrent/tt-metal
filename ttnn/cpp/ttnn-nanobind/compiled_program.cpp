@@ -89,7 +89,9 @@ void py_module(nb::module_& mod) {
             addresses (dict[ttnn.MeshCoordinate, dict[ttnn.CoreCoord, int]], optional): Each core's shard at this
                 address on its device, instead of where first fit puts it. Every core with kernels on this host's
                 devices needs one, and no other core of those devices may have one; other hosts' devices are skipped.
-                Raises, naming what holds the range, when a shard's range is not free. Not with ``bottom_up``.
+                Raises, naming what holds the range, when a shard's range is not free. Only the host whose device
+                refuses a shard raises; the other hosts keep their shards. Later tensors keep clear of the shards, but
+                a prefetcher pipe space can be placed over them. Not with ``bottom_up``.
 
         Returns:
             KernelConfigBuffer: The buffer.
