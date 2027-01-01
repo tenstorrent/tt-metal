@@ -59,7 +59,7 @@ Tensix banks and RISC-V PMC for the in-core cost.
 
 ## Outputs
 
-In `TT_METAL_PROFILER_DIR` or `generated/profiler/.logs/`:
+In `$TT_METAL_PROFILER_DIR/.logs/`, or `generated/profiler/.logs/` if unset:
 
 - `dram_traffic.csv`: device_id, program_id, launch_seq, flags, elapsed_ns,
   channel, dram_x, dram_y, noc, counter, delta_words, self_words. One row per
@@ -84,12 +84,11 @@ for p in dram_counters.per_program(rows, "blackhole", idle):
 python -m tt_llk_perf.dram_counters generated/profiler/.logs --arch blackhole
 ```
 
-- Bytes = words x word size.
 - No GB/s is printed: `elapsed_ns` is host time around the launch. Rate =
   bytes / the op's device duration from the device profiler, joined on
   `program_id`.
 - When flag bit 8 is set, write bytes include the device profiler's own marker
-  pushes.
+  pushes (the RISC-V, NoC and router options turn it on).
 
 ## What you can do with it
 
@@ -109,8 +108,6 @@ python -m tt_llk_perf.dram_counters generated/profiler/.logs --arch blackhole
   or `Finish`.
 - Wrap: 2^32 words at AICLK, about 3.2 s at 1.35 GHz. Flag bit 5 marks a
   lower bound.
-- The device profiler (turned on by the RISC-V, NoC and router options) adds
-  its own DRAM writes.
 - Host reads cost PCIe reads (tiles x NoCs x 3 per snapshot). With Ethernet
   counters on too, each counts the other's reads.
 - A DRAM-tile kernel's DMA between its own L1 and the channel is not counted.

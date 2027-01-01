@@ -96,9 +96,23 @@ uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 uint32_t col_pass_width = 0;       // the column-pass width the matmul is set up for
 uint32_t x_blocks_freed = 0;       // x blocks popped (column-pass ring wrap tracking)
 
+// Two row tiles unpack as two one-row calls a K step (matmul_x_block)
+#ifdef ARCH_BLACKHOLE
+constexpr bool one_row_unpacks = pass_row_tiles == 2 && row_width >= 2;
+#else
+constexpr bool one_row_unpacks = false;
+#endif
+
+FORCE_INLINE void matmul_init(uint32_t rows) {
+    matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
+    if constexpr (one_row_unpacks) {  // (the unpacker's row count is its calls': the LLK sanitizer compares them)
+        UNPACK((llk_unpack_AB_matmul_init(x_cb, weight_cb, false, row_width, 1, x_block_k_tiles)));
+    }
+}
+
 FORCE_INLINE void matmul_rows_init(uint32_t rows) {
     if (rows != matmul_rows) {
-        matmul_block_init(x_cb, weight_cb, false, row_width, rows, x_block_k_tiles);
+        matmul_init(rows);
         matmul_rows = rows;
     }
 }
@@ -140,7 +154,9 @@ FORCE_INLINE void free_weight_block() {
 // at w_index (row-major, row_width tiles a K row). All K steps go in one matmul_block_k call, which saves the per-step
 // call overhead (bit-identical to a matmul_block a step). A full sub-block or pass uses the compile-time row count FULL
 // so the LLK can unroll its loops; a short last one uses the runtime count in an out-of-line copy, which keeps the
-// common path's code small for the TRISCs' instruction fetch.
+// common path's code small for the TRISCs' instruction fetch. On Blackhole two row tiles unpack as two one-row calls a
+// K step: the compiler keeps the LLK's own loop over the rows, and at high token counts the unpack thread then holds up
+// the math (GLM-5.3 at 10K: 1-2%). Bit-identical.
 __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     matmul_block_k(
         x_cb, weight_cb, x_index, w_index, 0, false, row_width, rows, x_block_k_tiles, x_block_k_tiles, row_width);
@@ -149,6 +165,19 @@ __attribute__((noinline)) void matmul_x_block_short(uint32_t x_index, uint32_t w
 template <uint32_t FULL>
 FORCE_INLINE void matmul_x_block(uint32_t x_index, uint32_t w_index, uint32_t rows) {
     if (rows == FULL) [[likely]] {
+#ifdef ARCH_BLACKHOLE
+        if constexpr (one_row_unpacks && FULL == 2) {
+            UNPACK(({
+                for (uint32_t k = 0; k < x_block_k_tiles; ++k) {
+                    const uint32_t x = x_index + k, w = w_index + k * row_width;
+                    llk_unpack_AB_matmul(x_cb, weight_cb, x, w, row_width, 1, x_block_k_tiles);
+                    llk_unpack_AB_matmul(x_cb, weight_cb, x + x_block_k_tiles, w, row_width, 1, x_block_k_tiles);
+                }
+            }));
+            MATH((matmul_block_math_dynamic_throttle(x_cb, weight_cb, 0, false, row_width, FULL, x_block_k_tiles)));
+            return;
+        }
+#endif
         matmul_block_k(
             x_cb, weight_cb, x_index, w_index, 0, false, row_width, FULL, x_block_k_tiles, x_block_k_tiles, row_width);
     } else {
@@ -348,7 +377,7 @@ void kernel_main() {
         first_unit_offset = get_arg_val<uint32_t>(0);
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
-    matmul_block_init(x_cb, weight_cb, false, row_width, row_tiles, x_block_k_tiles);
+    matmul_init(row_tiles);
     if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {

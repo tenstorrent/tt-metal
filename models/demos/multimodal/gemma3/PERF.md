@@ -1,6 +1,6 @@
 # Model performance and accuracy
 
-Performance collected from [demo/text_demo.py](demo/text_demo.py)/[demo/vision_demo.py](demo/vision_demo.py) and accuracy collected from [tests/text_demo.py](tests/text_demo.py) with `-k token-matching` flag.
+Performance collected from [demo/text_demo.py](demo/text_demo.py)/[demo/vision_demo.py](demo/vision_demo.py) and accuracy collected from [demo/text_demo.py](demo/text_demo.py) with `-k token-matching` flag.
 
 Note: Accuracy and perf numbers have to be gathered in separate runs. For accuracy measurements we have to disable tracing. Perf measurements are obtained with tracing enabled.
 Note: these are provisional numbers only for base functional bring up of Gemma-3. No effort has been made yet to improve performance for this model.

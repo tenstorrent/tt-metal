@@ -11,7 +11,7 @@ It is **NOT** a correctness audit. Every finding must be **numerically equivalen
 - **Hand-written `TTI_SFP*` / `TTI_*` / inline-asm / raw opcode pushes**: bypass the scheduler entirely → manual instruction interleaving to fill latency shadows (and removing NOPs made redundant by reordering) **is** valid here. This is the only place the "hide the bubble" class lives.
 
 ## Method
-1. **Establish grounding** (freshness contract): resolve the pinned `sfpi-gcc`; load latency + throughput facts from it and from tt-isa-docs `VectorUnit.md` (WH and BH separately); note what the compiler already schedules. **Provision the toolchain for disassembly** — run `tests/setup_testing_env.sh` to fetch the pinned sfpi (compiler + `objdump`) into `tests/sfpi/`, and confirm `tests/sfpi/sfpi.version` matches the pin (flag any mismatch — an assembly diff from the wrong compiler is not evidence). State versions consulted.
+1. **Establish grounding** (freshness contract): resolve the pinned `sfpi-gcc`; load latency + throughput facts from it and from tt-isa-docs `VectorUnit.md` (WH and BH separately); note what the compiler already schedules. **Provision the toolchain for disassembly** (see *Prove it in the disassembly*) and confirm its version matches the pin (flag any mismatch — an assembly diff from the wrong compiler is not evidence). State versions consulted.
 2. **Enumerate candidate kernels / sequences:**
    ```bash
    cd tt_metal/tt-llk
@@ -19,7 +19,7 @@ It is **NOT** a correctness audit. Every finding must be **numerically equivalen
    grep -rInE "dst_reg\[|v_if|v_elseif|#pragma GCC unroll|APPROXIMATION_MODE|Converter::as_float|PolynomialEvaluator|\bTTI_SFP[A-Z0-9_]+|sfpnop" \
      tt_llk_* --include=*.h | grep -v /tests/
    ```
-   Also sweep the metal-side copies: `tt_metal/hw/ckernels/{wormhole_b0,blackhole}/metal/llk_api/llk_sfpu/ckernel_sfpu_*.h`.
+   Also sweep the metal side, where most SFPU kernels live: `tt_metal/hw/ckernels/{wormhole_b0,blackhole,quasar}/metal/llk_api/llk_sfpu/ckernel_sfpu_*.h`.
 3. **Classify each block by provenance** (sfpi vs raw). This gates which checks (A–C/E vs D) apply.
 4. **Run the check catalogue** (sections A–E below) against each block; for every candidate finding, **pass the semantic-equivalence gate** and clear the **false-positive guards** (both below) before recording it.
 5. **Estimate the win** — instructions/stores removed per element × ITERATIONS × tiles, or bubble cycles reclaimed. Prefer a magnitude class (large / moderate / marginal) over false precision.
@@ -30,7 +30,7 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 
 ## False-positive guards (scalar-CPU intuitions that do NOT apply)
 - **Branch reordering by likelihood buys nothing** on SIMD predication — all lanes evaluate every branch; there is no branch prediction and no short-circuit. Do not file "put the common case first".
-- **The `v_else` in an if/elseif/else costs no extra compare** (it reuses the complemented predicate) — a 3-region op genuinely needs 2 compares; that is the floor, not waste. (Canonical: `ckernel_sfpu_heaviside.h` / `ckernel_sfpu_sign.h` are already at that floor.)
+- **The `v_else` in an if/elseif/else costs no extra compare** (it reuses the complemented predicate) — a predicated 3-region op needs 2 compares, not 3. An arithmetic form can still remove one (check B#1): Blackhole `ckernel_sfpu_heaviside.h` / `ckernel_sfpu_sign.h` use `copysgn` and compare only against zero.
 - **Do not hand-insert NOPs / manual scheduling into sfpi-compiled code** — the compiler owns it (provenance lens).
 - **Do not replace `0.0f`/`1.0f` (or other common constants) with `vConst0`/`vConst1`** — current `sfpi-gcc` already lowers those literals to the const registers, so the rewrite is a no-op (check A#5).
 - **Do not remove a drain/stall for perf** unless it is provably redundant *for ordering too* — that is a correctness call; defer it to correctness review, never make it here.
@@ -38,7 +38,7 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 ## Verdict
 - **PERF-WIN** — a numerically-equivalent change that provably removes instructions/stores/bubbles on an arch where it matters; give the before→after and the magnitude class.
 - **SUGGESTION (needs test confirmation)** — plausible win whose equivalence or magnitude isn't proven statically; recommend the perf-counter + `run-test` check.
-- **ALREADY-OPTIMAL** — at the instruction floor for its semantics (say why; do not invent a win). e.g. a 3-region op at 2 compares.
+- **ALREADY-OPTIMAL** — at the instruction floor for its semantics (say why; do not invent a win).
 - **NON-ISSUE (guarded)** — matched a pattern but killed by a false-positive guard or the provenance lens; record it so it isn't re-raised.
 - **UNCERTAIN** — can't resolve pinned compiler / throughput facts → abstain, mark coverage bounded (never guess a latency/throughput number).
 - **Arch-divergent** — report per-arch (WH vs BH vs QSR differ in scheduling, latency/throughput, and available instructions); never collapse to one verdict.
@@ -46,7 +46,7 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 ## Check catalogue: traffic, loops & shadows
 
 ### A. Redundant Dst / LReg traffic
-1. **Multiple `dst_reg[0]` stores per element under predication.** Writing a default to Dst then overwriting active lanes in each `v_if`/`v_elseif` branch issues several SFPSTOREs. Fix: accumulate into a local `vFloat` and store **once**. (Canonical example: `ckernel_sfpu_softshrink.h` writes `dst_reg[0] = 0.0f` then overwrites in two branches — 3 stores → 1.)
+1. **Multiple `dst_reg[0]` stores per element under predication.** Writing a default to Dst then overwriting active lanes in each `v_if`/`v_elseif` branch issues several SFPSTOREs. Fix: accumulate into a local `vFloat` and store **once**. (Canonical example: Quasar `ckernel_sfpu_softshrink.h` writes `dst_reg[0] = 0.0f` then overwrites in two branches — 3 stores → 1, as the Blackhole copy already does.)
 2. **Store-then-immediately-reload** of the same datum into an LReg (write to Dst/LReg and trash it with a reload of the same value before any consumer reads the memory).
 3. **Re-reading `dst_reg[0]` / re-indexing `dst_reg[k]`** where a single load + `dst_reg++` walk suffices.
 4. **Register pressure / spills** — too many simultaneously-live `vFloat`s force spills to Dst and reloads; keep the live set inside the vector register file.
@@ -65,7 +65,7 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 ## Check catalogue: instruction selection & fusion
 
 ### B. Instruction selection / strength reduction (usually the biggest wins)
-1. **Predication that should be branchless.** SIMD predication executes *all* branches on *all* lanes and pushes/pops a predicate stack — reordering `v_if`/`v_elseif` "common case first" saves **nothing** (see the guards). Replace with a single op where the math allows: `v_if(x<0){x=0}` → `sfpi::max(x,0)` (SFPMAX); clamp → min+max; sign copy/flip → SFPSETSGN; magnitude → SFPABS; two-way select → conditional-move/select. Flag deep or nested `v_if` trees that have an arithmetic equivalent.
+1. **Predication that should be branchless.** SIMD predication executes *all* branches on *all* lanes and pushes/pops a predicate stack — reordering `v_if`/`v_elseif` "common case first" saves **nothing** (see the guards). Replace with a single op where the math allows: `v_if(x<0){x=0}` → `sfpi::max(x,0)` (SFPSWAP); clamp → min+max; sign copy/flip → SFPSETSGN; magnitude → SFPABS; two-way select → conditional-move/select. Flag deep or nested `v_if` trees that have an arithmetic equivalent.
 2. **Un-fused multiply-add** — separate SFPMUL + SFPADD that collapse to one SFPMAD.
 3. **Strength reduction** — `x*x` not `pow(x,2)`; reciprocal-multiply not divide; drop format casts (fp32↔fp16, int↔float via SFPCAST) that aren't semantically required.
 4. **Common-subexpression recompute** — recomputing `-lambda`, `v-lambda`, shared partial products, etc. within the loop.
@@ -81,16 +81,16 @@ A perf change is only valid if the result is bit-for-bit (or, in `APPROXIMATION_
 ## Prove it in the disassembly (assembly diff — the primary evidence)
 Most findings are claims about the **emitted instruction stream** ("this removes N SFPSTOREs", "the FMA shadow is empty", "the compiler already lowered `0.0f` to `vConst0`"). Do **not** assert these from the C++ — compile before/after and diff the actual assembly. This is also how you discharge the provenance lens: if the disassembly of the *unchanged* code already shows the win, the finding is a NON-ISSUE (the compiler did it).
 
-Get the real toolchain (the compiler pinned to this build, plus `objdump`) via the repo's setup script — do **not** hand-roll a compiler:
+Get the real toolchain (the compiler pinned to this build, plus `objdump`) via the repo's install script — do **not** hand-roll a compiler:
 ```bash
 cd tt_metal/tt-llk/tests
-./setup_testing_env.sh          # downloads the pinned sfpi tarball (compiler + objdump + gdb) into tests/sfpi/
+./install_sfpi.sh               # downloads the pinned sfpi release (compiler + objdump) into tests/sfpi/
 cat sfpi/sfpi.version           # the installed version — record it in the report
 ```
 The binaries land under `tt_metal/tt-llk/tests/sfpi/compiler/bin/` (`riscv-tt-elf-g++`, `riscv-tt-elf-objdump`, …). Workflow: compile the kernel (matching the build's arch `-mcpu`/flags and `APPROXIMATION_MODE`/`ITERATIONS` template args) to an object, `riscv-tt-elf-objdump -d` it, then diff the before vs after disassembly for the SFPU op stream — count SFPLOAD/SFPSTORE/SFPMAD/SFPNOP, confirm const-reg lowering, confirm the shadow got filled. The instruction delta (per element × ITERATIONS) **is** the win; report it, and note the exact `sfpi.version` used (it must match the pin from the freshness contract — flag any mismatch).
 
 ## Measure — don't assert (cycle-level validation)
-For claims about *cycles* (bubbles filled, stalls removed) rather than instruction count, point at the perf-counter harness rather than eyeballing it: `tests/sources/*_perf.cpp` + `START_PERF_MEASURE`, the **`INSTRN_THREAD`** bank (instruction issue + stall-reason counters), the **`FPU`** bank (FPU/SFPU active cycles), and the Python-derived **stall% / backpressure% / utilisation%** metrics (`tests/python_tests/helpers/metrics.py`). See `docs/performance_counters/performance_counters.md`. A "win" that doesn't shrink the instruction count *or* move a counter isn't one. For runtime validation of correctness (numerical equivalence) after a rewrite, use the `run-test` skill (never run pytest directly).
+For claims about *cycles* (bubbles filled, stalls removed) rather than instruction count, point at the perf-counter harness rather than eyeballing it: the `perf_*.py` tests, whose `tests/sources/` kernels mark zones with `START_PERF_MEASURE`, the **`INSTRN_THREAD`** bank (instruction issue + stall-reason counters), the **`FPU`** bank (FPU/SFPU active cycles), and the Python-derived **stall% / backpressure% / utilisation%** metrics (`tools/python/tt_llk_perf/metrics.py`). See `docs/performance_counters/performance_counters.md`. A "win" that doesn't shrink the instruction count *or* move a counter isn't one. For runtime validation of correctness (numerical equivalence) after a rewrite, use the `run-test` skill (never run pytest directly).
 
 ## Output
 Head the report with the compiler version (+ the `tests/sfpi/sfpi.version` actually used for disassembly) and ISA-doc revision consulted (and that latency/throughput were derived fresh). For each finding: `file:line`, kernel/function, provenance (sfpi vs raw), the check (section letter + #), current vs proposed sequence, the **semantic-equivalence argument** (+ edge cases checked), the **assembly-diff evidence** (before/after instruction counts from `objdump`, or an explicit note that it's un-disassembled and therefore a SUGGESTION), estimated magnitude, per-arch verdict, and the one-line fix — with the recommended perf-counter metric to confirm any cycle-level claim. End with totals per verdict per arch and any explicit coverage bound. Keep correctness untouched: if a change has any ordering/hazard implication, defer that half to correctness review and say so.

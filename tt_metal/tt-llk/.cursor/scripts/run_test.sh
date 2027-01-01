@@ -1,12 +1,12 @@
 #!/bin/bash
-# run_llk_tests.sh — centralised LLK test runner for codegen agents.
+# run_test.sh — centralised LLK test runner for Cursor agents.
 #
 # Encapsulates the two-step compile-then-simulate flow, flock-based simulator
 # serialisation, and temp-file lifecycle so agents never have to manage any of
 # that themselves. Stale simulation hosts are killed by SimulationServer.
 #
 # Usage:
-#   run_llk_tests.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [FILE ...] [OPTIONS]
+#   run_test.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [FILE ...] [OPTIONS]
 #
 # Commands:
 #   count     Count test variants (collection-only; outputs integer to stdout)
@@ -20,7 +20,7 @@
 #   --worktree DIR    Absolute path to the LLK working directory
 #                     (contains tests/ and tt_llk_<arch>/ as direct children)
 #   --arch     ARCH   Target architecture (quasar, blackhole, ...)
-#   --test     FILE   Test file name, e.g. test_sfpu_square_quasar.py.
+#   --test     FILE   Test file name, e.g. test_sfpu_square_trisc3_quasar.py.
 #                     Additional trailing test file names are accepted for
 #                     count/compile/simulate/run.
 #
@@ -88,24 +88,24 @@
 # (PASS / compile error / test failure / ENV_ERROR) without parsing internals.
 #
 # Examples:
-#   # Count variants before deciding --maxfail (see tester Step 2.1 table)
-#   VARIANT_COUNT=$(bash "$WORKTREE_DIR/codegen/scripts/run_llk_tests.sh" count \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py)
+#   # Count variants before deciding --maxfail
+#   VARIANT_COUNT=$(bash "$WORKTREE_DIR/.cursor/scripts/run_test.sh" count \
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py)
 #
 #   # Compile + simulate, stop after 5 failures
-#   bash "$WORKTREE_DIR/codegen/scripts/run_llk_tests.sh" run \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py \
+#   bash "$WORKTREE_DIR/.cursor/scripts/run_test.sh" run \
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
 #       --maxfail 5
 #   RUN_EXIT=$?
 #
 #   # Verification run — full matrix, no maxfail
-#   bash "$WORKTREE_DIR/codegen/scripts/run_llk_tests.sh" run \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py
+#   bash "$WORKTREE_DIR/.cursor/scripts/run_test.sh" run \
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py
 #
 #   # Single variant by parametrize ID (single-quotes and brackets are safe)
-#   bash "$WORKTREE_DIR/codegen/scripts/run_llk_tests.sh" simulate \
-#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_quasar.py \
-#       --test-id "test_sfpu_square_quasar.py::test_sfpu_square_quasar[formats:(..., 'SyncFull', ...)]"
+#   bash "$WORKTREE_DIR/.cursor/scripts/run_test.sh" simulate \
+#       --worktree "$WORKTREE_DIR" --arch quasar --test test_sfpu_square_trisc3_quasar.py \
+#       --test-id "test_sfpu_square_trisc3_quasar.py::test_sfpu_square_trisc3_quasar[...-dest_sync:Full-...]"
 
 # ── Parse ────────────────────────────────────────────────────────────────────
 
