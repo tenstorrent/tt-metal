@@ -126,7 +126,12 @@ def _table(report: dict, checks: dict[str, dict], interval: float | None, links_
 
     if links_read:
         row("eth_status_links_down", "links down or unreadable", "0", lambda d: str(len(d.get("down", []))))
-        row("eth_status_heartbeat", "eth cores stopped", "0", lambda d: str(len(d.get("stopped", []))))
+        row(
+            "eth_status_heartbeat",
+            "eth cores stopped",
+            "0",
+            lambda d: str(len(d.get("stopped", []))) + (f", {len(d['paused'])} paused" if d.get("paused") else ""),
+        )
         row("eth_status_port_state", "ports in an odd state", "0", lambda d: str(len(d.get("odd", []))))
 
         fec = checks.get("eth_status_fec_uncorrected")
