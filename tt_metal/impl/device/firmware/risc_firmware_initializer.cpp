@@ -376,6 +376,11 @@ void RiscFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& /*ini
     // Keep simulator routing firmware alive until all cleanup that may access remote chips is done.
     teardown_simulator_ethernet_cores();
 
+    // The next open checks every Ethernet core again.
+    if (get_control_plane_) {
+        get_control_plane_().clear_left_out_ethernet_cores();
+    }
+
     initialized_ = false;
 }
 
@@ -476,12 +481,27 @@ void RiscFirmwareInitializer::clear_launch_messages_on_eth_cores(tt::ChipId devi
 }
 
 void RiscFirmwareInitializer::assert_active_ethernet_cores_to_reset(tt::ChipId device_id) {
-    for (const auto& logical_core : this->get_control_plane_().get_active_ethernet_cores(device_id)) {
+    // DPRINT already reads these cores, so none can be left out while it is on.
+    const bool may_leave_out = !rtoptions_.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint);
+    auto& control_plane = this->get_control_plane_();
+    for (const auto& logical_core : control_plane.get_active_ethernet_cores(device_id)) {
         CoreCoord virtual_core =
             cluster_.get_virtual_coordinate_from_logical_coordinates(device_id, logical_core, CoreType::ETH);
         if (rtoptions_.get_enable_2_erisc_mode()) {
-            llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(
-                descriptor_->env_impl(), device_id, virtual_core);
+            const bool answers = llrt::internal_::return_to_base_firmware_and_wait_for_heartbeat(
+                descriptor_->env_impl(),
+                device_id,
+                virtual_core,
+                may_leave_out && control_plane.ethernet_core_leads_out_of_job(device_id, logical_core));
+            if (!answers) {
+                log_warning(
+                    tt::LogMetal,
+                    "Device {}: ethernet core {} has no heartbeat and its link is down. The link leads to a device "
+                    "outside this job, so the job goes on without this core.",
+                    device_id,
+                    virtual_core.str());
+                control_plane.leave_out_ethernet_core(device_id, logical_core);
+            }
         }
         tt::umd::RiscType reset_val = tt::umd::RiscType::ALL_TENSIX & ~tt::umd::RiscType::ERISC0;
         cluster_.assert_risc_reset_at_core(tt_cxy_pair(device_id, virtual_core), reset_val);
