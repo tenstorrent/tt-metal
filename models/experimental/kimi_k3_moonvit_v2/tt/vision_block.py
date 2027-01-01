@@ -68,9 +68,11 @@ class TT_Vision_Block(Module):
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, rows, hidden_size] fp32 -> the same shape, fp32; rows are this device's shard of
-        the padded, window-ordered sequence. `x` is left allocated: the caller owns it."""
+        the padded, window-ordered sequence. `x` is freed after the first add: the caller hands it over. It may be
+        in L1, which the MLP's tensors and circular buffers need."""
         attn = self.attention(self.norm0(x), rope, logical_n, op_configs)  # frees the norm's output
         h = ttnn.add(x, attn, dtype=ttnn.float32, memory_config=op_configs.memory_configs.post_attention_residual)
+        ttnn.deallocate(x)
         ttnn.deallocate(attn)
 
         mlp = self.mlp(self.norm1(h), op_configs)  # frees the norm's output

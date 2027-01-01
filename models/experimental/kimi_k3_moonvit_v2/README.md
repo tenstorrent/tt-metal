@@ -64,8 +64,8 @@ the attention chunk sizes, every linear's block sizes and the memory configs) ar
 A bucket's length must be a multiple of 512 rows (4 chips x 4 patches per merge window x 32 rows per tile) times the
 least common multiple of the frame counts it serves: 512 for images only, 6,144 for all four (`bucket_length_multiple`).
 The attention chunk sizes must be multiples of 32, and their buffers must fit in a core's L1: with K chunks of 512 rows,
-Q chunks can be at most 192, or fewer with the residual stream in L1. They do not have to divide a chip's rows, but then
-a chunk is partly empty: in 10,240, 16,384, 20,480 and 45,056 Q does not divide them.
+Q chunks can be at most 192, and the residual stream, if it is in L1, must fit beside them. They do not have to divide a
+chip's rows, but then a chunk is partly empty: in 10,240, 16,384, 20,480 and 45,056 Q does not divide them.
 
 To add a bucket, add a `BucketConfig` to `BUCKETS`, with its own full set of op configs: there are no defaults.
 Then add its test grids to `BUCKET_GRIDS` in `tests/grids.py`, the one table the per-bucket tests use.
@@ -98,11 +98,10 @@ the output is not used just because it is faster.
   73,728 share one set. Subblocks hold at most 4 tiles, since fp32 accumulation halves the destination register.
 - **L1 placements:** a tensor in L1 saves DRAM traffic, but shares each core's L1 with the circular buffers of the ops
   that run meanwhile, so the longer the bucket, the fewer fit.
-- **Sharded placements:** in 1,024, 2,048 and 4,096 the outputs of `wo` and `fc1` and the residual stream have the same
-  shards, so the residual adds read and write only their own core's L1. In 6,144, 8,192 and 12,288 only the outputs of
-  `wo` and `fc1` are sharded. 10,240 has the residual stream in interleaved L1 instead. 16,384 and longer shard
-  nothing. The ops that split and merge the heads, and ring attention, do not take sharded tensors in the layouts used
-  here.
+- **Sharded placements:** in 1,024, 2,048, 4,096 and 8,192 the outputs of `wo` and `fc1` and the residual stream have
+  the same shards, so the residual adds read and write only their own core's L1. 6,144 and 10,240 have them in
+  interleaved L1. In 12,288 only the outputs of `wo` and `fc1` are sharded. 16,384 and longer shard nothing. The ops
+  that split and merge the heads, and ring attention, do not take sharded tensors in the layouts used here.
 - **Ring attention's semaphores:** `TT_CCL` creates them when it is built, before any tensor is in L1 (`tt/ccl.py`).
   They stay in L1, so created later they could land below the tensors of the bucket that runs first, and take the L1
   above them from every other bucket.

@@ -235,11 +235,9 @@ BUCKETS = (
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
             memory_configs=MemoryConfigs(
                 patch_embed=ttnn.DRAM_MEMORY_CONFIG,
-                residual=ttnn.DRAM_MEMORY_CONFIG,
+                residual=ttnn.L1_MEMORY_CONFIG,
                 post_attention_residual=ttnn.L1_MEMORY_CONFIG,
-                residual_updates=block_sharded(
-                    grid_x=12, grid_y=8, shard_shape=[128, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
-                ),
+                residual_updates=ttnn.L1_MEMORY_CONFIG,
                 qkv=ttnn.L1_MEMORY_CONFIG,
                 merged_heads=ttnn.L1_MEMORY_CONFIG,
                 mlp_hidden=ttnn.L1_MEMORY_CONFIG,
@@ -265,8 +263,12 @@ BUCKETS = (
             projector_fc1=MatmulBlocks(m=4, k=8, n=4, subblock_h=4, subblock_w=1),
             memory_configs=MemoryConfigs(
                 patch_embed=ttnn.DRAM_MEMORY_CONFIG,
-                residual=ttnn.DRAM_MEMORY_CONFIG,
-                post_attention_residual=ttnn.L1_MEMORY_CONFIG,
+                residual=block_sharded(
+                    grid_x=11, grid_y=8, shard_shape=[192, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
+                ),
+                post_attention_residual=block_sharded(
+                    grid_x=11, grid_y=8, shard_shape=[192, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
+                ),
                 residual_updates=block_sharded(
                     grid_x=11, grid_y=8, shard_shape=[192, 128], orientation=ttnn.ShardOrientation.COL_MAJOR
                 ),

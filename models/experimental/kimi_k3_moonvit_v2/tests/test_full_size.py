@@ -156,10 +156,11 @@ def share_parameters(source, target) -> None:
 def layer_forward(mesh_device, config, reference, saved, image_grid, layer, *, twice=False):
     """`(forward, parallel)`: `forward()` runs `blocks[layer]` on the saved input to that block (the
     patch-embed output for layer 0, else the previous block's saved output), held on device.
+    It can run once: the block frees its input.
 
-    `twice`: `forward()` runs the block on that input a second time, on CCL slot 1 (the first run is on
-    slot 0; same weights), and returns the second output. Back-to-back trace replays then never run two
-    ring attention calls in a row on the same slot (see `ccl.py`)."""
+    `twice`: `forward()` runs the block on a copy of that input, then on a second copy on CCL slot 1 (the first
+    run is on slot 0; same weights), and returns the second output. It can run again. Back-to-back trace replays
+    then never run two ring attention calls in a row on the same slot (see `ccl.py`)."""
     parallel = resolve_parallel(mesh_device, *ring_parallel(mesh_device), config)
     kernel_config = compute_kernel_config(mesh_device)
     tt = TT_Vision_Block(
@@ -184,8 +185,9 @@ def layer_forward(mesh_device, config, reference, saved, image_grid, layer, *, t
     share_parameters(tt, tt_slot1)
 
     def forward():
-        ttnn.deallocate(tt(x_dev, rope, logical_n, bucket.op_configs))
-        return tt_slot1(x_dev, rope, logical_n, bucket.op_configs)
+        # A block frees its input, so each run gets a copy.
+        ttnn.deallocate(tt(ttnn.clone(x_dev), rope, logical_n, bucket.op_configs))
+        return tt_slot1(ttnn.clone(x_dev), rope, logical_n, bucket.op_configs)
 
     return forward, parallel
 
@@ -218,7 +220,8 @@ def test_full_size_layer(mesh_device, config, reference, saved, image_grid, laye
 @REAL
 def test_full_size_layer_trace(mesh_device, config, reference, saved, image_grid):
     """`test_full_size_layer` traced, for `blocks[TRACE_LAYER]`. The trace runs the layer twice on the
-    same input (CCL slots 0 and 1, `layer_forward(twice=True)`); the time per layer is half a replay."""
+    same input (CCL slots 0 and 1, `layer_forward(twice=True)`); the time per layer is half a replay,
+    and includes copying the input."""
     layer = TRACE_LAYER
     h, w = image_grid
     forward, parallel = layer_forward(mesh_device, config, reference, saved, image_grid, layer, twice=True)

@@ -88,12 +88,9 @@ class TT_MoonViT_Encoder(Module):
 
     def forward(self, x: ttnn.Tensor, rope: RopeTensors, logical_n: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """`MoonViT3dEncoder.forward`: every block, then the final norm. [1, 1, rows, hidden_size] ->
-        the same shape. `x` and each block's output are freed once the next block has read them: the caller
-        hands `x` over. The residual stream may be in L1, where `x` would otherwise stay through every block."""
+        the same shape. Each block frees its input, and so `x`: the caller hands it over."""
         for block in self.blocks:
-            out = block(x, rope, logical_n, op_configs)
-            ttnn.deallocate(x)
-            x = out
+            x = block(x, rope, logical_n, op_configs)
         out = self.final_layernorm(x)
         ttnn.deallocate(x)
         return out
