@@ -8,14 +8,14 @@ One command measures, on a single Blackhole card, main against branch for:
 | `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `4007d487913` |
 | `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `9384ef6d7cf` |
 | `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `6be57f2aed1` |
-| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `383590e3f1f` |
+| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `11521e54456` |
 | `elubw` | #72130 elu_bw | `virdhatchani/elu_bw_sfpu_op_class` | `dfd2ce13c94` |
-| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `b836b8f6efb` |
+| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `d8271bad584` |
 | `hwbw` | #72132 hardswish_bw | `virdhatchani/hardswish_bw_sfpu_op_class` | `b18a0d20bb0` |
 | `asbw` | #72141 asin_bw | `virdhatchani/asin_bw_sfpu_op_class` | `ab27133e413` |
-| `acbw` | #72142 acos_bw | `virdhatchani/acos_bw_sfpu_op_class` | `75e73360764` |
-| `ahbw` | #72140 asinh_bw | `virdhatchani/asinh_bw_sfpu_op_class` | `bb73324eb0c` |
-| `lbw` | #72139 logit_bw | `virdhatchani/logit_bw_sfpu_op_class` | `641df2b3916` |
+| `acbw` | #72142 acos_bw | `virdhatchani/acos_bw_sfpu_op_class` | `7b590301c58` |
+| `ahbw` | #72140 asinh_bw | `virdhatchani/asinh_bw_sfpu_op_class` | `b0d630ab178` |
+| `lbw` | #72139 logit_bw | `virdhatchani/logit_bw_sfpu_op_class` | `6b0e2871e9f` |
 
 All twelve are on main `2c5cf2f7981`. The last eight (`sbw` … `lbw`) are the backward ops.
 

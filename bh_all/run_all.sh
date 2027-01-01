@@ -79,8 +79,8 @@ declare -A BRANCH=([ln]=virdhatchani/logical_not_sfpu_op_class [shift]=virdhatch
                    [asbw]=virdhatchani/asin_bw_sfpu_op_class [acbw]=virdhatchani/acos_bw_sfpu_op_class
                    [ahbw]=virdhatchani/asinh_bw_sfpu_op_class [lbw]=virdhatchani/logit_bw_sfpu_op_class)
 declare -A EXPECT=([ln]=aaa5037915e [shift]=4007d487913 [cmp]=9384ef6d7cf [sign]=6be57f2aed1
-                   [sbw]=383590e3f1f [elubw]=dfd2ce13c94 [hsbw]=b836b8f6efb [hwbw]=b18a0d20bb0
-                   [asbw]=ab27133e413 [acbw]=75e73360764 [ahbw]=bb73324eb0c [lbw]=641df2b3916)
+                   [sbw]=11521e54456 [elubw]=dfd2ce13c94 [hsbw]=d8271bad584 [hwbw]=b18a0d20bb0
+                   [asbw]=ab27133e413 [acbw]=7b590301c58 [ahbw]=b0d630ab178 [lbw]=6b0e2871e9f)
 # tt-llk perf slice: test module, selection, and the mathop names the report keeps. The backward ops select by
 # MathOperation (--op, exact): each has one perf test, and a -k substring like "sigmoid_bw" would also pick
 # hardsigmoid_bw's test once both are on main.
