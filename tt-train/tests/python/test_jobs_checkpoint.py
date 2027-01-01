@@ -214,16 +214,21 @@ def test_checkpoint_format_cadence_constructor_and_path_guards(tmp_path, monkeyp
     )
     assert tt_lora._state_io().trainable_only is True
 
-    # model_source inside checkpoint_dir is refused pre-device so saving/rotation can never overwrite or delete it.
+    # model_source inside checkpoint_dir is refused pre-device so saving/rotation can never overwrite or delete it
+    # (both for HfModelProvider.directory and custom ModelProvider.hf_source_dir).
     src_inside = tmp_path / "run_owned" / "ckpt-step-2"
     src_inside.mkdir(parents=True)
-    with expect_error(ValueError, "is inside training_config.checkpoint_dir"):
-        Checkpoints(
-            CheckpointSettings(output_dir=str(tmp_path / "run_owned"), format="peft"),
-            {},
-            SimpleNamespace(exports_hf=True, base_model=str(src_inside), directory=str(src_inside)),
-            lora=SimpleNamespace(use_rslora=False, lora_dropout=0.0),
-        )
+    for model_stub in (
+        SimpleNamespace(exports_hf=True, base_model=str(src_inside), directory=str(src_inside)),
+        SimpleNamespace(exports_hf=True, base_model=str(src_inside), hf_source_dir=str(src_inside)),
+    ):
+        with expect_error(ValueError, "is inside training_config.checkpoint_dir"):
+            Checkpoints(
+                CheckpointSettings(output_dir=str(tmp_path / "run_owned"), format="peft"),
+                {},
+                model_stub,
+                lora=SimpleNamespace(use_rslora=False, lora_dropout=0.0),
+            )
 
     # atomic_write_text cleans up its sibling temp file when os.replace fails.
     from ttml.common.utils import atomic_write_text
@@ -542,6 +547,22 @@ def test_optimizer_identity_hyperparam_reapplication_and_find_resume(
     assert optimizer_identity({"type": "SGD", "lr": 0.01, "momentum": "0e0"}) == {"type": "SGD"}
     assert optimizer_identity({"type": "SGDComposite", "lr": 0.01, "momentum": 0.0}) == optimizer_identity(
         {"type": "SGDComposite", "lr": 0.01, "momentum": 0.9}
+    )
+    # Explicit default booleans (amsgrad=False, kahan_summation=False) and construction-only allow_empty_param_groups
+    # match omitted defaults on built-in optimizers, while True stays part of the identity.
+    assert optimizer_identity({"type": "AdamW", "lr": 1e-4, "amsgrad": False, "allow_empty_param_groups": True}) == {
+        "type": "AdamW"
+    }
+    assert optimizer_identity({"type": "AdamW", "amsgrad": True}) == {"type": "AdamW", "amsgrad": True}
+    assert optimizer_identity(
+        {"type": "AdamWComposite", "amsgrad": False, "kahan_summation": False, "allow_empty_param_groups": False}
+    ) == {"type": "AdamWComposite"}
+    assert optimizer_identity({"type": "AdamWComposite", "kahan_summation": True}) == {
+        "type": "AdamWComposite",
+        "kahan_summation": True,
+    }
+    assert optimizer_identity({"type": "MuonWithAdamW", "adamw": {"amsgrad": False}}) == optimizer_identity(
+        {"type": "MuonWithAdamW"}
     )
     # Custom registered-optimizer options and per-group SGD has_momentum are preserved in identity; mutable keys stripped.
     assert optimizer_identity({"type": "CustomOpt", "lr": 1e-3, "custom_flag": True}) == {

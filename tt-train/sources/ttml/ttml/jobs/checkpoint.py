@@ -131,6 +131,12 @@ def _has_positive_momentum(value: Any) -> bool:
     return isinstance(value, (int, float)) and math.isfinite(value) and value > 0.0
 
 
+_BUILTIN_OPTIMIZERS = frozenset(
+    {"AdamW", "AdamWComposite", "MorehAdamW", "SGD", "SGDComposite", "MuonComposite", "NoOp"}
+)
+_ADAMW_OPTIMIZERS = frozenset({"AdamW", "AdamWComposite", "MorehAdamW"})
+
+
 def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     """The optimizer block minus mutable hyperparameters that may change across a resume, so structural options and
     custom registered-optimizer options are compared while mutable scalars (``lr``, ``weight_decay``, ...) stay free."""
@@ -138,10 +144,17 @@ def optimizer_identity(optimizer: Mapping[str, Any]) -> dict[str, Any]:
     is_sgd = opt_type == "SGD"
     is_muon_adamw = opt_type == "MuonWithAdamW"
     skip = _MUTABLE_TOP_LEVEL_OPTIONS | {"param_groups"}
+    if opt_type in _BUILTIN_OPTIMIZERS:
+        skip = skip | {"allow_empty_param_groups"}
     if is_muon_adamw:
         skip = skip | {"adamw_modules", "adamw", "muon"}
 
     identity: dict[str, Any] = {k: v for k, v in optimizer.items() if k not in skip}
+    # Normalize explicit default booleans on built-in AdamW variants so omitting them matches setting them to False.
+    if opt_type in _ADAMW_OPTIMIZERS and identity.get("amsgrad") in (False, None):
+        identity.pop("amsgrad", None)
+    if opt_type == "AdamWComposite" and identity.get("kahan_summation") in (False, None):
+        identity.pop("kahan_summation", None)
     if is_sgd and _has_positive_momentum(optimizer.get("momentum", 0.0)):
         identity["has_momentum"] = True
 
@@ -352,7 +365,9 @@ class Checkpoints:
             raise ValueError(
                 f"checkpoint output_dir {str(self.output_dir)!r} exists and is not a directory: {error}"
             ) from error
-        _check_source_not_in_output_dir(getattr(model, "directory", None), self.output_dir)
+        _check_source_not_in_output_dir(
+            getattr(model, "hf_source_dir", None) or getattr(model, "directory", None), self.output_dir
+        )
         # As the header stores it: strict finite JSON validated up front before opening a device.
         try:
             self.identity = dcp.check_json(IDENTITY, dict(identity))
