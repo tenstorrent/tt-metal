@@ -603,9 +603,15 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
 
     const bool math_approx_mode = false;
     std::vector<uint32_t> chain_scalars;
-    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps.
-    const bool quasar_sfpu_op_types =
-        arch == tt::ARCH::QUASAR && !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype());
+    // On Quasar the generic chain kernel runs the ops that have an SFPU op tag as SfpuOps. An SfpuOp takes 32x32
+    // tiles; a lone FILL is the one program whose tiles may have another shape.
+    const auto has_32x32_tiles = [](const Tensor& tensor) {
+        const auto tile = tensor.tensor_spec().tile();
+        return tile.get_height() == tt::constants::TILE_HEIGHT && tile.get_width() == tt::constants::TILE_WIDTH;
+    };
+    const bool quasar_sfpu_op_types = arch == tt::ARCH::QUASAR &&
+                                      !uses_dedicated_compute_kernel(ops_chain[0].type(), input.dtype()) &&
+                                      has_32x32_tiles(input) && has_32x32_tiles(output);
     std::map<std::string, std::string> unary_defines =
         get_unary_chain_defines(ops_chain, input.dtype(), chain_scalars, quasar_sfpu_op_types);
     if (bf16_kernel_defines) {
@@ -622,20 +628,19 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         unary_defines = {{"PACK_RELU_CONFIG", *relu_config}};
         add_input_dtype_defines(input.dtype(), unary_defines);
     }
-    // Quasar: a lone op with an SFPU op tag, not sharded, goes from L1 to L1 on SrcS when the formats and width allow.
-    // Not with the DRAM read work queue: the SrcS loop takes a fixed tile count, so such a program runs on Dest.
+    // Quasar: a lone op that runs as an SfpuOp, not sharded, goes from L1 to L1 on SrcS when the formats and width
+    // allow. Not FILL, which has no input for the SFPU pipeline to unpack. Not with the DRAM read work queue: the SrcS
+    // loop takes a fixed tile count, so such a program runs on Dest.
     const bool sfpu_route_srcs =
-        quasar_sfpu_op_types && ops_chain.size() == 1 && !work_queue &&
-        get_quasar_sfpu_op_tag(ops_chain[0], input.dtype()).has_value() && !has_sharding &&
+        unary_defines.contains("SFPU_OP_TAG_0") && ops_chain[0].type() != UnaryOpType::FILL && !work_queue &&
+        !has_sharding &&
         (dfb_data_format == DataFormat::Float32
              ? (dfb_data_format_output == DataFormat::Float32 || dfb_data_format_output == DataFormat::Float16_b) &&
                    operation_attributes.fp32_dest_acc_en && operation_attributes.preserve_fp32_precision
              : dfb_data_format == DataFormat::Float16_b && dfb_data_format_output == DataFormat::Float16_b &&
                    !operation_attributes.fp32_dest_acc_en);
     if (sfpu_route_srcs) {
-        unary_defines = {
-            {"SFPU_ROUTE_SRCS", "1"}, {"SFPU_OP_TAG_0", *get_quasar_sfpu_op_tag(ops_chain[0], input.dtype())}};
-        add_input_dtype_defines(input.dtype(), unary_defines);
+        unary_defines["SFPU_ROUTE_SRCS"] = "1";
     }
     const bool logit_clamp_enabled = pack_first_op_scalars(ops_chain[0], input.dtype(), packed_scalar1, packed_scalar2);
 
@@ -645,9 +650,10 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
         "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/compute/{}",
         generic_chain_kernel ? std::string_view{"eltwise_sfpu_metal2.cpp"}
                              : get_compute_kernel_path(ops_chain[0].type(), input.dtype()));
-    // The generic chain and identity kernels split their tiles by thread id, so they alone may run on several compute
-    // threads.
-    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY;
+    // The generic chain, identity and hardswish kernels split their tiles by thread id, so they alone may run on
+    // several compute threads.
+    const bool thread_split_kernel = generic_chain_kernel || ops_chain[0].type() == unary::UnaryOpType::IDENTITY ||
+                                     ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
 
     DataFormat dfb_data_format_for_input =
         (ops_chain[0].type() == unary::UnaryOpType::BITCAST) ? dfb_data_format_output : dfb_data_format;
@@ -662,8 +668,12 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     constexpr uint32_t kComputeThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
     static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
+    // Threaded hardswish readers and writers each take a transaction ID of their own, 1 to R + W; writer_unary.cpp
+    // asserts that they fit the kernels' pool.
     const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
-                          !dram_flow && !needs_tmp0;
+                          !dram_flow && !needs_tmp0 &&
+                          !keeps_one_thread(ops_chain, input, output.tensor_spec(), all_device_cores);
+    const bool thread_trids = threaded && ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
     const uint32_t reader_threads = threaded ? kReaderThreads : 1;
     const uint32_t compute_threads = threaded ? kComputeThreads : 1;
     const uint32_t writer_threads = threaded ? kWriterThreads : 1;
@@ -770,6 +780,7 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"READ_BURST", std::to_string(read_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = IN_DFB,
@@ -799,6 +810,9 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
                      {"WRITE_BURST", std::to_string(write_burst(plan.flow))},
                      {"DRAM_FLOW", dram_flow ? "1" : "0"},
                      {"WORK_QUEUE", work_queue ? "1" : "0"},
+                     {"THREAD_TRIDS", thread_trids ? "1" : "0"},
+                     {"READER_THREADS", std::to_string(reader_threads)},
+                     {"WRITER_THREADS", std::to_string(writer_threads)},
                  }},
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = OUT_DFB,

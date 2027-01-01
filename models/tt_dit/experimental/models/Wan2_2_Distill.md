@@ -7,7 +7,7 @@ is a 4-step distillation of [Wan2.2-I2V-A14B](https://huggingface.co/Wan-AI/Wan2
 It produces image-to-video outputs in roughly 1/10 the denoising steps of the
 base model, with classifier-free guidance baked in.
 
-This page documents the tt_dit integration. See [Wan2_2.md](Wan2_2.md) for the
+This page documents the tt_dit integration. See [Wan2_2.md](../../models/Wan2_2.md) for the
 underlying architecture — the distill is weight-only; the model graph is identical.
 
 ## Details

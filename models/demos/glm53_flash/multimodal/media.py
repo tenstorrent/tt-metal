@@ -31,6 +31,8 @@ from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
 HIDDEN = 6144  # the tower's out_hidden_size: GLM-5.4's (and GLM-5.3's) embedding width
 # The patch counts a tower call is padded to, each compiled by load; the largest holds the processor's 8000 tokens.
 CALL_PATCHES = (*range(1024, 8192, 1024), *range(8192, 16384, 2048), *range(16384, 32769, 4096))
+# Faster attention on large images. The first blocks stay on the accurate settings: their error grows through the rest.
+TOWER_KW = {"fast_sdpa_from": 4}
 
 
 def _pad_to(n_patches: int) -> int:
@@ -146,11 +148,11 @@ class GLM54Media:
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
         """Build the tower on mesh_device (one chip, opened with device_params) and compile it for every patch bucket.
 
-        weights_path is GLM-5.4's checkpoint directory. options["synthetic_weights"] builds the tower on seeded
-        synthetic weights instead (options["seed"], default 0) and reads no weights_path. options["stub_embeddings"]
-        makes encode write stand-in embeddings, with no chip. Both are for tests only: nothing in a stored value tells
-        their rows from the real tower's. If the build or the warm-up fails, load frees what it put on the chip before
-        it raises.
+        weights_path is GLM-5.4's checkpoint directory; one without model.visual.* weights is refused.
+        options["synthetic_weights"] builds the tower on seeded synthetic weights instead (options["seed"], default 0)
+        and reads no weights_path. options["stub_embeddings"] makes encode write stand-in embeddings, with no chip. Both
+        are for tests only: nothing in a stored value tells their rows from the real tower's. If reading the weights,
+        the build or the warm-up fails, load frees the host weights and what it put on the chip before it raises.
         """
         if kind not in self.placeholder_token_ids:
             raise ValueError(f"GLM-5.4 does not accept {kind}")
@@ -164,7 +166,25 @@ class GLM54Media:
             raise ValueError(f"weights_path must be GLM-5.4's checkpoint directory, got {weights_path!r}")
         if mesh_device is None:
             raise ValueError("mesh_device is None: load runs the tower on the chip that the caller opened")
-        from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower
+        from models.demos.glm53_flash.tt.multimodal import release_vision_tower
+
+        try:
+            self._build_tower(mesh_device, None if synthetic else weights_path, options.get("seed", 0))
+        except BaseException as error:
+            tower, self._tower = self._tower, None
+            try:
+                if tower is not None:
+                    release_vision_tower(tower)
+            finally:
+                del tower  # the traceback keeps load's frame
+                _clear_frames(error)
+                gc.collect()
+            raise
+
+    def _build_tower(self, mesh_device, weights_path: str | None, seed: int) -> None:
+        """Build the tower into self._tower from the checkpoint at weights_path (seeded synthetic weights if None), then
+        compile it for every call size."""
+        from models.demos.glm53_flash.tt.multimodal import _tower_call
         from models.demos.glm53_flash.tt.vision import (
             GLM53VisionConfig,
             TtVisionTower,
@@ -172,9 +192,9 @@ class GLM54Media:
             synthetic_vision_weights,
         )
 
-        if synthetic:
+        if weights_path is None:
             cfg = GLM53VisionConfig(out_hidden_size=HIDDEN, swiglu_limit=None)
-            weights = synthetic_vision_weights(cfg, seed=options.get("seed", 0))
+            weights = synthetic_vision_weights(cfg, seed=seed)
         else:
             try:
                 cfg = GLM53VisionConfig.from_snapshot(weights_path)
@@ -186,19 +206,13 @@ class GLM54Media:
                     f"this module splices {HIDDEN} at {IMAGE_TOKEN_ID}"
                 )
             weights = load_vision_weights(weights_path)
-        try:
-            self._tower = TtVisionTower(mesh_device, cfg, weights)
-            del weights
-            for n in CALL_PATCHES:
-                grid = torch.tensor([[1, 32, n // 32]])
-                _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=_pad_to(n))
-        except BaseException as error:
-            tower, self._tower = self._tower, None
-            if tower is not None:
-                release_vision_tower(tower)
-            _clear_frames(error)
-            gc.collect()
-            raise
+            if not weights:
+                raise ValueError(f"{weights_path} has no model.visual.* weights: not GLM-5.4's full checkpoint")
+        self._tower = TtVisionTower(mesh_device, cfg, weights, **TOWER_KW)
+        del weights
+        for n in CALL_PATCHES:
+            grid = torch.tensor([[1, 32, n // 32]])
+            _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=_pad_to(n))
 
     def encode(self, items: list[GLMImage], out: list[memoryview]) -> None:
         """Write each item's stored value into its slot in out: format.Header("image", its token grid), then its tokens'

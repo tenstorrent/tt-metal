@@ -32,15 +32,10 @@ _OPS_WITHOUT_DEST_ACC = {
     MathOperation.Abs,
     # Acosh/Asinh now select their log1p polynomial precision from the dest-accum
     # (is_fp32_dest_acc_en) flag, so both modes are exercised.
-    MathOperation.Celu,
     MathOperation.Cos,
-    MathOperation.Elu,
-    MathOperation.Exp2,
     MathOperation.Exp,
     MathOperation.Fill,
     MathOperation.Gelu,
-    MathOperation.GeluTanh,
-    MathOperation.Hardsigmoid,
     MathOperation.Neg,
     MathOperation.Sin,
     MathOperation.Square,
@@ -64,6 +59,7 @@ _OPS_WITH_APPROX_MODE = {
     MathOperation.ExpWithBase,
     MathOperation.Gelu,
     MathOperation.GeluDerivative,
+    MathOperation.GeluTanh,
     MathOperation.I1,
     MathOperation.Mish,
     MathOperation.Polygamma,

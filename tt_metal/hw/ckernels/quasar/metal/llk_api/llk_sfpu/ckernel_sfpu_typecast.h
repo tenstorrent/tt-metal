@@ -538,8 +538,14 @@ struct SfpuDestOp<
     // 8-bit result as a whole 32-bit word.
     static void calculate() {
         if constexpr (SRC_FMT == DataFormat::UInt16 && DST_FMT == DataFormat::Float32) {
-            // UInt16 in a 32-bit Dest word: load the low 16 bits zero-extended and store fp32.
-            _calculate_typecast_uint16_to_fp32_<ITERATIONS>();
+            // This pair runs the TypecastMath rows of the shared Dest loop.
+            detail::DestLoop<
+                1 /*ARITY*/,
+                TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>,
+                LAYOUT,
+                OUT_LAYOUT,
+                ITERATIONS,
+                TILE_SHAPE>::calculate();
             return;
         }
         using Math = TypecastMath<SRC_FMT, DST_FMT, false /*SIGN_MAGNITUDE_FORMAT*/, EN_32BIT_DEST>;

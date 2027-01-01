@@ -15,6 +15,7 @@ and one to OUTPUT_DIMS for output dimension computation.
 from typing import Annotated, ClassVar, List, Union
 
 from fuser.validator import (
+    DATACOPY_ACC_NOT_TO_DEST,
     DATACOPY_TILE_32X32_ONLY,
     DEST_TO_SRCA_NEEDS_ACC,
     ELTWISE_DIMS,
@@ -46,6 +47,7 @@ from fuser.validator import (
     TRANSPOSE_WITHIN_FACE_REQUIRED,
     WH_BH_FPU_FORMAT_CHECKS,
     WH_BH_PACK_FORMAT_CHECKS,
+    WH_BH_PIPELINE_CHECKS,
     BinarySfpuMathSchema,
     FpuMathSchemaBase,
     OperationSchemaBase,
@@ -53,12 +55,16 @@ from fuser.validator import (
     TernarySfpuMathSchema,
     TopKSfpuMathSchema,
     UnarySfpuMathSchema,
+    block_max_in0_formats,
+    check_no_reduce_pack_untilize,
+    datacopy_acc_no_uint16,
     eltwise_unpacker_rules,
     forced_unpackers,
     reject,
     require_dest_tiles,
     require_src_a_tiles,
     require_src_b_tiles,
+    tilize_no_bfp8_input,
 )
 from helpers.llk_params import AccToDest, BroadcastType, MathOperation, Transpose
 from pydantic import Field
@@ -191,6 +197,7 @@ FPU_MAP = {
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             DATACOPY_TILE_32X32_ONLY,
             _datacopy_acc_needs_broadcast,
+            DATACOPY_ACC_NOT_TO_DEST,
         ],
     ),
     "Matmul": (
@@ -372,8 +379,18 @@ PackEntrySchema = Union[
 class OperationSchema(OperationSchemaBase):
     dest_consuming_operations: ClassVar = frozenset({"TransposeDest"})
     # Wormhole drops UInt16 FPU math with dest_acc to support typecast (tenstorrent/tt-metal#68030).
-    _fpu_format_checks: ClassVar = [*WH_BH_FPU_FORMAT_CHECKS, NO_UINT16_DEST_ACC]
+    _fpu_format_checks: ClassVar = [
+        *WH_BH_FPU_FORMAT_CHECKS,
+        NO_UINT16_DEST_ACC,
+        tilize_no_bfp8_input(UnpackerTilizeA),
+        block_max_in0_formats(ReduceBlockMaxUnpacker, ReduceBlockMaxRuntimeUnpacker),
+        datacopy_acc_no_uint16(DatacopyFpu),
+    ]
     _pack_format_checks: ClassVar = WH_BH_PACK_FORMAT_CHECKS
+    _pipeline_checks: ClassVar = WH_BH_PIPELINE_CHECKS
 
     math: List[MathSchema] = Field(..., min_length=1)
     pack: List[PackEntrySchema] = Field(..., min_length=1)
+
+    def _arch_validate(self):
+        check_no_reduce_pack_untilize(self, "WH")

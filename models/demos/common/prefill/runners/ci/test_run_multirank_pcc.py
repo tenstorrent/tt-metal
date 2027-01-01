@@ -182,6 +182,8 @@ elif args[:1] == ["-m"] and args[1].endswith("prefill_runner"):
                 last = int(os.environ.get("TEST_READY_RANKS", "4")) - 1
                 if os.environ.get("PREFILL_CHECK_OUTPUT_FINITE") == "1" and rank == last and verdict != "none":
                     f.write("[pp rank %d] OUTPUT_FINITE_CHECK %s nonfinite_rows=0 rows=1\n" % (rank, verdict))
+                if rank == 0:
+                    f.write(os.environ.get("TEST_RUNNER_LOG", ""))
     if crash:
         # Rank 1's device times out: it leaves a traceback and an Inspector dump, then hangs in
         # teardown, as in run 40947298596. Only the watchdog's kill ends it. Mid-request, as there,
@@ -343,6 +345,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm53_mtp_kv_share_packed.json",
             "glm54.json",
             "glm54_mtp_kv_share.json",
+            "glm54_mtp_kv_share_media.json",
             "mistral_large_4_4x4.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
@@ -1407,6 +1410,39 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertEqual(summary[summary.index("--probe-chunks") + 1], "0,9,19,50,101,203")
         self.assertEqual(summary[summary.index("--summary-name") + 1], "glm54_sc1")
         self.assertIn("PCC GATE SKIPPED", result.stdout)
+
+    def test_glm54_sc1_media_gates_the_splices_and_the_staged_positions(self):
+        staged = (
+            "[glm54] splicing 2 media ref(s)\n"
+            "[glm54] mrope [0, 5120) offset 0 grids [(2048, 16, 24), (4864, 16, 32)]\n"
+            "[glm54] splicing 2 media ref(s)\n"
+            "[glm54] mrope [5120, 10240) offset -360 grids [(4864, 16, 32), (6144, 24, 25)]\n"
+        )
+        legs = (
+            ("pass", staged, 0, ("MEDIA GATE PASS", "MROPE GATE PASS")),
+            ("no splice", staged.replace("splicing 2", "splicing 0"), 1, ("MEDIA GATE FAIL", "MROPE GATE PASS")),
+            ("no grids", staged.replace("grids [(4864, 16, 32), (6144, 24, 25)]", "grids []"), 1, ("MROPE GATE FAIL",)),
+            ("no offset", staged.replace("offset -360", "offset 0"), 1, ("MROPE GATE FAIL",)),
+            ("staged twice", staged + staged.splitlines(keepends=True)[1], 1, ("MROPE GATE FAIL",)),
+        )
+        for name, log, rc, verdicts in legs:
+            with self.subTest(name):
+                result, records = self.run_harness(
+                    "glm54",
+                    config="sc1_media",
+                    hosts=self.SC4_HOSTS[:1],
+                    extra_env={"TEST_READY_RANKS": "1", "TEST_DISCOVERY_RANKS": "1", "TEST_RUNNER_LOG": log},
+                )
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                for verdict in verdicts:
+                    self.assertIn(verdict, result.stdout)
+        runner = self.one_record(records, "runner")["env"]
+        self.assertTrue(runner["PREFILL_MANIFEST"].endswith("manifests/glm54_mtp_kv_share_media.json"))
+        self.assertEqual(runner["PREFILL_MEDIA_STUB_EMBEDDINGS"], "1")
+        producer = self.one_record(records, "producer")["env"]
+        self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "2")
+        self.assertEqual(producer["PREFILL_MEDIA_MAX_REFS"], "40")
+        self.assertEqual(producer["PREFILL_PRODUCER_MEDIA"], "2048:384,4864:512,6144:600")
 
     def test_glm54_uses_per_run_shm_names_in_ci(self):
         """In CI GLM-5.4 names its service and ring after the run (MINFRA-2672); runner and producer share the id."""

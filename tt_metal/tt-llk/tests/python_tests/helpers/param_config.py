@@ -538,6 +538,12 @@ def quasar_mx_smoke(
     register formats that change the math format and the per-tile MVMUL sequence, so
     they are swept wherever they apply (matmul, reduce GAPOOL).
 
+    MxFp8P is the other exception, in the matmul, eltwise binary and reduce families
+    only (@ref quasar_bfp8_analog). It is the Quasar porting analog of Bfp8_b, the
+    operand format production models run these ops on, so those sweeps carry it as a
+    regular row covering the same workload as the WH/BH Bfp8_b rows. The formats differ,
+    so compare_test_and_perf.py does not pair the rows.
+
     Parameters:
     input_format (DataFormat): MX format to feed from L1, or the L1 input paired with
         an MX output when the test's MX coverage is on the pack side.
@@ -547,6 +553,21 @@ def quasar_mx_smoke(
         input_output_formats() product.
     """
     return [InputOutputFormat(input_format, output_format)]
+
+
+def quasar_bfp8_analog() -> List[InputOutputFormat]:
+    """
+    The MxFp8P -> Float16_b row of a Quasar matmul, eltwise binary or reduce sweep.
+
+    Quasar has no Bfp8_b. MxFp8P is its porting analog, so this row stands in for the
+    production Bfp8_b math rows and covers the same workload as the WH/BH Bfp8_b rows of
+    the same op.
+    It sits beside the @ref quasar_mx_smoke pair, not in place of it.
+
+    Returns:
+    List[InputOutputFormat]: a one-element list, ready to concatenate onto a format list.
+    """
+    return [InputOutputFormat(DataFormat.MxFp8P, DataFormat.Float16_b)]
 
 
 def generate_combination(formats: List[Tuple[DataFormat]]) -> List[FormatConfig]:
@@ -944,6 +965,69 @@ def quasar_sfpu_dest_acc_modes(
         if variant.formats == formats and variant.dest_acc not in dest_acc_modes:
             dest_acc_modes.append(variant.dest_acc)
     return dest_acc_modes
+
+
+QUASAR_SFPU_VARIANT_AXES = ("formats", "dest_acc", "unpack_to_dest")
+
+
+def quasar_sfpu_variant_fields(variant: QuasarSfpuVariant) -> Tuple:
+    """The values of QUASAR_SFPU_VARIANT_AXES that name *variant* in a test ID."""
+    return (variant.formats, variant.dest_acc, variant.unpack_to_dest)
+
+
+def select_quasar_sfpu_variant(
+    variants: List[QuasarSfpuVariant],
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    unpack_to_dest: bool,
+) -> QuasarSfpuVariant:
+    """The one variant of *variants* that the formats / dest_acc / unpack_to_dest axes name."""
+    fields = (formats, dest_acc, unpack_to_dest)
+    matches = []
+    for variant in variants:
+        if quasar_sfpu_variant_fields(variant) == fields and variant not in matches:
+            matches.append(variant)
+    assert len(matches) == 1, f"{len(matches)} Quasar SFPU variants match {fields}"
+    return matches[0]
+
+
+def quasar_sfpu_variant_axes(variants) -> dict:
+    """Split QuasarSfpuVariant values into flat formats / dest_acc / unpack_to_dest axes.
+
+    Splat the result into ``parametrize`` so each field gets its own harness name and test ID
+    part, as on Wormhole/Blackhole, and map the three values back with
+    select_quasar_sfpu_variant. *variants* is a list, or a callable over earlier axes (by
+    parameter name) that returns one. The cases are the same as one axis over the variants;
+    a variant the three fields do not tell apart fails collection.
+    """
+    source = variants if callable(variants) else (lambda: variants)
+    dependencies = tuple(inspect.signature(source).parameters)
+    last = len(QUASAR_SFPU_VARIANT_AXES) - 1
+
+    def make_axis(index: int):
+        def axis(*args):
+            dependency_values = args[: len(dependencies)]
+            prefix = tuple(args[len(dependencies) :])
+            candidates = source(*dependency_values)
+            values = []
+            for variant in candidates:
+                fields = quasar_sfpu_variant_fields(variant)
+                if fields[:index] == prefix and fields[index] not in values:
+                    values.append(fields[index])
+            if index == last:
+                for value in values:
+                    select_quasar_sfpu_variant(candidates, *prefix, value)
+            return values
+
+        axis.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in dependencies + QUASAR_SFPU_VARIANT_AXES[:index]
+            ]
+        )
+        return axis
+
+    return {name: make_axis(i) for i, name in enumerate(QUASAR_SFPU_VARIANT_AXES)}
 
 
 def generate_quasar_srcs_format_dest_acc_combinations(
