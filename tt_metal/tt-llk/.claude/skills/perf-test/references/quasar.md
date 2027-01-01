@@ -44,11 +44,12 @@ def test_perf_[op]_quasar(perf_report, <sweep args>, run_types, loop_factor, is_
   test's `L1_TO_L1`.
 - Perf runs `DestSync.Half` only. The comparer still reports the missing
   `DestSync.Full` as a perf subset; that one difference is expected.
-  Exception: `perf_matmul_quasar.py` also sweeps `DestSync.Full` for non-MX
-  formats so it pairs with WH/BH `perf_matmul`.
+  Exception: `perf_matmul_quasar.py` also times a non-MX `DestSync.Full` case
+  when the same case runs at `Half` (`perf_dest_sync_twins`), so it pairs with
+  WH/BH `perf_matmul`.
 - Do not put `approx_mode` on `_PERF_AXES` when a family already constrains
-  it: a keyword after `**SWEEP` that the dict already holds raises
-  `TypeError`. Copy the sweep and replace the key (see `perf-coverage`).
+  it; copy the sweep and replace the key (`perf-coverage`, "Perf-only
+  packaging").
 
 ## Tile shapes and dimensions
 
@@ -84,11 +85,13 @@ distinct MOPs. Where Blackhole measures only the tall matrix (`[:1]`, as in
 count, and add that matrix to the functional input set so it is
 golden-checked (`quasar/test_unary_broadcast_quasar.py`).
 
-**Matmul.** `quasar/test_matmul_quasar.py` owns three shared case sets:
+**Matmul.** `quasar/test_matmul_quasar.py` owns four shared case sets:
 `QUASAR_PERF_LONG_MATMUL_CASES` (`kt=32`), `QUASAR_PERF_MATH_MATMUL_CASES`
-(`kt={1,4}`, full and tiny tiles), and `QUASAR_DEST_HANDOFF_CASES` (four
-independent repeated outputs). The perf module selects those sets unchanged;
-do not reconstruct a second sweep there.
+(`kt={1,4}`, full and tiny tiles), `QUASAR_DEST_HANDOFF_CASES` (four
+independent repeated outputs), and `QUASAR_TILE_MODE_MATMUL_CASES` (one
+`_llk_math_matmul_tile_` per output tile). The perf module takes those sets
+and only drops the `DestSync.Full` cases without a `Half` twin
+(`perf_dest_sync_twins`); do not reconstruct a second sweep there.
 
 `NUM_BLOCKS` is repeated independent outputs and multiplies `tile_cnt`; the
 kernel's `dest_blocks` only splits one tall output over Dest sections and does

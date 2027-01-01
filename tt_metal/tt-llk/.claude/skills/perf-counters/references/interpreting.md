@@ -6,13 +6,9 @@ and the catalogue in `tt_metal/tt-llk/docs/performance_counters/hardware_referen
 the ops report columns in `docs/source/ttnn/ttnn/profiling_ttnn_operations.rst`
 and, for the `PM` columns, `tools/tracy/process_ops_logs.py`.
 
-General rules:
+General rules: "The loop" and "Top pitfalls" in [SKILL.md](../SKILL.md). Also:
 
-- `*_pct` / `(%)` metrics are bounded 0-100; `*_ratio` metrics cross domains
-  and can exceed 1 (the excess is the signal).
-- A counter that does not move means no such event. Tensix and NoC counters do
-  not see a RISC-V core polling a CB or a semaphore.
-- Take timing from a run without counters; use the counter run to explain it.
+- A counter that does not move means no such event.
 - One change at a time; compare against the same build without the change.
 
 ## 1. Which engine bounds my kernel
@@ -34,9 +30,8 @@ python -m tracy -r -m --perf-counter-multipass --profiler-capture-perf-counters=
 
 LLK level:
 
-- Run the test with `--perf` and compare each isolate run with `L1_TO_L1` in
-  `.post.csv`: the thread whose isolate time is closest to `L1_TO_L1` limits
-  the kernel ([llk-harness.md](llk-harness.md)).
+- Run the test with `--perf` and compare the isolate runs with `L1_TO_L1`
+  ([llk-harness.md](llk-harness.md), "How to read it").
 
 ## 2. Why it stalls
 
@@ -78,8 +73,6 @@ LLK level:
 - DRAM bytes: `TT_METAL_PROFILE_DRAM_COUNTERS=1` under slow dispatch; read and
   write bytes per channel per program; rate = bytes / the op's device
   duration ([dram.md](dram.md)).
-- Bytes far above the tensor size: data is read more than once. Low bytes per
-  request: the traffic is split into small requests.
 - `noc_vs_compute_balance_pct` (Tensix L1 counters): above 50 % NoC-bound,
   below compute-bound.
 
@@ -105,7 +98,6 @@ LLK level:
   costs; the TT-NN Visualizer NPE tab shows the trace.
 - Router VCs: [router.md](router.md) shows which port and VC carried a
   tile's packets on the first hop.
-- DRAM channels: sum DRAM tile counters per channel to spot imbalance.
 
 ## 7. Hang triage
 
@@ -121,15 +113,12 @@ Counters do not show a hang; core state does. In order:
 3. Did a NoC transfer finish: `check_noc_status` compares the transaction
    counts kept in firmware with the NoC status registers; they must match when
    the NoC is idle.
-4. Missing barrier: `TT_METAL_NOC_DEBUG_DUMP=1` (no kernel change; needs a
-   Tracy-enabled build; not with watcher, profiler, DPRINT,
-   `TT_METAL_TRACE_PROFILER` or `TT_METAL_PROFILER_ACCUMULATE`).
+4. Missing barrier: `TT_METAL_NOC_DEBUG_DUMP=1` (no kernel change; what it
+   needs and excludes: [noc.md](noc.md)).
 5. Multi-chip or system: `check_eth_status`, `check_arc`, `check_dram_health` (Blackhole),
    `device_telemetry`, and fabric router telemetry.
 6. In the LLK harness, after `TENSIX TIMED OUT` or a runtime assert, reset with
    `tt-smi -r`. Do not reset for compile errors (`tt_metal/tt-llk/.claude/CLAUDE.md`).
-   After a reset on Grayskull, device timers are skewed; reboot the host before
-   taking profiler timings (Wormhole needs no reboot after `tt-smi` resets).
 
 DPRINT (`TT_METAL_DPRINT_CORES`) can print any value a kernel reads, including
 a counter register, but it changes timing; use it for function, not timing.

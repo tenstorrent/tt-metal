@@ -191,9 +191,10 @@ Details: [llk-harness](references/llk-harness.md).
   Ethernet capture count each other's host reads. Capture them in separate
   runs when it matters.
 - **Debug tools exclude each other.** Profiler, watcher and DPRINT cannot run
-  together. The NoC debug dump excludes all three, needs a Tracy build and
-  refuses trace-only or accumulate profiling (`rtoptions.cpp`). The streaming
-  profiler excludes the device profiler and the RISC-V, NoC and router counters.
+  together. The NoC debug dump turns the profiler on itself and excludes watcher
+  and DPRINT ([noc](references/noc.md)). The streaming profiler excludes the
+  device profiler and every counter option that turns it on (Tensix, RISC-V, NoC,
+  router).
 - **Short windows mislead.** Keep LLK windows above about 1k cycles with
   `LOOP_FACTOR` (`performance_counters.md`).
 - **Bistable tests.** `pack_l1_acc` and `pack_untilize` land on one of two
