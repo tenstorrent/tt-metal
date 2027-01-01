@@ -30,7 +30,6 @@ import ttnn
 from ...utils.tensor import from_torch
 from .c2s_mask import (
     COMPUTE_BLOCK_ROWS,
-    TILE_ROWS,
     Grid,
     Window,
     build_window_block_mask,

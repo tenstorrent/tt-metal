@@ -774,8 +774,8 @@ class _StandIn:
     # ---- the request's references (in-memory media; the pipeline prepares and "encodes" them)
 
     def request_references(self):
-        from PIL import Image
         import numpy as np
+        from PIL import Image
 
         image = Image.new("RGB", (64, 36), (40, 80, 120))
         frames = np.zeros((48, 36, 64, 3), dtype=np.uint8)
