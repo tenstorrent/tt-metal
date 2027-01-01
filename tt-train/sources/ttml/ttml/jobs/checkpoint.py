@@ -7,13 +7,15 @@
 Checkpoints go to ``<training_config.checkpoint_dir>/ckpt-step-<N>``, every ``training_config.model_save_interval``
 steps, in the format ``checkpoint.format`` names: a PEFT adapter (``peft``, a LoRA run), a HuggingFace model directory
 (``hf``, a full fine-tune) or the dcp state alone (``tt``). Each also holds a ``trainer_state.json``: the step, its
-epoch, its train loss and validation loss (None when the step wasn't validated), and the base model (when applicable);
-and a ``dataset_metadata.json`` with what the data provider records (the prompt template the data was rendered with,
-which a server applies at inference), when it records anything.
+epoch, its train loss and validation loss (None when the step wasn't validated), the trainer's ``metrics`` and the
+base model (when applicable); and a ``dataset_metadata.json`` with what the data provider records (the prompt template
+the data was rendered with, which a server applies at inference), when it records anything.
 
 Each run owns its ``checkpoint_dir``: starting on a directory that already holds complete checkpoints either resumes
 from the newest compatible dcp state (for ``tt``, or ``peft``/``hf`` with ``resume_state``), or refuses the directory
-unless ``checkpoint.fresh: true`` clears the prior checkpoints first.
+unless ``checkpoint.fresh: true`` clears the prior checkpoints first. ``keep_last`` and ``keep_best`` rotate the
+checkpoints after each save. ``keep_best`` by ``val_loss`` is refused before a device opens when no step the run saves
+is one it validates: no checkpoint would rank.
 """
 
 from __future__ import annotations
@@ -38,13 +40,24 @@ from ttml.common.utils import (
     validate_non_empty_str,
 )
 from ttml.trainers import DcpCheckpointing
-from ttml.trainers.dcp_checkpointing import header_differences, parse_header_step, validate_header, validate_step
+from ttml.trainers.dcp_checkpointing import (
+    header_differences,
+    measured_at,
+    parse_header_step,
+    recorded_metrics,
+    rotate_checkpoints,
+    unrecorded_metric,
+    validate_header,
+    validate_step,
+    validated_save,
+)
 
-from ._block import Block, OptionalNonEmptyStr, StrictBool, StrictInt
+from ._block import Block, NonEmptyStr, OptionalNonEmptyStr, StrictBool, StrictInt
 
 if TYPE_CHECKING:
     from ttml.modules import LoraConfig
 
+    from .config import RunSettings
     from .data import DatasetProvider
     from .model import BuiltModel, ModelProvider
 
@@ -77,14 +90,17 @@ def _resolve_output_dir(value: Any) -> str:
 
 class CheckpointFormat(Block):
     """``sft_config.checkpoint`` fields: format (``peft``, ``hf`` or ``tt``), ``save_last``, ``resume_state``,
-    ``keep_last``, ``fresh`` (clears all prior ``ckpt-step-*`` checkpoints in ``checkpoint_dir`` on every start —
-    including restarts after a crash, even with ``resume_state: true`` — instead of resuming or refusing them), and
-    optional ``base_model_name_or_path``."""
+    ``keep_last``, ``keep_best`` / ``best_metric`` / ``best_mode``, ``fresh`` (clears all prior ``ckpt-step-*``
+    checkpoints in ``checkpoint_dir`` on every start — including restarts after a crash, even with
+    ``resume_state: true`` — instead of resuming or refusing them), and optional ``base_model_name_or_path``."""
 
     format: Literal["peft", "hf", "tt"]
     save_last: StrictBool = True
     resume_state: StrictBool = False
     keep_last: Optional[StrictInt] = Field(default=None, gt=0)
+    keep_best: Optional[StrictInt] = Field(default=None, gt=0)
+    best_metric: NonEmptyStr = "val_loss"
+    best_mode: Literal["min", "max"] = "min"
     fresh: StrictBool = False
     base_model_name_or_path: OptionalNonEmptyStr = None
 
@@ -228,14 +244,16 @@ def validate_checkpoint_format(
     return fmt
 
 
-def _finite_or_none(value: Any) -> Optional[float]:
-    if value is None or isinstance(value, bool):
-        return None
+def _read_state_metrics(path: str) -> Mapping[str, Any]:
+    """Read ``metrics`` from ``<path>/trainer_state.json``, returning ``{}`` when missing, corrupt, or non-object."""
     try:
-        num = float(value)
-    except (TypeError, ValueError):
-        return None
-    return num if math.isfinite(num) else None
+        loaded = json.loads((Path(path) / TRAINER_STATE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(loaded, Mapping):
+        return {}
+    raw = loaded.get("metrics")
+    return raw if isinstance(raw, Mapping) else {}
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -432,6 +450,7 @@ class Checkpoints:
         self.dataset: Optional["DatasetProvider"] = None
         self._dcp_io: Optional[DcpCheckpointing] = None
         self._resume_step: Optional[tuple[str, int]] = None
+        self._metric_checked = False  # whether best_metric was checked against the trainer's metrics (first save)
 
     def checkpoints(self) -> list[tuple[int, Path]]:
         """The run's checkpoint directories (excluding symlinks), oldest first."""
@@ -479,13 +498,15 @@ class Checkpoints:
         for path in existing:
             _remove_checkpoint_dir(path, strict=True)
 
+    def _resume_step_of(self, resume_path: str) -> int:
+        if self._resume_step is not None and self._resume_step[0] == resume_path:
+            return self._resume_step[1]
+        state_dir = os.path.join(resume_path, STATE_DIR)
+        return parse_header_step(dcp.read_header(state_dir), state_dir)
+
     def warn_if_finished(self, resume_path: str, total_steps: int) -> None:
         """Warn when *resume_path* is already at or past *total_steps* (reusing the step parsed by ``find_resume``)."""
-        if self._resume_step is not None and self._resume_step[0] == resume_path:
-            step = self._resume_step[1]
-        else:
-            state_dir = os.path.join(resume_path, STATE_DIR)
-            step = parse_header_step(dcp.read_header(state_dir), state_dir)
+        step = self._resume_step_of(resume_path)
         if step >= total_steps:
             logger.warning(
                 "%s is at step %d, and the run ends at step %d: it has nothing left to train "
@@ -552,6 +573,52 @@ class Checkpoints:
             self.warn_if_finished(latest, total_steps)
         return latest
 
+    def check_ranking(
+        self,
+        run: "RunSettings",
+        validates: bool,
+        total_steps: int,
+        *,
+        resume_path: Optional[str] = None,
+    ) -> None:
+        """Refuse ``keep_best`` by ``val_loss`` when no checkpoint the run saves is validated (*validates*: the data
+        has validation examples): none would rank, and each rotation would keep only the newest (and ``keep_last``'s),
+        deleting the rest. Runs with no device open."""
+        settings = self.settings
+        if settings.keep_best is None or settings.best_metric != "val_loss":
+            return
+        start_step = 1
+        if resume_path is not None:
+            # If an existing complete checkpoint already has a measured val_loss, resume can still rank against it.
+            if any(
+                measured_at(_read_state_metrics(str(p)), s, "val_loss") is not None
+                for s, p in self.checkpoints()
+                if self._is_complete_checkpoint(p)
+            ):
+                return
+            start_step = self._resume_step_of(resume_path) + 1
+        if not validates:
+            why = "the data has no validation examples"
+        elif not (run.eval_interval or run.eval_on_end):
+            why = "it never validates: training_config.eval_every is 0 and sft_config.eval_on_end is false"
+        elif not validated_save(
+            run.eval_interval,
+            run.eval_on_end,
+            settings.every,
+            settings.save_last,
+            total_steps,
+            start_step=start_step,
+        ):
+            why = f"none of the steps it saves in its {total_steps} steps is one it validates"
+        else:
+            return
+        raise ValueError(
+            "training_config.sft_config.checkpoint.keep_best ranks checkpoints by val_loss, but no checkpoint this run "
+            f"saves is validated ({why}): none would rank, and keep_best would keep only the newest, deleting the rest. "
+            "Validate a step the run saves (training_config.eval_every, sft_config.eval_on_end), or rank by another "
+            "best_metric."
+        )
+
     def _state_io(self) -> DcpCheckpointing:
         """Saves and restores the dcp state: what the run trains (a LoRA run's adapters, or every weight), the
         optimizer state, the data position and the generators, with ``resume_identity`` in the header."""
@@ -584,6 +651,10 @@ class Checkpoints:
         if meta_path.is_dir() and not meta_path.is_symlink():
             raise ValueError(f"dataset metadata target {str(meta_path)!r} exists and is a directory")
         checked_meta = _read_dataset_metadata(self.dataset)
+        try:
+            metrics = dcp.check_json("metrics", recorded_metrics(trainer))
+        except dcp.CheckpointError as error:
+            raise ValueError(f"trainer.metrics is not valid JSON: {error}") from error
         state_marker = directory / TRAINER_STATE
         if state_marker.is_dir() and not state_marker.is_symlink():
             raise ValueError(f"checkpoint state marker target {str(state_marker)!r} exists and is a directory")
@@ -593,7 +664,7 @@ class Checkpoints:
             _remove_checkpoint_dir(directory, strict=True)
         directory.mkdir(parents=True, exist_ok=True)
         if settings.saves_state:
-            self._state_io().save(trainer, directory / STATE_DIR)
+            self._state_io().save(trainer, directory / STATE_DIR)  # its header records the same metrics
         if settings.format == "peft":
             export_peft(
                 built.model,
@@ -606,14 +677,12 @@ class Checkpoints:
             )
         elif settings.format == "hf":
             hf.export(built.base, directory, hf_source_dir=built.hf_source_dir, spec=built.hf_spec)
-        metrics = getattr(trainer, "metrics", None)
-        if not isinstance(metrics, Mapping):
-            metrics = {}
         state = {
             "step": step,
             "epoch": getattr(trainer, "epoch", None),
-            "train_loss": _finite_or_none(metrics.get("train_loss")),
-            "val_loss": _finite_or_none(metrics.get("val_loss")) if metrics.get("val_step") == step else None,
+            "train_loss": measured_at(metrics, step, "train_loss"),
+            "val_loss": measured_at(metrics, step, "val_loss"),  # None when this step wasn't validated
+            "metrics": metrics,
             "format": settings.format,
             "base_model": self.base_model,
             "tt_metal_version": tt_metal_version(),
@@ -621,24 +690,38 @@ class Checkpoints:
         if checked_meta is not None:
             _write_json_atomic(meta_path, checked_meta)
         _write_json_atomic(directory / TRAINER_STATE, state)
-        if settings.keep_last is not None:
-            keep_resolved = directory.resolve()
-            src_resolved = (
-                Path(built.hf_source_dir).expanduser().resolve()
-                if built is not None and built.hf_source_dir is not None
-                else None
-            )
-            others = [
-                p
-                for _, p in self.checkpoints()
-                if p.resolve() != keep_resolved
-                and (src_resolved is None or p.resolve() != src_resolved)
-                and self._is_complete_checkpoint(p)
-            ]
-            keep_others = settings.keep_last - 1
-            for old in others if keep_others <= 0 else others[:-keep_others]:
-                _remove_checkpoint_dir(old)
+        if settings.keep_best is not None and not self._metric_checked:
+            self._metric_checked = True  # at the run's first save
+            if (problem := unrecorded_metric(trainer, settings.best_metric)) is not None:
+                logger.warning("training_config.sft_config.checkpoint.%s", problem)
+        if settings.keep_last is not None or settings.keep_best is not None:
+            self._rotate(keep=directory)
         return str(directory)
+
+    def _rotate(self, *, keep: Optional[Path] = None) -> None:
+        """Delete the complete checkpoints ``select_checkpoints`` doesn't keep, ranked by ``best_metric`` as each
+        recorded it at its own step. Never deletes *keep* (the just-saved checkpoint)."""
+        settings = self.settings
+        src_resolved = (
+            Path(self.built.hf_source_dir).expanduser().resolve()
+            if self.built is not None and self.built.hf_source_dir is not None
+            else None
+        )
+        checkpoints = [
+            (s, p)
+            for s, p in self.checkpoints()
+            if (src_resolved is None or p.resolve() != src_resolved) and self._is_complete_checkpoint(p)
+        ]
+        rotate_checkpoints(
+            checkpoints,
+            keep_last=settings.keep_last,
+            keep_best=settings.keep_best,
+            best_metric=settings.best_metric,
+            best_mode=settings.best_mode,
+            read_metrics=_read_state_metrics,
+            keep=keep,
+            remove=lambda p: _remove_checkpoint_dir(Path(p)),
+        )
 
     def load(self, trainer: Any, path: str) -> int:
         """The trainer's ``checkpoint_loader``: restore the run from ``<path>/state``, re-apply the new config's
