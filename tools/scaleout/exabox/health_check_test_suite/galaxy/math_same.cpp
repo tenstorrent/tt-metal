@@ -65,7 +65,8 @@ enum { ROUNDS, HASH, BAD_ROUNDS, BAD_WORDS, ROUND, INDEX, GOT, WANT, INPUTS, LAU
 
 static uint32_t hash_of(Words words, uint32_t n, uint32_t hash = 0) {
     for (uint32_t i = 0; i < n; ++i) {
-        hash = hash * 31 + words[i];
+        hash = (hash ^ words[i]) * 0x01000193;
+        hash ^= hash >> 16;  // or two flipped sign bits would cancel out
     }
     return hash;
 }

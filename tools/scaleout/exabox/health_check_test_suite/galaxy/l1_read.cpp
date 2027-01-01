@@ -17,6 +17,7 @@ constexpr uint32_t CTRL = RISCV_DEBUG_REG_ECC_CTRL, CLR = ECC_CTRL_COUNTS_CLR | 
 enum { LAUNCH, PASSES, HITS, WEAK, FILLED, SINGLE, DOUBLE, ROW, BANKS, NODE };  // the core's results, as in l1_read.py
 
 static volatile uint32_t& reg(uint32_t a) { return *reinterpret_cast<volatile uint32_t*>(a); }
+static uint32_t seen[END / ROW_BYTES / 32 + 1];  // a bit per row with an error in this launch: it was written since
 static uint32_t view(EccView v) {
     reg(CTRL) = uint32_t(v);  // with no interrupt enabled
     (void)uint32_t(reg(CTRL));
@@ -63,7 +64,10 @@ void kernel_main() {
             }
             const bool filled = place >= AT && place + ROW_BYTES <= AT + BYTES;
             ++hits;
-            weak += at != 0xFFFF && (at == row || (two && filled));
+            if (at != 0xFFFF) {
+                weak += (seen[at / 32] >> at % 32 & 1) || (two && filled);
+                seen[at / 32] |= 1u << at % 32;
+            }
             in_buffer += filled;
             single +=
                 (((s & ECC_SBE_COUNT_MASK) - (last & ECC_SBE_COUNT_MASK)) & ECC_SBE_COUNT_MASK) >> ECC_SBE_COUNT_SHIFT;
