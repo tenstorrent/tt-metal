@@ -115,6 +115,14 @@ def nb_pad_for_rows(rows_per_shard: int) -> int:
     return -(-blocks // TILE_ROWS) * TILE_ROWS
 
 
+def capacity_nb_pad(max_sequence_length: int, sp_factor: int, block_size: int = COMPUTE_BLOCK_ROWS) -> int:
+    """``nb_pad`` of a mask on the dynamic-length path: from the capacity ``max_sequence_length`` (what the K/V gather
+    buffers are sized at, so every request length shares one mask shape), rounded up so the mask's
+    ``nb_pad / (block_size / 64)`` entries per shard are whole tiles."""
+    step = TILE_ROWS * (int(block_size) // COMPUTE_BLOCK_ROWS)
+    return -(-nb_pad_for_rows(int(max_sequence_length) // int(sp_factor)) // step) * step
+
+
 def _check_grid(grid: Sequence[int]) -> Grid:
     if len(grid) != 3:
         raise ValueError(f"a grid is (frames, h_tok, w_tok), got {grid!r}")
@@ -154,8 +162,7 @@ def mask_bytes_per_chip(
     nb_pad / F]`` with ``nb_pad`` from the capacity ``max_sequence_length``. 29.4 MB at 14 heads, block 64 and the
     t2va capacity 120,320 rows on 8 chips; 183.5 MB at the ref2va capacity 326,656."""
     factor = int(block_size) // COMPUTE_BLOCK_ROWS
-    step = TILE_ROWS * factor
-    nb_pad = -(-nb_pad_for_rows(int(max_sequence_length) // int(sp_factor)) // step) * step
+    nb_pad = capacity_nb_pad(max_sequence_length, sp_factor, block_size)
     return int(heads) * (nb_pad // factor) * (int(sp_factor) * nb_pad // factor) * 4
 
 

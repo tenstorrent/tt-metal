@@ -33,12 +33,10 @@ on `c2s_minimax_h3.C2SRequest`). How the modes run here:
   `c2s` takes its stages from `c2s_schedule.build_plan` and grows the grid by SPEED's spectral noise expansion
   (`c2s_spectral.spectral_expand`), after which the stage's first forward runs at the aligned (higher) sigma.
   `delta=None` gives one full-grid stage and is bit-identical to mode `off`.
-- mode `c2s` settings come from a `preset` or by hand (a key the request gives wins; `c2s_minimax_h3.C2S_PRESETS`):
-  `"h3"`, the measured H3 setting and the one to use: the spatial and temporal laws fitted on the served latents
-  (A 40.814, beta 1.969; A 2.685, beta 1.018), delta 0.002, eta 0.7, window floor 17x12x21, dense above 0.75 / 0.6.
-  `"paper-wan"`, the C2S paper's WAN 2.2 setting for comparison: its constants (A 1392.95, beta 2.4977; A 9.9623,
-  beta 1.1262), delta 0.005, eta 0.1, no window floor. Without a preset a request must give `spatial` (only a plan
-  by hand, `stage_forwards`, needs neither).
+- mode `c2s` settings come from a `preset` or by hand (a key the request gives wins; `c2s_minimax_h3.C2S_PRESETS`
+  holds the presets' keys): `"h3"`, the measured H3 setting and the one to use, or
+  `"paper-wan"`, the C2S paper's WAN 2.2 setting for comparison. Without a preset a request must give `spatial`
+  (only a plan by hand, `stage_forwards`, needs neither).
 
 Window attention (every mode but `off`): a window is a host-made block mask (`c2s_mask`) read by
 `ttnn.transformer.sparse_ring_sdpa`; it is uploaded once per (layout, window), kept in a cache on the pipeline,
@@ -78,12 +76,11 @@ from pathlib import Path
 import numpy as np
 import torch
 from loguru import logger
-from PIL import ImageOps
 
 import ttnn
 
 from ...models.transformers.minimax_h3.length_classes import length_class
-from ...models.transformers.minimax_h3.step_cache_minimax_h3 import fix_stage_windows
+from ...models.transformers.minimax_h3.step_cache_minimax_h3 import STEP_CACHE_KEYS
 from ...utils import dram_probe
 from ..events import DenoiseStep, null_callback
 from .c2s_channel_handover import make_coupled_expand_clean
@@ -99,6 +96,7 @@ from .c2s_minimax_h3 import (
     coupled_noise_field,
     dct_resize_latents,
     enter_stages_at,
+    fix_stage_windows,
     keyframe_anchor_rows,
     keyframe_rows_per_frame,
     make_catchup,
@@ -121,13 +119,19 @@ from .packing import (
     align_num_frames,
     build_packed_sequence,
     patchify_video_latents,
-    prepare_keyframe_image,
     resolve_canvas_size,
     unpack_audio_tokens,
     unpatchify_video_tokens,
     video_latent_num_frames,
 )
-from .pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline, _is_host_rank, draw_request_latents
+from .pipeline_minimax_h3 import (
+    MiniMaxH3Output,
+    MiniMaxH3Pipeline,
+    _is_host_rank,
+    draw_request_latents,
+    keyframe_sources,
+    prepare_keyframes,
+)
 from .pipeline_minimax_h3_fast import FASTH3_NUM_GRID_POINTS, MiniMaxH3FastPipeline
 from .pipeline_minimax_h3_flash import FLASH_DEFAULT_FORWARDS, MiniMaxH3FlashPipeline
 from .pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
@@ -352,11 +356,8 @@ class MiniMaxH3C2SMixin:
                     raise ValueError(
                         "aspect_ratio must not be set with a keyframe; the output follows the keyframe's shape"
                     )
-                # As the base's own setup: one anchor per keyframe in packed order, sources EXIF-transposed, RGB.
-                ctx.keyframe_anchors = tuple(a for a, k in (("first", image), ("last", last_image)) if k is not None)
-                ctx.keyframe_sources = [
-                    ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None
-                ]
+                # The base's own setup: one anchor per keyframe in packed order, the sources EXIF-transposed and RGB.
+                ctx.keyframe_anchors, ctx.keyframe_sources = keyframe_sources(image, last_image)
             self._c2s_check_attention_backend(request.mode)
             # The class's own step count unless the request gives one (a student's grid, the base's 50).
             steps = kwargs.get("num_inference_steps")
@@ -378,12 +379,9 @@ class MiniMaxH3C2SMixin:
                 full_canvas = resolve_canvas_size(*(kwargs.get("aspect_ratio") or MINIMAX_H3_DEFAULT_ASPECT_RATIO))
             ctx.full_canvas = full_canvas
             ctx.full_grid = (full_canvas[0] // ratio, full_canvas[1] // ratio)
-            # The keyframes prepared at the full canvas, as the base prepares them (the first stretched, a later one
-            # cover-cropped): what `encode_prompt` and `_encode_keyframes` hand on, whatever canvas the base call gets.
-            ctx.keyframes_full = [
-                prepare_keyframe_image(k, full_canvas[0], full_canvas[1], stretch=(i == 0))
-                for i, k in enumerate(ctx.keyframe_sources)
-            ]
+            # The keyframes prepared at the full canvas, as the base prepares them: what `encode_prompt` and
+            # `_encode_keyframes` hand on, whatever canvas the base call gets.
+            ctx.keyframes_full = prepare_keyframes(ctx.keyframe_sources, full_canvas[0], full_canvas[1])
             if request.mode == "c2s":
                 # The plan decides the first grid, so it is built here, on the sigmas the base call will build
                 # again from the same arguments (`_denoise_and_decode` checks that they are the same values).
@@ -467,7 +465,7 @@ class MiniMaxH3C2SMixin:
         if self.vsa_config is not None and not self.c2s_vsa_full_grid:
             raise ValueError(
                 f"c2s mode {mode!r} on {type(self).__name__} needs the dense ring attention: build the pipeline "
-                "without vsa_config (only the Fast class runs its VSA on the full-grid stage)"
+                "without vsa_config (a class with `c2s_vsa_full_grid` runs its VSA on the full-grid stage)"
             )
 
     def _resolve_explicit_canvas(self, height: int, width: int) -> tuple[int, int]:
@@ -499,10 +497,7 @@ class MiniMaxH3C2SMixin:
         ctx = self._c2s
         if ctx is None or not ctx.keyframes_full:
             return super()._encode_keyframes(vae, keyframes)
-        if len(keyframes) != len(ctx.keyframes_full):
-            raise RuntimeError(
-                f"the base call prepared {len(keyframes)} keyframes, the request holds {len(ctx.keyframes_full)}"
-            )
+        # The count against the request's was checked in `encode_prompt`, which the base call makes first.
         rows_full = super()._encode_keyframes(vae, ctx.keyframes_full)
         patch = self.patch_size
         count = len(ctx.keyframes_full)
@@ -1359,7 +1354,7 @@ class MiniMaxH3C2SMixin:
         cached_stages = [record.step_cache for record in ctx.records if record.step_cache is not None]
         if cached_stages:
             first = cached_stages[0]
-            knobs = ("threshold", "warmup", "max_consecutive", "taylorseer", "source", "path")
+            knobs = (*STEP_CACHE_KEYS, "source", "path")
             step_cache = {
                 **{key: first[key] for key in knobs},
                 "stages": len(cached_stages),
@@ -1440,7 +1435,8 @@ class MiniMaxH3C2SMixin:
                 ),
                 "windows": as_lists(ctx.windows),
                 "requested_windows": None if ctx.requested_windows == ctx.windows else as_lists(ctx.requested_windows),
-                # `windows_fixed`: per full-grid stage [index, the window every forward of it got] (empty: not asked).
+                # `windows_fixed`: per full-grid stage [index, the window every forward of it got]; empty when not
+                # asked, or when no stage runs at the full grid.
                 "windows_fixed": [[index, window] for index, window in ctx.windows_fixed],
                 "forwards": len(entries),
                 "sparse_forwards": sum(1 for entry in entries if entry["sparse_op"]),

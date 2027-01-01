@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """CPU-only checks of the mode `c2s` presets: the request key `preset` (`c2s_minimax_h3.C2S_PRESETS`) and the laws
-behind it (`c2s_schedule.C2S_PRESETS`, the schedule command line's `--preset`). No device.
+behind it (`c2s_schedule.C2S_PRESET_LAWS`, the schedule command line's `--preset`). No device.
 
 Two groups: standard library only (the two preset tables agree with each other and with the test support's clean
 constants; the command line's `--preset h3` prints the plan of the clean setting given by hand at 5 / 10 / 15 s and
@@ -28,17 +28,11 @@ from dataclasses import replace
 from pathlib import Path
 
 try:
-    import pytest
-except ImportError:  # the plain-script run on a machine without pytest
-    pytest = None
-
-try:
     import torch
-except ImportError:  # the Mac: the standard-library group only
+except ImportError:  # no torch here: the standard-library group only
     torch = None
 
 HERE = Path(__file__).resolve().parent
-_AS_SCRIPT = False  # set by the plain-script runner below
 
 
 def _local_module(name: str):
@@ -58,7 +52,8 @@ def _local_module(name: str):
 
 
 S = _local_module("c2s_cpu_test_support")
-_Skip, raises, _load, _source = S.Skip, S.raises, S.load_module, S.source
+raises, _load, _source, clean_request = S.raises, S.load_module, S.source, S.clean_request
+skip, _need_torch = S.skip, S.need_torch
 SPATIAL, TEMPORAL, WINDOW_FLOOR, TOKEN_GRIDS = S.SPATIAL, S.TEMPORAL, S.WINDOW_FLOOR, S.TOKEN_GRIDS
 FULL_LATENT, PATCH, VIDEO_SHIFT = S.FULL_LATENT, S.PATCH, S.VIDEO_SHIFT
 
@@ -67,17 +62,14 @@ FULL_LATENT, PATCH, VIDEO_SHIFT = S.FULL_LATENT, S.PATCH, S.VIDEO_SHIFT
 FRAMES = {5: 37, 10: 72, 15: 107}
 PREFIX_ROWS = {5: 453, 10: 849, 15: 1245}
 # The measured H3 setting as a request given by hand (the bench job files spell it out this way).
-CLEAN = {
-    "mode": "c2s",
-    "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-    "temporal": {"A": TEMPORAL[0], "beta": TEMPORAL[1]},
-    "delta": 0.002,
-    "eta": 0.7,
-    "noise": "coupled",
-    "attn_dense_above": {"24x42": 0.75, "20x35": 0.6},
-    "window": {"floor": list(WINDOW_FLOOR)},
-    "retime": True,
-}
+CLEAN = clean_request(
+    temporal={"A": TEMPORAL[0], "beta": TEMPORAL[1]},
+    eta=0.7,
+    noise="coupled",
+    attn_dense_above={"24x42": 0.75, "20x35": 0.6},
+    window={"floor": list(WINDOW_FLOOR)},
+    retime=True,
+)
 # The C2S paper's WAN 2.2 setting (its Tables S1 / S2).
 PAPER_WAN = {"spatial": (1392.95, 2.4977), "temporal": (9.9623, 1.1262), "delta": 0.005, "eta": 0.1}
 PAPER_WAN_BY_HAND = {
@@ -93,17 +85,6 @@ PAPER_WAN_COUNTS = [11, 5, 5, 28]
 H3_LAWS_AT_PAPER_DELTA_COUNTS = [29, 4, 2, 14]
 
 
-def skip(reason: str):
-    if pytest is not None and not _AS_SCRIPT:
-        pytest.skip(reason)
-    raise _Skip(reason)
-
-
-def _need_torch():
-    if torch is None:
-        skip("torch is not installed here (the torch group runs on the host's venv)")
-
-
 def _cli_json(schedule, args: list) -> dict:
     """The schedule command line's JSON output for `args` (`--json` added here)."""
     out = io.StringIO()
@@ -116,18 +97,18 @@ def _cli_json(schedule, args: list) -> dict:
 
 
 def test_preset_tables_agree():
-    """`c2s_schedule.C2S_PRESETS` holds the two presets: `h3` is the test support's clean constants, `paper-wan` the
-    paper's WAN 2.2 setting without a floor; the request layer's table (read from the source: that module imports
+    """`c2s_schedule.C2S_PRESET_LAWS` holds the two presets: `h3` is the test support's clean constants, `paper-wan`
+    the paper's WAN 2.2 setting without a floor; the request layer's table (read from the source: that module imports
     torch) builds on it and adds the dense-above limits of the measured setting."""
     schedule = _load("c2s_schedule")
-    assert sorted(schedule.C2S_PRESETS) == ["h3", "paper-wan"] and schedule.C2S_DEFAULT_PRESET == "h3"
-    h3, wan = schedule.C2S_PRESETS["h3"], schedule.C2S_PRESETS["paper-wan"]
+    assert sorted(schedule.C2S_PRESET_LAWS) == ["h3", "paper-wan"]
+    h3, wan = schedule.C2S_PRESET_LAWS["h3"], schedule.C2S_PRESET_LAWS["paper-wan"]
     assert h3 == {"spatial": SPATIAL, "temporal": TEMPORAL, "delta": 0.002, "eta": 0.7, "window_floor": WINDOW_FLOOR}
     assert wan == {**PAPER_WAN, "window_floor": None}
     source = _source("c2s_minimax_h3")
     assert "C2S_PRESETS = {" in source and '"h3": {' in source and '"paper-wan": {' in source
-    assert '**_preset_request_keys(_PRESET_LAWS["h3"])' in source
-    assert '**_preset_request_keys(_PRESET_LAWS["paper-wan"])' in source
+    assert '**_preset_request_keys(C2S_PRESET_LAWS["h3"])' in source
+    assert '**_preset_request_keys(C2S_PRESET_LAWS["paper-wan"])' in source
     assert '"attn_dense_above": {"24x42": 0.75, "20x35": 0.6}' in source
     assert '"preset",' in source.split("_REQUEST_KEYS = {")[1].split("}")[0]
     assert '"preset",' in source.split("_C2S_ONLY_KEYS = (")[1].split(")")[0]
@@ -160,10 +141,9 @@ def test_command_line_presets_are_the_explicit_plans():
 
 
 def test_source_claims_about_the_harness_and_the_pipeline():
-    """The bench harness passes `preset` with the mode c2s keys and lists it with the job keys; the pipeline module's
-    docstring names both presets and says which one is the measured setting."""
+    """The bench harness passes `preset` with the mode c2s keys and the job module lists it with the job keys; the
+    pipeline module's docstring names both presets and says which one is the measured setting."""
     harness = (HERE / "test_c2s_bench_minimax_h3.py").read_text(encoding="utf-8")
-    assert '"preset",' in harness.split("_JOB_KEYS = {")[1].split("}")[0]
     assert '"preset",' in harness.split("_C2S_KEYS = (")[1].split(")")[0]
     jobs = _local_module("c2s_bench_jobs")
     assert "preset" in jobs.JOB_KEYS

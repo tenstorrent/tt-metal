@@ -20,23 +20,16 @@ import ast
 import importlib
 import importlib.util
 import math
-import os
 import sys
 import types
 from pathlib import Path
 
 try:
-    import pytest
-except ImportError:  # the plain-script run on a machine without pytest
-    pytest = None
-
-try:
     import torch
-except ImportError:  # the Mac: the standard-library group only
+except ImportError:  # no torch here: the standard-library group only
     torch = None
 
 HERE = Path(__file__).resolve().parent
-_AS_SCRIPT = False  # set by the plain-script runner below
 
 
 def _local_module(name: str):
@@ -56,29 +49,12 @@ def _local_module(name: str):
 
 
 S = _local_module("c2s_cpu_test_support")
-_Skip, raises, _load, _source, _module_constants = S.Skip, S.raises, S.load_module, S.source, S.module_constants
-TREE_ROOT, shifted, clean_config = S.TREE_ROOT, S.shifted, S.clean_config
+raises, _load, _source, _module_constants = S.raises, S.load_module, S.source, S.module_constants
+skip, _need_torch, _need_ttnn = S.skip, S.need_torch, S.need_ttnn
+TREE_ROOT, shifted, clean_config, clean_request = S.TREE_ROOT, S.shifted, S.clean_config, S.clean_request
 SPATIAL, TOKEN_GRIDS, FULL_LATENT, LATENT_GRIDS = S.SPATIAL, S.TOKEN_GRIDS, S.FULL_LATENT, S.LATENT_GRIDS
 CHANNELS, PATCH, VIDEO_SHIFT, AUDIO_SHIFT = S.CHANNELS, S.PATCH, S.VIDEO_SHIFT, S.AUDIO_SHIFT
 FLASH_RAW_GRID, HYPERFLOW_RAW_GRID = S.FLASH_RAW_GRID, S.HYPERFLOW_RAW_GRID
-
-
-def skip(reason: str):
-    if pytest is not None and not _AS_SCRIPT:
-        pytest.skip(reason)
-    raise _Skip(reason)
-
-
-def _need_torch():
-    if torch is None:
-        skip("torch is not installed here (the torch group runs on the host's venv)")
-
-
-def _need_ttnn():
-    """The ttnn group runs under pytest in the tree only (never in a plain-script run or with C2S_NO_TTNN=1)."""
-    if _AS_SCRIPT or os.environ.get("C2S_NO_TTNN"):
-        skip("the ttnn group runs under pytest in the tree (C2S_NO_TTNN or a plain-script run: ttnn is not imported)")
-    pytest.importorskip("ttnn")
 
 
 # --------------------------------------------------------------------------------------------- served sizes
@@ -183,7 +159,7 @@ def test_c2s_module_source_claims():
     assert "C2SKeyframeAnchors(ctx.keyframe_anchors, rows_full, ctx.full_grid, channels, patch)" in source
     # The bench job module (plain Python): Flash runs C2S modes, PDD with references only (a t2va job is refused).
     jobs = _local_module("c2s_bench_jobs")
-    c2s_job = [{"name": "c", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}]
+    c2s_job = [{"name": "c", **clean_request()}]
     flash = {"class": "flash", "flash_path": "/weights/hyperflow-h3-flash"}  # fabricated: the loader checks no path
     pdd = {"class": "pdd", "pdd_export_dir": "/weights/pdd-export"}
     assert jobs.pipeline_spec({"pipeline": flash}, c2s_job).class_name == "flash"
@@ -391,7 +367,7 @@ def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
         and ref_made.mask_bytes_per_chip == 183_500_800
     )
     no_indices = types.SimpleNamespace(
-        sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80
+        sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80, video_indices=None
     )
     raises(
         lambda: sparse.C2SSparseLayout.for_packed_sequence(
@@ -525,6 +501,8 @@ class _StandIn:
         pipe._warming = False
         pipe._force_bucket = None
         pipe._force_pad_to = None
+        pipe._step_cache_setting = None
+        pipe.last_step_cache_report = None
         pipe.dynamic_length = True
         pipe.resident_kv_gather_pair = False
         pipe.sp_factor, pipe.tp_factor, pipe.sp_axis = 8, 4, 1
@@ -647,15 +625,8 @@ def test_mixin_stand_in_run_with_keyframes():
     stand_in = _StandIn()
     mod, c2s, packing = stand_in.mod, stand_in.c2s, stand_in.packing
     flash_mod = _load("pipeline_minimax_h3_flash")
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "decode": "none",
-        "return_latents": True,
-    }
-    null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True}
+    clean = clean_request(noise="coupled", decode="none", return_latents=True)
+    null_plan = clean_request(delta=None, return_latents=True)
     with stand_in.patched():
         flash = stand_in.make_pipeline(mod.MiniMaxH3C2SFlashPipeline, flash_layout=types.SimpleNamespace(gate=0.25))
         assert flash._c2s_default_num_inference_steps() == flash_mod.FLASH_DEFAULT_FORWARDS + 1 == 7
@@ -778,14 +749,7 @@ def test_two_keyframes_at_every_length_on_every_plan():
         "flash": (mod.MiniMaxH3C2SFlashPipeline, 7, {"flash_layout": _types.SimpleNamespace(gate=0.25)}, [2, 1, 3]),
         "turbo": (mod.MiniMaxH3C2STurboPipeline, 5, {"video_shift": 6.0, "audio_shift": AUDIO_SHIFT}, [2, 2]),
     }
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "decode": "none",
-        "return_latents": True,
-    }
+    clean = clean_request(noise="coupled", decode="none", return_latents=True)
     pixel_frames = {37: 124, 72: 243, 107: 362}
     text = TEXT_TOKENS + 2 * KEYFRAME_TEXT
     first, last = _keyframe_images(2)

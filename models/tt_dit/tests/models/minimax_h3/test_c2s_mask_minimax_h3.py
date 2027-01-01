@@ -828,7 +828,9 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
     assert with_anchor.logical_rows == 110109 and with_anchor.mask_shape == layout.mask_shape
     # refused: condition rows without video_indices; a target that is not the tail (its rows one late); condition
     # rows behind the target; a row short of the grid
-    no_indices = SimpleNamespace(sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0)
+    no_indices = SimpleNamespace(
+        sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0, video_indices=None
+    )
     with expect_error(ValueError, "video_indices"):
         C2SSparseLayout.for_packed_sequence(no_indices, **fl2va)
     for rows in (

@@ -33,7 +33,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -58,7 +58,9 @@ class StepCacheSetting:
     `threshold`: the relative mean-L1 change of block 0's residual against the last computed step's below which a
     step is cached. `warmup`: the first steps, always computed. `max_consecutive`: at most this many cached steps in
     a row (None: no cap). `taylorseer`: 0 adds the stored body residual as it is, 1 adds its first-order
-    extrapolation over the step index. `source`: where the setting came from (reports).
+    extrapolation over the step index; the forecaster has that derivative only from the third computed step on
+    (`ResidualForecaster.steps_to_fill(1)`), so a step cached earlier, under a `warmup` below 3, gets the stored
+    residual as order 0 does. `source`: where the setting came from (reports).
     """
 
     threshold: float
@@ -89,13 +91,7 @@ class StepCacheSetting:
         )
 
     def record(self) -> dict:
-        return {
-            "threshold": self.threshold,
-            "warmup": self.warmup,
-            "max_consecutive": self.max_consecutive,
-            "taylorseer": self.taylorseer,
-            "source": self.source,
-        }
+        return asdict(self)
 
     def describe(self) -> str:
         cap = "no cap" if self.max_consecutive is None else f"max {self.max_consecutive} in a row"
@@ -181,15 +177,6 @@ def valid_rows_mask(sequence_length: int, pad_to: int) -> torch.Tensor:
     mask = torch.zeros(1, 1, pad_to, 1)
     mask[:, :, :sequence_length] = 1.0
     return mask
-
-
-def fix_stage_windows(windows: list) -> tuple[list, Any]:
-    """One attention window for a whole stage (the C2S request's `windows_fixed`): every entry becomes the stage's
-    middle forward's (index `count // 2`; None, dense, included). Returns the new list and the entry chosen."""
-    if not windows:
-        return [], None
-    chosen = windows[len(windows) // 2]
-    return [chosen] * len(windows), chosen
 
 
 class _CachedTransformer:
@@ -297,7 +284,6 @@ __all__ = [
     "TAYLORSEER_ORDERS",
     "H3StepCache",
     "StepCacheSetting",
-    "fix_stage_windows",
     "measured_rows",
     "resolve_step_cache_setting",
     "step_cache_setting",

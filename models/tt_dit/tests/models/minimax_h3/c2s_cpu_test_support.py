@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Shared pieces of the C2S CPU test files (`test_c2s_keyframes_minimax_h3.py`, `test_c2s_references_minimax_h3.py`,
-`test_c2s_bench_jobs_minimax_h3.py`): the served sizes, the loader of the pipeline modules that works under pytest
-in the tree and in a plain-script run by path, the small helpers and the plain-script runner. Standard library
-only; `euler` imports torch when called."""
+`test_c2s_stepcache_minimax_h3.py`, `test_c2s_presets_minimax_h3.py`, `test_c2s_bench_jobs_minimax_h3.py`): the
+served sizes, the loader of the pipeline modules that works under pytest in the tree and in a plain-script run by
+path, the skip helpers of the test groups, the small helpers and the plain-script runner. Standard library only
+besides the optional `pytest` and `torch` probed here; `euler` imports torch when called."""
 
 from __future__ import annotations
 
@@ -16,6 +17,16 @@ import sys
 import tempfile
 import types
 from pathlib import Path
+
+try:
+    import pytest
+except ImportError:  # the plain-script run on a machine without pytest
+    pytest = None
+
+try:
+    import torch
+except ImportError:  # no torch here: the standard-library group only
+    torch = None
 
 HERE = Path(__file__).resolve().parent
 TREE_ROOT = Path(os.environ.get("C2S_TREE_ROOT") or HERE.parents[4])
@@ -37,8 +48,32 @@ FLASH_RAW_GRID = (1.0, 0.825217, 0.471725, 0.147401, 0.049626, 0.015517, 0.0)
 HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
 
 
+# True in a plain-script run (`run_as_script`): `skip` raises `Skip` instead of calling pytest, and the ttnn group
+# is never reached.
+AS_SCRIPT = False
+
+
 class Skip(Exception):
-    """Raised by a test module's `skip` in a plain-script run (under pytest it calls `pytest.skip`)."""
+    """Raised by `skip` in a plain-script run (under pytest it calls `pytest.skip`)."""
+
+
+def skip(reason: str):
+    if pytest is not None and not AS_SCRIPT:
+        pytest.skip(reason)
+    raise Skip(reason)
+
+
+def need_torch():
+    """The torch group runs where torch is installed (the host's venv); skipped elsewhere."""
+    if torch is None:
+        skip("torch is not installed here (the torch group runs on the host's venv)")
+
+
+def need_ttnn():
+    """The ttnn group runs under pytest in the tree only (never in a plain-script run or with C2S_NO_TTNN=1)."""
+    if AS_SCRIPT or os.environ.get("C2S_NO_TTNN"):
+        skip("the ttnn group runs under pytest in the tree (C2S_NO_TTNN or a plain-script run: ttnn is not imported)")
+    pytest.importorskip("ttnn")
 
 
 def raises(fn, kind=ValueError, match: str | None = None) -> bool:
@@ -57,7 +92,9 @@ def load_module(name: str):
     if __package__:
         try:
             return importlib.import_module(f"{__package__.rsplit('.', 3)[0]}.pipelines.minimax_h3.{name}")
-        except ImportError:
+        except ModuleNotFoundError:
+            # A missing dependency (the package's own __init__ chain needs ttnn and torch): the stand-in below loads
+            # the module by itself. Any other import error is the module's own and is raised as it is.
             pass
     if _STANDIN not in sys.modules:
         package = types.ModuleType(_STANDIN)
@@ -87,6 +124,12 @@ def module_constants(name: str, wanted: tuple[str, ...]) -> dict:
 def shifted(raw, shift: float) -> list[float]:
     """`scheduler.shift_sigmas` in plain Python: `s * u / (1 + (s - 1) * u)`."""
     return [shift * u / (1.0 + (shift - 1.0) * u) for u in raw]
+
+
+def clean_request(**overrides) -> dict:
+    """A mode `c2s` request dict with the clean spatial law and delta 0.002, the base of the CPU tests' requests;
+    `overrides` add or replace keys."""
+    return {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, **overrides}
 
 
 def clean_config(schedule, eta=0.7, retime: bool = True):
@@ -120,7 +163,8 @@ def euler(video_rows, audio_rows, video_sigmas, audio_sigmas, after_step=None):
 def run_as_script(namespace: dict) -> int:
     """Run every `test_*` function of a test module (its `globals()`) in name order, the plain-script entry point:
     PASS / SKIP / FAIL per test, a fresh temporary folder for a test that takes `tmp_path`; 1 on any FAIL."""
-    namespace["_AS_SCRIPT"] = True
+    global AS_SCRIPT
+    AS_SCRIPT = True
     failed = 0
     for name, function in sorted(namespace.items()):
         if not name.startswith("test_") or not callable(function):
@@ -135,6 +179,6 @@ def run_as_script(namespace: dict) -> int:
             except Exception as error:  # noqa: BLE001 - report every failure
                 failed += 1
                 print(f"FAIL  {name}  {type(error).__name__}: {error}")
-    torch_text = "yes" if namespace.get("torch") is not None else "no"
+    torch_text = "yes" if torch is not None else "no"
     print(f"tree root {TREE_ROOT}; torch {torch_text}; failed {failed}")
     return 1 if failed else 0

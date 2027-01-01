@@ -34,7 +34,7 @@ from .c2s_mask import (
     Grid,
     Window,
     build_window_block_mask,
-    nb_pad_for_rows,
+    capacity_nb_pad,
     normalise_window,
     packed_prefix_rows,
 )
@@ -75,8 +75,7 @@ class C2SSparseLayout:
         capacity the K/V gather buffers are sized at, so every request length shares one mask shape and one
         program."""
         frames, h_tok, w_tok = (int(v) for v in grid)
-        step = TILE_ROWS * (block_size // COMPUTE_BLOCK_ROWS)
-        nb_pad = -(-nb_pad_for_rows(max_sequence_length // sp_factor) // step) * step
+        nb_pad = capacity_nb_pad(max_sequence_length, sp_factor, block_size)
         return cls(
             n_prefix_rows=int(n_prefix_rows),
             frames=frames,
@@ -99,7 +98,7 @@ class C2SSparseLayout:
         n_prefix_rows = packed_prefix_rows(
             int(packed.sequence_length),
             int(packed.num_condition_video_rows),
-            getattr(packed, "video_indices", None),
+            packed.video_indices,
             grid,
         )
         return cls.for_request(n_prefix_rows=n_prefix_rows, grid=grid, **kwargs)

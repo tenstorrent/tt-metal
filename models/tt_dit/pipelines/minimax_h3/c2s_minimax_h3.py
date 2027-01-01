@@ -32,8 +32,7 @@ import torch
 
 from .c2s_channel_handover import ChannelHandoverSpec, RegridFn
 from .c2s_schedule import (
-    C2S_DEFAULT_PRESET,
-    C2S_PRESETS as _PRESET_LAWS,
+    C2S_PRESET_LAWS,
     C2SConfig,
     C2SForward,
     C2SPlan,
@@ -93,32 +92,32 @@ C2S_REF_POOLS = ("stage", "none")
 
 
 def _preset_request_keys(laws: Mapping) -> dict:
-    """The request keys of one `c2s_schedule.C2S_PRESETS` entry: its two laws, delta, eta and the window floor."""
-    keys = {
-        "spatial": {"A": laws["spatial"][0], "beta": laws["spatial"][1]},
-        "temporal": {"A": laws["temporal"][0], "beta": laws["temporal"][1]},
-        "delta": laws["delta"],
-        "eta": laws["eta"],
-    }
+    """The request keys of one `c2s_schedule.C2S_PRESET_LAWS` entry: its laws, delta, eta and the window floor (a
+    temporal law or a floor given as None is left to the request's default, as the schedule command line does)."""
+    keys = {"spatial": {"A": laws["spatial"][0], "beta": laws["spatial"][1]}}
+    if laws["temporal"] is not None:
+        keys["temporal"] = {"A": laws["temporal"][0], "beta": laws["temporal"][1]}
+    keys["delta"] = laws["delta"]
+    keys["eta"] = laws["eta"]
     if laws["window_floor"] is not None:
         keys["window"] = {"floor": list(laws["window_floor"])}
     return keys
 
 
 # Mode `c2s` presets (the request key `preset`): the keys each one fills in before the request's own keys are read. A
-# key the request gives wins, null included; `window` as a dict merges key by key. `h3` (`C2S_DEFAULT_PRESET`) is the
-# measured H3 setting and the one to use: the spatial and temporal laws fitted on the served latents, delta 0.002,
-# eta 0.7, window floor 17x12x21, a forward whose window would keep more than 0.75 of the blocks on 24x42 tokens (0.6
-# on 20x35) runs dense, coupled noise, re-timing on. `paper-wan` is the C2S paper's WAN 2.2 setting (its constants,
-# delta 0.005, eta 0.1; no floor, no dense-above limit), for comparison: those constants are another model's.
+# key the request gives wins, null included; `window` as a dict merges key by key. `h3` is the measured H3 setting
+# and the one to use: its laws, delta, eta and window floor (`c2s_schedule.C2S_PRESET_LAWS`), a forward whose window
+# would keep more than 0.75 of the blocks on 24x42 tokens (0.6 on 20x35) runs dense, coupled noise, re-timing on.
+# `paper-wan` is the C2S paper's WAN 2.2 setting (its laws, delta and eta; no floor, no dense-above limit), for
+# comparison: those constants are another model's.
 C2S_PRESETS = {
     "h3": {
-        **_preset_request_keys(_PRESET_LAWS["h3"]),
+        **_preset_request_keys(C2S_PRESET_LAWS["h3"]),
         "attn_dense_above": {"24x42": 0.75, "20x35": 0.6},
         "noise": "coupled",
         "retime": True,
     },
-    "paper-wan": {**_preset_request_keys(_PRESET_LAWS["paper-wan"]), "noise": "coupled", "retime": True},
+    "paper-wan": {**_preset_request_keys(C2S_PRESET_LAWS["paper-wan"]), "noise": "coupled", "retime": True},
 }
 
 
@@ -1121,10 +1120,9 @@ class C2SRequest:
     mode `off`: the base pipeline. `fixed_grid`: the whole request at `grid`. `stages`: the `stages` list.
     mode `c2s`: the progressive-resolution plan of `c2s_schedule.build_plan`:
 
-    - `preset`: `"h3"` (the measured H3 setting, the one to use) or `"paper-wan"` (the paper's WAN 2.2 setting, for
-      comparison), see `C2S_PRESETS`: it fills every key it holds that the request leaves out (a given key wins,
-      null included; `window` merges key by key). Without a preset the request must give `spatial` (only a plan by
-      hand, `stage_forwards`, needs neither);
+    - `preset`: a named setting, `"h3"` or `"paper-wan"` (`C2S_PRESETS`): it fills every key it holds that the request
+      leaves out (a given key wins, null included; `window` merges key by key). Without a preset the request must
+      give `spatial` (only a plan by hand, `stage_forwards`, needs neither);
     - `spatial` = `{"A": .., "beta": ..}`: power law of the latents' spatial spectrum;
     - `delta`: the coarse schedule's tolerance; None = one full-grid stage (the base request);
     - `grids`: allowed TOKEN grids `[h_tok, w_tok]` (latent grid = 2x), the full grid is always allowed; the default
@@ -1361,9 +1359,8 @@ class C2SRequest:
             spatial = _power_law(value.get("spatial"), "spatial")
             if spatial is None and value.get("stage_forwards") is None:  # a plan by hand evaluates no law
                 raise ValueError(
-                    "c2s mode 'c2s' needs a 'preset' ('h3': the measured H3 setting, the one to use; 'paper-wan': "
-                    "the paper's WAN 2.2 setting, for comparison) or 'spatial' (A, beta); only a plan by hand "
-                    "('stage_forwards') needs neither"
+                    "c2s mode 'c2s' needs a 'preset' ('h3' or 'paper-wan', see C2S_PRESETS) or 'spatial' (A, beta); "
+                    "only a plan by hand ('stage_forwards') needs neither"
                 )
             delta = _unit_interval(value.get("delta"), "delta")
             eta = _unit_interval(value.get("eta"), "eta")
@@ -2015,6 +2012,15 @@ def request_windows(request: C2SRequest, plan: C2SPlan | None, forwards: int) ->
     return None
 
 
+def fix_stage_windows(windows: list) -> tuple[list, tuple[int, int, int] | None]:
+    """One attention window for a whole stage (the request's `windows_fixed`): every entry becomes the stage's middle
+    forward's (index `count // 2`; None, dense, included). Returns the new list and the entry chosen."""
+    if not windows:
+        return [], None
+    chosen = windows[len(windows) // 2]
+    return [chosen] * len(windows), chosen
+
+
 # ---------------------------------------------------------------------------------------------- small helpers
 
 
@@ -2040,7 +2046,6 @@ __all__ = [
     "C2S_CLEAN_GAINS",
     "C2S_CONTINUOUS_TOKEN_GRIDS",
     "C2S_DECODES",
-    "C2S_DEFAULT_PRESET",
     "C2S_DEFAULT_TOKEN_GRIDS",
     "C2S_GAIN_SEED_STRIDE",
     "C2S_HANDOVER_GAINS",
@@ -2066,6 +2071,7 @@ __all__ = [
     "coupled_noise_field",
     "dct_resize_latents",
     "enter_stages_at",
+    "fix_stage_windows",
     "keyframe_anchor_rows",
     "keyframe_rows_per_frame",
     "load_native_spectra",

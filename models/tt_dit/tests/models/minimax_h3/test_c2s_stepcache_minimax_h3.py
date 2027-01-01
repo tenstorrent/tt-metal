@@ -6,10 +6,10 @@
 
 Three groups: standard library only (the setting and its environment form, the decision rule on fabricated residual
 series through the shared `DBCacheContext`, the TaylorSeer forecaster's order-0 and order-1 arithmetic through the
-shared `ResidualForecaster` over list tensors, the rows measured on the dynamic-length path, the fixed-window rule,
-the job-file side, source claims about the hook); torch (the shared `DBCache` runner over a fabricated transformer:
-which steps compute, what a cached step returns, the row cut keeps a NaN in the padding out of the measure where
-a mask would not, the `H3StepCache` object's report and release, the C2S request key); ttnn, under pytest in the
+shared `ResidualForecaster` over list tensors, the rows measured on the dynamic-length path, the job-file side,
+source claims about the hook); torch (the shared `DBCache` runner over a fabricated transformer: which steps compute,
+what a cached step returns, the row cut keeps a NaN in the padding out of the measure where a mask would not, the
+`H3StepCache` object's report and release, the C2S request key, the fixed-window rule); ttnn, under pytest in the
 tree with the stand-in or the real ttnn (the mixin through `__call__` with a fabricated base `_denoise`: one cache
 per stage, nothing hooked without a setting, `windows_fixed` on the planned windows). Runs under pytest and as a
 plain script by path on a machine without torch or pytest:
@@ -37,11 +37,10 @@ except ImportError:  # the plain-script run on a machine without pytest
 
 try:
     import torch
-except ImportError:  # the Mac: the standard-library group only
+except ImportError:  # no torch here: the standard-library group only
     torch = None
 
 HERE = Path(__file__).resolve().parent
-_AS_SCRIPT = False  # set by the plain-script runner below
 
 
 def _local_module(name: str):
@@ -62,8 +61,9 @@ def _local_module(name: str):
 
 S = _local_module("c2s_cpu_test_support")
 J = _local_module("c2s_bench_jobs")
-_Skip, raises, _load, _source = S.Skip, S.raises, S.load_module, S.source
-TREE_ROOT, clean_config = S.TREE_ROOT, S.clean_config
+raises, _load, _source = S.raises, S.load_module, S.source
+skip, _need_torch, _need_ttnn = S.skip, S.need_torch, S.need_ttnn
+TREE_ROOT, clean_config, clean_request = S.TREE_ROOT, S.clean_config, S.clean_request
 SPATIAL, TEMPORAL, WINDOW_FLOOR, PATCH, CHANNELS = S.SPATIAL, S.TEMPORAL, S.WINDOW_FLOOR, S.PATCH, S.CHANNELS
 VIDEO_SHIFT, AUDIO_SHIFT = S.VIDEO_SHIFT, S.AUDIO_SHIFT
 AUDIO_CHANNELS = 32
@@ -83,24 +83,6 @@ PRESET = {"threshold": 0.12, "warmup": 4, "max_consecutive": 2, "taylorseer": 1}
 STAGE_WINDOWS = [None, None, None, (107, 14, 25), (107, 13, 23)] + [(107, 12, 21)] * 6 + [
     (94, 12, 21), (69, 12, 21), (49, 12, 21), (32, 12, 21), (20, 12, 21), (17, 12, 21), (17, 12, 21), (17, 12, 21),
 ]  # fmt: skip
-
-
-def skip(reason: str):
-    if pytest is not None and not _AS_SCRIPT:
-        pytest.skip(reason)
-    raise _Skip(reason)
-
-
-def _need_torch():
-    if torch is None:
-        skip("torch is not installed here (the torch group runs on the host's venv)")
-
-
-def _need_ttnn():
-    """The ttnn group runs under pytest in the tree only (never in a plain-script run or with C2S_NO_TTNN=1)."""
-    if _AS_SCRIPT or os.environ.get("C2S_NO_TTNN"):
-        skip("the ttnn group runs under pytest in the tree (C2S_NO_TTNN or a plain-script run: ttnn is not imported)")
-    pytest.importorskip("ttnn")
 
 
 # ------------------------------------------------------------------------------------- loading the modules under test
@@ -134,7 +116,7 @@ def _load_modules():
     """`(dbcache, dbcache_runner, step_cache_minimax_h3)`: by their real names under pytest in the tree, else by path
     under those names with stand-ins for what they import at load time (`torch`, `ttnn`, the tracer), none of
     which stays in `sys.modules` afterwards."""
-    if __package__ and not _AS_SCRIPT and not os.environ.get("C2S_NO_TTNN"):
+    if __package__ and not S.AS_SCRIPT and not os.environ.get("C2S_NO_TTNN"):
         try:
             return tuple(importlib.import_module(name) for name in MODULE_NAMES)
         except ImportError:
@@ -397,19 +379,6 @@ def test_rows_measured_on_the_dynamic_length_path():
     raises(lambda: sc.measured_rows(100, 256, 8), match="at least 32 rows")
     raises(lambda: sc.measured_rows(2048 - 7 * 256 - 1, 2048, 8), match="at least 32 rows")
     raises(lambda: sc.measured_rows(1000, 1000, 8), match="multiple")
-
-
-def test_fixed_windows_take_the_stage_middle_forward():
-    """`windows_fixed` on the 15 s clean run's full-grid stage: every one of its 19 forwards gets forward 39's window
-    (107, 12, 21), the 10th of the stage; a dense middle makes the stage dense; one forward is its own middle."""
-    _, _, sc = _modules()
-    fixed, chosen = sc.fix_stage_windows(list(STAGE_WINDOWS))
-    assert chosen == (107, 12, 21) and fixed == [(107, 12, 21)] * 19 and STAGE_WINDOWS[9] == chosen
-    assert sc.fix_stage_windows([None, (1, 1, 1), None]) == ([(1, 1, 1)] * 3, (1, 1, 1))
-    assert sc.fix_stage_windows([(1, 1, 1), None, (2, 2, 2)]) == ([None, None, None], None)
-    assert sc.fix_stage_windows([(2, 2, 2)]) == ([(2, 2, 2)], (2, 2, 2))
-    assert sc.fix_stage_windows([]) == ([], None)
-    assert STAGE_WINDOWS == list(STAGE_WINDOWS)  # untouched
 
 
 # ------------------------------------------------------------------------- standard library: the job-file side
@@ -727,13 +696,27 @@ def test_c2s_request_takes_windows_fixed():
     """`windows_fixed` is a boolean of every mode but off, off by default."""
     _need_torch()
     c2s = _load("c2s_minimax_h3")
-    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "eta": 0.7}
+    clean = clean_request(eta=0.7)
     assert c2s.C2SRequest.from_any(clean).windows_fixed is False
     assert c2s.C2SRequest.from_any({**clean, "windows_fixed": True}).windows_fixed is True
     assert c2s.C2SRequest.from_any({"mode": "off", "windows_fixed": False}).windows_fixed is False
     raises(lambda: c2s.C2SRequest.from_any({"mode": "off", "windows_fixed": True}), match="windows_fixed")
     raises(lambda: c2s.C2SRequest.from_any({**clean, "windows_fixed": "yes"}), match="windows_fixed")
     assert "windows_fixed" in c2s._REQUEST_KEYS
+
+
+def test_fixed_windows_take_the_stage_middle_forward():
+    """`windows_fixed` on the 15 s clean run's full-grid stage: every one of its 19 forwards gets forward 39's window
+    (107, 12, 21), the 10th of the stage; a dense middle makes the stage dense; one forward is its own middle."""
+    _need_torch()
+    c2s = _load("c2s_minimax_h3")
+    fixed, chosen = c2s.fix_stage_windows(list(STAGE_WINDOWS))
+    assert chosen == (107, 12, 21) and fixed == [(107, 12, 21)] * 19 and STAGE_WINDOWS[9] == chosen
+    assert c2s.fix_stage_windows([None, (1, 1, 1), None]) == ([(1, 1, 1)] * 3, (1, 1, 1))
+    assert c2s.fix_stage_windows([(1, 1, 1), None, (2, 2, 2)]) == ([None, None, None], None)
+    assert c2s.fix_stage_windows([(2, 2, 2)]) == ([(2, 2, 2)], (2, 2, 2))
+    assert c2s.fix_stage_windows([]) == ([], None)
+    assert STAGE_WINDOWS == list(STAGE_WINDOWS)  # untouched
 
 
 def pytest_approx(values):
@@ -753,8 +736,9 @@ def pytest_approx(values):
 
 class _StandIn:
     """The mixin on a pipeline object made without its constructor (as the references test does), with a fabricated
-    `_denoise` that keeps the real one's step-cache contract: one cache per call, built from the request's
-    setting (else the variable), its report on `last_step_cache_report`, nothing when there is no setting."""
+    `_denoise` that keeps the real one's step-cache contract: one cache per call, built from the setting `__call__`
+    resolved (the request's argument, else the variable), its report on `last_step_cache_report`, nothing when
+    there is no setting."""
 
     SEED = 3
     FRAMES = 37  # 5 s
@@ -771,9 +755,7 @@ class _StandIn:
         self, pipe, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
     ):
         pipe.last_step_cache_report = None
-        setting = pipe._step_cache_setting
-        if setting is None:
-            setting = self.sc.step_cache_setting_from_env({})
+        setting = pipe._step_cache_setting  # `__call__` resolved the argument, else the variable, before the call
         steps = int(scheduler.timesteps.numel())
         self.calls.append({"grid": pipe._c2s.grid, "steps": steps, "setting": setting})
         if setting is not None:
@@ -868,13 +850,7 @@ def test_mixin_one_cache_per_stage_and_no_hook_without_a_setting():
     _need_ttnn()
     stand_in = _StandIn()
     mod = stand_in.mod
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "decode": "none",
-    }
+    clean = clean_request(noise="coupled", decode="none")
     canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
     with stand_in.patched():
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
@@ -914,16 +890,13 @@ def test_mixin_windows_fixed_holds_one_window_over_the_full_grid_stage():
     _need_ttnn()
     stand_in = _StandIn()
     mod = stand_in.mod
-    windowed = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "eta": 0.7,
-        "temporal": {"A": TEMPORAL[0], "beta": TEMPORAL[1]},
-        "window": {"floor": list(WINDOW_FLOOR)},
-        "decode": "none",
-    }
+    windowed = clean_request(
+        noise="coupled",
+        eta=0.7,
+        temporal={"A": TEMPORAL[0], "beta": TEMPORAL[1]},
+        window={"floor": list(WINDOW_FLOOR)},
+        decode="none",
+    )
     canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
     with stand_in.patched():
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)

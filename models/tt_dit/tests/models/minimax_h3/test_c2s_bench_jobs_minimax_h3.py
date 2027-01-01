@@ -30,7 +30,6 @@ except ImportError:  # the plain-script run on a machine without pytest
     pytest = None
 
 HERE = Path(__file__).resolve().parent
-_AS_SCRIPT = False  # set by the plain-script runner below; then no pytest and no ttnn are touched
 
 
 def _local_module(name: str):
@@ -51,21 +50,16 @@ def _local_module(name: str):
 
 J = _local_module("c2s_bench_jobs")
 S = _local_module("c2s_cpu_test_support")
-_Skip, raises = S.Skip, S.raises
+raises, skip = S.raises, S.skip
 
-
-def skip(reason: str):
-    if pytest is not None and not _AS_SCRIPT:
-        pytest.skip(reason)
-    raise _Skip(reason)
-
-
-# The job keys before the conditioning inputs were added (older job files use only these).
-_OLD_JOB_KEYS = {
+# The job keys: the request's (`C2SRequest`: mode, grid, stages, the mode c2s keys, the attention keys, start
+# states), the harness's own, and this module's conditioning and step-cache keys.
+JOB_KEYS = {
     "name", "prompt", "seed", "steps", "duration_s", "aspect", "mode", "grid", "stages", "decode", "audio_noise",
-    "warm", "dump_latents", "delete_y4m", "clip", "note", "spatial", "delta", "grids", "noise", "eta", "temporal",
-    "window", "apply_windows", "max_masks", "attn_window", "attn_windows", "windows", "attn_force_sparse",
+    "warm", "dump_latents", "delete_y4m", "clip", "note", "preset", "spatial", "delta", "grids", "noise", "eta",
+    "temporal", "window", "apply_windows", "max_masks", "attn_window", "attn_windows", "windows", "attn_force_sparse",
     "attn_dense_above", "handover", "stage_forwards", "retime", "start", "dump_states", "pipeline", "sol_density",
+    "image", "last_image", "references", "assets_dir", "ref_pool", "vsa_coarse", "step_cache", "windows_fixed",
 }  # fmt: skip
 
 ASSETS = "/assets"
@@ -87,16 +81,13 @@ FLASH_SNAPSHOT = (
 PDD_EXPORT = "/weights/FastVideo-FastH3-Omni-8-Step-V1"
 FLASH = {"class": "flash", "flash_path": FLASH_SNAPSHOT}
 PDD = {"class": "pdd", "pdd_export_dir": PDD_EXPORT}
-CLEAN = {
-    "mode": "c2s",
-    "spatial": {"A": 40.81406110037094, "beta": 1.9691963311140177},
-    "temporal": {"A": 2.684677, "beta": 1.017587},
-    "delta": 0.002,
-    "eta": 0.7,
-    "noise": "coupled",
-    "attn_dense_above": {"24x42": 0.75, "20x35": 0.6},
-    "window": {"floor": [17, 12, 21]},
-}
+CLEAN = S.clean_request(
+    temporal={"A": S.TEMPORAL[0], "beta": S.TEMPORAL[1]},
+    eta=0.7,
+    noise="coupled",
+    attn_dense_above={"24x42": 0.75, "20x35": 0.6},
+    window={"floor": list(S.WINDOW_FLOOR)},
+)
 
 
 def _write(tmp_path: Path, name: str, spec) -> Path:
@@ -112,19 +103,8 @@ def _ref_job(name: str, references: list, **extra) -> dict:
 # ---------------------------------------------------------------------------------------------------- the key sets
 
 
-def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
-    assert _OLD_JOB_KEYS <= set(J.JOB_KEYS)
-    assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {
-        "image",
-        "last_image",
-        "references",
-        "assets_dir",
-        "ref_pool",
-        "vsa_coarse",
-        "step_cache",
-        "windows_fixed",
-        "preset",
-    }
+def test_job_keys():
+    assert set(J.JOB_KEYS) == JOB_KEYS
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
     assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"}
     assert set(J.C2S_REFERENCE_CLASSES) <= set(J.PIPELINE_CLASSES)
@@ -735,7 +715,7 @@ def test_cache_check_with_fabricated_files(tmp_path):
 
 
 def _harness():
-    if _AS_SCRIPT or pytest is None:
+    if S.AS_SCRIPT or pytest is None:
         skip("the harness needs the tree (a package context) and ttnn")
     pytest.importorskip("ttnn")
     from . import test_c2s_bench_minimax_h3 as harness

@@ -231,6 +231,9 @@ class DBCache:
         second last) on every device and leaves the rest out: for a model whose padding rows are never
         written (an eager runtime-rows path), where a NaN left there would reach a masked sum.
         """
+        if diff_mask is not None and diff_rows is not None:
+            msg = "give diff_mask or diff_rows, not both: the rows cut would not match the mask"
+            raise ValueError(msg)
         if self._gate is None:
             self._context.mark_step_begin()
             self._gate = self._context.gate(0)

@@ -92,8 +92,7 @@ from ...models.transformers.minimax_h3.step_cache_minimax_h3 import (
     H3StepCache,
     StepCacheSetting,
     measured_rows,
-    step_cache_setting,
-    step_cache_setting_from_env,
+    resolve_step_cache_setting,
     valid_rows_mask,
 )
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
@@ -876,13 +875,27 @@ def ref2va_layout_from_inputs(
     return layout, video_grid, segments_from_layout(layout, reference_condition_spec(prepared), video_grid)
 
 
+def keyframe_sources(image, last_image) -> tuple[tuple[str, ...], list[Image.Image]]:
+    """The anchors of an `fl2va` request in packed order (`"first"`, `"last"`) and their source images,
+    EXIF-transposed and RGB before anything else. `prepare_keyframe_image` does neither, and both matter: a phone
+    photo carries its rotation in EXIF and would encode sideways, and a palette or RGBA PNG would reach
+    `normalize_keyframe_pixels`'s channel permute with the wrong channel count. The reference's setup block does
+    both here too."""
+    anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
+    sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
+    return anchors, sources
+
+
+def prepare_keyframes(sources: Sequence[Image.Image], height: int, width: int) -> list[Image.Image]:
+    """The keyframes at the canvas. `stretch` keys on position in the list, not on the anchor name: the FIRST
+    keyframe given is the geometry anchor and is stretched to the canvas, and any later one is cover-cropped to
+    follow it. So a lone `last_image` is stretched. That is the reference's behaviour and it looks like a bug until
+    you see the `last`-only case pass."""
+    return [prepare_keyframe_image(k, height, width, stretch=(i == 0)) for i, k in enumerate(sources)]
+
+
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
-
-    # The step cache of the request being served (`__call__`'s `step_cache`) and what the last `_denoise` call's cache
-    # did (None when it ran without one). Class defaults, so an object made without the constructor has them too.
-    _step_cache_setting: StepCacheSetting | None = None
-    last_step_cache_report: dict | None = None
 
     def __init__(
         self,
@@ -1022,8 +1035,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n = StateTensor()
         # True during `warmup`, whose output is discarded.
         self._warming = False
-        self._step_cache_setting = None
-        self.last_step_cache_report = None
+        # The step cache of the request being served (`__call__`'s `step_cache`) and what the last `_denoise` call's
+        # cache did (None when it ran without one).
+        self._step_cache_setting: StepCacheSetting | None = None
+        self.last_step_cache_report: dict | None = None
         # One repository holds both partitions -- `transformer/` for t2va/fl2va and
         # `transformer_ref/` for ref2va -- with byte-identical `config.json`, so only the
         # weights differ. Fixed at construction because each is 62 GB and switching would
@@ -2332,7 +2347,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `warmup`, `max_consecutive`, `taylorseer`, or a `StepCacheSetting`; a threshold of 0 is off). Left out,
         MINIMAX_H3_STEP_CACHE decides, as a threshold alone; unset, every step computes and nothing is hooked in.
         """
-        self._step_cache_setting = step_cache_setting(step_cache)
+        self._step_cache_setting = resolve_step_cache_setting(step_cache)
         try:
             return self._generate(
                 prompt,
@@ -2404,12 +2419,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError("num_frames may only be left to the references, and only for ref2va")
 
         # 1. Setup: keyframes, canvas, frame alignment and the derived latent geometry.
-        # EXIF-transpose and RGB before anything else. `prepare_keyframe_image` does neither, and both
-        # matter: a phone photo carries its rotation in EXIF and would encode sideways, and a palette or
-        # RGBA PNG would reach `normalize_keyframe_pixels`'s channel permute with the wrong channel
-        # count. The reference's setup block does both here too.
-        keyframe_anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
-        sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
+        keyframe_anchors, sources = keyframe_sources(image, last_image)
 
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
@@ -2424,11 +2434,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
 
-        # `stretch` keys on position in the list, not on the anchor name: the FIRST keyframe given is
-        # the geometry anchor and is stretched to the canvas, and any later one is cover-cropped to
-        # follow it. So a lone `last_image` is stretched. That is the reference's behaviour and it looks
-        # like a bug until you see the `last`-only case pass.
-        keyframes = [prepare_keyframe_image(k, height, width, stretch=(i == 0)) for i, k in enumerate(sources)]
+        keyframes = prepare_keyframes(sources, height, width)
         flavor = "t2va" if not keyframes else ("fl2va" if image is not None else "fl2va_last_frame")
         self._log(
             f"{flavor} {width}x{height}, {num_frames} frames ({num_frames / MINIMAX_H3_FPS:.2f} s), "
@@ -3347,13 +3353,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         vsa_geometry: MiniMaxH3VSAGeometry | None,
         steps: int,
     ) -> H3StepCache | None:
-        """This denoise's step cache (`step_cache_minimax_h3`) when the request's `step_cache` argument, else
-        MINIMAX_H3_STEP_CACHE, turns it on; None otherwise, and in the warm-up (its forced lengths are nobody's
-        request). The change is measured under a mask of the rung's packed rows on the bucketed path and on the rows
-        every shard holds on the dynamic-length path; a traced, multi-host or VSA denoise is refused."""
+        """This denoise's step cache (`step_cache_minimax_h3`, whose docstring has the measure rules and the refusals)
+        when the request turned it on (`__call__` resolved its `step_cache` argument, else MINIMAX_H3_STEP_CACHE);
+        None otherwise, and in the warm-up (its forced lengths are nobody's request)."""
         setting = self._step_cache_setting
-        if setting is None:
-            setting = step_cache_setting_from_env()
         if setting is None or self._warming:
             return None
         if self.trace_denoise or ttnn.using_distributed_env():

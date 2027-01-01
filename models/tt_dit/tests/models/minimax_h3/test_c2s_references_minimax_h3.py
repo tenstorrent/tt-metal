@@ -21,23 +21,16 @@ import ast
 import importlib
 import importlib.util
 import math
-import os
 import sys
 import types
 from pathlib import Path
 
 try:
-    import pytest
-except ImportError:  # the plain-script run on a machine without pytest
-    pytest = None
-
-try:
     import torch
-except ImportError:  # the Mac: the standard-library group only
+except ImportError:  # no torch here: the standard-library group only
     torch = None
 
 HERE = Path(__file__).resolve().parent
-_AS_SCRIPT = False  # set by the plain-script runner below
 
 
 def _local_module(name: str):
@@ -57,29 +50,12 @@ def _local_module(name: str):
 
 
 S = _local_module("c2s_cpu_test_support")
-_Skip, raises, _load, _source, _module_constants = S.Skip, S.raises, S.load_module, S.source, S.module_constants
-TREE_ROOT, shifted, clean_config = S.TREE_ROOT, S.shifted, S.clean_config
+raises, _load, _source, _module_constants = S.raises, S.load_module, S.source, S.module_constants
+skip, _need_torch, _need_ttnn = S.skip, S.need_torch, S.need_ttnn
+TREE_ROOT, shifted, clean_config, clean_request = S.TREE_ROOT, S.shifted, S.clean_config, S.clean_request
 SPATIAL, TOKEN_GRIDS, FULL_LATENT, LATENT_GRIDS = S.SPATIAL, S.TOKEN_GRIDS, S.FULL_LATENT, S.LATENT_GRIDS
 CHANNELS, PATCH, VIDEO_SHIFT, AUDIO_SHIFT = S.CHANNELS, S.PATCH, S.VIDEO_SHIFT, S.AUDIO_SHIFT
 FLASH_RAW_GRID, HYPERFLOW_RAW_GRID = S.FLASH_RAW_GRID, S.HYPERFLOW_RAW_GRID
-
-
-def skip(reason: str):
-    if pytest is not None and not _AS_SCRIPT:
-        pytest.skip(reason)
-    raise _Skip(reason)
-
-
-def _need_torch():
-    if torch is None:
-        skip("torch is not installed here (the torch group runs on the host's venv)")
-
-
-def _need_ttnn():
-    """The ttnn group runs under pytest in the tree only (never in a plain-script run or with C2S_NO_TTNN=1)."""
-    if _AS_SCRIPT or os.environ.get("C2S_NO_TTNN"):
-        skip("the ttnn group runs under pytest in the tree (C2S_NO_TTNN or a plain-script run: ttnn is not imported)")
-    pytest.importorskip("ttnn")
 
 
 # --------------------------------------------------------------------------------------------- served sizes
@@ -693,7 +669,7 @@ def test_c2s_request_reference_keys():
     neither."""
     _need_torch()
     c2s = _load("c2s_minimax_h3")
-    base = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}
+    base = clean_request()
     request = c2s.C2SRequest.from_any(base)
     assert request.ref_pool == "stage" and request.vsa_coarse is False
     assert c2s.C2SRequest.from_any({**base, "ref_pool": "none"}).ref_pool == "none"
@@ -949,6 +925,8 @@ class _StandIn:
         pipe._warming = False
         pipe._force_bucket = None
         pipe._force_pad_to = None
+        pipe._step_cache_setting = None
+        pipe.last_step_cache_report = None
         pipe.dynamic_length = True
         pipe.resident_kv_gather_pair = False
         pipe.sp_factor, pipe.tp_factor, pipe.sp_axis = 8, 4, 1
@@ -1112,15 +1090,8 @@ def test_mixin_stand_in_run_with_references():
     _need_ttnn()
     stand_in = _StandIn()
     mod = stand_in.mod
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "decode": "none",
-        "return_latents": True,
-    }
-    null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True}
+    clean = clean_request(noise="coupled", decode="none", return_latents=True)
+    null_plan = clean_request(delta=None, return_latents=True)
     with stand_in.patched():
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
         flash = stand_in.make_pipeline(mod.MiniMaxH3C2SFlashPipeline, flash_layout=types.SimpleNamespace(gate=0.25))
@@ -1227,21 +1198,8 @@ def test_pdd_stand_in_hooks():
         transformer_component="transformer_ref", vsa_sparsity=0.9, vsa_tile_size=128, vsa_ref_keep_rate=0.1,
     )  # fmt: skip
     heads = [(f"video head {i}", f"audio head {i}") for i in range(8)]
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "noise": "coupled",
-        "decode": "none",
-        "return_latents": True,
-    }
-    null_plan = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": None,
-        "return_latents": True,
-        "vsa_coarse": True,
-    }
+    clean = clean_request(noise="coupled", decode="none", return_latents=True)
+    null_plan = clean_request(delta=None, return_latents=True, vsa_coarse=True)
     with stand_in.patched():
         pdd = stand_in.make_pipeline(mod.MiniMaxH3C2SPDDPipeline, pdd=contract, _pdd_heads=heads)
         assert pdd._c2s_default_num_inference_steps() == 9 and pdd.c2s_references and pdd.c2s_vsa_full_grid
@@ -1320,13 +1278,7 @@ def test_first_stage_rows_follow_the_grid_the_base_call_built():
     stand_in = _StandIn()
     mod, packing, spectral = stand_in.mod, stand_in.packing, stand_in.spectral
     frames, audio_latents = _StandIn.FRAMES, _StandIn.AUDIO
-    clean = {
-        "mode": "c2s",
-        "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]},
-        "delta": 0.002,
-        "decode": "none",
-        "return_latents": True,
-    }
+    clean = clean_request(decode="none", return_latents=True)
     canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
 
     def rows_at(grid):

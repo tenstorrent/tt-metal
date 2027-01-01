@@ -136,6 +136,11 @@ def aligned_sigma(sigma: float, r: float) -> float:
     return sigma * kappa(sigma, r)
 
 
+def shift_sigma(u: float, shift: float) -> float:
+    """One raw sigma ``u`` through the H3 scheduler's shift: ``shift * u / (1 + (shift - 1) * u)``."""
+    return shift * u / (1.0 + (shift - 1.0) * u)
+
+
 def shifted_sigmas(num_points: int, shift: float) -> List[float]:
     """``linspace(1, 0, num_points)`` pushed through ``shift * u / (1 + (shift - 1) * u)``: the H3 scheduler's
     grid (video shift 12, audio shift 3), here in float64. The scheduler itself works in float32; pass its
@@ -147,7 +152,7 @@ def shifted_sigmas(num_points: int, shift: float) -> List[float]:
     out = []
     for i in range(num_points):
         u = 1.0 - i / (num_points - 1)
-        out.append(shift * u / (1.0 + (shift - 1.0) * u))
+        out.append(shift_sigma(u, shift))
     return out
 
 
@@ -804,12 +809,11 @@ H3_PREFIX_ROWS = 1245  # 39 text tokens + 2 x 603 audio latents of the baseline 
 H3_SIGMA_POINTS = 50
 H3_VIDEO_SHIFT = 12.0
 
-# Named settings (``--preset`` here; the request key ``preset`` of the H3 pipeline's mode c2s, which fills its request
-# keys from these: ``c2s_minimax_h3.C2S_PRESETS``). ``h3`` is the measured H3 setting and the one to use: the spatial
-# and temporal power laws fitted on the served latents, the delta / eta and the window floor of the device runs.
-# ``paper-wan`` is the C2S paper's WAN 2.2 setting (its Tables S1 / S2: constants, delta, eta; no window floor),
-# for comparison only: those constants are another model's.
-C2S_PRESETS = {
+# The laws behind the named settings (``--preset`` here; the request key ``preset`` of the H3 pipeline's mode c2s
+# builds its keys from these: ``c2s_minimax_h3.C2S_PRESETS``): ``h3``, the spatial and temporal power laws fitted on
+# the served latents with the delta / eta and the window floor of the device runs; ``paper-wan``, the C2S paper's WAN
+# 2.2 setting (its Tables S1 / S2; no window floor), for comparison only.
+C2S_PRESET_LAWS = {
     "h3": {
         "spatial": (40.81406110037094, 1.9691963311140177),
         "temporal": (2.684677, 1.017587),
@@ -825,7 +829,6 @@ C2S_PRESETS = {
         "window_floor": None,
     },
 }
-C2S_DEFAULT_PRESET = "h3"
 _UNSET = object()  # a command-line option not given (so a preset's value may fill it; "none" given is a value)
 
 
@@ -847,10 +850,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument(
         "--preset",
-        choices=sorted(C2S_PRESETS),
+        choices=sorted(C2S_PRESET_LAWS),
         default=None,
-        help="a named setting: 'h3' (the measured H3 setting, the one to use) or 'paper-wan' (the paper's WAN 2.2 "
-        "constants, delta 0.005, eta 0.1, no floor); the options below override its values",
+        help="a named setting (c2s_minimax_h3.C2S_PRESETS): 'h3', the measured H3 setting, or 'paper-wan', the paper's "
+        "WAN 2.2 setting for comparison; the options below override its values",
     )
     parser.add_argument("--A", type=float, default=None, help="spatial power law A (cycles per short side)")
     parser.add_argument("--beta", type=float, default=None, help="spatial power law exponent")
@@ -888,7 +891,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--json", action="store_true", help="print the plan as JSON instead of the table")
     args = parser.parse_args(argv)
 
-    preset = None if args.preset is None else C2S_PRESETS[args.preset]
+    preset = None if args.preset is None else C2S_PRESET_LAWS[args.preset]
     if (args.A is None) != (args.beta is None):
         parser.error("--A and --beta go together")
     if args.A is not None:
@@ -896,7 +899,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     elif preset is not None:
         spatial = PowerLaw(*preset["spatial"])
     else:
-        parser.error("give --A and --beta, or --preset %s" % " | ".join(sorted(C2S_PRESETS)))
+        parser.error("give --A and --beta, or --preset %s" % " | ".join(sorted(C2S_PRESET_LAWS)))
     if (args.tA is None) != (args.tbeta is None):
         parser.error("--tA and --tbeta go together")
     if args.tA is not None:
@@ -935,7 +938,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     if args.raw_sigmas is not None:
         raw = [float(v) for v in args.raw_sigmas.split(",") if v.strip()]
-        sigmas = [args.shift * u / (1.0 + (args.shift - 1.0) * u) for u in raw]
+        sigmas = [shift_sigma(u, args.shift) for u in raw]
         points_text = f"{len(sigmas)} sigma points from the raw grid {raw}"
     else:
         sigmas = shifted_sigmas(args.steps, args.shift)

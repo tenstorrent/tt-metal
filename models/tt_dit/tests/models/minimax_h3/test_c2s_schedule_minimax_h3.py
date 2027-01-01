@@ -12,7 +12,7 @@ No device. What is pinned:
 * the formulas against numbers worked out earlier from the papers;
 * the plan invariants on H3's own schedule and grids;
 * the default cost model against the table it was taken from;
-* the two named settings of the command line (``C2S_PRESETS``): ``h3``, the measured H3 setting and the one to
+* the two named settings of the command line (``C2S_PRESET_LAWS``): ``h3``, the measured H3 setting and the one to
   use, and ``paper-wan``, the paper's WAN 2.2 setting for comparison.
 
 The constants named ``IMAGE_*``, ``VIDEO_*`` and the two rule functions are inputs of this test that belong
@@ -29,6 +29,7 @@ import torch
 from ....pipelines.minimax_h3 import c2s_schedule as c2s
 from ....pipelines.minimax_h3.c2s_schedule import C2SConfig, H3CostModel, PowerLaw, build_plan
 from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+from .c2s_cpu_test_support import HYPERFLOW_RAW_GRID, SPATIAL, VIDEO_SHIFT, shifted
 
 PAGE = json.loads((Path(__file__).parent / "c2s_page_schedules.json").read_text(encoding="utf-8"))
 
@@ -484,7 +485,7 @@ def test_build_plan_argument_checks(expect_error):
 
 # Constants of other models (paper Table S1), used only to exercise the rules. H3's own fitted law (the `h3`
 # preset) is used in sections 6 and 7.
-H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
+H3_SPATIAL = PowerLaw(*SPATIAL)
 H3_CASES = {
     "wan-delta0.005": dict(spatial=WAN_SPATIAL, delta=0.005, grids=H3_GRIDS),
     "wan-delta0.1": dict(spatial=WAN_SPATIAL, delta=0.1, grids=H3_GRIDS),
@@ -775,8 +776,8 @@ def test_predict_with_windows_a_custom_model_and_overrides(expect_error):
 
 
 def _preset_config(name, **overrides):
-    """A preset of the command line (`c2s.C2S_PRESETS`) as a config on H3's four grids."""
-    laws = c2s.C2S_PRESETS[name]
+    """A preset of the command line (`c2s.C2S_PRESET_LAWS`) as a config on H3's four grids."""
+    laws = c2s.C2S_PRESET_LAWS[name]
     settings = dict(
         spatial=PowerLaw(*laws["spatial"]),
         temporal=PowerLaw(*laws["temporal"]),
@@ -792,8 +793,8 @@ def _preset_config(name, **overrides):
 def test_presets_are_the_measured_h3_setting_and_the_paper_wan_setting():
     """`h3` (the default to use) holds H3's fitted laws with the clean delta, eta and window floor; `paper-wan` holds
     the page's WAN 2.2 constants, delta and eta with no floor."""
-    assert sorted(c2s.C2S_PRESETS) == ["h3", "paper-wan"] and c2s.C2S_DEFAULT_PRESET == "h3"
-    h3, wan = c2s.C2S_PRESETS["h3"], c2s.C2S_PRESETS["paper-wan"]
+    assert sorted(c2s.C2S_PRESET_LAWS) == ["h3", "paper-wan"]
+    h3, wan = c2s.C2S_PRESET_LAWS["h3"], c2s.C2S_PRESET_LAWS["paper-wan"]
     assert set(h3) == set(wan) == {"spatial", "temporal", "delta", "eta", "window_floor"}
     assert PowerLaw(*h3["spatial"]) == H3_SPATIAL and h3["temporal"] == (2.684677, 1.017587)
     assert (h3["delta"], h3["eta"], h3["window_floor"]) == (0.002, 0.7, (17, 12, 21))
@@ -891,13 +892,9 @@ def test_command_line_presets_give_their_plans(capsys, expect_error):
 
 # ------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
 
-# The HyperFlow 8-step adapter's header grid and the FastH3 4-step ladder (raw, before the video shift of 12).
-HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
+# The FastH3 4-step ladder (raw, before the video shift of 12); the HyperFlow 8-step adapter's header grid is the
+# test support's `HYPERFLOW_RAW_GRID`.
 FASTH3_RAW_LADDER = (0.999, 0.749, 0.5, 0.25, 0.0)
-
-
-def _shifted(raw, shift=12.0):
-    return [shift * u / (1.0 + (shift - 1.0) * u) for u in raw]
 
 
 @pytest.mark.parametrize(
@@ -912,7 +909,7 @@ def _shifted(raw, shift=12.0):
 def test_student_grids_plan_short_stages(name, raw, delta, counts):
     """A plan on a student's fixed grid: the same step count and schedule (the paper's recipe for a distilled model),
     stages of one forward included, the last stage on the full grid."""
-    sigmas = _shifted(raw)
+    sigmas = shifted(raw, VIDEO_SHIFT)
     config = C2SConfig(spatial=H3_SPATIAL, delta=delta, eta=0.7, grids=H3_GRIDS, window_floor=(17, 12, 21))
     plan = build_plan(sigmas, H3_FULL, config)
     assert plan.sigmas == tuple(sigmas) and len(plan.forwards) == len(raw) - 1
@@ -930,8 +927,8 @@ def test_student_grids_plan_short_stages(name, raw, delta, counts):
 def test_plan_without_retime_runs_every_forward_at_its_scheduled_sigma(source):
     sigmas = {
         "h3-50": c2s.shifted_sigmas(50, 12.0),
-        "hyperflow": _shifted(HYPERFLOW_RAW_GRID),
-        "fast": _shifted(FASTH3_RAW_LADDER),
+        "hyperflow": shifted(HYPERFLOW_RAW_GRID, VIDEO_SHIFT),
+        "fast": shifted(FASTH3_RAW_LADDER, VIDEO_SHIFT),
     }[source]
     settings = dict(spatial=H3_SPATIAL, delta=0.002, eta=0.7, grids=H3_GRIDS, window_floor=(17, 12, 21))
     retimed = build_plan(sigmas, H3_FULL, C2SConfig(**settings))
@@ -992,6 +989,6 @@ def test_command_line_raw_sigmas_and_no_retime(capsys):
     assert "retime off" in out and "not re-timed" in out and "(aligned from" not in out
     assert c2s.main(args + ["--no-retime", "--json"]) == 0
     data = json.loads(capsys.readouterr().out)
-    plan = build_plan(_shifted(HYPERFLOW_RAW_GRID), H3_FULL, _preset_config("h3", retime=False))
+    plan = build_plan(shifted(HYPERFLOW_RAW_GRID, VIDEO_SHIFT), H3_FULL, _preset_config("h3", retime=False))
     assert data == json.loads(json.dumps(plan.to_dict()))
     assert [s["count"] for s in data["stages"]] == [4, 1, 3] and data["config"]["retime"] is False
