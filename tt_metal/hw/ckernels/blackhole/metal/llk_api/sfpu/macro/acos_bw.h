@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 #include <limits>
 
@@ -33,9 +32,6 @@ private:
     static constexpr std::int32_t infinity_bits = 0x7f800000;
     // A BF16 word as Dest holds it: exponent in bits 7:0.
     static constexpr std::uint32_t dest_bf16_exponent = 0x00ff;
-
-    // The row loop stays rolled, one row per trip, as do the faces.
-    static constexpr std::size_t unrolled_vectors = 0;
 
     /// Wormhole only: Blackhole stores a NaN product as its multiply gives it.
     [[gnu::always_inline]] static void canonicalize_product(sfpi::vFloat&, const sfpi::vFloat) {}
@@ -77,15 +73,13 @@ public:
         assert_dest_index_valid<sync>(grad);
         SAN_HOOK(unsupported());
 
-        constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(unrolled_vectors).create();
-
         // Loaded once per tile: the row only reads them. It has three registers to spare; rsqrt_c1 and rsqrt_c0 stay
         // per-row loads, as in a register either makes Wormhole wait after the multiply that feeds it.
         const sfpi::vInt seed = rsqrt_seed_bits;
         const sfpi::vInt infinity = infinity_bits;
         const sfpi::vUInt exponent_mask = dest_bf16_exponent;
 
-        eltwise_binary<shape, padding, options>(
+        eltwise_binary<shape, padding>(
             output,
             input,
             grad,
