@@ -50,8 +50,9 @@ private:
         v_endif;
     }
 
-    /// Wormhole: one row per trip of the row loop; eight rows per trip is slower here.
-    static constexpr std::size_t unrolled_rows = 0;
+    /// Wormhole: two rows per trip of the row loop, so the second replays the first's opening instructions from the
+    /// replay buffer; eight rows per trip is slower here.
+    static constexpr std::size_t unrolled_rows = 2;
 
 public:
     /**
