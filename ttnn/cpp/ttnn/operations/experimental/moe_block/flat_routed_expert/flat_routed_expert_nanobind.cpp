@@ -52,8 +52,18 @@ nb::dict plan_dict(const FlatRoutedExpertPlan& p) {
     d["gate_up_row_passes"] = p.gate_up_row_passes && !p.gate_up_full_sync;
     d["column_groups_per_weight_slot"] = p.column_groups_per_weight_slot;
     d["units_per_core"] = p.units_per_core;
+    d["down_projection_k_split"] = p.down_projection_k_split;
+    d["down_projection_k_split_summary"] = p.down_projection_k_split_summary;
+    d["down_k_tiles"] = p.down_k_tiles;
+    d["down_k_first"] = p.down_k_first;
+    d["down_writers"] = p.down_writers;
+    d["down_out_columns"] = p.down_out_columns;
+    d["down_out_first"] = p.down_out_first;
     d["gate_up_k_blocks"] = p.gate_up_k_blocks;
     d["gate_up_weight_ring_blocks"] = p.gate_up_weight_ring_blocks;
+    d["pin_chunk_sub_blocks"] = p.pin;
+    d["down_weight_ring_experts"] = p.down_weight_ring_experts;
+    d["down_weights_per_load"] = p.down_weights_per_load();
     d["gate_up_col_pass_units"] = p.gate_up_col_pass_units;
     d["down_core_count"] = p.down_cores.size();
     d["down_columns_per_core"] = p.down_columns_per_core;
@@ -100,19 +110,31 @@ void bind_flat_routed_expert(nb::module_& mod) {
                 h buffers, then 2, then fewer sub-block rows).
             x_bf16 (bool): x in bf16 after the tilize (else bfp8, the default).
             h_bf16 (bool): h in bf16 after gate/up (else bfp8, the default).
+            down_projection_k_split (int): down cores in teams of this many that split the intermediate axis (0, the default:
+                the plan's choice from the shape; 1: none). Changes the packed weights; a split needs row-major y.
     )doc")
         .def(
             "__init__",
-            [](FlatLayoutOptions* self, int32_t arena_bytes, bool x_bf16, bool h_bf16) {
-                new (self) FlatLayoutOptions{.arena_bytes = arena_bytes, .x_bf16 = x_bf16, .h_bf16 = h_bf16};
+            [](FlatLayoutOptions* self,
+               int32_t arena_bytes,
+               bool x_bf16,
+               bool h_bf16,
+               uint32_t down_projection_k_split) {
+                new (self) FlatLayoutOptions{
+                    .arena_bytes = arena_bytes,
+                    .x_bf16 = x_bf16,
+                    .h_bf16 = h_bf16,
+                    .down_projection_k_split = down_projection_k_split};
             },
             nb::kw_only(),
             nb::arg("arena_bytes") = -1,
             nb::arg("x_bf16") = false,
-            nb::arg("h_bf16") = false)
+            nb::arg("h_bf16") = false,
+            nb::arg("down_projection_k_split") = FlatLayoutOptions::kAutoDownProjectionKSplit)
         .def_rw("arena_bytes", &FlatLayoutOptions::arena_bytes)
         .def_rw("x_bf16", &FlatLayoutOptions::x_bf16)
         .def_rw("h_bf16", &FlatLayoutOptions::h_bf16)
+        .def_rw("down_projection_k_split", &FlatLayoutOptions::down_projection_k_split)
         .def("key", &FlatLayoutOptions::key)
         .def("__repr__", [](const FlatLayoutOptions& o) { return "FlatLayoutOptions(" + o.str() + ")"; })
         .def("__eq__", [](const FlatLayoutOptions& a, const FlatLayoutOptions& b) { return a == b; });
@@ -205,15 +227,16 @@ void bind_flat_routed_expert(nb::module_& mod) {
             token_index (ttnn.Tensor, optional): [1, rows] uint32 ROW_MAJOR DRAM; flat row r reads x row
                 token_index[r] (x is then e.g. the all-gathered tokens); y has token_index's rows.
             x_pages_per_row (int): x stores each token row as this many consecutive pages.
-            y_row_major (bool): y as row-major bf16 [rows, H], pack-untilized on the down cores.
-            down_fp32 (bool): accumulate the down projection in fp32 DEST.
+            y_row_major (bool): y as row-major bf16 [rows, H], pack-untilized on the down cores (the default; else bfp8
+                tiles, which a down projection K split cannot write).
+            down_fp32 (bool): accumulate the down projection in fp32 DEST (the default).
             math_fidelity (int): the expert matmuls' fidelity (0 LoFi: exact for bfp4 weights; 2 HiFi2 for bfp8).
             layout (FlatLayoutOptions): the layout / program choices; must match the plan the weights were laid out
                 with.
             output (ttnn.Tensor, optional): a preallocated y.
 
         Returns:
-            ttnn.Tensor: y [rows, H] bfp8 TILE (bf16 ROW_MAJOR with y_row_major), written at the active experts'
+            ttnn.Tensor: y [rows, H] bf16 ROW_MAJOR (bfp8 TILE without y_row_major), written at the active experts'
             rows.
         )doc",
         &flat_routed_expert,
@@ -231,8 +254,8 @@ void bind_flat_routed_expert(nb::module_& mod) {
         nb::arg("pin") = 1,
         nb::arg("token_index") = nb::none(),
         nb::arg("x_pages_per_row") = 1,
-        nb::arg("y_row_major") = false,
-        nb::arg("down_fp32") = false,
+        nb::arg("y_row_major") = true,
+        nb::arg("down_fp32") = true,
         nb::arg("math_fidelity") = 0,
         nb::arg("layout") = FlatLayoutOptions{},
         nb::arg("output") = nb::none());

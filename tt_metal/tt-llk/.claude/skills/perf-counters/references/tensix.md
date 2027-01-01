@@ -106,20 +106,11 @@ LLK_PERF_L1_CLIENT_SEL=41 bash .claude/scripts/run_test.sh run --worktree "$PWD"
   --test perf_matmul_quasar.py --perf --perf-counters --run-tag mm-l1c41
 ```
 
-- `--perf-counters` builds the WC variant (`-DPERF_COUNTERS_COMPILED`);
-  `--dump-perf-counters` also writes raw counts.
 - `LLK_PERF_L1_MUX_GROUP` (0-1 WH, 0-5 BH) and `LLK_PERF_L1_CLIENT_SEL`
   (Quasar) are compiled into the ELFs, so each value needs its own build. The
   readout fails if the group in L1 differs from the one requested.
-- In the kernel, `START_PERF_MEASURE("INIT")` and
-  `START_PERF_MEASURE("TILE_LOOP")` open a counted zone. Counters are armed
-  before the zone starts and frozen after it ends, so `ref_cnt` is longer than
-  the zone's wall clock.
-- Window per run type: the pack thread arms; `L1_TO_L1` freezes after the exit
-  rendezvous, the isolate run types freeze on the measured thread right after
-  its zone ends (`exit_barrier_for` in `tests/helpers/include/counters.h`).
 
-More in [llk-harness.md](llk-harness.md).
+Options, zones and the counter window per run type: [llk-harness.md](llk-harness.md).
 
 ## Outputs
 
@@ -132,10 +123,7 @@ More in [llk-harness.md](llk-harness.md).
   (`tt_metal/hw/inc/internal/profiler/perf_counters.hpp`). Quasar rows are per
   NEO with `risc_type` `QUASAR_NEO<n>`; `l1_client` records are named
   `L1_CLIENT_<PORT>_<EVENT>`.
-- LLK: metric columns `<RUN_TYPE>_<stat>(<metric key>)` in `<module>.csv`;
-  raw counts in `<module>.counters.csv`. `tests/python_tests/helpers/counters.py`
-  `read_counters()` returns `zone, bank, counter_name, counter_id, cycles,
-  count, l1_mux`.
+- LLK: [llk-harness.md](llk-harness.md), "Outputs".
 
 ## How to read it
 
@@ -161,26 +149,16 @@ metrics (full catalogue: `hardware_reference.md`, "Derived Metrics Reference"):
 | `unpacker_l1_eff_ratio` | L1 unpacker 0 grant / UNPACK0 busy | above 1: ample L1 bandwidth |
 | `noc_vs_compute_balance_pct` | NoC ring 0 traffic / (ring 0 + FPU_COUNTER) | above 50 % NoC-bound |
 
-- `*_pct` is a fraction of a total, bounded 0-100. `*_ratio` crosses domains or
-  sums overlapping events; it can exceed 1 and the excess is the signal.
 - Quasar stall reasons have rate rows (reason / instrn cycles) and share rows
   (reason / sum of captured reasons; needs at least two captured).
 - `L1_*_NOC_RING*_INCOMING` counts requests other cores make to this L1. The
   data of a DRAM read this core issued returns on the OUTGOING interface, so
   INCOMING stays 0 when each core reads its own data.
-- The older labels `Unpacker0 Write Efficiency (%)`, `Unpacker1 Write
-  Efficiency (%)` and `Unpacker Write Efficiency (%)` are gone from the
-  catalogue: the two older report paths divided different counters. Each old
-  column is the product of `Unpacker-to-Math Data Flow (srcA)` / `(srcB)` and
-  the SrcA / SrcB Write Actual Efficiency, the third their mean
-  (`hardware_reference.md`, older label table).
+- Reports from before the shared catalogue have `Unpacker<n> Write Efficiency
+  (%)` columns; `hardware_reference.md` (older label table) maps them.
 
 ## What you can do with it
 
-- Compute-to-Unpack Ratio below 1 with high unpacker busy: the kernel is
-  unpack-bound, so unpack is where cycles can be won. Above 1: math is the
-  limit.
-- Math-to-Pack Handoff Efficiency above 1: the packer is the handoff bottleneck.
 - Low Math Pipeline Utilization: split the cause into data hazard, scoreboard and
   SrcA / SrcB valid waits, then fix that wait.
 - High SrcA / SrcB overwrite-blocked rate on Blackhole: unpacker-to-source
@@ -197,18 +175,10 @@ metrics (full catalogue: `hardware_reference.md`, "Derived Metrics Reference"):
 - Some live counters read 0 on every swept op (for example the TRISC1 unpack
   path, `MOVE` class, `WAITING_FOR_SRCA/SRCB_CLEAR` on BH). Metrics on them read
   0, not N/A (`hardware_reference.md`, "Counter Set").
-- A metric whose counters are missing on the arch or not captured is blank.
-- One L1 mux group per run. The mux is set before arming; the freeze cannot
-  re-aim it.
 - Multipass merges separate runs. Some cross-group metrics are clamped for
   that reason; the workload must be deterministic.
-- The WC build is a different program: code moves and timing shifts. Take
-  time from NC.
-- `TT_METAL_PROFILE_NOC_COUNTERS` writes markers while the Tensix window is
-  open and can move the L1 counts; capture them separately
-  (`tt_metal/llrt/rtoptions.cpp`).
 - Profiler buffer: 24 bytes per counter per core per op. Five groups (101
-  records) hold about 19 ops per run, three groups plus instrn about 25; beyond
+  records) hold about 19 ops per run, a three-group pass with `instrn` about 25; beyond
   that the report fails with an op count mismatch. Raise `--op-support-count`.
 - Blackhole stall count bits are not reachable; derive stall = req - grant.
 - `DBG_FEATURE_DISABLE` (randomised L1 arbitration) leaks between tests; the

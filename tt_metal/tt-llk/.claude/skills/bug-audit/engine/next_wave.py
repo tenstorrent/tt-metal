@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Print the Workflow args for the next wave, and mark those batches in flight.
 
-  next_wave.py [--run DIR] N [PRIOS] [--dry]      e.g. next_wave.py 120 AB
+  next_wave.py [--run DIR] N [PRIOS] [--dry]      e.g. next_wave.py 45 AB
   next_wave.py [--run DIR] N [PRIOS] --second-pass  re-issue COMPLETE batches that have had only one hunt
 
 Picks batches with no done marker, not already in flight, in priority order (batches sent back by the read check

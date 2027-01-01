@@ -85,7 +85,7 @@ NoC debug dump (experimental, no kernel change):
 TT_METAL_NOC_DEBUG_DUMP=1 ./build/<your_app>
 ```
 
-It cannot run together with watcher, profiler or DPRINT
+It turns the profiler on itself and cannot run together with watcher or DPRINT
 (`docs/source/tt-metalium/tools/noc_debug_dump.rst`). It needs a
 Tracy-enabled build (`ENABLE_TRACY=ON`); otherwise the variable is ignored
 with a warning. It cannot be combined with `TT_METAL_TRACE_PROFILER` or
@@ -101,8 +101,7 @@ PYTEST_ADDOPTS="--perf-noc-counters=MASTER+SLAVE" \
 
 - `--perf-noc-counters=GROUPS` takes a mask or `MASTER`, `SLAVE`, `ATOMIC`,
   `ALL` joined with `+` (Wormhole and Blackhole; refused on Quasar because the
-  harness does not start DM0). `run_test.sh` has no flag for it; pass it in
-  `PYTEST_ADDOPTS` and check for `NOC0` / `NOC1` banks in the counters CSV.
+  harness does not start DM0). Check for `NOC0` / `NOC1` banks in the counters CSV.
 - BRISC reads the counters just before it releases the TRISCs and after they
   finish (`llk::perf::noc::capture`). The window is the whole launch, not a
   zone; the row has marker `LAUNCH`.
@@ -148,7 +147,6 @@ can read these registers itself with `NOC_STATUS_READ_REG(noc, reg)`.
   requests.
 - An inline write is one write request and no data word at the issuer, one
   data word at the target.
-- A counter that does not move means no such event, not how long a core waited.
 
 Worked example (`noc_counters.md`, "Reading the markers on the host"):
 `metal_example_eltwise_binary`, 64 tiles of 2 KiB per buffer, core (0,0) on

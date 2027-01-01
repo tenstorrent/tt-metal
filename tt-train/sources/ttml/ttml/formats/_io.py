@@ -10,6 +10,7 @@ another format package's private modules.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -34,6 +35,8 @@ from ttml.common.utils import (
     validate_names,
 )
 
+from ._spec import AddOffset, CustomTransform, RopePermute, TensorTransform, Transpose, WeightRule
+
 FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
     {
         "F32": np.dtype(np.float32),
@@ -49,17 +52,58 @@ def validate_str_collection(values: Any, *, source: str, item_desc: str = "param
     return validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
 
 
+def reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
+    """``json.loads(..., parse_constant=...)`` hook rejecting non-standard ``NaN``/``Infinity`` tokens."""
+    raise ValueError(f"{filename} contains non-standard JSON constant {token!r}")
+
+
 def check_rank_zero(caller: str) -> None:
     """Prevent concurrent multi-rank writes into the same output directory."""
-    if not ttnn.distributed_context_is_initialized():
+    if ttnn.distributed_context_is_initialized():
+        size = int(ttnn.distributed_context_get_size())
+        if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
+            rank = int(ttnn.distributed_context_get_rank())
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
         return
-    size = int(ttnn.distributed_context_get_size())
-    if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
-        rank = int(ttnn.distributed_context_get_rank())
-        raise RuntimeError(
-            f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
-            "guard the call with `if rank == 0:` or run offline in a single process"
-        )
+    if os.environ.get("TT_METAL_MPI_INIT") == "never":
+        return
+    # Reject any nonzero launcher rank first (e.g. `srun --mpi=pmix` sets PMIX_RANK without PMIX_SIZE).
+    for rank_var in ("OMPI_COMM_WORLD_RANK", "PMIX_RANK"):
+        raw_rank = os.environ.get(rank_var)
+        if not raw_rank:
+            continue
+        try:
+            rank = int(raw_rank)
+        except ValueError:
+            continue
+        if rank != 0:
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} via {rank_var}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
+    # Fail closed when a multi-rank world size is set without an explicit rank=0 variable.
+    for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
+        raw_size = os.environ.get(size_var)
+        if not raw_size:
+            continue
+        try:
+            size = int(raw_size)
+        except ValueError:
+            continue
+        if size > 1:
+            raw_rank = os.environ.get(rank_var)
+            try:
+                rank = int(raw_rank) if raw_rank else None
+            except ValueError:
+                rank = None
+            if rank != 0:
+                raise RuntimeError(
+                    f"{caller} writes from rank 0 only ({size_var}={size} with {rank_var}={raw_rank!r}); "
+                    "guard the call with `if rank == 0:` or run offline in a single process"
+                )
 
 
 def export_dtype(
@@ -290,3 +334,44 @@ def staged_install(
                     stacklevel=warn_stacklevel,
                 )
     return out_path if out_path.is_dir() else resolved_out
+
+
+def _fn_sig(fn: Any) -> Any:
+    if fn is None:
+        return None
+    return (
+        getattr(fn, "__module__", None),
+        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
+        type(fn).__qualname__,
+    )
+
+
+_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
+
+
+def _transform_sig(tr: TensorTransform) -> Any:
+    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
+    if type(tr) in _BUILTIN_TRANSFORMS:
+        return (
+            type(tr).__qualname__,
+            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
+        )
+    if isinstance(tr, CustomTransform):
+        return (
+            type(tr).__qualname__,
+            _fn_sig(tr.to_ttml),
+            _fn_sig(tr.to_target),
+            _fn_sig(tr.shape_to_ttml),
+            _fn_sig(tr.shape_to_target),
+        )
+    return (type(tr).__module__, type(tr).__qualname__)
+
+
+def rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
+    """Process-stable, JSON-serializable agreement signature for a :class:`WeightRule`."""
+    return (
+        rule.ttml.combine,
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
+        rule.target.combine,
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
+    )

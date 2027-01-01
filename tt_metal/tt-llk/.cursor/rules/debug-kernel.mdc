@@ -1,11 +1,9 @@
 ---
 alwaysApply: false
-description: Use to debug compilation or runtime errors in LLK kernels. Infers architecture and kernel type from path, dispatches to llk-debugger.
+description: Use to debug compilation or runtime errors in LLK kernels.
 ---
 
 # Debug an LLK Kernel
-
-Delegates kernel debugging to the `llk-debugger` agent at `@.cursor/agents/llk-debugger.md`.
 
 ## Activation Triggers
 
@@ -14,42 +12,6 @@ This rule activates when:
 - The user explicitly asks to debug a kernel by path
 - The user pastes an error message and asks for diagnosis
 
-## Usage
+## Workflow
 
-User input shapes (typical):
-```
-debug tt_llk_blackhole/llk_lib/llk_pack_untilize.h
-debug tt_metal/hw/ckernels/quasar/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h
-debug — (no path; check recent test output, otherwise ask)
-```
-
-## What to Do
-
-1. **Parse** the kernel path from the user's arguments. If not provided, check recent test output or ask.
-2. **Infer the kernel type** from the path:
-   - `llk_api/llk_sfpu/` or `common/inc/sfpu/` → sfpu
-   - `llk_lib/llk_math_` → math
-   - `llk_lib/llk_pack_` → pack
-   - `llk_lib/llk_unpack_` → unpack
-3. **Infer the architecture** from the path:
-   - `tt_llk_wormhole_b0/` or `ckernels/wormhole_b0/` → wormhole
-   - `tt_llk_blackhole/` or `ckernels/blackhole/` → blackhole
-   - `tt_llk_quasar/` or `ckernels/quasar/` → quasar
-4. **Spawn the `llk-debugger` agent** via `@.cursor/agents/llk-debugger.md` with:
-   ```
-   Kernel path:    {kernel_path}
-   Kernel type:    {kernel_type}
-   Architecture:   {architecture}
-   Error context:  {error output the user provided, or "check logs"}
-   ```
-5. **Report** the agent's results to the user. If the fix involves code changes, show the diff and explain the fix.
-
-## Reference
-
-The agent uses error-classification + per-arch source hierarchy. For known patterns and investigation commands, see `.cursor/context/common-errors.md`.
-
-## Constraints
-
-- The agent never resets the device for compile errors or reconfig escapes.
-- The agent fixes one issue at a time and verifies after each.
-- If the failure is a reconfig escape, the agent traces it to `_init_` / `_uninit_` symmetry — it will NOT mask the root cause with `tt-smi -r`.
+Read `.claude/skills/debug-kernel/SKILL.md` and follow it.

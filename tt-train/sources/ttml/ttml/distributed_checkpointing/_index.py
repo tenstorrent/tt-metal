@@ -389,7 +389,7 @@ def _scalar_from_json(value: dict) -> Any:
 
 # --- naming -------------------------------------------------------------------------------------------------------
 
-_DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>\d+)$")
+_DIR_NAME = re.compile(r"^(?:(?P<prefix>.+)_)?step_(?P<step>[0-9]+)\Z")
 
 
 def validate_prefix(prefix: str) -> str:
@@ -625,13 +625,9 @@ def check_json(name: str, value: Any) -> Any:
 
 
 def _atomic_write_text(path: str, text: str) -> None:
-    tmp = f"{path}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(os.path.dirname(path) or ".")
+    from ttml.common.utils import atomic_write_text
+
+    atomic_write_text(path, text)
 
 
 @contextmanager

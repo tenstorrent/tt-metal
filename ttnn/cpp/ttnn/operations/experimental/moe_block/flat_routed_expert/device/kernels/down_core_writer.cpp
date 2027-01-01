@@ -11,7 +11,8 @@
 //    flat_options::y_row_major, down_weight_reader.cpp writes y)
 //  - reports freed h to the predecessor's HSFREE and done counts to the coordinator's words; the coordinator
 //    bumps GO on every gate/up core (gate_up_core_reader) once all down cores are done with v
-// Note: NoC 1 carries the h chain (and tile y); the down weight reads are on NoC 0 (down_weight_reader).
+//  - with short expert loads, streams the core's down weights from DRAM (down_weight_blocks.hpp)
+// Note: NoC 1 carries the h chain, these weight reads and tile y; every NoC 1 transaction of the core is this RISC's
 
 // Down core writer (BRISC, NOC1): a down core's h receiver and y writer, a non-blocking event loop that
 //   * receives h of every virtual expert: a chain head gathers it directly (every gate/up core writes its slice here,
@@ -35,20 +36,27 @@
 //     = local_experts
 // RT: 0 h_all address, 1 predecessor xy (0: head), 2 successor xy (0: tail), 3 coordinator xy, 4 is coordinator,
 //     5 N_GU, 6 y DRAM address, 7 first y tile column, 8 address of the coordinator's per-down-core done words, 9 this
-//     core's index, 10.. the expert_schedule.hpp args. Common args: the N_GU gate/up core xy. "go" is released on the
-//     minimum of the done words (a summed count would let fast down cores stand in for a slow one); the coordinator
-//     zeroes them again at the end.
+//     core's index, 10.. the expert_schedule.hpp args, then (with the K split) the team args from team_arg_base, then
+//     the down weights' address, bank pattern and region offset from down_weight_arg_base. Common args: the N_GU
+//     gate/up core xy. "go" is released on the minimum of the done words (a summed count would let fast down cores
+//     stand in for a slow one); the coordinator zeroes them again at the end.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "flat_accessors.hpp"
 #include "flat_options.hpp"
+#include "down_weight_blocks.hpp"
 #include "expert_schedule.hpp"
+#include "down_projection_k_split_reduce.hpp"
 
 // The h exchange's unicast VC (gate/up -> down heads, the down chains): its own, off the default write VC (1)
 constexpr uint8_t h_vc = 0;
 
 void kernel_main() {
+    // The reads' transaction id is sticky across programs, and an earlier op may have left one set. If it is one of the
+    // h chain's ids (1..3), a forwarded h piece only counts as delivered once the weight read in flight has landed too:
+    // K3 at 10K was 11-20% slower that way.
+    noc_async_read_set_trid(0);
     moe_block_args::load();  // (this core's args from the DRAM table, or the runtime args: moe_block_args.hpp)
     constexpr uint32_t h_all_cb = get_named_compile_time_arg_val("h_all_cb");
     constexpr uint32_t h_all_tiles = get_named_compile_time_arg_val("h_all_tiles");
@@ -56,7 +64,7 @@ void kernel_main() {
     constexpr uint32_t h_pieces = get_named_compile_time_arg_val("h_pieces");
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("out_cb");
     constexpr uint32_t out_tiles = get_named_compile_time_arg_val("out_tiles");
-    constexpr uint32_t n_slices = flat_options::gate_up_core_count;
+    constexpr uint32_t n_slices = flat_options::h_gather_slices;
     constexpr uint32_t n_down = flat_options::down_core_count;
     constexpr uint32_t harr_sem_id = flat_options::h_arrived_sem;
     constexpr uint32_t hsfree_sem_id = flat_options::h_slot_free_sem;
@@ -67,8 +75,12 @@ void kernel_main() {
     constexpr uint32_t pcd = flat_options::down_columns;
     constexpr uint32_t ht = flat_options::hidden_tiles;
     static_assert(hbuf <= 4);
+    static_assert(flat_options::down_projection_k_split == 1 || flat_options::y_row_major);
     const uint32_t gath_ids[4] = {
-        flat_options::h_gather_sem_0, flat_options::h_gather_sem_1, flat_options::h_gather_sem_2, 0};
+        flat_options::h_gather_sem_0,
+        flat_options::h_gather_sem_1,
+        flat_options::h_gather_sem_2,
+        flat_options::h_gather_sem_3};
     constexpr uint32_t h_bytes = h_all_tiles * h_tile_bytes;
     constexpr uint32_t piece_bytes = h_bytes / h_pieces;
     constexpr uint32_t link_depth = 3;
@@ -113,10 +125,42 @@ void kernel_main() {
 
     uint32_t h_pub = 0, h_cons = 0, h_iss = 0, h_fwd = 0, h_rep = 0, h_done = 0;
     uint32_t out_done = 0, go_sent = 0, done_sent = 0;
+    // (K split: a core that does not write y relays its reduced column to its partner, on this RISC's NoC)
+    constexpr bool relays = flat_options::down_relays && !flat_options::down_writes_y;
+    TeamReduceScatter<flat_options::down_projection_k_split, mt> team;
+    if constexpr (relays) {
+        team.init(flat_options::team_arg_base, num_v);
+    }
+    // The down weights, with short expert loads (down_weight_blocks.hpp). One read at a time: with more in flight the
+    // cores of a bank queue on the links to it (at 800 MHz a second read cost GLM-5.3 1-3% and MiniMax-M4 up to 4%).
+    DownWeightBlocks weights;
+    weights.init(flat_options::down_weight_arg_base, schedule);
+    const uint32_t weight_blocks = weights.on_noc1 ? weights.total : 0;
+    uint32_t weight_block = 0;
+    bool weight_pending = false;
+    auto poll_weights = [&]() {
+        if (weight_pending && ncrisc_noc_reads_flushed(noc_index)) {
+            cb_push_back(weights.cb, weights.block_tiles);
+            ++weight_block;
+            weight_pending = false;
+        }
+        if (!weight_pending && weight_block < weight_blocks &&
+            cb_pages_reservable_at_back(weights.cb, weights.block_tiles)) {
+            noc_async_read(
+                weights.source(schedule, weight_block),
+                weights.destination(schedule, weight_block, 0),
+                weights.block_bytes);
+            weight_pending = true;
+        }
+    };
     bool y_pending = false;
     while (out_done < num_v || done_sent < num_v || (sxy_e && h_fwd < num_v * h_pieces) ||
-           (is_coord && go_sent + 1 < num_v)) {
+           (is_coord && go_sent + 1 < num_v) || (relays && !team.relay_done()) || weight_block < weight_blocks) {
         invalidate_l1_cache();
+        poll_weights();
+        if constexpr (relays) {
+            team.poll_relay();
+        }
         if (head) {  // h(v) is complete once all slices of it are in its buffer
             while (h_done < num_v && *gath[h_done % hbuf] >= n_slices * (h_done / hbuf + 1)) {
                 ++h_done;

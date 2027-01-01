@@ -25,25 +25,20 @@ Quasar. Override it only when the behavior under test is the boot mode.
 | Fuser | Add a new YAML case, or register a genuinely new op under the rules in `.claude/CLAUDE.md` | Add functions to `test_fused.py`, edit existing YAML/goldens, loosen validation, or change the fuser to make a kernel pass |
 | Hardware-free | Put harness/tool checks under `tests/hardware_free/`; run `tests/run_hardware_free.sh` | Put them in `python_tests/`, where card jobs collect them |
 | SFPU accuracy | Follow `tests/SFPU_ULP.md` and the accuracy budgets | Treat accuracy `--mode perf` as a normal same-stem `perf_*.py` pair |
-| Phase microbenchmark | Name it `perf_<op>_phases.py` / `test_perf_<op>_phases`, keep a dedicated phase source only for an existing documented benchmark, and list it as intentionally unmatched | Present it as paired coverage, share the functional stem without paired L1-to-L1 perf, or copy the pattern for a new operation |
+| Phase microbenchmark | Follow "Phase microbenchmark" in [SKILL.md](../SKILL.md) | Present it as paired coverage, share the functional stem without paired L1-to-L1 perf, or copy the pattern for a new operation |
 | Out-of-tree | Import only from `tt_llk_harness`, version exported surface changes, and keep the contract fixture green | Reach into `helpers` from an external suite |
 | Debug/hang/profiler regression | Keep it separately named and functional-only when it has no useful published measurement | Add a meaningless perf row merely to satisfy filename symmetry |
 
 ## Discovery and pairing
 
-- Collected files are `test_*.py`, `perf_*.py`, and `fused_*.py`; collected
-  callables start with `test`. A helper accidentally named `test_*` is a
-  test, and a callable without that prefix is not collected.
+Discovery is in `test-development`, step 2; function-name pairing is in
+[SKILL.md](../SKILL.md), step 1.
+
+- A helper accidentally named `test_*` is collected as a test.
 - Normal file pairing is `test_<stem>.py` with `perf_<stem>.py`; Quasar drops
   the trailing `_quasar` for comparison.
-- Function pairing strips `test_perf_`, `perf_test_`, `test_`, or `perf_`,
-  then the Quasar suffix and trailing `_perf`/`_test`. A module containing
-  several functional families needs several paired perf functions, not one
-  lumped wrapper.
-- `test_block_max8.py` / `perf_block_max8.py` are the concrete paired-plus-
-  phases example: both functional families have normal paired perf functions,
-  while `perf_block_max8_phases.py` is an explicitly unmatched custom-zone
-  microbenchmark.
+- A module containing several functional families needs several paired perf
+  functions, not one lumped wrapper.
 - When renaming a module, function, axis, or perf column, follow the rename
   checklist in `perf-test`; pairing, schemas, baselines, split costs, and
   hard-coded IDs can all depend on it.
@@ -65,10 +60,8 @@ Quasar. Override it only when the behavior under test is the boot mode.
 
 ## Functional/perf relationship
 
-- Perf can be a documented subset of functional; it cannot contain a value
-  functional never checks.
-- Measurement axes (`run_types`, `loop_factor`, `is_perf`, and `iterations`
-  where used) are not coverage differences.
+The coverage contract is in [SKILL.md](../SKILL.md), section 4.
+
 - Quasar `DestSync.Half` and selected perf tile/dimension generators are
   documented narrowings. Other narrowings need an explicit reason.
 - A functional-only regression stays outside the shared sweep. If inserted
@@ -102,14 +95,9 @@ Quasar. Override it only when the behavior under test is the boot mode.
 
 - Do not invoke raw `pytest` for kernel/device/simulator tests. Use
   `run-test`, including count and compile-only flows.
-- Run `compare_test_and_perf.py` once per supported architecture. The same
-  top-level module can produce different Wormhole and Blackhole sweeps.
-- A green comparer is insufficient: inspect sources, body values, skips,
-  runtimes, config kwargs, speed-of-light values, and C++ loops manually.
+- A green comparer is insufficient; do the manual comparison in
+  [SKILL.md](../SKILL.md), section 5, and include speed-of-light values.
 - Plain collection can initialize a device; use the `run-test` count path
   rather than ad hoc collection commands.
 - Run all perf run types together after focused isolate debugging; persistent
   state bugs can appear only when one type follows another.
-- If an LLK signature, operation, unpack path, or pack path changed, test
-  work is not the whole integration. Follow
-  `.claude/references/metal-integration.md`.
