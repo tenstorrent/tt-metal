@@ -29,7 +29,9 @@ plan by hand, `stage_forwards`, needs neither):
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
     note          free text, copied into the row
     step_cache    the pipeline's `step_cache` argument (any mode): {"threshold", "warmup", "max_consecutive",
-                  "taylorseer"}; the row records what every stage's cache did (`stage_step_cache`)
+                  "taylorseer"}, passed as given ({"threshold": 0} is an explicit off, which the pipeline takes
+                  over MINIMAX_H3_STEP_CACHE; absent or null leaves the argument out and the variable decides);
+                  the row records what every stage's cache did (`stage_step_cache`)
     windows_fixed one attention window over each full-grid stage (`C2SRequest.windows_fixed`, every mode but off)
 
 A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (fl2va) or
@@ -39,10 +41,12 @@ on the classes with references. Mode off runs every task.
 
 `defaults["pipeline"]` picks the pipeline of the process: `class` base | turbo | hyperflow | fast | flash | pdd,
 `task` (left out, it follows the jobs; a file mixing t2va and ref2va jobs is refused), `lora_path` / `lora_strength`
-(adapter classes), `vsa_sparsity` (fast; 0 = dense), `flash_path`, `pdd_export_dir`, `env`, `allow_cache_miss` and
-the `create_pipeline` kwargs (`c2s_bench_jobs.PIPELINE_PLAIN_KEYS`). Before the build the harness names the
-converted-weight cache entry the class will look up (`cache_check`) and fails on a miss unless `allow_cache_miss`
-(a miss converts tens of GB into the shared cache). Every row records the pipeline, the task and the inputs.
+(adapter classes; left out, MINIMAX_H3_LORA_PATH / MINIMAX_H3_LORA_STRENGTH from `env` or the process environment),
+`vsa_sparsity` (fast; 0 = dense), `flash_path`, `pdd_export_dir`, `env`, `allow_cache_miss` and the
+`create_pipeline` kwargs (`c2s_bench_jobs.PIPELINE_PLAIN_KEYS`). Before the build the harness names the
+converted-weight cache entry the class will look up (`cache_check`; on a multi-host mesh under the loader's own
+per-host suffix) and fails on a miss unless `allow_cache_miss` (a miss converts tens of GB into the shared cache).
+Every row records the pipeline, the task and the inputs.
 
 A failing job is recorded (traceback in its row) and the next job runs; the test fails at the very end, after
 the pipeline is released, so the mesh is always closed by the fixture.
@@ -73,6 +77,7 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....models.transformers.minimax_h3.step_cache_minimax_h3 import (
+    STEP_CACHE_ENV,
     STEP_CACHE_KEYS,
     TAYLORSEER_ORDERS,
     step_cache_setting,
@@ -97,7 +102,8 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_SUBFOLDERS
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
-from ....pipelines.minimax_h3.weights_minimax_h3 import LORA_PATH_ENV, VSA_SPARSITY_ENV
+from ....pipelines.minimax_h3.weights_minimax_h3 import LORA_PATH_ENV, LORA_STRENGTH_ENV, VSA_SPARSITY_ENV
+from ....utils.cache import _cache_ownership_suffix
 from . import c2s_bench_jobs
 from .c2s_bench_jobs import (
     CACHE_DIR_ENV,
@@ -106,8 +112,10 @@ from .c2s_bench_jobs import (
     ConditioningSpec,
     PipelineSpec,
     cache_check,
+    conditioning_digest,
     conditioning_spec,
     pipeline_spec,
+    step_cache_argument,
 )
 from .common import GALAXY_MESHES
 from .common_av import CALIBRATED_FOX_PROMPT, clip_prompt_alignment, frames_for_export, is_host, weights_dir, write_wav
@@ -119,6 +127,7 @@ assert c2s_bench_jobs.FLASH_SUBFOLDERS == FLASH_SUBFOLDERS, "c2s_bench_jobs.FLAS
 assert c2s_bench_jobs.MODEL_NAME == MODEL_NAME, "c2s_bench_jobs.MODEL_NAME is out of date"
 assert c2s_bench_jobs.VSA_SPARSITY_ENV == VSA_SPARSITY_ENV, "c2s_bench_jobs.VSA_SPARSITY_ENV is out of date"
 assert c2s_bench_jobs.LORA_PATH_ENV == LORA_PATH_ENV, "c2s_bench_jobs.LORA_PATH_ENV is out of date"
+assert c2s_bench_jobs.LORA_STRENGTH_ENV == LORA_STRENGTH_ENV, "c2s_bench_jobs.LORA_STRENGTH_ENV is out of date"
 assert c2s_bench_jobs.STEP_CACHE_KEYS == STEP_CACHE_KEYS, "c2s_bench_jobs.STEP_CACHE_KEYS is out of date"
 assert c2s_bench_jobs.TAYLORSEER_ORDERS == TAYLORSEER_ORDERS, "c2s_bench_jobs.TAYLORSEER_ORDERS is out of date"
 
@@ -265,12 +274,14 @@ def _pipeline_record(
     return {
         "kwargs": {key: (asdict(value) if key == "sol_config" else value) for key, value in kwargs.items()},
         # What the harness set for the build (MINIMAX_*) plus the power limit this process asked for (null = not set
-        # here; the chips keep the limit they were last given).
+        # here; the chips keep the limit they were last given) and the step-cache variable a job without its own
+        # setting falls back to.
         "env": {
             **(env or {}),
             "TT_METAL_TDP_LIMIT_WATTS": os.environ.get("TT_METAL_TDP_LIMIT_WATTS"),
             DIT_FSDP_ENV: os.environ.get(DIT_FSDP_ENV),
             DYNAMIC_LENGTH_ENV: os.environ.get(DYNAMIC_LENGTH_ENV),
+            STEP_CACHE_ENV: os.environ.get(STEP_CACHE_ENV),
         },
         "spec": None if spec is None else spec.record(),
         "task": pipeline.task,
@@ -451,8 +462,9 @@ def _attention_summary(report: dict) -> dict | None:
 
 def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict) -> None:
     """One job. Fills `row` as it goes, so a failure keeps everything measured up to that point. `off_denoise`
-    holds `(job name, denoise seconds)` of the first mode-off job of each (duration, steps, aspect) that ran
-    before it in this file: the same build and session, so the ratio against it does not go stale."""
+    holds `(job name, denoise seconds)` of the first mode-off job of each (duration, steps, aspect, prompt and
+    conditioning inputs: `conditioning_digest`) that ran before it in this file: the same build, session and
+    inputs, so the ratio against it compares the same work and does not go stale."""
     prompt = job.get("prompt", "CALIBRATED_FOX_PROMPT")
     if prompt == "CALIBRATED_FOX_PROMPT":
         prompt = CALIBRATED_FOX_PROMPT
@@ -469,10 +481,13 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     if job.get("steps") is not None:
         gen["num_inference_steps"] = steps
     request = _c2s_request(job)
-    # The step cache (any mode): the pipeline's own argument through its own parser; None = no hook.
-    step_cache = step_cache_setting(job.get("step_cache"))
-    if step_cache is not None:
-        gen["step_cache"] = step_cache
+    # The step cache (any mode): the job's own setting goes to the pipeline as given, so its explicit threshold 0
+    # is an explicit off there (the variable is not read); absent or null, the argument is left out and
+    # MINIMAX_H3_STEP_CACHE decides. `step_cache` is the setting as the pipeline's parser reads it (None = off).
+    step_cache_arg = step_cache_argument(job)
+    step_cache = step_cache_setting(step_cache_arg)
+    if step_cache_arg is not None:
+        gen["step_cache"] = step_cache_arg
     dump_latents = bool(job.get("dump_latents", False))
     conditioning = conditioning_spec(job)
     row.update(
@@ -482,6 +497,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "seed": seed,
             "steps": steps,
             "steps_from": "job" if job.get("steps") is not None else "pipeline class default",
+            # The argument as passed (None = left out, the variable decides) and the setting it parses to.
+            "step_cache_arg": step_cache_arg,
             "step_cache_setting": None if step_cache is None else {k: getattr(step_cache, k) for k in STEP_CACHE_KEYS},
             "windows_fixed": bool(request.get("windows_fixed", False)),
             "duration_s": duration_s,
@@ -580,10 +597,24 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     start_forward = int((request.get("start") or {}).get("forward", 0))
     whole_request = start_forward == 0
     denoise_s = stages.get("denoising")
-    shape = (duration_s, steps, aspect)
+    # The off-job baseline must have done the same work: the same length, steps and canvas, and the same prompt and
+    # conditioning inputs (text, condition and reference rows all change the denoise).
+    digest = conditioning_digest(job, prompt)
+    shape = (duration_s, steps, aspect, digest)
     reference = off_denoise.get(shape)
     if reference is None and request["mode"] == "off" and whole_request and denoise_s:
         off_denoise[shape] = (job["name"], denoise_s)
+    if reference is None:
+        off_note = (
+            "not computed: no earlier mode-off job in this file with the same duration, steps, aspect, prompt and "
+            "conditioning inputs (keyframes, references)"
+        )
+    elif not whole_request:
+        off_note = f"not computed: the request starts at forward {start_forward} from a given state"
+    elif not denoise_s:
+        off_note = "not computed: no denoise stage time"
+    else:
+        off_note = None
     row.update(
         {
             "seq_padded": last_stage.get("seq_padded"),
@@ -668,11 +699,14 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             )
             if same_shape_as_baseline
             else "not computed: the baseline is 15 s, 50 sigma points, 16:9, one Blackhole galaxy (4x8)",
-            # Against the first mode-off job of the same length that ran before this one in the same file.
+            # Against the first mode-off job of the same length, prompt and conditioning inputs that ran before this
+            # one in the same file; `off_job_note` says why there is no ratio.
+            "conditioning_digest": digest,
             "off_job": None if reference is None else reference[0],
             "speedup_vs_off_job_denoise": round(reference[1] / denoise_s, 4)
             if (reference is not None and whole_request and denoise_s)
             else None,
+            "off_job_note": off_note,
             # A given start state (None without one) and the kept hand-over states (None without dump_states).
             "start": report.get("start"),
             "states_kept": report.get("states"),
@@ -752,6 +786,8 @@ def test_c2s_bench(mesh_device, reset_seeds):
     # The base partitions the class reads for the task (Flash and PDD bring their own transformer).
     weights = weights_dir(*pipeline_cls._base_partitions(spec.task))
     # The cache entry the class will look up, named before the build: a miss converts tens of GB into the shared cache.
+    # On a multi-host mesh the loader keys each host's part by the mesh coordinates it holds; the suffix comes from
+    # the loader's own function, so the pre-check reads the directory the build will.
     preset = resolve_mesh_preset(tuple(mesh_device.shape))
     cache = cache_check(
         spec,
@@ -761,6 +797,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
         sp_axis=preset["sp_axis"],
         preset_dynamic_length=preset.get("dynamic_length", False),
         preset_dit_fsdp=preset.get("dit_fsdp"),
+        ownership=_cache_ownership_suffix(mesh_device),
     )
     logger.info(
         f"C2S_BENCH pipeline {pipeline_cls.__name__} task {spec.task} ({spec.task_source}) from the jobs file: "
@@ -812,7 +849,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
         f"{len(jobs)} jobs: {[job['name'] for job in jobs]}; pipeline {json.dumps(pipeline_record)}"
     )
 
-    off_denoise: dict = {}  # the mode-off denoise times of this run, by (duration, steps, aspect)
+    off_denoise: dict = {}  # the mode-off denoise times of this run, by (duration, steps, aspect, conditioning digest)
     for index, job in enumerate(jobs):
         name = job["name"]
         directory = out_root / name

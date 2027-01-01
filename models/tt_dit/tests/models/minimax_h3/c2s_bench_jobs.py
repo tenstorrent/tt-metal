@@ -129,8 +129,10 @@ FASTH3_VSA_SPARSITY = 0.9
 DIT_FSDP_ENV = "MINIMAX_H3_DIT_FSDP"
 DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
 VSA_SPARSITY_ENV = "MINIMAX_H3_VSA_SPARSITY"
-# `weights_minimax_h3.LORA_PATH_ENV`: the adapter file the adapter classes read when no `lora_path` is given.
+# `weights_minimax_h3.LORA_PATH_ENV` and `LORA_STRENGTH_ENV`: the adapter file and its strength the adapter classes
+# read when no `lora_path` / `lora_strength` is given (the strength is part of the cache key).
 LORA_PATH_ENV = "MINIMAX_H3_LORA_PATH"
+LORA_STRENGTH_ENV = "MINIMAX_H3_LORA_STRENGTH"
 CACHE_DIR_ENV = "TT_DIT_CACHE_DIR"
 # `pipeline_minimax_h3.MODEL_NAME` and `utils.cache.CACHE_DICT_FILE` (the completeness marker of an entry).
 MODEL_NAME = "minimax-h3"
@@ -208,6 +210,16 @@ def step_cache_setting(job: dict):
     if order not in TAYLORSEER_ORDERS:
         raise ValueError(f"'step_cache': taylorseer must be one of {TAYLORSEER_ORDERS}, got {order!r}")
     return {"threshold": threshold, "warmup": warmup, "max_consecutive": cap, "taylorseer": order}
+
+
+def step_cache_argument(job: dict):
+    """The pipeline's `step_cache` argument for the job: its `step_cache` object as given (checked as above), or None
+    when the key is absent or null, when the argument is left out and MINIMAX_H3_STEP_CACHE decides. A threshold of
+    0 is passed on: the pipeline takes an explicit 0 as off without reading the variable, whereas an argument left
+    out would let the variable turn the cache on."""
+    step_cache_setting(job)
+    value = job.get("step_cache")
+    return None if value is None else dict(value)
 
 
 # ---------------------------------------------------------------------------------------------- conditioning inputs
@@ -341,6 +353,16 @@ def job_task(job: dict) -> str:
 def pipeline_task_of(task: str) -> str:
     """The pipeline task that serves a job task: `t2va` serves t2va and fl2va, `ref2va` serves ref2va."""
     return "ref2va" if task == "ref2va" else "t2va"
+
+
+def conditioning_digest(job: dict, prompt: str) -> str:
+    """Twelve hex characters naming the job's prompt and conditioning inputs (the keyframes or references, their
+    asset files and audio flags). The harness keys its mode-off baseline with them: text, condition and reference
+    rows all change the denoise work, so a ratio is only taken against an off job of the same inputs. `prompt` is
+    the text as sent (the harness resolves its placeholder)."""
+    spec = conditioning_spec(job)
+    payload = {"prompt": prompt, "conditioning": None if spec is None else spec.record()}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:12]
 
 
 def conditioning_from_case(case: dict, with_audio=None) -> dict:
@@ -540,6 +562,18 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
         if not env_path:
             raise ValueError(f"the {name!r} class needs defaults['pipeline']['lora_path'] (or {LORA_PATH_ENV})")
         spec.kwargs["lora_path"] = env_path
+    if name in ADAPTER_CLASSES:
+        # The strength the same way (the block, else the variable from the block's env, then the process
+        # environment, else 1.0), always into the kwargs: left out, the factory reads the variable itself, and the
+        # key this module names and the key the build uses must start from one number.
+        if "lora_strength" not in spec.kwargs:
+            raw = spec.env.get(LORA_STRENGTH_ENV) or os.environ.get(LORA_STRENGTH_ENV)
+            try:
+                spec.kwargs["lora_strength"] = float(raw) if raw else 1.0
+            except ValueError:
+                raise ValueError(f"{LORA_STRENGTH_ENV}={raw!r} must be a number") from None
+        if not spec.kwargs["lora_strength"] > 0:
+            raise ValueError(f"lora_strength must be positive, got {spec.kwargs['lora_strength']!r}")
     return spec
 
 
@@ -672,12 +706,15 @@ def cache_key(
     return key
 
 
-def cache_entry_dir(cache_root, key: str, mesh_shape, tp_axis: int = 0, sp_axis: int = 1) -> Path:
-    """`utils.cache.model_cache_dir` for the DiT: root / minimax-h3 / key / TP<tp>_<axis>_SP<sp>_<axis>_mesh<R>x<C>_bf16
-    (single host: no ownership suffix). TP and SP take the mesh's size along their axes."""
+def cache_entry_dir(cache_root, key: str, mesh_shape, tp_axis: int = 0, sp_axis: int = 1, ownership: str = "") -> Path:
+    """`utils.cache.model_cache_dir` for the DiT: root / minimax-h3 / key / TP<tp>_<axis>_SP<sp>_<axis>_mesh<R>x<C>_bf16,
+    then `ownership` when given: on a multi-host mesh the loader keys each host's part by the mesh coordinates it
+    holds (`host_coords_r<a>-<b>_c<c>-<d>`, its `_cache_ownership_suffix`; single host: none), and the caller passes
+    the loader's own answer. TP and SP take the mesh's size along their axes."""
     shape = tuple(int(n) for n in mesh_shape)
     parallel = f"TP{shape[tp_axis]}_{tp_axis}_SP{shape[sp_axis]}_{sp_axis}_"
-    return Path(cache_root) / MODEL_NAME / key / f"{parallel}mesh{'x'.join(str(n) for n in shape)}_bf16"
+    entry = Path(cache_root) / MODEL_NAME / key / f"{parallel}mesh{'x'.join(str(n) for n in shape)}_bf16"
+    return entry / ownership if ownership else entry
 
 
 def cache_check(
@@ -690,9 +727,11 @@ def cache_check(
     environ=None,
     preset_dynamic_length: bool = True,
     preset_dit_fsdp=None,
+    ownership: str = "",
 ) -> dict:
-    """The key the class will use, where its entry would be, and whether a complete entry is there. Reads the
-    adapter file (its sha256), the Flash partition's config and index, or the PDD export's identity to name it."""
+    """The key the class will use, where its entry would be (under `ownership`, the loader's multi-host suffix, when
+    given) and whether a complete entry is there. Reads the adapter file (its sha256), the Flash partition's config
+    and index, or the PDD export's identity to name it."""
     environ = {**os.environ, **spec.env} if environ is None else environ
     dynamic = resolve_dynamic_length(spec.kwargs, environ, preset_dynamic_length)
     fsdp, fsdp_source = resolve_dit_fsdp(spec.kwargs, environ, spec.task, dynamic, preset_dit_fsdp)
@@ -705,13 +744,14 @@ def cache_check(
         digests["pdd_digest"] = pdd_export_digest(Path(spec.pdd_export_dir) / PDD_TRANSFORMER)
     vsa = resolve_vsa(spec, environ)
     key = cache_key(spec, dit_fsdp=fsdp, vsa=vsa, **digests)
-    entry = None if not cache_root else cache_entry_dir(cache_root, key, mesh_shape, tp_axis, sp_axis)
+    entry = None if not cache_root else cache_entry_dir(cache_root, key, mesh_shape, tp_axis, sp_axis, ownership)
     hit = entry is not None and (entry / CACHE_DICT_FILE).is_file()
     return {
         "key": key,
         "entry": None if entry is None else str(entry),
         "hit": hit,
         "cache_root": None if not cache_root else str(cache_root),
+        "ownership": ownership or None,
         "dynamic_length": dynamic,
         "dit_fsdp": fsdp,
         "dit_fsdp_source": fsdp_source,
@@ -732,6 +772,7 @@ __all__ = [
     "FLASH_SUBFOLDERS",
     "JOB_KEYS",
     "LORA_PATH_ENV",
+    "LORA_STRENGTH_ENV",
     "PIPELINE_BLOCK_KEYS",
     "PIPELINE_CLASSES",
     "PIPELINE_PLAIN_KEYS",
@@ -744,6 +785,7 @@ __all__ = [
     "cache_entry_dir",
     "cache_key",
     "checkpoint_id",
+    "conditioning_digest",
     "conditioning_from_case",
     "conditioning_spec",
     "file_sha256",
@@ -756,5 +798,6 @@ __all__ = [
     "resolve_dit_fsdp",
     "resolve_dynamic_length",
     "resolve_vsa",
+    "step_cache_argument",
     "step_cache_setting",
 ]

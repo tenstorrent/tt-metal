@@ -385,8 +385,10 @@ def test_rows_measured_on_the_dynamic_length_path():
 
 
 def test_job_file_step_cache_and_windows_fixed(tmp_path):
-    """`c2s_bench_jobs` takes the two keys, checks `step_cache` as the pipeline will (every key typed, 0 off) and
-    `windows_fixed` as a boolean; a job file with them loads, a malformed one is refused."""
+    """`c2s_bench_jobs` takes the two keys, checks `step_cache` as the pipeline will (every key typed, 0 off), hands
+    the object on as given (`step_cache_argument`: an explicit 0 stays an explicit off at the pipeline, which then
+    does not read MINIMAX_H3_STEP_CACHE; absent or null, the argument is left out) and checks `windows_fixed` as a
+    boolean; a job file with them loads, a malformed one is refused."""
     assert {"step_cache", "windows_fixed"} <= set(J.JOB_KEYS)
     assert J.STEP_CACHE_KEYS == ("threshold", "warmup", "max_consecutive", "taylorseer")
     assert J.step_cache_setting({}) is None
@@ -403,6 +405,19 @@ def test_job_file_step_cache_and_windows_fixed(tmp_path):
         0.1,
     ):
         raises(lambda bad=bad: J.step_cache_setting({"step_cache": bad}))
+        raises(lambda bad=bad: J.step_cache_argument({"step_cache": bad}))
+    assert J.step_cache_argument({}) is None and J.step_cache_argument({"step_cache": None}) is None
+    assert J.step_cache_argument({"step_cache": {"threshold": 0}}) == {"threshold": 0}
+    assert J.step_cache_argument({"step_cache": PRESET}) == PRESET
+    assert J.step_cache_argument({"step_cache": DEFAULT}) is not DEFAULT  # a copy, the job file's object untouched
+    # Through the pipeline's own resolution with the variable set: the job's explicit 0 stays off, whereas leaving
+    # the argument out (the parsed setting of an explicit 0 is None) would let the variable turn the cache on.
+    _, _, sc = _modules()
+    environ = {sc.STEP_CACHE_ENV: "0.12"}
+    assert sc.resolve_step_cache_setting(J.step_cache_argument({"step_cache": {"threshold": 0}}), environ) is None
+    assert (
+        sc.resolve_step_cache_setting(J.step_cache_setting({"step_cache": {"threshold": 0}}), environ).threshold == 0.12
+    )
     spec = {
         "defaults": {"prompt": "CALIBRATED_FOX_PROMPT", "seed": 0, "steps": 50, "pipeline": {"class": "base"}},
         "jobs": [
@@ -415,6 +430,7 @@ def test_job_file_step_cache_and_windows_fixed(tmp_path):
     path.write_text(json.dumps(spec))
     defaults, jobs = J.load_jobs(path)
     assert J.step_cache_setting(jobs[0]) is None and J.step_cache_setting(jobs[1]) == PRESET
+    assert J.step_cache_argument(jobs[0]) is None and J.step_cache_argument(jobs[1]) == PRESET
     assert J.step_cache_setting(jobs[2]) == {**DEFAULT, "warmup": 0, "max_consecutive": None, "taylorseer": 0}
     assert J.pipeline_spec(defaults, jobs).class_name == "base"
     spec["jobs"][1]["step_cache"] = {"threshold": 0.1, "taylorseer": 2}

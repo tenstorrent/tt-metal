@@ -280,6 +280,57 @@ def test_conditioning_from_case():
     raises(lambda: J.conditioning_from_case({"id": "X", "task": "x2va"}), match="unknown task")
 
 
+def test_conditioning_digest():
+    """The conditioning part of the harness's baseline key: the prompt as sent and the inputs (keyframes or
+    references, their asset files, audio flags and order); nothing else of the job, so a mode c2s job and its
+    mode-off twin share one and a job with other inputs gets another."""
+    digest = J.conditioning_digest
+    fox = "a fox in the snow"
+    off = {"name": "off", "mode": "off", "duration_s": 5}
+    c2s = {"name": "c2s", "mode": "c2s", "duration_s": 5, "delta": 0.002, "seed": 3, "warm": True}
+    assert digest(off, fox) == digest(c2s, fox) and len(digest(off, fox)) == 12
+    assert digest(off, fox) != digest(off, fox + ".")
+    kf = {"name": "kf", "assets_dir": ASSETS, "image": "first.jpg"}
+    assert digest(kf, fox) != digest(off, fox)
+    assert digest(kf, fox) == digest({**kf, "mode": "c2s", "name": "kf2"}, fox)
+    assert digest(kf, fox) != digest({**kf, "last_image": "last.jpg"}, fox)
+    assert digest(kf, fox) != digest({**kf, "image": "other.jpg"}, fox)
+    assert digest(kf, fox) != digest({**kf, "assets_dir": "/elsewhere"}, fox)
+    ref = _ref_job("r", [{"image": "a.jpg"}, {"video": "v.mp4"}], assets_dir=ASSETS)
+    assert digest(ref, fox) != digest(kf, fox) and digest(ref, fox) != digest(off, fox)
+    silent = _ref_job("r", [{"image": "a.jpg"}, {"video": "v.mp4", "with_audio": False}], assets_dir=ASSETS)
+    assert digest(silent, fox) != digest(ref, fox)
+    reordered = _ref_job("r", [{"video": "v.mp4"}, {"image": "a.jpg"}], assets_dir=ASSETS)
+    assert digest(reordered, fox) != digest(ref, fox)
+    twin = _ref_job("r2", ref["references"], assets_dir=ASSETS, mode="c2s", ref_pool="none", seed=7)
+    assert digest(twin, fox) == digest(ref, fox)
+    raises(lambda: digest({"name": "x", "image": "a.jpg"}, fox), match="assets_dir")
+
+
+def test_harness_source_claims():
+    """What the harness takes from this module, read from its source (importing it imports ttnn): the job's own
+    step-cache object goes to the pipeline as given (an explicit threshold 0 stays an explicit off there), the
+    mode-off baseline is keyed by the conditioning digest, the row records the argument and the step-cache
+    variable, and the converted-cache pre-check hands the loader's own multi-host ownership suffix to
+    `cache_check` (the loader appends that suffix to the entry's directory)."""
+    harness = (HERE / "test_c2s_bench_minimax_h3.py").read_text(encoding="utf-8")
+    assert "step_cache_arg = step_cache_argument(job)" in harness
+    assert 'gen["step_cache"] = step_cache_arg' in harness
+    assert "step_cache_setting(job.get(" not in harness
+    assert '"step_cache_arg": step_cache_arg,' in harness
+    assert "STEP_CACHE_ENV: os.environ.get(STEP_CACHE_ENV)" in harness
+    assert "digest = conditioning_digest(job, prompt)" in harness
+    assert "shape = (duration_s, steps, aspect, digest)" in harness
+    assert '"off_job_note": off_note,' in harness
+    assert "from ....utils.cache import _cache_ownership_suffix" in harness
+    assert "ownership=_cache_ownership_suffix(mesh_device)," in harness
+    loader = (S.TREE_ROOT / "models" / "tt_dit" / "utils" / "cache.py").read_text(encoding="utf-8")
+    assert "def _cache_ownership_suffix(mesh_device" in loader
+    assert "ownership_suffix = _cache_ownership_suffix(mesh_device)" in loader
+    assert "path = path / ownership_suffix" in loader
+    assert 'return f"host_coords_r{min(rows)}-{max(rows)}_c{min(cols)}-{max(cols)}"' in loader
+
+
 def _bench_tables() -> tuple[dict, dict]:
     """USE_CASES and DURATION_SERIES of the repo's flash bench, read from its source (importing it imports ttnn)."""
     source = (HERE / "test_bench_flash_minimax_h3.py").read_text()
@@ -477,6 +528,31 @@ def test_pipeline_block_rules():
     assert hf.kwargs == {"lora_path": "/a.safetensors", "lora_strength": 1.0, "dit_fsdp": True}
     record = hf.record()
     assert record["class"] == "hyperflow" and record["kwargs"]["dit_fsdp"] is True
+    # The adapter strength the way the path is read: the block's own key, else MINIMAX_H3_LORA_STRENGTH (the block's
+    # env, then the process environment), else 1.0; always in the kwargs, so the factory and the cache key start
+    # from one number (the factory reads the variable itself when the kwarg is left out). A non-number or a
+    # non-positive value is refused at load time; a class without an adapter takes no strength.
+    adapter = {"class": "hyperflow", "lora_path": "/a.safetensors"}
+    saved = os.environ.pop(J.LORA_STRENGTH_ENV, None)
+    try:
+        assert J.pipeline_spec({"pipeline": adapter}).kwargs == {"lora_path": "/a.safetensors", "lora_strength": 1.0}
+        from_block = J.pipeline_spec({"pipeline": {**adapter, "env": {J.LORA_STRENGTH_ENV: 0.5}}})
+        assert from_block.kwargs["lora_strength"] == 0.5 and from_block.lora_strength == 0.5
+        assert from_block.env == {J.LORA_STRENGTH_ENV: "0.5"}
+        os.environ[J.LORA_STRENGTH_ENV] = "0.25"
+        assert J.pipeline_spec({"pipeline": adapter}).lora_strength == 0.25
+        assert J.pipeline_spec({"pipeline": {**adapter, "env": {J.LORA_STRENGTH_ENV: "0.5"}}}).lora_strength == 0.5
+        assert J.pipeline_spec({"pipeline": {**adapter, "lora_strength": 2}}).lora_strength == 2.0  # the block wins
+        assert J.pipeline_spec({"pipeline": {"class": "base", "env": {J.LORA_STRENGTH_ENV: "0.5"}}}).kwargs == {}
+        os.environ[J.LORA_STRENGTH_ENV] = "strong"
+        raises(lambda: J.pipeline_spec({"pipeline": adapter}), match=J.LORA_STRENGTH_ENV)
+        os.environ[J.LORA_STRENGTH_ENV] = "0"
+        raises(lambda: J.pipeline_spec({"pipeline": adapter}), match="positive")
+    finally:
+        os.environ.pop(J.LORA_STRENGTH_ENV, None)
+        if saved is not None:
+            os.environ[J.LORA_STRENGTH_ENV] = saved
+    raises(lambda: J.pipeline_spec({"pipeline": {**adapter, "lora_strength": -1}}), match="positive")
 
 
 def test_dynamic_length_and_fsdp_rules():
@@ -573,6 +649,9 @@ def test_cache_key_strings():
     entry = J.cache_entry_dir("/cache", "transformer_resident_adaln", (4, 8))
     assert str(entry) == "/cache/minimax-h3/transformer_resident_adaln/TP4_0_SP8_1_mesh4x8_bf16"
     assert str(J.cache_entry_dir("/cache", "k", (4, 32), 0, 1)).endswith("/k/TP4_0_SP32_1_mesh4x32_bf16")
+    assert str(J.cache_entry_dir("/cache", "k", (4, 32), ownership="host_coords_r0-3_c0-7")).endswith(
+        "/k/TP4_0_SP32_1_mesh4x32_bf16/host_coords_r0-3_c0-7"
+    )
 
 
 def _fake_flash_snapshot(root: Path) -> Path:
@@ -609,8 +688,8 @@ def _fake_pdd_export(root: Path, sparsity: float = 0.9) -> Path:
     return export
 
 
-def _mark_complete(root: Path, key: str, mesh=(4, 8)) -> Path:
-    entry = J.cache_entry_dir(root, key, mesh)
+def _mark_complete(root: Path, key: str, mesh=(4, 8), ownership: str = "") -> Path:
+    entry = J.cache_entry_dir(root, key, mesh, ownership=ownership)
     entry.mkdir(parents=True, exist_ok=True)
     (entry / J.CACHE_DICT_FILE).touch()
     return entry
@@ -633,6 +712,28 @@ def test_cache_check_with_fabricated_files(tmp_path):
     assert J.cache_check(hf, cache_root=cache, mesh_shape=(4, 32), environ={})["hit"] is False
     half = J.PipelineSpec("hyperflow", "t2va", kwargs={"lora_path": str(adapter), "lora_strength": 0.5})
     assert J.cache_check(half, cache_root=cache, mesh_shape=(4, 8), environ={})["hit"] is False
+    # The strength from the block's env keys the same entry as the explicit one (the factory would read it too).
+    half_key = hf_key.replace("_x1.0", "_x0.5")
+    from_env = J.pipeline_spec(
+        {"pipeline": {"class": "hyperflow", "lora_path": str(adapter), "env": {J.LORA_STRENGTH_ENV: 0.5}}}
+    )
+    assert J.cache_check(from_env, cache_root=cache, mesh_shape=(4, 8), environ={})["key"] == half_key
+    _mark_complete(cache, half_key)
+    assert J.cache_check(from_env, cache_root=cache, mesh_shape=(4, 8), environ={})["hit"] is True
+    # A multi-host mesh: the loader keys each host's part under an ownership suffix; the pre-check looks there when
+    # told the suffix, and an unsuffixed marker does not stand in for it (nor the other way round).
+    multi = dict(cache_root=cache, mesh_shape=(4, 32), environ={})
+    own = "host_coords_r0-3_c0-7"
+    assert J.cache_check(hf, ownership=own, **multi)["entry"] == str(
+        cache / "minimax-h3" / hf_key / "TP4_0_SP32_1_mesh4x32_bf16" / own
+    )
+    _mark_complete(cache, hf_key, mesh=(4, 32))  # an unsuffixed marker
+    assert J.cache_check(hf, **multi)["hit"] is True and J.cache_check(hf, ownership=own, **multi)["hit"] is False
+    _mark_complete(cache, hf_key, mesh=(4, 32), ownership=own)
+    owned = J.cache_check(hf, ownership=own, **multi)
+    assert owned["hit"] is True and owned["ownership"] == own
+    assert J.cache_check(hf, ownership="host_coords_r0-3_c8-15", **multi)["hit"] is False
+    assert J.cache_check(hf, **multi)["ownership"] is None
     J.cache_entry_dir(cache, "transformer_resident_adaln", (4, 8)).mkdir(parents=True)
     base = J.cache_check(J.PipelineSpec("base", "t2va"), cache_root=cache, mesh_shape=(4, 8), environ={})
     assert base["key"] == "transformer_resident_adaln" and base["hit"] is False
