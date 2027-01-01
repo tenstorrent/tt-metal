@@ -123,14 +123,13 @@ def _cpp_param_lists(page, function: str) -> list[list[str]]:
         ("tt_metal_exp", [["Template Parameter", "approx"], ["Argument", "idst"]]),  # two tables
         ("push", [["command_id"]]),  # a class's member functions count their own tables
         ("finish", [["timeout_ms"]]),
-        ("tt_metal_pack", [["Name", "icb"]]),  # "Param Type | Name | Description": names from the "Name" column
+        ("tt_metal_pack", [["icb"]]),  # "Param Type | Name | Description": its "Name" header goes too
     ],
 )
 def test_cpp_parameter_lists_keep_only_the_labelling_header_rows(page, function, expected):
-    # On a function with one table, an "Argument | Description" header would read as a parameter named
-    # "Argument", so it is dropped. A "Template Parameter" header is the only label of its rows, a "Param Type"
-    # table's header labels its name and description columns, and on a function with several tables the
-    # headers tell the tables apart, so they stay.
+    # On a function with one table, a header whose name column is "Argument" or "Name" would read as a
+    # parameter of that name, so it is dropped. A "Template Parameter" header is the only label of its rows,
+    # and on a function with several tables the headers tell the tables apart, so they stay.
     assert _cpp_param_lists(page, function) == expected
 
 
@@ -270,12 +269,11 @@ def test_cpp_parameter_rows_take_name_and_description_by_header_label(page):
     for definition in page.cssselect("dl.cpp.function"):
         if definition.cssselect("dt .sig-name")[-1].text_content().strip() == "tt_metal_add_tiles":
             for row in definition.cssselect(".tt-api-param-row"):
+                # Every row is a parameter with metadata: the "Param Type | Name | Description" header row is gone.
                 meta = row.cssselect(".tt-api-param-meta")
-                if not meta:
-                    continue  # the header row, which has no metadata
                 name = row.cssselect(".tt-api-param-name")[0].text_content().strip()
                 desc = [d for d in row.cssselect(".tt-api-param-desc") if d not in meta][0].text_content().strip()
-                rows.append((name, desc, " ".join(meta[0].text_content().split())))
+                rows.append((name, desc, " ".join(meta[0].text_content().split()) if meta else None))
     assert rows == [
         (
             "reuse_dest",

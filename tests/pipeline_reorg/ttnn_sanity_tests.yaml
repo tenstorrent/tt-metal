@@ -565,21 +565,32 @@
   owner_id: U084B1CES7M # Borys Bradel
 
 # The tier-1 single-device cases are sized for the full Quasar grid, so these entries run all of them on it, without
-# the two-node grid override or -m emulator. The tier1_compile_group_1 marker (tier1_ops/single_device/conftest.py)
-# splits them so that the two jobs compile as few of the same kernels as possible.
+# the two-node grid override or -m emulator. The tier1_compile_group_1 and tier1_compile_group_2 markers
+# (tier1_ops/single_device/conftest.py) split them so that the three jobs compile as few of the same kernels as
+# possible.
 - name: "ttnn quasar tier1 single-device ops group 1"
   cmd: >-
     pytest --timeout 600 -v -n 0 -m tier1_compile_group_1 models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
-      timeout: 18
+      timeout: 14
   team: ttnn
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
 - name: "ttnn quasar tier1 single-device ops group 2"
   cmd: >-
-    pytest --timeout 600 -v -n 0 -m "not tier1_compile_group_1" models/experimental/ops/quasar/tests/tier1_ops/single_device/
+    pytest --timeout 600 -v -n 0 -m tier1_compile_group_2 models/experimental/ops/quasar/tests/tier1_ops/single_device/
+  skus:
+    sim_quasar:
+      timeout: 12
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn quasar tier1 single-device ops group 3"
+  cmd: >-
+    pytest --timeout 600 -v -n 0 -m "not tier1_compile_group_1 and not tier1_compile_group_2" models/experimental/ops/quasar/tests/tier1_ops/single_device/
   skus:
     sim_quasar:
       timeout: 24

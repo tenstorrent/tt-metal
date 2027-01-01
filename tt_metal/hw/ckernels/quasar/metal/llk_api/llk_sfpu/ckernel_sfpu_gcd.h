@@ -17,6 +17,15 @@
 namespace ckernel {
 namespace sfpu {
 
+// Two forms of the same gcd live here.
+//  - Dest: the hand-written kernel (calculate_gcd_init / calculate_gcd). Init records the two-step body and the row
+//    prologue into the replay buffer once; a row then replays them.
+//  - SrcS: the SFPI form (GcdMath), which has no hand-written counterpart.
+// Dest is not on the SFPI form because SFPI cannot record a body in init and replay it from a later call: the
+// compiler records the steps again inside every call and picks the replay slots itself. For one
+// 32x32 Int32 tile the RISC then pushes 1230 instruction words, against 677 with this kernel.
+// Move Dest to GcdMath once SFPI can record at init.
+
 constexpr std::uint32_t GCD_ABS_MOD_INT32 = 0x0;
 constexpr std::uint32_t GCD_MOV_MOD_COPY = 0x0;
 constexpr std::uint32_t GCD_IADD_MOD_ADD_KEEP_CC = p_sfpu::sfp_binary_mod::SFPIADD_DISABLE_CC;  // dest = c + dest
@@ -134,6 +143,46 @@ inline void _calculate_gcd_sfp_rows_() {
     TTI_SFPENCC(0 /* imm12 */, GCD_ENCC_MOD_RESET_RESULT);  // re-enable retired lanes
 }
 
+/**
+ * @brief Record the gcd replay bodies into math-thread replay slots 0-28.
+ *
+ * @note Re-run after any op that records into those slots.
+ */
+inline void calculate_gcd_init() { _record_gcd_replay_(); }
+
+/**
+ * @brief Elementwise Int32 gcd(|in0|, |in1|); the output tile may alias either input.
+ *
+ * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds SMAG32; operands are converted on load
+ * @note -2^31 is out of contract. Needs @ref calculate_gcd_init and the ADDR_MOD_7 from
+ *       _llk_math_eltwise_sfpu_init_. Clobbers LREG0-LREG3.
+ */
+template <
+    bool SIGN_MAGNITUDE_FORMAT = false,
+    int ITERATIONS = SFPU_ITERATIONS,
+    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
+inline void calculate_gcd(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
+    const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
+    const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
+    const std::uint32_t out_offset = dst_index_out * tile_stride;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        const std::uint32_t row_offset = d << 1;
+        TT_SFPLOAD(
+            GCD_LREG_A, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, in0_offset + row_offset /* dest_reg_addr */);
+        TT_SFPLOAD(
+            GCD_LREG_B, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, in1_offset + row_offset /* dest_reg_addr */);
+        _calculate_gcd_sfp_rows_<SIGN_MAGNITUDE_FORMAT>();
+        TT_SFPSTORE(
+            GCD_LREG_B, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, out_offset + row_offset /* dest_reg_addr */);
+    }
+}
+
+// ---- SFPI form: the math of op::Gcd on SrcS, and the gcd inside LcmMath ----
+
 // a + b at least halves per step, so 30 steps suffice for 31-bit operands, with no slack: (2147483645, 3) needs
 // all 30. Also the unroll count of the step loop (`#pragma GCC unroll` needs a non-dependent value).
 constexpr int GCD_STEIN_STEPS = GCD_MAX_INPUT_BITS - 1;
@@ -198,50 +247,7 @@ struct math_for<op::Gcd, LAYOUT> {
     using type = GcdMath<LAYOUT == sfpi::DataLayout::SM32>;
 };
 
-/**
- * @brief Record the gcd replay bodies into math-thread replay slots 0-28.
- *
- * @note Re-run after any op that records into those slots.
- */
-inline void calculate_gcd_init() { _record_gcd_replay_(); }
-
-/**
- * @brief Elementwise Int32 gcd(|in0|, |in1|); the output tile may alias either input.
- *
- * @tparam SIGN_MAGNITUDE_FORMAT: Dest holds SMAG32; operands are converted on load
- * @note -2^31 is out of contract. Needs @ref calculate_gcd_init and the ADDR_MOD_7 from
- *       _llk_math_eltwise_sfpu_init_. Clobbers LREG0-LREG3.
- */
-template <
-    bool SIGN_MAGNITUDE_FORMAT = false,
-    int ITERATIONS = SFPU_ITERATIONS,
-    trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
-inline void calculate_gcd(
-    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
-    const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
-    const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
-    const std::uint32_t out_offset = dst_index_out * tile_stride;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        const std::uint32_t row_offset = d << 1;
-        TT_SFPLOAD(
-            GCD_LREG_A, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, in0_offset + row_offset /* dest_reg_addr */);
-        TT_SFPLOAD(
-            GCD_LREG_B, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, in1_offset + row_offset /* dest_reg_addr */);
-        _calculate_gcd_sfp_rows_<SIGN_MAGNITUDE_FORMAT>();
-        TT_SFPSTORE(
-            GCD_LREG_B, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0 /* done */, out_offset + row_offset /* dest_reg_addr */);
-    }
-}
-
-/**
- * @brief Dest Int32 gcd op type, gcd(|in0|, |in1|): index-walked rows; the output tile may alias either input.
- *
- * @note The compiler records the gcd steps into the replay buffer inside every calculate() call: an op that records
- *       its own body at init time must be re-initialised after a gcd.
- */
+/** @brief Dest Int32 gcd op type: the hand-written kernel, see @ref calculate_gcd. */
 template <bool SIGN_MAGNITUDE_FORMAT, int ITERATIONS, trisc::DstTileShape TILE_SHAPE>
 struct SfpuDestOp<GcdMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATIONS, TILE_SHAPE>
     : SfpuDestOpBase<
@@ -249,27 +255,11 @@ struct SfpuDestOp<GcdMath<SIGN_MAGNITUDE_FORMAT>, sfpi::DataLayout::I32, ITERATI
           2 /*ARITY*/> {
     static constexpr trisc::DstTileShape tile_shape = TILE_SHAPE;
 
+    static void init_op() { calculate_gcd_init(); }
+
     static void calculate(
         const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        row_loop(dst_index_in0, dst_index_in1, dst_index_out);
-    }
-
-    // The rows of one face. calculate() only calls it: run() takes the address of calculate(), and a calculate() that
-    // holds the loop is also emitted out of line.
-    static void row_loop(
-        const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-        using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<sfpi::DataLayout::I32, sfpi::vInt>>;
-        constexpr std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
-        calculate_operands<GcdMath<SIGN_MAGNITUDE_FORMAT>, ITERATIONS>(
-            math_setup<GcdMath<SIGN_MAGNITUDE_FORMAT>>(),
-            Operand{static_cast<int>(dst_index_out * dst_tile_size_sfpi)},
-            Operand{static_cast<int>(dst_index_in0 * dst_tile_size_sfpi)},
-            Operand{static_cast<int>(dst_index_in1 * dst_tile_size_sfpi)});
-        if constexpr (ITERATIONS == 1) {
-            // The caller's face walk moves Dest with a raw instruction the compiler does not see: without this INCRWC
-            // (no increment) it reuses the row stored here as the next call's load of the same address.
-            sfpi::dst_reg += 0;
-        }
+        calculate_gcd<SIGN_MAGNITUDE_FORMAT, ITERATIONS, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
     }
 };
 

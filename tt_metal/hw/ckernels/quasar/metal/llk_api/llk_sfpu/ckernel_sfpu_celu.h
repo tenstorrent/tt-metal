@@ -34,7 +34,9 @@ struct CeluMath {
     }
 
     sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat x) {
-        sfpi::vFloat result = setup.alpha * expm1_cw_clamped(setup.alpha_recip * x);
+        // Plain Horner: with the two setup values held in registers, the split of the FP32 polynomial runs out of
+        // LRegs when they are run-time arguments.
+        sfpi::vFloat result = setup.alpha * expm1_cw_clamped<PolynomialEvaluator::NoSplit>(setup.alpha_recip * x);
 
         v_if(x >= 0.0f) { result = x; }
         v_endif;

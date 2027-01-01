@@ -425,6 +425,19 @@ class INP_FLOAT32(TemplateParameter):
 
 
 @dataclass
+class INP_FLOAT32_ARM(TemplateParameter):
+    """Records whether the op's kernel built its INP_FLOAT32 arm; emits nothing.
+
+    That arm is a different algorithm, so perf must not compare it with a row that timed the other one.
+    """
+
+    inp_float32_arm: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return ""
+
+
+@dataclass
 class SFPU_INT_OP(TemplateParameter):
     """Emit a #define to select the integer SFPU operation in a shared C++ test source.
 
@@ -1248,6 +1261,27 @@ class CUSTOM_MM_CALLS(TemplateParameter):
             [
                 f"constexpr std::uint32_t CUSTOM_MM_NUM_CALLS = {self.num_calls}u;",
                 f"constexpr bool CUSTOM_MM_REARM = {str(self.rearm).lower()};",
+            ]
+        )
+
+
+@dataclass
+class COMPRESSED_MM_PER_FACE(TemplateParameter):
+    """``#define COMPRESSED_MM_PER_FACE``: the Quasar compressed_custom_mm test source runs the face version of the op, whose weights are compressed per 16x16 face and not per tile.
+
+    ``COMPRESSED_MM_FACE_META_OFFSET_BYTES``  where the metadata starts in its L1 buffer. The buffer
+                                              is 16 B aligned, so one word in the metadata is
+                                              word-aligned and no more, which is the smallest
+                                              alignment the kernel takes.
+    """
+
+    compressed_mm_face_meta_offset_bytes: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                "#define COMPRESSED_MM_PER_FACE",
+                f"constexpr std::uint32_t COMPRESSED_MM_FACE_META_OFFSET_BYTES = {self.compressed_mm_face_meta_offset_bytes};",
             ]
         )
 
@@ -2629,6 +2663,55 @@ class TILE_COUNT(RuntimeParameter):
 
 
 @dataclass
+class NUM_EXECUTE_CALLS(RuntimeParameter):
+    """Split the work of a test kernel's op over back to back execute calls.
+
+    The runtime counterpart of CUSTOM_MM_CALLS, which is a build parameter and carries the rearm case
+    of the Blackhole kernel.
+
+    ``NUM_EXECUTE_CALLS``  number of execute calls; 1 is the single-call kernel. With more than one,
+                           a functional build of the test kernel holds math back before each call,
+                           so the unpacker runs ahead of math and reaches the next call while math is
+                           still on the one before. A perf build has no such wait.
+    ``INIT_PER_CALL``      every call gets the init and the uninit of the op too. Otherwise all
+                           calls run between one init and one uninit.
+    """
+
+    num_execute_calls: int = 1
+    init_per_call: bool = False
+
+    def convert_to_cpp(self) -> str:
+        return "\n".join(
+            [
+                f"constexpr std::uint32_t NUM_EXECUTE_CALLS = {self.num_execute_calls};",
+                f"constexpr bool INIT_PER_CALL = {str(self.init_per_call).lower()};",
+            ]
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t NUM_EXECUTE_CALLS;\nbool INIT_PER_CALL;", "I?"
+
+
+@dataclass
+class START_L1_TILE_IDX_0(RuntimeParameter):
+    """The tile of the Input 0 L1 buffer where the op of a test kernel starts to read.
+
+    The kernel passes it as the ``start_l1_tile_idx_0`` of the unpack execute, so a test can put
+    other tiles in front of Input 0 and check that the op starts at the index it is given.
+    """
+
+    start_l1_tile_idx_0: int = 0
+
+    def convert_to_cpp(self) -> str:
+        return (
+            f"constexpr std::uint32_t START_L1_TILE_IDX_0 = {self.start_l1_tile_idx_0};"
+        )
+
+    def convert_to_struct_fields(self) -> tuple[str, str]:
+        return "std::uint32_t START_L1_TILE_IDX_0;", "I"
+
+
+@dataclass
 class NUM_GUARD_TILES(RuntimeParameter):
     num_guard_tiles: int = 0
 
@@ -3375,6 +3458,17 @@ class CLAMPED_SILU_PARAMS(TemplateParameter):
             f"constexpr std::uint32_t CLAMPED_SILU_SCALAR0 = {fp32_bits(self.clamped_silu_scalar0)}u;\n"
             f"constexpr std::uint32_t CLAMPED_SILU_SCALAR1 = {fp32_bits(self.clamped_silu_scalar1)}u;"
         )
+
+
+@dataclass
+class CLAMPED_SILU_RUNTIME_SCALARS(TemplateParameter):
+    """``#define CLAMPED_SILU_RUNTIME_SCALARS``: the clamped-SiLU driver reads its two scalars through a volatile.
+
+    The kernel then sees values the compiler cannot fold, as it does from a caller that takes them as function arguments.
+    """
+
+    def convert_to_cpp(self) -> str:
+        return "#define CLAMPED_SILU_RUNTIME_SCALARS"
 
 
 @dataclass

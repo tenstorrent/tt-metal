@@ -228,11 +228,7 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // Depths and formats come from the CB plan in sdpa_fw_config.cpp, the same table l1_bytes summed when
     // resolve_chunks checked the L1 budget. The mask, gate and intermediates CBs are only created when the
     // config uses them (depth 0 otherwise).
-    for (const SDPAForwardCb& cb : cb_plan(cb_tiles(shape, plan.chunks))) {
-        if (cb.tiles > 0U) {
-            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
-        }
-    }
+    ttml::metal::push_cbs(desc, all_cores, cb_plan(cb_tiles(shape, plan.chunks)));
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -361,6 +357,11 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         std::vector<tt::tt_metal::UnpackToDestMode> mode(NUM_CIRCULAR_BUFFERS, tt::tt_metal::UnpackToDestMode::Default);
         mode[kPrevMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         mode[kCurMmOutCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        // The running exp sums, so they are rescaled, reduced and read back as exactly as the output accumulator. The
+        // rescale factor (c_10) keeps the default mode: both rescales read it through SrcB, so the sum and the
+        // accumulator get the same factor.
+        mode[kPrevSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+        mode[kCurSumExpCbIndex] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
         return mode;
     };
 

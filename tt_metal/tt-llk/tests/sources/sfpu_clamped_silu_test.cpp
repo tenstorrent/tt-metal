@@ -212,6 +212,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else
         {
             constexpr bool sync_with_math = PERF_RUN_TYPE == PerfRunType::L1_TO_L1;
+#ifdef CLAMPED_SILU_RUNTIME_SCALARS
+            volatile std::uint32_t scalar_bits[2]        = {CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1};
+            const std::uint32_t scalar0                  = scalar_bits[0];
+            [[maybe_unused]] const std::uint32_t scalar1 = scalar_bits[1];
+#else
+            constexpr std::uint32_t scalar0                  = CLAMPED_SILU_SCALAR0;
+            [[maybe_unused]] constexpr std::uint32_t scalar1 = CLAMPED_SILU_SCALAR1;
+#endif
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
@@ -224,15 +232,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_sfpu_start_(0 /* dst_index */);
 
 #if defined(CLAMPED_SILU_OP_GATE)
-                    ckernel::sfpu::calculate_clamped_silu_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_clamped_silu_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #elif defined(CLAMPED_SILU_OP_UP)
-                    ckernel::sfpu::calculate_clamped_up<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0);
+                    ckernel::sfpu::calculate_clamped_up<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0);
 #elif defined(CLAMPED_SILU_OP_CLAMP_ONLY)
-                    ckernel::sfpu::calculate_clamped<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0);
+                    ckernel::sfpu::calculate_clamped<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0);
 #elif defined(CLAMPED_SILU_OP_SITU_GATE)
-                    ckernel::sfpu::calculate_situ_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_situ_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #elif defined(CLAMPED_SILU_OP_SCALED_TANH)
-                    ckernel::sfpu::calculate_scaled_tanh<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_scaled_tanh<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #else
 #error "no CLAMPED_SILU_OP_* selected"
 #endif

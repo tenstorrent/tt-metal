@@ -38,12 +38,12 @@ template <typename MATH>
 inline constexpr bool is_single_instruction_math<MATH, std::void_t<decltype(MATH::single_instruction)>> =
     MATH::single_instruction;
 
-// MATH::init_takes_values: a separate init programs the constants of the math from run-time values, which init() of
-// an op type cannot pass. False when the math policy does not declare it.
+// MATH::init_values: the number of run-time values MATH::init() programs the constants of the math from; init() of
+// an op type cannot pass them. 0 when the math policy does not declare it.
 template <typename MATH, typename = void>
-inline constexpr bool init_takes_values = false;
+inline constexpr int init_values = 0;
 template <typename MATH>
-inline constexpr bool init_takes_values<MATH, std::void_t<decltype(MATH::init_takes_values)>> = MATH::init_takes_values;
+inline constexpr int init_values<MATH, std::void_t<decltype(MATH::init_values)>> = MATH::init_values;
 
 // Argument count and result type of a plain function.
 template <typename FUNCTION>
@@ -52,22 +52,61 @@ template <typename RESULT, typename... ARGS>
 struct function_arity<RESULT (*)(ARGS...)> : std::integral_constant<int, sizeof...(ARGS)> {
     using result_type = RESULT;
 
-    // True when VALUES are one per argument, a float where the argument is a float and nowhere else.
+    // True when VALUES are one per argument: a float where the argument is a float and nowhere else, and an integer
+    // that is not a bool and no wider than the argument.
     template <typename... VALUES>
     static constexpr bool takes() {
         if constexpr (sizeof...(VALUES) == sizeof...(ARGS)) {
-            return ((std::is_floating_point_v<VALUES> == std::is_floating_point_v<ARGS>) && ...);
+            return (
+                (std::is_floating_point_v<VALUES> == std::is_floating_point_v<ARGS> &&
+                 (std::is_floating_point_v<VALUES> ||
+                  (!std::is_same_v<VALUES, bool> && sizeof(VALUES) <= sizeof(ARGS)))) &&
+                ...);
         } else {
             return false;
         }
     }
 };
 
-// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
-template <typename MATH, typename = void>
-inline constexpr bool has_setup = false;
+// True when MATH has a member named init_op or setup, whatever its form. A struct that inherits the name from MATH
+// and from a second base cannot name it, so the name is in MATH exactly when &Probe::name is ill-formed.
+struct NamesInitOp {
+    int init_op;
+};
+struct NamesSetup {
+    int setup;
+};
 template <typename MATH>
-inline constexpr bool has_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+struct InitOpNameProbe : MATH, NamesInitOp {};
+template <typename MATH>
+struct SetupNameProbe : MATH, NamesSetup {};
+template <typename MATH, typename = void>
+inline constexpr bool names_init_op = true;
+template <typename MATH>
+inline constexpr bool names_init_op<MATH, std::void_t<decltype(&InitOpNameProbe<MATH>::init_op)>> = false;
+template <typename MATH, typename = void>
+inline constexpr bool names_setup = true;
+template <typename MATH>
+inline constexpr bool names_setup<MATH, std::void_t<decltype(&SetupNameProbe<MATH>::setup)>> = false;
+
+// True when &MATH::setup names one function: setup is neither a template nor overloaded.
+template <typename MATH, typename = void>
+inline constexpr bool has_plain_setup = false;
+template <typename MATH>
+inline constexpr bool has_plain_setup<MATH, std::void_t<decltype(&MATH::setup)>> = true;
+
+// A setup() that is a template or has two forms would be skipped without a word: reject it.
+template <typename MATH>
+struct setup_hook {
+    static_assert(
+        names_setup<MATH> == has_plain_setup<MATH>,
+        "MATH::setup must be one plain static function: not a template, not overloaded");
+    static constexpr bool value = has_plain_setup<MATH>;
+};
+
+// MATH::setup(): the values a math policy keeps for a whole row loop. False when the policy has none.
+template <typename MATH>
+inline constexpr bool has_setup = setup_hook<MATH>::value;
 
 struct NoSetup {};
 
@@ -123,11 +162,24 @@ struct math_arity_of : math_arity_deduced<MATH> {};
 template <typename MATH>
 struct math_arity_of<MATH, true> : std::integral_constant<int, MATH::arity> {};
 
-// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+// True when &MATH::init_op names one function: init_op is neither a template nor overloaded.
 template <typename MATH, typename = void>
-inline constexpr bool has_init_op = false;
+inline constexpr bool has_plain_init_op = false;
 template <typename MATH>
-inline constexpr bool has_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+inline constexpr bool has_plain_init_op<MATH, std::void_t<decltype(&MATH::init_op)>> = true;
+
+// An init_op() that is a template or has two forms would be skipped without a word: reject it.
+template <typename MATH>
+struct init_op_hook {
+    static_assert(
+        names_init_op<MATH> == has_plain_init_op<MATH>,
+        "MATH::init_op must be one plain static function: not a template, not overloaded");
+    static constexpr bool value = has_plain_init_op<MATH>;
+};
+
+// MATH::init_op(): programs the constants apply() reads. False when the math policy has none.
+template <typename MATH>
+inline constexpr bool has_init_op = init_op_hook<MATH>::value;
 
 // MATH::apply on one row; a policy with setup() takes its value as the first argument.
 template <typename MATH, typename Setup, typename... Values>
@@ -243,7 +295,8 @@ sfpi_inline auto math_setup(const Params... params) {
     if constexpr (detail::has_setup<MATH>) {
         static_assert(
             detail::setup_takes<MATH, Params...>(),
-            "the run-time values of this op: one per parameter of MATH::setup, a float only where it takes a float");
+            "the run-time values of this op: one per parameter of MATH::setup, a float only where it takes a float, an "
+            "integer no wider than the parameter and not a bool");
         return MATH::setup(params...);
     } else {
         static_assert(sizeof...(Params) == 0, "run-time values reach a math policy through its setup()");

@@ -5,12 +5,71 @@
 #include <ttnn/operations/experimental/quasar/rotate/device/rotate_device_operation.hpp>
 
 #include <cmath>
+#include <limits>
 #include <ttnn/tensor/types.hpp>
 #include <ttnn/tensor/tensor_spec.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
+#include <ttnn/operations/pool/device/kernels/fixed_point_arithmetic.hpp>
 
 namespace ttnn::operations::experimental::quasar::rotate {
+
+namespace {
+
+// The kernels compute the source position of each output pixel in Q16.16 (int32_t). It is affine in the output pixel,
+// so its extremes are at the image corners.
+void validate_fixed_point_range(
+    const RotateDeviceOperation::operation_attributes_t& operation_attributes, const ttnn::Shape& input_shape) {
+    using fixed_point_arithmetic::FIXED_ONE;
+
+    TT_FATAL(
+        std::isfinite(operation_attributes.angle), "Rotation angle must be finite, got {}", operation_attributes.angle);
+
+    const double last_x = static_cast<double>(input_shape[2]) - 1.0;
+    const double last_y = static_cast<double>(input_shape[1]) - 1.0;
+    double center_x = last_x / 2.0;
+    double center_y = last_y / 2.0;
+    if (operation_attributes.center.has_value()) {
+        center_x = std::get<0>(operation_attributes.center.value()) - 0.5f;
+        center_y = std::get<1>(operation_attributes.center.value()) - 0.5f;
+    }
+
+    // Truncate as float_to_fixed does, but in double, where no input overflows.
+    const float angle_rad = operation_attributes.angle * M_PI / 180.0f;
+    const double cos_angle = std::trunc(std::cos(angle_rad) * FIXED_ONE) / FIXED_ONE;
+    const double sin_angle = std::trunc(std::sin(angle_rad) * FIXED_ONE) / FIXED_ONE;
+    const double center_x_q16 = std::trunc(center_x * FIXED_ONE);
+    const double center_y_q16 = std::trunc(center_y * FIXED_ONE);
+
+    // FIXED_HALF is what fixed_to_int_round adds. NaN compares false.
+    const auto fits = [](double q16) {
+        return std::abs(q16) <= std::numeric_limits<int32_t>::max() - fixed_point_arithmetic::FIXED_HALF;
+    };
+    // The bilinear reader narrows the rotated offset to int32_t before it adds the center, the nearest one does not.
+    const bool narrows_rotated_offset = operation_attributes.interpolation_mode == "bilinear";
+    for (const double x : {0.0, last_x}) {
+        for (const double y : {0.0, last_y}) {
+            const double dx = (x * FIXED_ONE) - center_x_q16;
+            const double dy = (y * FIXED_ONE) - center_y_q16;
+            const double rotated_dx = (dx * cos_angle) - (dy * sin_angle);
+            const double rotated_dy = (dx * sin_angle) + (dy * cos_angle);
+            TT_FATAL(
+                fits(x * FIXED_ONE) && fits(y * FIXED_ONE) && fits(dx) && fits(dy) && fits(rotated_dx + center_x_q16) &&
+                    fits(rotated_dy + center_y_q16) &&
+                    (!narrows_rotated_offset || (fits(rotated_dx) && fits(rotated_dy))),
+                "Rotating a {}x{} (HxW) input by {} degrees about center ({}, {}) with {} interpolation needs "
+                "coordinates or offsets from the center outside (-32767.5, 32767.5), the Q16.16 range of the kernels",
+                input_shape[1],
+                input_shape[2],
+                operation_attributes.angle,
+                center_x + 0.5,
+                center_y + 0.5,
+                operation_attributes.interpolation_mode);
+        }
+    }
+}
+
+}  // namespace
 
 RotateDeviceOperation::program_factory_t RotateDeviceOperation::select_program_factory(
     const operation_attributes_t& operation_attributes, const tensor_args_t& /* tensor_args */) {
@@ -55,6 +114,8 @@ void RotateDeviceOperation::validate_inputs(
         operation_attributes.interpolation_mode == "nearest" || operation_attributes.interpolation_mode == "bilinear",
         "Only 'nearest' and 'bilinear' interpolation_mode are supported, got '{}'",
         operation_attributes.interpolation_mode);
+
+    validate_fixed_point_range(operation_attributes, input.padded_shape());
 
     // Memory layout validation - only height sharding is supported
     if (input.is_sharded()) {

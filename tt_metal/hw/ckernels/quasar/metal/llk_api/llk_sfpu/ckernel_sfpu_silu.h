@@ -109,46 +109,29 @@ struct math_for<op::Silu, LAYOUT> {
 };
 
 /**
- * @brief SiLU of ROWS Dest rows in place, issued stage by stage, then one Dest advance.
+ * @brief SiLU of ROWS Dest rows in place, issued stage by stage; the stores advance Dest (ADDR_MOD_6).
  *
  * Same per-row sequence as @ref SiluMath::apply; see @ref _sigmoid_rows_ for why the stages are interleaved.
  */
-template <int ROWS, sfpi::DataLayout LAYOUT>
-sfpi_inline void _silu_rows_() {
+template <int ROWS, sfpi::DataLayout LAYOUT, typename... ROW>
+sfpi_inline void _silu_rows_(ROW... x) {
     static_assert(ROWS >= 1 && ROWS <= 4, "two LREGs per row: x and the sigmoid work value");
-    using Operand = SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>>;
-    const Operand io{};
-    sfpi::vFloat x[ROWS];
-    sfpi::vFloat v[ROWS];
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        x[r] = io.load(r);
+    if constexpr (sizeof...(ROW) < ROWS) {
+        // Load the next row; the rows are function arguments, as in _sigmoid_rows_.
+        const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat>> in{};
+        _silu_rows_<ROWS, LAYOUT>(x..., in.load(sizeof...(ROW)));
+    } else {
+        // The sigmoid work values, one per row.
+        const auto stages = [](const ROW&... x, ROW... v) {
+            const SfpuOperand<SfpuReg::Dest, SfpiFormat<LAYOUT, sfpi::vFloat, ADDR_MOD_6>> out{};
+            ((v = sfpi::approx_exp(v)), ...);
+            ((v = v + 1.0f), ...);
+            ((v = sfpi::approx_recip(v)), ...);
+            ((v = x * v), ...);
+            (out.store(0, v), ...);  // each store steps Dest to the next row
+        };
+        stages(x..., (-x)...);
     }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = -x[r];
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = sfpi::approx_exp(v[r]);
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = v[r] + 1.0f;
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = sfpi::approx_recip(v[r]);
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        v[r] = x[r] * v[r];
-    }
-#pragma GCC unroll 4
-    for (int r = 0; r < ROWS; r++) {
-        io.store_noinc(r, v[r]);
-    }
-    _advance_dest_rows_<ROWS>();
 }
 
 /** @brief Dest SiLU op type: @ref SiluMath four rows at a time (@ref _silu_rows_), then the leftover rows. */

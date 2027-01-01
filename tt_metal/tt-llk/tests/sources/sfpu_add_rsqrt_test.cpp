@@ -47,6 +47,10 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#ifndef SFPU_TEST_ITERATIONS
+#define SFPU_TEST_ITERATIONS 8
+#endif
+
 static constexpr ckernel::DstSync DST_SYNC = ckernel::DstSync::SyncHalf;
 
 #ifdef LLK_TRISC_UNPACK
@@ -187,13 +191,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 // sfpu_binary_test.cpp for the same reason.
                 _llk_math_eltwise_unary_datacopy_uninit_<BroadcastType::NONE, unpack_to_dest>();
 
-                // ITERATIONS=8 with VectorMode::RC is exactly what add_rsqrt_tile dispatches.
+                // The default of 8 iterations with VectorMode::RC is exactly what add_rsqrt_tile dispatches.
                 _llk_math_eltwise_unary_sfpu_params_(
                     []
                     {
                         ckernel::sfpu::calculate_add_rsqrt<
                             APPROX_MODE,
-                            8 /* ITERATIONS */,
+                            SFPU_TEST_ITERATIONS,
                             is_fp32_dest_acc_en,
                             SFPU_FAST_APPROX,
                             SFPU_TYPED_BF16_STORE,
