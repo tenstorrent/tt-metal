@@ -1,0 +1,33 @@
+# No-MOP matmul with each RHS tile transposed in place (transpose_within_face),
+# as in the SDPA Q @ K^T step: KT stands in for cb_kt_in, whose tiles the SDPA
+# reader already writes in K^T tile order, and blocked_matmul_and_pack<true, ...>
+# transposes only the contents of each tile. The unpacker transposes within each
+# face; the math addrmods swap faces 1 and 2.
+
+supported_archs: ["wormhole", "blackhole"]
+
+operands:
+  - name: "Q"
+    dims: [32, 128]
+    format: "Float16_b"
+  - name: "KT"
+    dims: [128, 128]
+    format: "Float16_b"
+  - name: "qkt"
+    dims: [32, 128]
+    format: "Float16_b"
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_size: [32, 128]
+        in0: "Q"
+        in1: "KT"
+        operation: "MatmulNoMop"
+        unpacker: "MatmulUnpacker"
+        transpose_within_face: true
+        math_fidelity: "HiFi2"
+    pack:
+      - output: "qkt"
+        block_size: [32, 128]
+        packer: "Packer"

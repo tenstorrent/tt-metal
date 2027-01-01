@@ -1,4 +1,6 @@
 dest_acc: true
+# Perf builds overflow the Wormhole TRISC2_CODE region in L1_TO_L1,
+# even at loop_factor 64.
 skip_for_perf: true
 
 indexes:
