@@ -3350,8 +3350,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         transformer = self._transformer
         if transformer is None:
             return False
-        run_blocks = type(transformer).run_blocks
-        tracers = run_blocks._tracers_keyed.get(transformer, {})
+        block_range = type(transformer)._block_range  # the traced block loop: one trace per (rung, map present)
+        tracers = block_range._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
     def _open_step_cache(

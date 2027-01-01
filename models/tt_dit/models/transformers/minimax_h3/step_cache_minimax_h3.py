@@ -9,7 +9,7 @@ then, or a TaylorSeer forecast of it.
 The decisions are `utils.dbcache.DBCacheContext`'s: the relative mean-L1 change of block 0's residual against the
 last computed step's below `threshold` caches the step, the first `warmup` steps always compute, at most
 `max_consecutive` steps cache in a row. The device side is `utils.dbcache_runner.DBCache` over the transformer's
-`prologue` / `block_range` / `epilogue` (one leading block, no trailing block, a forecaster of order 0 or 1). This
+`prologue` / `run_blocks` / `epilogue` (one leading block, no trailing block, a forecaster of order 0 or 1). This
 module holds the setting (`StepCacheSetting`: the pipeline's `step_cache` argument, else MINIMAX_H3_STEP_CACHE),
 the rows the change is measured on, and one object per `_denoise` call (`H3StepCache`) that the loop calls in
 place of the transformer and releases at its end. Without a setting the loop calls the transformer itself.
@@ -44,7 +44,7 @@ from ....utils.dbcache import DBCacheConfig
 from ....utils.dbcache_runner import DBCache
 
 if TYPE_CHECKING:
-    from .transformer_minimax_h3 import H3Carry, MiniMaxH3Transformer3DModel
+    from .transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 
 STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
 STEP_CACHE_KEYS = ("threshold", "warmup", "max_consecutive", "taylorseer")
@@ -179,28 +179,6 @@ def valid_rows_mask(sequence_length: int, pad_to: int) -> torch.Tensor:
     return mask
 
 
-class _CachedTransformer:
-    """`MiniMaxH3Transformer3DModel` as `dbcache_runner.CachedTransformer`: `prologue`, `block_range`, `epilogue`."""
-
-    def __init__(self, transformer: MiniMaxH3Transformer3DModel) -> None:
-        self._transformer = transformer
-
-    @property
-    def num_blocks(self) -> int:
-        return self._transformer.num_blocks
-
-    def prologue(self, **inputs: Any) -> tuple[ttnn.Tensor, H3Carry]:
-        return self._transformer.prologue(**inputs)
-
-    def run_blocks(
-        self, hidden: ttnn.Tensor, carry: H3Carry, /, *, start: int, end: int
-    ) -> tuple[ttnn.Tensor, H3Carry]:
-        return self._transformer.block_range(hidden, carry, start=start, end=end)
-
-    def epilogue(self, hidden: ttnn.Tensor, carry: H3Carry, /) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        return self._transformer.epilogue(hidden, carry)
-
-
 class H3StepCache:
     """One `_denoise` call's step cache: built before the loop, `forward` in place of the transformer for every
     step, `release` after the loop. The change is measured under `diff_mask` (bucketed) or on the leading
@@ -224,9 +202,7 @@ class H3StepCache:
         self.path = path
         self._mask = diff_mask
         self._rows = diff_rows
-        self._dbcache = DBCache(
-            [_CachedTransformer(transformer)], setting.config(), devices=[mesh_device], name="minimax_h3"
-        )
+        self._dbcache = DBCache([transformer], setting.config(), devices=[mesh_device], name="minimax_h3")
         self._released = False
 
     def forward(self, **inputs: Any) -> tuple[ttnn.Tensor, ttnn.Tensor]:

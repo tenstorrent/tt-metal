@@ -467,9 +467,10 @@ def _calls(function: ast.FunctionDef) -> list[str]:
 def test_source_claims_about_the_hook():
     """Mode off is the plain path: the pipeline's loop calls the transformer itself unless a cache was opened, the
     cache is opened after the preamble and released in the loop's `finally`, the warm-up gets none; the
-    transformer's `forward` is `prologue`, the traced `run_blocks` and `epilogue` in that order, `run_blocks` runs
-    every block through the one block-range loop, and `block_range` copies a partial result out of the CCL
-    buffers; the mixin records every stage's cache from the base's report."""
+    transformer's `forward` is `prologue`, `run_blocks` over every block and `epilogue` in that order, `run_blocks`
+    (the runner's protocol method, untraced itself) runs the traced block loop and copies a partial result out of
+    the CCL buffers, and the cache hands the transformer itself to the shared runner; the mixin records every
+    stage's cache from the base's report."""
     pipeline = ast.parse(_source("pipeline_minimax_h3"))
     denoise = _function(pipeline, "MiniMaxH3Pipeline", "_denoise")
     text = ast.unparse(denoise)
@@ -495,13 +496,16 @@ def test_source_claims_about_the_hook():
         "self.run_blocks",
         "self.epilogue",
     ]
+    assert "self.run_blocks(hidden, carry, start=0, end=self.num_blocks, traced=traced)" in ast.unparse(forward)
     run_blocks = _function(transformer, "MiniMaxH3Transformer3DModel", "run_blocks")
-    assert any("traced_function" in ast.unparse(d) for d in run_blocks.decorator_list)
-    assert "self._block_range(0, self.num_blocks" in ast.unparse(run_blocks)
-    block_range = _function(transformer, "MiniMaxH3Transformer3DModel", "block_range")
-    assert "ttnn.clone(hidden)" in ast.unparse(block_range) and "end < self.num_blocks" in ast.unparse(block_range)
+    assert not run_blocks.decorator_list
+    assert "ttnn.clone(hidden)" in ast.unparse(run_blocks) and "end < self.num_blocks" in ast.unparse(run_blocks)
+    assert "tracer_trace_key=carry.trace_key" in ast.unparse(run_blocks)
     loop = _function(transformer, "MiniMaxH3Transformer3DModel", "_block_range")
+    assert any("traced_function" in ast.unparse(d) for d in loop.decorator_list)
     assert "range(start, end)" in ast.unparse(loop)
+    cache_source = (TRANSFORMERS / "step_cache_minimax_h3.py").read_text(encoding="utf-8")
+    assert "DBCache([transformer]" in cache_source and "class _CachedTransformer" not in cache_source
 
     mixin = ast.parse(_source("pipeline_minimax_h3_c2s"))
     stage_denoise = _function(mixin, "MiniMaxH3C2SMixin", "_denoise")
@@ -600,9 +604,6 @@ class _FakeTransformer:
 
     def epilogue(self, hidden, carry, /):
         return hidden * 0.5
-
-    # The H3 transformer's name for the untraced block range (`H3StepCache` adapts it to the runner's protocol).
-    block_range = run_blocks
 
 
 def _run_fake(runner, config, residuals, *, rows=4, valid=4, pad_value=0.0, diff_mask=None, diff_rows=None):

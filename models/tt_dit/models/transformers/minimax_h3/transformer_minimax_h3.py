@@ -170,7 +170,7 @@ class MiniMaxH3AdaLayerNormOut(Module):
 class H3Carry(NamedTuple):
     """What `prologue` hands the later pieces of a forward (the block stack and `epilogue`)."""
 
-    # `run_blocks`' arguments after `hidden`, as `forward` passes them.
+    # `_block_range`'s arguments after `hidden`, as `run_blocks` passes them.
     stack_args: tuple
     stack_kwargs: dict
     trace_key: tuple
@@ -644,11 +644,9 @@ class MiniMaxH3Transformer3DModel(Module):
 
     def forward(self, *, traced: bool = False, **inputs) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """`prologue`'s inputs to `(video_velocity, audio_velocity)` as [1, 1, V_cap, .] / [1, 1, A_cap, .], target
-        rows only. The block stack runs as one `run_blocks` call, a trace with `traced`."""
+        rows only. The block stack runs as one `run_blocks` call over every block, a trace with `traced`."""
         hidden, carry = self.prologue(traced=traced, **inputs)
-        hidden = self.run_blocks(
-            hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
-        )
+        hidden, _ = self.run_blocks(hidden, carry, start=0, end=self.num_blocks, traced=traced)
         return self.epilogue(hidden, carry)
 
     def epilogue(self, hidden: ttnn.Tensor, carry: H3Carry, /) -> tuple[ttnn.Tensor, ttnn.Tensor]:
@@ -732,51 +730,25 @@ class MiniMaxH3Transformer3DModel(Module):
         for block in self.transformer_blocks:
             block.release_modulation()
 
-    @traced_function(device=lambda self: self.mesh_device, clone_prep_inputs=False, prep_run=False)
-    def run_blocks(
-        self,
-        hidden: ttnn.Tensor,
-        logical_n: ttnn.Tensor,
-        temb: ttnn.Tensor,
-        adaln_indices: ttnn.Tensor,
-        rope_cos: ttnn.Tensor,
-        rope_sin: ttnn.Tensor,
-        eye: ttnn.Tensor | None = None,
-        adaln_tile_map: ttnn.Tensor | None = None,
-        adaln_expanded_indices: ttnn.Tensor | None = None,
-        modulation_row_indices: ttnn.Tensor | None = None,
-    ) -> ttnn.Tensor:
-        """Every block: what `forward` captures as one trace."""
-        return self._block_range(
-            0,
-            self.num_blocks,
-            hidden,
-            logical_n,
-            temb,
-            adaln_indices,
-            rope_cos,
-            rope_sin,
-            eye,
-            adaln_tile_map,
-            adaln_expanded_indices,
-            modulation_row_indices,
-        )
-
     @property
     def num_blocks(self) -> int:
         return len(self.transformer_blocks)
 
-    def block_range(
-        self, hidden: ttnn.Tensor, carry: H3Carry, /, *, start: int, end: int
+    def run_blocks(
+        self, hidden: ttnn.Tensor, carry: H3Carry, /, *, start: int, end: int, traced: bool = False
     ) -> tuple[ttnn.Tensor, H3Carry]:
-        """Blocks `[start, end)` of `prologue`'s hidden state, untraced. With `prologue` and `epilogue` these are the
-        pieces a step cache runs a forward in (`step_cache_minimax_h3`)."""
-        hidden = self._block_range(start, end, hidden, *carry.stack_args, **carry.stack_kwargs)
+        """Blocks `[start, end)` of `prologue`'s hidden state; with `prologue` and `epilogue` the pieces a forward
+        runs in: `forward` takes every block, as one trace with `traced`, and a step cache takes its ranges untraced
+        (`dbcache_runner.CachedTransformer`, `step_cache_minimax_h3`)."""
+        hidden = self._block_range(
+            start, end, hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
+        )
         if end < self.num_blocks:
             # A block's output may sit in a CCL ping-pong buffer that the later blocks write again.
             hidden = ttnn.clone(hidden)
         return hidden, carry
 
+    @traced_function(device=lambda self: self.mesh_device, clone_prep_inputs=False, prep_run=False)
     def _block_range(
         self,
         start: int,
@@ -792,6 +764,7 @@ class MiniMaxH3Transformer3DModel(Module):
         adaln_expanded_indices: ttnn.Tensor | None = None,
         modulation_row_indices: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
+        """The block loop: what `forward` captures as one trace (the full range, one per `H3Carry.trace_key`)."""
         onehot = self.transformer_blocks[0].onehot_table(adaln_indices, temb.shape[2], eye)
         tilerow = self.transformer_blocks[0].tilerow_tables(adaln_tile_map, adaln_expanded_indices, temb.shape[2], eye)
         for index in range(start, end):
