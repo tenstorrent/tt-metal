@@ -25,7 +25,9 @@ they fall back to the `_perf_*_loop_*` RISC-V loop themselves, so call the
 `tests/helpers/include/llk_lib_unpack_wrappers.h` is the count shared by
 unpack and math for unary unpack paths. Multiply it by `LOOP_FACTOR`.
 
-- `unpack_A` posts one source dvalid per face.
+- `unpack_A` without broadcast posts one source dvalid per face. The counts per
+  broadcast type are in `srca_valids_per_tile` and `srcb_valids_per_tile` in
+  `tests/sources/unpack_A_bcast_test.cpp`.
 - Tilize posts architecture-specific dvalids: one per tile on Blackhole, one
   per face on Wormhole (`_llk_unpack_tilize_num_dvalids_wrapper_`, which
   `_perf_src_handshake_iters_` calls; call the shared helper rather than the
@@ -69,13 +71,15 @@ the published operation cost even when it does not change correctness.
 
 An operation that does not intrinsically clear Dest should normally initialize
 Dest once in `INIT` and rely on the functional pack-release behavior during
-`L1_TO_L1`. Isolates may omit that release by design; do not add compensating
-work unless the measured operation itself requires it.
+`L1_TO_L1`. Blackhole's `PACK_ISOLATE` omits that release by design, and
+Wormhole's keeps it (`PERF_PACK_SECTION_RELEASE`); do not add compensating work
+unless the measured operation itself requires it.
 
 ## Sweep and build
 
 - The datacopy `tilize` argument exists only on Blackhole (a software
-  workaround for a hardware bug), and never with a `Bfp8_b` input; see
+  workaround for a hardware bug), and never with a `Bfp8_b` or `Fp8_e4m3`
+  input; see
   `get_valid_tilize_datacopy` in `test_eltwise_unary_datacopy.py`. Blackhole
   then builds variants that Wormhole skips: compile both.
 - Run the coverage comparer once per architecture: the same file imports
@@ -83,9 +87,8 @@ work unless the measured operation itself requires it.
 - Two-face tiles (16x32) need the pack tile size computed as
   `FACE_R_DIM * FACE_C_DIM * num_faces`, not `TILE_WIDTH * TILE_HEIGHT`. On
   Wormhole, `_llk_pack_mop_config_` asserts four faces when `num_tiles > 1`;
-  on Blackhole it ignores `num_tiles`, so there is no multi-tile pack MOP. On
-  both, a two-face pack issues one tile per call, as `pack_l1_acc_test.cpp`
-  does.
+  on Blackhole its tilize MOP ignores `num_tiles`. On both, a two-face pack and
+  a tilize pack issue one tile per call, as `pack_l1_acc_test.cpp` does.
 - A kernel that runs its own fixed Dest sync builds the same measured loop
   for every ambient `dest_sync`. Perf then measures `DestSync.Half` only,
   with a comment in the perf module. Functional needs both only where it
@@ -95,11 +98,11 @@ work unless the measured operation itself requires it.
 
 ## Measured relations (pack L1 accumulate, Wormhole)
 
-These are examples of healthy numbers, not limits:
+These are examples of healthy numbers, not limits. They were measured before
+#64530 added the Dest section release to Wormhole `PACK_ISOLATE` (median +10%),
+so where pack is the slowest isolate the current ratio is lower:
 
 - `L1_TO_L1` is about 1.5–1.8× the slowest isolate for one-tile blocks and
   about 1.1–1.4× for 4–8 tile blocks; the gap is the cross-thread handshake.
-- Repeated runs of one build: 0% spread.
-- Unrelated idle-thread changes moved single configs ±8–12% between two
-  levels (about 39 and 42 cycles per tile for pack) while the pack ELF was
-  identical.
+- Spread between runs and layout levels: [perf-facts.md](perf-facts.md),
+  "Determinism and layout sensitivity".
