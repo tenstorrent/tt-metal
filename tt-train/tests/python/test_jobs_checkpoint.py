@@ -34,6 +34,7 @@ from jobs_test_helpers import (
     run_job,
     sft_block,
     snapshot_registries,
+    write_minimal_dcp_state as _write_minimal_dcp_state,
 )
 from ttml.jobs import (
     BuiltModel,
@@ -71,27 +72,6 @@ def registries():
     saved = snapshot_registries()
     yield
     restore_registries(saved)
-
-
-def _write_minimal_dcp_state(state_dir, user_header: dict) -> None:
-    """Write a real minimal DCP index.json + header.json on disk (host-only, no mocks)."""
-    from ttml.distributed_checkpointing import _index
-
-    state_dir.mkdir(parents=True, exist_ok=True)
-    _index.write_index(
-        str(state_dir),
-        dcp.Index(checkpoint_id=state_dir.name, world={"group_size": 1, "ranks": []}, files=[], entries={}, scalars={}),
-    )
-    _index.write_header(
-        str(state_dir),
-        {
-            "format": _index.FORMAT,
-            "version": _index.VERSION,
-            "checkpoint_id": state_dir.name,
-            "user": user_header,
-            "train_state": {},
-        },
-    )
 
 
 # ── Device-free: format rules, constructor/filesystem guards, trainer.metrics, symlinks, rotation, identity, resume ──

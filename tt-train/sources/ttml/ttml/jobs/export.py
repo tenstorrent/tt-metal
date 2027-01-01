@@ -32,10 +32,9 @@ import numpy as np
 
 from ttml.common.utils import resolve_str_path, validate_non_empty_str
 
-from .checkpoint import IDENTITY, STATE_DIR, TRAINER_STATE
-from .model import HfModelProvider, ModelSettings, build_model_provider
+from .checkpoint import IDENTITY, JOB_HEADER_SCHEMA_VERSION, STATE_DIR, TRAINER_STATE
+from .model import ModelSettings, build_model_provider_for_export, provider_uses_export_factory
 from .plugins import load_plugins
-from .strategies.sft import JOB_HEADER_SCHEMA_VERSION
 
 
 def _resolve_state_dir(checkpoint: str | os.PathLike) -> tuple[Path, Path]:
@@ -111,9 +110,7 @@ def _provider(model: Mapping[str, Any], *, hf_source_dir: Optional[str | os.Path
         model_type=model.get("model_type"),
     )
     mesh = plan_mesh(DeviceConfig({}))
-    if settings.provider == "hf":
-        return HfModelProvider.for_export(settings, mesh, hf_source_dir=hf_source_dir)
-    return build_model_provider(settings, mesh)
+    return build_model_provider_for_export(settings, mesh, hf_source_dir=hf_source_dir)
 
 
 def _recorded_base_model(ckpt_root: Path) -> Optional[str]:
@@ -243,7 +240,7 @@ def export_training_checkpoint(
         return _export_lora_checkpoint(state, ckpt_root, provider, model, lora, resolved_out, dtype=dtype)
     resolved_source = (
         getattr(provider, "hf_source_dir", None)
-        if model["provider"] == "hf" or source_override is None
+        if source_override is None or provider_uses_export_factory(model["provider"])
         else os.path.expanduser(source_override)
     )
     return hf.export_from_checkpoint(

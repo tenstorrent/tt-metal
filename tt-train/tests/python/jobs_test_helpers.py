@@ -141,6 +141,10 @@ def assert_weight_deltas_match(
     max_rel_l2: float,
 ) -> float:
     """Compare parameter updates (final - init) via relative L2; returns the largest measured relative L2 error."""
+    expected_keys = set(ref_init)
+    assert set(ref_final) == expected_keys, f"ref_final key mismatch: {set(ref_final) ^ expected_keys}"
+    assert set(got_init) == expected_keys, f"got_init key mismatch: {set(got_init) ^ expected_keys}"
+    assert set(got_final) == expected_keys, f"got_final key mismatch: {set(got_final) ^ expected_keys}"
     worst = 0.0
     moved_any = False
     for name in ref_init:

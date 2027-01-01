@@ -571,6 +571,40 @@ def test_export_training_checkpoint_supports_registered_custom_model_provider(hf
     assert seen["state"] == ckpt / "state" and seen["spec"] is custom_spec
     assert seen["hf_source_dir"] == str(override_dir)
 
+    # A custom ModelProvider that defines for_export() gets called via for_export() instead of __init__().
+    for_export_calls: list[dict] = []
+
+    class _CustomForExportProvider:
+        Options = EmptyOptions
+        exports_hf = True
+        base_model = "custom/model"
+        tokenizer = None
+
+        def __init__(self, settings, mesh):
+            raise AssertionError("__init__ must not be called when for_export is defined")
+
+        @classmethod
+        def for_export(cls, settings, mesh, *, hf_source_dir=None):
+            for_export_calls.append({"source": settings.name, "hf_source_dir": hf_source_dir})
+            inst = object.__new__(cls)
+            inst.hf_source_dir = str(hf_source_dir or config_only)
+            return inst
+
+        def hf_spec(self, _names=None):
+            return custom_spec
+
+    seen.clear()
+    saved = snapshot_registries()
+    try:
+        register_model_provider("custom_export_prov", _CustomForExportProvider)
+        with monkeypatch.context() as mp:
+            mp.setattr(hf_mod, "export_from_checkpoint", _fake_hf_export)
+            export_training_checkpoint(ckpt, tmp_path / "custom_for_export_out", hf_source_dir=override_dir)
+    finally:
+        restore_registries(saved)
+    assert for_export_calls == [{"source": "custom/model", "hf_source_dir": str(override_dir)}]
+    assert seen["hf_source_dir"] == str(override_dir)
+
 
 def test_export_cli_forwards_flags_and_rejects_module_colon_plugin(hf_dir, tmp_path, monkeypatch, capsys, expect_error):
     from ttml.formats import hf as hf_mod

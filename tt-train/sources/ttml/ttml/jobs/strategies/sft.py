@@ -49,6 +49,7 @@ from ..checkpoint import (
     CheckpointFormat,
     Checkpoints,
     CheckpointSettings,
+    JOB_HEADER_SCHEMA_VERSION,
     optimizer_identity,
     precision_identity,
     validate_checkpoint_format,
@@ -308,9 +309,6 @@ def sft_run_config(config: SFTSettings) -> dict[str, Any]:
         "model_save_interval": config.checkpoint.every if config.checkpoint is not None else 0,
         "checkpoint_format": config.checkpoint.format if config.checkpoint is not None else None,
     }
-
-
-JOB_HEADER_SCHEMA_VERSION = 1
 
 
 def sft_resume_identity(config: SFTSettings, *, examples: Optional["Examples"] = None) -> dict[str, Any]:

@@ -118,6 +118,41 @@ def build_model_provider(
     return _MODEL_PROVIDERS.get(settings.provider)(replace(settings, options=parsed_options), mesh)
 
 
+def _has_export_factory(factory: Any) -> bool:
+    fn = getattr(factory, "for_export", None)
+    if not callable(fn):
+        return False
+    if factory is HfModelProvider:
+        return True
+    if isinstance(factory, type) and issubclass(factory, HfModelProvider):
+        return any("for_export" in cls.__dict__ for cls in factory.__mro__ if cls is not HfModelProvider)
+    return True
+
+
+def provider_uses_export_factory(name: str) -> bool:
+    """Whether the registered model provider *name* defines its own ``for_export`` constructor."""
+    factory = _MODEL_PROVIDERS._factories.get(name)
+    return factory is not None and _has_export_factory(factory)
+
+
+def build_model_provider_for_export(
+    settings: ModelSettings,
+    mesh: MeshPlan,
+    *,
+    hf_source_dir: Optional[str] = None,
+    where: str = "model.options",
+) -> ModelProvider:
+    """Construct *settings.provider* for offline export, using ``factory.for_export`` when the registered provider
+    defines one."""
+    factory = _MODEL_PROVIDERS.get(settings.provider)
+    if _has_export_factory(factory):
+        if factory is HfModelProvider:
+            return HfModelProvider.for_export(settings, mesh, hf_source_dir=hf_source_dir)
+        parsed_options = _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
+        return factory.for_export(replace(settings, options=parsed_options), mesh, hf_source_dir=hf_source_dir)
+    return build_model_provider(settings, mesh, where=where)
+
+
 def resolve_hf_dir(name: str, revision: Optional[str] = None, *, include_weights: bool = True) -> str:
     """Delegate to :func:`ttml.formats.hf.resolve_hf_dir` (omitting ``*.safetensors`` when *include_weights* is
     ``False``)."""
