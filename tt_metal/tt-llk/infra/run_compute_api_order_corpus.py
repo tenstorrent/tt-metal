@@ -40,10 +40,21 @@ REPO = HERE.parents[2]
 CHECKER = HERE / "check_compute_api_order.py"
 
 DISCOVER_ROOTS = ("ttnn", "models", "tests", "tt-train", "tt_metal")
+# Include the standard kernel directories plus legacy/test/fixture/unified kernel
+# locations that contain real compute kernels but use singular or helper based
+# layouts (ttnn/kernel/compute, kernel_lib/tests, ops/kernel, sol_kernels, and
+# the fused/micro op kernel directories).
 KERNEL_PATH_RE = re.compile(
-    r"/(?:kernels|kernels_ng|kernels_dfb|unified_kernels|[^/]*_impl_kernels|kernels_qsr|test_kernels)/"
+    r"/(?:kernels|kernels_ng|kernels_dfb|unified_kernels|[^/]*_impl_kernels|kernels_qsr|test_kernels|kernel/compute|kernel_lib/tests|ops/kernel|sol_kernels|fused_ops|micro_ops)/"
 )
-COMPUTE_RE = re.compile(r"api/compute/|compute_kernel_hw_startup|compute_kernel_api")
+# Existing compute API markers plus compute paths reached through unified
+# helpers or direct LLK/low-level tile APIs (legacy test kernels, hybrid union
+# kernels, and unified compute kernels).
+COMPUTE_RE = re.compile(
+    r"api/compute/|compute_kernel_hw_startup|compute_kernel_api|deepseek_compute_kernel_init|"
+    r"moe_fused_swiglu_compute\.cpp|compute/fused_swiglu\.cpp|"
+    r"tile_regs_(?:acquire|commit|wait|release)|llk_(?:math|pack|unpack)_[A-Za-z0-9_]+"
+)
 
 _CHECKER_MODULE = None
 _TABLE_CACHE = {}

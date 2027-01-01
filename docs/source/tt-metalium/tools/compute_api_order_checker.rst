@@ -180,10 +180,13 @@ renders a Markdown report with coverage, triage, and false-positive accounting.
 It uses a supervised multiprocessing pool: workers reuse one libclang parse
 environment and one precompiled preamble (``libclang -include-pch``) per
 ``(arch, thread)`` pair, recycle periodically to bound memory, and a worker crash
-is recorded as a coverage hole instead of losing the run.  The current discovery set is 985
+is recorded as a coverage hole instead of losing the run.  The current discovery set is 1,058
 kernel files across ``ttnn``, ``models``, ``tests`` (including
-``test_kernels/``), ``tt-train`` and ``tt_metal`` (5,910 units across both
-architectures and all three threads).  The report keeps advisory warnings
+``test_kernels/``), ``tt-train`` and ``tt_metal`` (6,348 units across both
+architectures and all three threads).  Discovery also covers direct,
+legacy/test, unified-helper, and fused/micro-op kernel layouts (for example
+``ttnn/kernel/compute``, ``kernel_lib/tests``, ``sol_kernels``, and
+``fused_ops``/``micro_ops``).  The report keeps advisory warnings
 (currently ``loop-invariant-init``) in a separate table, so the error table's
 total and false-positive rate are not diluted by warning-only findings.
 

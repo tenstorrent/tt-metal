@@ -1,12 +1,12 @@
 # Compute-kernel API ordering: reviewed corpus findings
 
-Corpus: **985 kernel files**, 5,910 units (2 architectures × 3 threads), **0 coverage
+Corpus: **1,058 kernel files**, 6,348 units (2 architectures × 3 threads), **0 coverage
 holes**, **100%** of the discovered kernels analysed.  The full report is
 `compute_api_order_corpus.md`; the exact verdict map is
 `compute_api_order_corpus_triage.yaml`.
 
-Error findings: **132 reviewed, 132 true positives, 0 false positives (0.0%)**.
-The 3,407 `loop-invariant-init` warnings are advisory, are reported in a
+Error findings: **142 reviewed, 142 true positives, 0 false positives (0.0%)**.
+The 3,515 `loop-invariant-init` warnings are advisory, are reported in a
 separate table, and are excluded from the error total and false-positive rate.
 No per-site false-positive overrides remain in the triage file; every reported
 error finding is a reviewed true positive.
@@ -120,12 +120,20 @@ Operations with no matching init on the path:
 Each site should call `compute_kernel_hw_startup` and the operation's init (or the
 matching `unary_bcast_init`), or document why the path is unreachable.
 
-### Stale pack init — 2 findings, 1 site
+### Stale/alternate init — 12 findings, 3 sites
 
-`tests/.../eltwise_copy_3m.cpp:68` calls `llk_pack_init` before
-`llk_pack_hw_configure`; the configure call invalidates the init snapshot.  The
-LLK contract is that `configure_pack` owns the format/strides and must run
-before the packer init; reorder the two calls.
+- `tests/.../eltwise_copy_3m.cpp:68` (2 findings: PACK × both architectures)
+  calls `llk_pack_init` before `llk_pack_hw_configure`; the configure call
+  invalidates the init snapshot.  The LLK contract is that `configure_pack`
+  owns the format/strides and must run before the packer init; reorder the two
+  calls.
+- `tests/.../3T/matmul_large_block_zm/zm_3m_pack.cpp:138,141,146,150`
+  (8 findings: 4 `llk_pack` sites × both architectures) runs
+  `llk_pack_hw_configure` after `llk_pack_init`, invalidating the seated packer
+  init before those `llk_pack` calls.
+- `tests/.../3T/matmul_large_block_zm/zm_3m_math.cpp:105`
+  (2 findings: MATH × both architectures) reaches `llk_math_matmul` with the
+  FPU still seated for `math.datacopy` instead of a valid matmul init.
 
 ## False positives eliminated / modelling fixes
 
@@ -211,7 +219,7 @@ missing-init findings remain.
 `sfpu-clobber` and `llk-assert-failed` have no corpus findings after these
 fixes; `dst-balance` has only the reviewed true positive above.
 
-### `loop-invariant-init` — 3,171 warnings, all advisory
+### `loop-invariant-init` — 3,515 warnings, all advisory
 
 These are warning-only.  The init is intentionally re-run after a reconfiguration
 or to restore per-iteration SFPU state; hoisting is not valid in the general case.
