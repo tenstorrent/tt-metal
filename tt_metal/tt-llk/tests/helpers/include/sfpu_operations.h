@@ -22,6 +22,7 @@
 #include "llk_sfpu/ckernel_sfpu_add_int.h"
 #include "llk_sfpu/ckernel_sfpu_addcdiv.h"
 #include "llk_sfpu/ckernel_sfpu_addcmul.h"
+#include "llk_sfpu/ckernel_sfpu_asin_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_atan2.h"
 #include "llk_sfpu/ckernel_sfpu_binary.h"
 #include "llk_sfpu/ckernel_sfpu_binary_bitwise.h"
@@ -174,7 +175,6 @@
 // config reaches, so they are left out of the Wormhole build.
 #include "llk_sfpu/ckernel_sfpu_abs_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_acos_bw_bf16.h"
-#include "llk_sfpu/ckernel_sfpu_asin_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_asinh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_atanh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_cosh_bw_bf16.h"
@@ -213,7 +213,6 @@
 #define SFPU_BW_BF16_OPS(X)          \
     X(ABS_BW, abs)                   \
     X(ACOS_BW, acos)                 \
-    X(ASIN_BW, asin)                 \
     X(ASINH_BW, asinh)               \
     X(ATANH_BW, atanh)               \
     X(COSH_BW, cosh)                 \
@@ -2063,6 +2062,11 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // must match DST_ACCUM_MODE used by the paired call_binary_sfpu_operation().
         SFPU_BINARY_INIT_FN(add1, sfpu::calculate_sfpu_atan2_init, (APPROXIMATION_MODE, DST_ACCUM_MODE));
     }
+    else if constexpr (BINOP == BinaryOp::ASIN_BW)
+    {
+        // asin_bw_tile_init().
+        SFPU_UNARY_INIT(unused);
+    }
     else if constexpr (BINOP == BinaryOp::MUL_INT32)
     {
         // The init loads the 11-bit chunk masks
@@ -2668,6 +2672,15 @@ void call_binary_sfpu_operation(
             dst_index_in1,
             dst_index_out,
             vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ASIN_BW)
+    {
+        // asin_bw_tile(idst): one call per tile reads x from tile idst and grad from the tile after it, and
+        // writes grad * asin'(x) over x, whatever vector_mode is.
+        static_assert(!DST_ACCUM_MODE, "asin_bw_tile evaluates a BF16 Dest");
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "asin_bw: x at in0, grad at in0 + 1, result in place");
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_asin_bw_bf16, (WHOLE_TILE_ITERATIONS), dst_index_in0, VectorMode::None);
     }
     else if constexpr (BINOP == BinaryOp::MUL_INT32)
     {
