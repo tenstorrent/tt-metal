@@ -58,8 +58,7 @@ PYTEST_ADDOPTS="--perf-router-counters=ALL" \
 ```
 
 - `--perf-router-counters=OPTION` takes the mask above or `ALL`, optionally
-  `+PER_VC`; the word `on` is not accepted (Blackhole only). `run_test.sh` has
-  no flag for it; pass it in `PYTEST_ADDOPTS` and check for `ROUTER0` /
+  `+PER_VC`; the word `on` is not accepted (Blackhole only). Check for `ROUTER0` /
   `ROUTER1` banks in the counters CSV.
 - BRISC captures once per launch (`llk::perf::router::capture`), outside
   every zone; marker `LAUNCH`.
@@ -93,8 +92,6 @@ PYTEST_ADDOPTS="--perf-router-counters=ALL" \
 
 ## What you can do with it
 
-- Confirm unicast vs multicast VC choice for a transfer.
-- Cross-check NIU request counts.
 - For link-level utilisation use the NoC event trace and tt-npe instead
   ([noc.md](noc.md)).
 

@@ -1,6 +1,6 @@
 ---
 name: port-kernel
-description: Get structured porting guidance when moving a kernel between architectures. Launches sages for source and target, reads test harness.
+description: Get structured porting guidance when moving a kernel between architectures. Studies the source implementation, the target conventions and the test harness.
 user_invocable: true
 ---
 
@@ -18,33 +18,15 @@ user_invocable: true
 
 1. Parse: kernel name, source architecture, target architecture.
    Derive `kernel_type` (sfpu/math/unpack/pack) by checking which subdirectory or header prefix the kernel lives under in the source architecture.
-2. Launch two tasks IN PARALLEL:
+2. Study both sides with `arch-lookup`. You may use one subagent for each side.
+   - **Source:** find the implementation of {kernel} on {source_arch}: algorithm, function
+     signatures, template parameters, key constructs (MOP, replay buffer, address modifiers),
+     data format handling, dependencies.
+   - **Target:** find the conventions for {kernel_type} kernels on {target_arch}: closest
+     existing kernel of the same type, file naming, instruction conventions, MOP and config
+     write patterns, any partial implementation of {kernel}.
 
-**Task A — Source sage**: Launch the sage for the source architecture
-```
-Agent tool:
-  subagent_type: "sage-{source_arch}"
-  description: "Source analysis: {kernel}"
-  prompt: |
-    Find the implementation of {kernel} on {source_arch}.
-    Report: algorithm, function signatures, template parameters,
-    key constructs (MOP, replay buffer, address modifiers),
-    data format handling, dependencies.
-```
-
-**Task B — Target sage**: Launch the sage for the target architecture
-```
-Agent tool:
-  subagent_type: "sage-{target_arch}"
-  description: "Target conventions: {kernel}"
-  prompt: |
-    Find the conventions for {kernel_type} kernels on {target_arch}.
-    Search for: closest existing kernel of the same type,
-    file naming pattern, instruction conventions, MOP patterns,
-    config write patterns, any existing partial implementation of {kernel}.
-```
-
-3. While sages run, read the **test harness** for the target architecture:
+3. Read the **test harness** for the target architecture:
    - Search `tests/sources/` for matching test files
    - Extract `#ifdef ARCH_{TARGET}` sections for expected function signatures when present
    - If no `ARCH_{TARGET}` sections exist, fall back to unguarded/common signatures in the matching test files
@@ -57,13 +39,13 @@ Agent tool:
 ## Porting: {kernel} ({source} → {target})
 
 ### Algorithm Summary
-[From source sage — what the kernel does]
+[what the kernel does]
 
 ### Source Implementation
 [Key functions, patterns, data format handling]
 
 ### Target Conventions
-[From target sage — how similar kernels are structured on target]
+[how similar kernels are structured on target]
 
 ### API Contract (from test harness)
 [Expected function signatures, template params from test files]

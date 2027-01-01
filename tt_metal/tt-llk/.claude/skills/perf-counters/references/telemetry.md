@@ -69,8 +69,9 @@ ARC and board:
 
 - tt-triage scripts in `tools/triage/` (run through tt-triage,
   `python tools/tt-triage.py`; see `docs/source/tt-metalium/tools/triage.rst`):
-  - `device_telemetry.py`: AICLK, ASIC and board temperature, DDR status and
-    speed, ARC uptime from the heartbeat.
+  - `device_telemetry.py`: AICLK and its current limit, core voltage, current and
+    power, ASIC and board temperature, DDR status and speed, ARC uptime from the
+    heartbeat.
   - `check_arc.py`: the heartbeat must advance at 9 to 11 per second over a sample of at least 2 s.
   - `check_dram_health.py` (Blackhole only): per-GDDR corrected and uncorrected error counts,
     training, BIST, from ARC telemetry only.
@@ -128,7 +129,6 @@ tt-metal build. The fabric router firmware has its own telemetry code under
 
 ## Pitfalls
 
-- `TT_METAL_FABRIC_BW_TELEMETRY` slows fabric traffic by up to 2 %.
 - ARC telemetry depends on the ARC firmware; check
   `is_arc_telemetry_available` first.
 - tt-triage needs Python 3.10 or newer and Inspector enabled (`triage.rst`).
@@ -140,6 +140,5 @@ tt-metal build. The fabric router firmware has its own telemetry code under
 | Source | Wormhole | Blackhole | Quasar |
 |---|---|---|---|
 | Fabric router telemetry | telemetry address defined | telemetry address defined | telemetry address defined; firmware use not stated on main |
-| ARC telemetry, tt-triage | not stated on main; `check_dram_health.py` is Blackhole only | yes | not stated on main; `check_dram_health.py` is Blackhole only |
-| Dispatch telemetry | not stated on main | not stated on main | not stated on main |
+| ARC telemetry, tt-triage | yes, except `check_dram_health.py` | yes | no: triage assumes no firmware (`device_has_firmware` in `triage_hw_utils.py`) |
 | JIT build telemetry | host side | host side | host side |

@@ -1,7 +1,7 @@
 export const meta = {
     name: 'bug-mining-triage',
     description: 'Triage every mined fix case: real code bug or not, bug class, component, symptom, and whether it deserves a deep read',
-    whenToUse: 'After make_chunks.py. args = {repo, chunks: [abs paths] | chunk_dir + n_chunks, classes: [abs paths]}. Persist with persist_mining.py triage.',
+    whenToUse: 'After make_chunks.py. args = {repo, chunks: [abs paths] | chunk_dir + n_chunks, classes: [abs paths]}. Persist with persist_mining.py <output> <store.jsonl>.',
     phases: [{title: 'Triage', detail: 'one cheap agent per chunk of ~40 case digests'}],
 }
 

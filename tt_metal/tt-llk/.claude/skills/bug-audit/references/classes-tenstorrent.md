@@ -26,7 +26,7 @@ emits the instruction, per the source ladder in `race-audit-all`. A missing doc 
 - `tt-noc-exit`: a kernel that exits with a non-posted write or atomic still in flight.
 - `tt-noc-index`: a transaction issued on one NoC and flushed or barriered on another, or an object-API write
   drained with the global barrier instead of the object's own.
-- `tt-l1-poll`: a hand-rolled poll of an L1 word updated by another core, without `volatile` and (on Blackhole) without
+- `tt-l1-poll`: a hand-rolled poll of an L1 word updated by another core, without `volatile` and (on Blackhole and Quasar TRISCs) without
   `invalidate_l1_cache`. This is latent while the RISC L1 data cache is disabled by default, and a real hang once
   it is enabled.
 - `tt-shared-scratch`: L1 scratch shared by the two data-movement RISCs, or by successive ops, without a handshake.

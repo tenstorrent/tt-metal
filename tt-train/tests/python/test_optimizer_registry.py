@@ -128,6 +128,122 @@ def test_param_groups_reject_unsupported_keys(expect_error):
         )
 
 
+@pytest.mark.parametrize(
+    "config, bad_key",
+    [
+        ({"type": "AdamW", "learning_rate": 2.0e-5}, "learning_rate"),
+        ({"type": "AdamW", "kahan_summation": True}, "kahan_summation"),
+        ({"type": "MorehAdamW", "stochastic_rounding": True}, "stochastic_rounding"),
+        ({"type": "AdamWComposite", "learning_rate": 1e-4}, "learning_rate"),
+        ({"type": "SGD", "learning_rate": 1e-2}, "learning_rate"),
+        ({"type": "SGDComposite", "beta1": 0.9}, "beta1"),
+        ({"type": "MuonComposite", "weight_decay": 0.01}, "weight_decay"),
+    ],
+    ids=[
+        "adamw_typo",
+        "adamw_kahan",
+        "moreh_sr",
+        "adamw_composite_typo",
+        "sgd_typo",
+        "sgd_composite_beta1",
+        "muon_wd",
+    ],
+)
+def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expect_error):
+    with expect_error(ValueError, rf"Unknown .* optimizer option\(s\):.*{bad_key}"):
+        ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
+
+
+@pytest.mark.parametrize(
+    "config, pattern",
+    [
+        ({"type": "AdamW", "lr": "not_a_number"}, r"Invalid AdamW optimizer option 'lr': expected number"),
+        ({"type": "AdamW", "lr": ".nan"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": ".inf"}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": float("nan")}, r"Invalid AdamW optimizer option 'lr': must be finite"),
+        ({"type": "AdamW", "lr": True}, r"Invalid AdamW optimizer option 'lr': expected number"),
+        ({"type": "AdamW", "amsgrad": "maybe"}, r"Invalid AdamW optimizer option 'amsgrad': expected boolean"),
+        ({"type": "AdamW", "lr": [1e-3]}, r"Invalid AdamW optimizer option 'lr': expected a scalar value"),
+        ({"type": "SGD", "nesterov": "maybe"}, r"Invalid SGD optimizer option 'nesterov': expected boolean"),
+        (
+            {"type": "MuonComposite", "ns_steps": 3.5},
+            r"Invalid MuonComposite optimizer option 'ns_steps': expected integer",
+        ),
+        (
+            {"type": "AdamW", "allow_empty_param_groups": "maybe"},
+            r"Invalid AdamW optimizer option 'allow_empty_param_groups': expected boolean",
+        ),
+        ({"type": "AdamW", "param_groups": "oops"}, r"Optimizer option 'param_groups' must be a list"),
+        ({"type": "AdamW", "param_groups": ["oops"]}, r"Every entry in 'param_groups' must be a mapping"),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [None]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [0]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [True]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
+    ],
+    ids=[
+        "adamw_lr_str",
+        "adamw_lr_str_nan",
+        "adamw_lr_str_inf",
+        "adamw_lr_float_nan",
+        "adamw_lr_bool",
+        "adamw_amsgrad_str",
+        "adamw_lr_list",
+        "sgd_nesterov_str",
+        "muon_ns_steps_float",
+        "allow_empty_str",
+        "param_groups_scalar",
+        "param_groups_non_map_entry",
+        "param_groups_null_module_elem",
+        "param_groups_int_module_elem",
+        "param_groups_bool_module_elem",
+    ],
+)
+def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_error):
+    with expect_error(ValueError, pattern):
+        ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
+
+
+def test_register_optimizer_rejects_builtin_duplicate_blank_and_non_callable(expect_error):
+    saved = dict(ttml.optimizers._py_optimizer_registry)
+    try:
+        creator_a = lambda cfg, params: None
+        creator_b = lambda cfg, params: None
+        with expect_error(ValueError, "non-empty name"):
+            ttml.optimizers.register_optimizer("   ", creator_a)
+        with expect_error(TypeError, "callable creator"):
+            ttml.optimizers.register_optimizer("BadOpt", 42)  # type: ignore[arg-type]
+        with expect_error(ValueError, "already registered"):
+            ttml.optimizers.register_optimizer("AdamW", creator_a)
+        ttml.optimizers.register_optimizer("UniquePyOpt", creator_a)
+        # Re-registering the identical callable is idempotent (e.g. muon_optimizer.register()); a different one fails.
+        ttml.optimizers.register_optimizer("UniquePyOpt", creator_a)
+        with expect_error(ValueError, "already registered"):
+            ttml.optimizers.register_optimizer("UniquePyOpt", creator_b)
+    finally:
+        ttml.optimizers._py_optimizer_registry.clear()
+        ttml.optimizers._py_optimizer_registry.update(saved)
+
+
+def test_param_groups_reject_non_finite_and_bad_modules(expect_error):
+    params = ttml.NamedParameters()
+    for bad_lr in (".nan", ".inf", float("nan")):
+        with expect_error(RuntimeError, "Param group option 'lr' must be a finite number"):
+            ttml.optimizers.create_optimizer(
+                {"type": "AdamW", "param_groups": [{"modules": ["gamma"], "lr": bad_lr}]}, params
+            )
+    for bad_modules in (None, "gamma", 123):
+        with expect_error(RuntimeError, 'Every param group needs a "modules" list'):
+            ttml.optimizers.create_optimizer({"type": "AdamW", "param_groups": [{"modules": bad_modules}]}, params)
+
+
 def test_param_groups_reject_non_numeric_options(expect_error):
     params = ttml.NamedParameters()
     with expect_error(RuntimeError, "Param group option 'amsgrad' must be a number"):

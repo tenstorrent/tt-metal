@@ -54,8 +54,7 @@ in `registry.py`; you rarely touch a checker and never the C++.**
 are committed and deterministic, but their surface is JIT-compiled kernels OUTSIDE
 tt-llk — they only emit findings when fed a **kernel fact base** (the on-request JIT
 capture; see *kernel tier* below). Over the tt-llk fact base they are trivially empty
-(there are no cb/noc kernel sites there). The last three are additional checkers of
-the **NoC synchronization class** (adjudicated by the `noc-sync-audit` skill). The
+(there are no cb/noc kernel sites there). The
 kernel tier ALSO runs `mailbox-sync` (so it runs **6** checkers in total); `mailbox-sync`
 is omitted from this footnote only because — unlike these five — it is NOT empty over
 tt-llk (it has in-tree sites too), so it isn't a "surface-outside-tt-llk" checker.
@@ -120,7 +119,8 @@ their surface lives*:
                                    #     (it never builds it — that is on-request, off-main); degrades
                                    #     honestly + names the uncovered classes when the module is absent
                                    #   auto-builds the C++ extractor on first run
-                                   #   (or if stale); needs Clang/LLVM >= 18 dev libs.
+                                   #   (or if stale); needs Clang/LLVM >= 18 dev libs
+                                   #   and the sfpi toolchain in tests/sfpi (tests/install_sfpi.sh).
 ./run.sh --kernel-tier-status      # probe the kernel-tier capability ("available"/"unavailable")
 extractor/build.sh                 # optional: build the extractor manually
 python3 tests/test_checks.py       # hermetic unit tests (no clang/repo needed)
@@ -182,7 +182,10 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
    fields that don't resolve to an ADDR32 are reported `UNRESOLVED`. Whether a
    shared word actually races (bit-disjoint masking, mutex/semaphore ordering,
    value-invariance) is deferred.
-5. **Quasar** is validated. Its config-write idiom is `cfg_rmw(FIELD_RMW, …)`
+5. **Blackhole** is under-recalled: its LLK library now goes through the HAL
+   (`llk_lib/hal/`, `llk_lib/hal_lib/`), which `registry.py` does not know. See
+   *Blackhole is under-recalled today* in `race-audit-all`.
+6. **Quasar** is validated. Its config-write idiom is `cfg_rmw(FIELD_RMW, …)`
    (the `_RMW` composite is captured at the preprocessor level so the field
    resolves). Its per-RISC **TTSync/AutoTTSync** HW-orders the RISC-write ->
    consuming-instruction direction (Confluence "Every Conceivable TTSync Detail",
@@ -192,12 +195,13 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
 
 ## Validated against ground truth
 
-- `mmio-race` reproduces the earlier hand-validated result (WH 91: 67/24,
-  BH 79: 60/19 — one BH write is `NO_LOCAL_ORDERING` because its only guard
-  follows a consumer, which the "guard must precede the first consumer" rule
-  correctly refuses to credit), incl. `_llk_unpack_A_`→`LOCALLY_ORDERED` and the
-  `THCON_SEC*_REG3_Base_address` writes in the unguarded configure fns
-  (`_llk_unpack_configure_addresses_` / `_configure_single_address_`)→`NO_LOCAL_ORDERING`
+Counts below are from a run on commit `69087d7ad08` (2026-12-30); they move with the
+tree, and nothing checks them automatically (`KNOWN_GAPS.md` L3).
+
+- `mmio-race` (`NO_LOCAL_ORDERING`/`LOCALLY_ORDERED`): WH 90 = 67/23, BH 77 = 66/11,
+  incl. WH `_llk_unpack_A_`→`LOCALLY_ORDERED` and the
+  `THCON_SEC*_REG3_Base_address` writes in the unguarded WH configure fns
+  (`_llk_unpack_configure_addresses_` / `_llk_unpack_configure_single_address_`)→`NO_LOCAL_ORDERING`
   (a STALLWAIT-guarded write to the same field in `unpack_tilize_to_dest_impl` is
   correctly `LOCALLY_ORDERED` — so the field name alone is not the discriminator).
 - `cfg-word-overlap` finds the known shared MAIN words (ALU-format words 0/1/2 incl.
@@ -209,33 +213,33 @@ Then `python3 tests/test_checks.py` to confirm nothing regressed.
   unchanged by these — they only widen the LLM-must-verify (`UNRESOLVED`) list.
 - `reconfig-stall` flags `set_packer_strides` etc. and correctly allowlists the
   latched `program_packer_destination` (`L1_Dest_addr`); exercises `THCON_ONLY` on BH.
-- `semaphore-handshake` sees all ops (17 post / 21 get / 2 init / balanced mutexes
-  on WH) and correctly reports no mutex imbalance — after excluding wrapper defs +
-  RAII. It emits the in-tree waits (e.g. `FPU_SFPU`, `UNPACK_TO_DEST`) as
+- `semaphore-handshake` correctly reports no mutex imbalance — after excluding wrapper
+  defs + RAII. It emits the in-tree waits (e.g. `FPU_SFPU`, `UNPACK_TO_DEST`) as
   `WAIT_WITHOUT_INIT` candidates tagged `LOW_CONFIDENCE` (the generic
   `t6_sem(index)` init may cover them) rather than globally suppressing them —
   recall-biased, per the augmentor contract.
-- `srcreg-bank` (BH) flags the raw `TTI_SETDVALID` sites — including the three real
-  ones in `llk_math_eltwise_unary_datacopy.h` (ISA-unsupported on BH, a genuine
-  recall win) — and recalls the `CLEARDVALID` control points; on WH the same
-  `SETDVALID` is a plain `DVALID_SET` candidate (no BH flag). Quasar emits no
+- `srcreg-bank` (BH) flags the raw `TTI_SETDVALID` sites (today only the two in
+  `ckernel_debug.h`; it once caught three real ones in
+  `llk_math_eltwise_unary_datacopy.h`, since fixed) and recalls the `CLEARDVALID`
+  control points; on WH a `SETDVALID` is a plain `DVALID_SET` candidate (no BH flag). Quasar emits no
   `DVALID_SET` candidate: its LLK lib issues data-valid via the supported forms
   (`set_up_dest_dvalid` / `UNPACR_NOP(..,SET_DVALID,..)`), not a raw `SETDVALID`.
 - `mailbox-sync` (WH/BH) pairs the `MATH→UNPACK` dst_index channel (cmath write ↔
-  cunpack read → `PAIRED_CHANNEL`) and marks the thread-agnostic `ckernel_debug.h`
-  halt/unhalt endpoints `UNRESOLVED_ENDPOINT`; Quasar has no in-tree FIFO → 0.
+  cunpack read → `PAIRED_CHANNEL`) and marks the thread-agnostic endpoints
+  `UNRESOLVED_ENDPOINT` (`ckernel_debug.h` halt/unhalt, WH `llk_fp32_dest_acc.h`; on
+  Quasar `ckernel_debug.h` and `llk_dest_borrow.h`, 6 in all).
 - `cb-sync` / `noc-sync` / `noc-atomic-exit` / `noc-read-barrier` / `noc-l1-invalidate`
   are **unit-validated only** (synthetic fact bases: reserve/push & wait/pop imbalance,
   signal-without-preceding-flush, atomic-in-flight-at-exit, read-consumed-before-barrier,
   BH L1-poll-without-invalidate) — they report 0 over tt-llk (no cb/noc kernel sites)
   and are end-to-end validated on real kernels only once the JIT capture (kernel fact
   base) is built.
-- **Quasar**: the ALU config words are cross-thread-clean (MATH-owned, per-engine
+- **Quasar**: the ALU config words are cross-thread-clean (thread-owned, per-engine
   register namespacing) — matching the skill's per-engine-ownership conclusion. The tool
-  surfaces **1 `UNRESOLVED_COWRITER`** candidate: `RISC_DEST_ACCESS_CTRL` (word 3), a
-  template `set_dest_fmt<t>` writing `SEC0/1/2_fmt` whose thread(s) it cannot statically
-  resolve — HW-safe by disjoint masked SEC fields, surfaced for the LLM to confirm, not a
-  confirmed race; mmio-race's 126 unguarded writes are
+  surfaces **2 `UNRESOLVED_COWRITER`** candidates (word 3, `set_dest_fmt<t>`; word 82,
+  `init_prng_seed`), whose thread(s) it cannot statically resolve — adjudicated in
+  `cfg-word-overlap-audit` → *Reference findings*, not confirmed
+  races; mmio-race's 188 unguarded writes are
   correctly `AUTOTTSYNC_ORDERED` (the instruction-issue `INSTRN_BUF` / sync `PC_BUF`
   FIFO casts — MMIO but not config, per the ISA — are excluded, not mis-flagged as
   config writes); reconfig recall works via `cfg_rmw`.
@@ -247,7 +251,7 @@ alone writes `ThreadConfig`; `RMWCIB.md`: byte-atomic masked RMW of `Config`;
 bits; `MemoryOrdering.md`: the store-then-store race). The checkers match
 `TRISC_CFG` by **token name**, not by a numeric value, so they are arch-correct
 even though the encoding differs per arch (Wormhole `TRISC_CFG` = condition C13;
-Blackhole = `0x400` / bit 10; Quasar = index 21). Known modeling limitations
+Blackhole = C10 (`0x400`); Quasar = index 21). Known modeling limitations
 (StateID banks, STALLWAIT block-mask coverage, interprocedural linkage) are
 listed per check in `blind_spots`; cross-cutting **deferred** gaps (known
 limitations the tool defers rather than fixes) are consolidated in

@@ -10,7 +10,7 @@ live models (:func:`load`) and writing HuggingFace model directories from live m
 DCP checkpoints (:func:`export_from_checkpoint`).
 """
 
-from ._reader import HfCheckpoint, LoadResult, check, load
+from ._reader import HfCheckpoint, LoadResult, check, load, resolve_hf_dir
 from ._spec import (
     HF_DTYPE_NAMES,
     HF_FLOAT_DTYPES,
@@ -63,6 +63,7 @@ __all__ = [
     "load",
     "parse_rope_config",
     "read_hf_config",
+    "resolve_hf_dir",
     "sync_hf_fields",
     "sync_rope_config",
     "sync_tie_word_embeddings",
