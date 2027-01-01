@@ -33,6 +33,9 @@ plan by hand, `stage_forwards`, needs neither):
                   over MINIMAX_H3_STEP_CACHE; absent or null leaves the argument out and the variable decides);
                   the row records what every stage's cache did (`stage_step_cache`)
     windows_fixed one attention window over each full-grid stage (`C2SRequest.windows_fixed`, every mode but off)
+    mask_cache_mb the window-mask cache's per-chip DRAM budget in MB (`C2SRequest.mask_cache_mb`, every mode but
+                  off; null = the pipeline's 960 MB constant); a job whose budget gives another entry count than
+                  the cache has frees the resident masks first (a job's warm and measured passes share the cache)
 
 A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (fl2va) or
 `references` (ref2va), resolved against `assets_dir` and loaded as the repo's flash and PDD benches load them. A
@@ -162,7 +165,16 @@ _STATE_KEYS = ("start", "dump_states")
 _REFERENCE_KEYS = ("ref_pool", "vsa_coarse")
 # Attention windows: every mode but off. "window" is one of them when it is a list ([wt, wh, ww]) and a mode
 # c2s setting when it is a dict; the request class tells them apart.
-_ATTENTION_KEYS = ("window", "attn_window", "attn_windows", "windows", "attn_force_sparse", "attn_dense_above")
+_ATTENTION_KEYS = (
+    "window",
+    "attn_window",
+    "attn_windows",
+    "windows",
+    "attn_force_sparse",
+    "attn_dense_above",
+    # the window-mask cache's per-chip budget in MB (`C2SRequest.mask_cache_mb`): every mode but off, null = the constant
+    "mask_cache_mb",
+)
 # Switches of every mode but off (false is the same as absent, so mode off may carry them unset).
 _SWITCH_KEYS = ("windows_fixed",)
 

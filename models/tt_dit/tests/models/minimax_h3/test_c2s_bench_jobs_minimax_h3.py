@@ -60,6 +60,7 @@ JOB_KEYS = {
     "temporal", "window", "apply_windows", "max_masks", "attn_window", "attn_windows", "windows", "attn_force_sparse",
     "attn_dense_above", "handover", "stage_forwards", "retime", "start", "dump_states", "pipeline", "sol_density",
     "image", "last_image", "references", "assets_dir", "ref_pool", "vsa_coarse", "step_cache", "windows_fixed",
+    "mask_cache_mb",
 }  # fmt: skip
 
 ASSETS = "/assets"
@@ -154,6 +155,40 @@ def test_preset_jobs_load(tmp_path):
     assert [(job["preset"], job.get("delta")) for job in jobs] == [("h3", None), ("paper-wan", 0.01)]
     assert all(J.job_task(job) == "t2va" for job in jobs)
     assert J.pipeline_spec(defaults, jobs).class_name == "base"
+
+
+def test_job_file_mask_cache_mb(tmp_path):
+    """`mask_cache_mb` is a job key (`C2SRequest.mask_cache_mb`: the window-mask cache's per-chip DRAM budget in MB,
+    every mode but off, null = the pipeline's constant): a file with it loads, int or float, null in any mode; a
+    budget that is not a number above 0 is refused by the loader. The harness hands the key to the request with
+    the attention keys of every mode but off (read from its source: importing it imports ttnn)."""
+    assert "mask_cache_mb" in J.JOB_KEYS
+    spec = {
+        "defaults": {**COMMON, "steps": 50, "pipeline": {"class": "base"}},
+        "jobs": [
+            {"name": "off", "mode": "off", "duration_s": 5, "mask_cache_mb": None},
+            {"name": "null", **CLEAN, "mask_cache_mb": None},
+            {"name": "mb1600", **CLEAN, "mask_cache_mb": 1600},
+            {"name": "mb2400", **CLEAN, "mask_cache_mb": 2400.5},
+        ],
+    }
+    path = _write(tmp_path, "jobs.json", spec)
+    defaults, jobs = J.load_jobs(path)
+    assert [job.get("mask_cache_mb") for job in jobs] == [None, None, 1600, 2400.5]
+    assert J.pipeline_spec(defaults, jobs).class_name == "base"
+    for bad in (0, -1, "1600", True, False, [1600]):
+        spec["jobs"][2]["mask_cache_mb"] = bad
+        _write(tmp_path, "jobs.json", spec)
+        raises(lambda: J.load_jobs(path), match="mask_cache_mb")
+    harness = (HERE / "test_c2s_bench_minimax_h3.py").read_text(encoding="utf-8")
+    keys = next(
+        ast.literal_eval(node.value)
+        for node in ast.parse(harness).body
+        if isinstance(node, ast.Assign)
+        and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id == "_ATTENTION_KEYS"
+    )
+    assert "mask_cache_mb" in keys and "attn_dense_above" in keys
 
 
 def test_existing_job_files_still_load():

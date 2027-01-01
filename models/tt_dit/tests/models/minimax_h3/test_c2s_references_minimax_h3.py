@@ -263,7 +263,9 @@ def test_plans_of_the_four_pipelines_with_reference_rows():
 
 def test_mask_cache_budget_and_prefix_rule():
     """`c2s_mask`: a t2va mask is 29.4 MB per chip (32 fit the mixin's budget, as before), a ref2va one 183.5 MB
-    (5 fit); the prefix of a packed layout is everything ahead of the target video rows, which must be the tail."""
+    (5 fit); a request's `mask_cache_mb` (decimal MB, as the constant) goes through the same rule: 960 / 1600 /
+    2400 MB hold 5 / 8 / 13 ref2va masks and 32 t2va masks (the ceiling) at every one of them; the prefix of a
+    packed layout is everything ahead of the target video rows, which must be the tail."""
     mask = _load("c2s_mask")
     mixin = _module_constants("pipeline_minimax_h3_c2s", ("C2S_MAX_CACHED_MASKS", "C2S_MASK_CACHE_BUDGET_BYTES"))
     t2va = mask.mask_bytes_per_chip(120320, 8, 14)
@@ -272,6 +274,12 @@ def test_mask_cache_budget_and_prefix_rule():
     assert mask.mask_cache_entries(t2va, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], mixin["C2S_MAX_CACHED_MASKS"]) == 32
     assert mask.mask_cache_entries(ref2va, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], mixin["C2S_MAX_CACHED_MASKS"]) == 5
     assert mask.mask_cache_entries(10**12, mixin["C2S_MASK_CACHE_BUDGET_BYTES"], 32) == 1
+    assert mixin["C2S_MASK_CACHE_BUDGET_BYTES"] == 960 * 1_000_000 and mixin["C2S_MAX_CACHED_MASKS"] == 32
+    for mb, ref_entries in ((960, 5), (1600, 8), (2400, 13)):
+        budget = int(mb * 1_000_000)  # the mixin's conversion of the request's MB
+        assert mask.mask_cache_entries(ref2va, budget, mixin["C2S_MAX_CACHED_MASKS"]) == ref_entries, mb
+        assert mask.mask_cache_entries(t2va, budget, mixin["C2S_MAX_CACHED_MASKS"]) == 32, mb
+    assert mask.mask_cache_entries(ref2va, int(100 * 1_000_000), mixin["C2S_MAX_CACHED_MASKS"]) == 1  # under a mask
     assert mask.mask_bytes_per_chip(326656, 8, 14, block_size=256) == 183_500_800 // 16
     # The prefix rule on plain lists: text 100, reference video 2016 (rows 100..2115), soundtrack + audio 80, target
     # audio 20, target video 1260 at the tail of 3476 rows.
@@ -333,7 +341,7 @@ def test_c2s_module_source_claims_references():
         "self._decode_audio(self._prepare_audio_decoder(), audio_rows, num_audio_latents, cond_audio)",
         "unpack_audio_tokens(audio_rows[cond_audio:].clone(), num_audio_latents)",
         '"ref_pool": ctx.request.ref_pool',
-        "mask_cache_entries(per_mask, C2S_MASK_CACHE_BUDGET_BYTES, C2S_MAX_CACHED_MASKS)",
+        "entries = mask_cache_entries(per_mask, budget, C2S_MAX_CACHED_MASKS)",
     ):
         assert claim in source, claim
     # Mode off is untouched: the off branch of `_denoise_and_decode` still returns the base's call at once, and
@@ -662,6 +670,60 @@ def test_window_mask_keeps_reference_blocks_dense():
         )
         assert n_prefix == int(tags.numel()) + blocks_l.num_rows(grid) + blocks_l.num_audio_rows + 2 * 207
         assert n_prefix == layout.sequence_length - 37 * tokens[1] * tokens[2]
+
+
+def test_mixin_mask_cache_budget_from_the_request():
+    """The mixin's `_window_mask_cache` (read from the source: the module imports ttnn): called without a budget it
+    returns the cache as it is, or makes it with the module's constants (the default path, as before); called with
+    one it takes the entry count that budget holds (the ceiling stays) and frees and re-makes an existing cache only
+    when that count differs from the cache's. A windowed request passes its `mask_cache_mb` (decimal MB; None =
+    the constant) once, before its first forward; the per-step bind and the report take the cache as it is."""
+    tree = ast.parse(_source("pipeline_minimax_h3_c2s"))
+    mixin = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3C2SMixin")
+    method = next(n for n in mixin.body if isinstance(n, ast.FunctionDef) and n.name == "_window_mask_cache")
+    assert [arg.arg for arg in method.args.args] == ["self", "budget_bytes"]
+    assert ast.unparse(method.args.defaults) == "None"
+    body = ast.unparse(method)
+    for claim in (
+        "if cache is not None and budget_bytes is None:",
+        "budget = C2S_MASK_CACHE_BUDGET_BYTES if budget_bytes is None else budget_bytes",
+        "entries = mask_cache_entries(per_mask, budget, C2S_MAX_CACHED_MASKS)",
+        "if cache.max_entries == entries:",
+        "freed = cache.release()",
+        "self._c2s_mask_cache = C2SWindowMaskCache(self.mesh_device, self.sp_axis, max_entries=entries)",
+    ):
+        assert claim in body, claim
+    assert body.index("budget_bytes is None:") < body.index("return cache") < body.index("mask_cache_entries(")
+    assert body.index("cache.max_entries == entries") < body.index("cache.release()") < body.index("logger.info(")
+    source = _source("pipeline_minimax_h3_c2s")
+    assert "budget = C2S_MASK_CACHE_BUDGET_BYTES if budget is None else int(budget * 1_000_000)" in source
+    assert "ctx.mask_cache_start = self._window_mask_cache(budget).size()" in source
+    assert source.count("self._window_mask_cache()") == 2  # the per-step bind and the report
+    assert '"mask_cache_mb": ctx.request.mask_cache_mb,' in source
+
+
+def test_c2s_request_takes_mask_cache_mb():
+    """`mask_cache_mb` on the request: a number of MB per chip above 0, int or float, kept as given; null or absent
+    = None (the pipeline module's constant). Every mode but off takes it; mode off refuses a value (null passes,
+    as for the other keys of every mode but off). `c2s_settings` reports it only when given."""
+    _need_torch()
+    c2s = _load("c2s_minimax_h3")
+    base = clean_request()
+    assert "mask_cache_mb" in c2s._REQUEST_KEYS
+    assert c2s.C2SRequest.from_any(base).mask_cache_mb is None
+    assert c2s.C2SRequest.from_any({**base, "mask_cache_mb": None}).mask_cache_mb is None
+    assert c2s.C2SRequest.from_any({**base, "mask_cache_mb": 1600}).mask_cache_mb == 1600
+    assert c2s.C2SRequest.from_any({**base, "mask_cache_mb": 2400.5}).mask_cache_mb == 2400.5
+    assert c2s.C2SRequest.from_any({**base, "mask_cache_mb": 0.5}).mask_cache_mb == 0.5
+    stages = [{"grid": [48, 84], "base_range": [0, 49]}]
+    assert c2s.C2SRequest.from_any({"mode": "stages", "stages": stages, "mask_cache_mb": 1600}).mask_cache_mb == 1600
+    assert c2s.C2SRequest.from_any({"mode": "fixed_grid", "grid": [48, 84], "mask_cache_mb": 1.5}).mask_cache_mb == 1.5
+    for bad in (0, -1, -0.5, "1600", True, False, [1600], {"mb": 1600}, float("nan"), float("inf")):
+        raises(lambda bad=bad: c2s.C2SRequest.from_any({**base, "mask_cache_mb": bad}), match="mask_cache_mb")
+    assert c2s.C2SRequest.from_any({"mode": "off", "mask_cache_mb": None}).mask_cache_mb is None
+    raises(lambda: c2s.C2SRequest.from_any({"mode": "off", "mask_cache_mb": 1600}), match="mode 'off'")
+    assert "mask_cache_mb" not in c2s.C2SRequest.from_any(base).c2s_settings()
+    assert c2s.C2SRequest.from_any({**base, "mask_cache_mb": 1600}).c2s_settings()["mask_cache_mb"] == 1600
 
 
 def test_c2s_request_reference_keys():

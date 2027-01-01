@@ -141,7 +141,8 @@ from .references import reference_condition_shapes, resolve_num_frames
 from .scheduler import MiniMaxH3Scheduler
 
 # Window masks kept on the device: at most this many, within this per-chip DRAM budget (`mask_cache_entries`: a t2va
-# mask is 29.4 MB at 14 heads, so 32 fit; a ref2va mask 183.5 MB, so 5 do). Least recently used freed first.
+# mask is 29.4 MB at 14 heads, so 32 fit; a ref2va mask 183.5 MB, so 5 do). Least recently used freed first. A
+# request's `mask_cache_mb` replaces the budget (never the ceiling) for the cache it runs with (`_window_mask_cache`).
 C2S_MAX_CACHED_MASKS = 32
 C2S_MASK_CACHE_BUDGET_BYTES = 960_000_000
 
@@ -525,14 +526,29 @@ class MiniMaxH3C2SMixin:
 
     # ------------------------------------------------------------------ attention windows (never in mode off)
 
-    def _window_mask_cache(self) -> C2SWindowMaskCache:
-        """The mask cache, made on first use; its entry count follows the mask size at the pipeline's capacity, so
-        the resident masks stay inside `C2S_MASK_CACHE_BUDGET_BYTES` per chip."""
-        if self._c2s_mask_cache is None:
-            heads = self.transformer_config["num_attention_heads"] // self.tp_factor
-            per_mask = mask_bytes_per_chip(self.max_sequence_length, self.sp_factor, heads)
-            entries = mask_cache_entries(per_mask, C2S_MASK_CACHE_BUDGET_BYTES, C2S_MAX_CACHED_MASKS)
-            self._c2s_mask_cache = C2SWindowMaskCache(self.mesh_device, self.sp_axis, max_entries=entries)
+    def _window_mask_cache(self, budget_bytes: int | None = None) -> C2SWindowMaskCache:
+        """The mask cache: one per pipeline, its masks keyed by (layout, window), made on first use. Its entry
+        count follows the mask size at the pipeline's capacity, so the resident masks stay inside `budget_bytes`
+        per chip (`C2S_MASK_CACHE_BUDGET_BYTES` when None on first use; at most `C2S_MAX_CACHED_MASKS`). A request
+        passes its budget once, before its first forward: when the count differs from the cache's, the resident
+        masks are freed and the cache made anew (no mask is bound between `_denoise` calls). A call without a
+        budget returns the cache as it is."""
+        cache = self._c2s_mask_cache
+        if cache is not None and budget_bytes is None:
+            return cache
+        heads = self.transformer_config["num_attention_heads"] // self.tp_factor
+        per_mask = mask_bytes_per_chip(self.max_sequence_length, self.sp_factor, heads)
+        budget = C2S_MASK_CACHE_BUDGET_BYTES if budget_bytes is None else budget_bytes
+        entries = mask_cache_entries(per_mask, budget, C2S_MAX_CACHED_MASKS)
+        if cache is not None:
+            if cache.max_entries == entries:
+                return cache
+            freed = cache.release()
+            logger.info(
+                f"C2S: mask cache made anew for {entries} masks of {per_mask / 1e6:.1f} MB per chip "
+                f"(was {cache.max_entries}; {freed} resident masks freed)"
+            )
+        self._c2s_mask_cache = C2SWindowMaskCache(self.mesh_device, self.sp_axis, max_entries=entries)
         return self._c2s_mask_cache
 
     def _request_windows(self, ctx: _C2SContext, stages: list[C2SPlannedStage]) -> list | None:
@@ -1058,7 +1074,10 @@ class MiniMaxH3C2SMixin:
         ]
         ctx.windows = self._request_windows(ctx, stages)
         if ctx.windows is not None:
-            ctx.mask_cache_start = self._window_mask_cache().size()
+            # The request's budget (its `mask_cache_mb` in MB, else the module's constant) sets the cache it runs with.
+            budget = request.mask_cache_mb
+            budget = C2S_MASK_CACHE_BUDGET_BYTES if budget is None else int(budget * 1_000_000)
+            ctx.mask_cache_start = self._window_mask_cache(budget).size()
 
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
@@ -1455,6 +1474,8 @@ class MiniMaxH3C2SMixin:
                 "mask_build_s": round(cache_now["build_s"] - start.get("build_s", 0.0), 4),
                 "mask_upload_s": round(cache_now["upload_s"] - start.get("upload_s", 0.0), 4),
                 "bind_s": round(sum(entry["bind_s"] for entry in entries), 4),
+                # The request's `mask_cache_mb` (None = the module's constant); `mask_cache` holds the count it gave.
+                "mask_cache_mb": ctx.request.mask_cache_mb,
                 "mask_cache": cache_now,
                 # The allocator's view of device 0 after the request (None when it cannot be read).
                 "dram_device0": dram_summary(self.mesh_device),

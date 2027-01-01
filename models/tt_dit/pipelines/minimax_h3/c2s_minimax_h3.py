@@ -967,6 +967,9 @@ _REQUEST_KEYS = {
     # every mode but off: one window for the whole of every full-grid stage (its middle forward's), so a step cache's
     # block-0 change is not moved by the window changing between forwards
     "windows_fixed",
+    # every mode but off: the per-chip DRAM budget of the cache of uploaded window masks, in MB (null = the
+    # pipeline module's `C2S_MASK_CACHE_BUDGET_BYTES`)
+    "mask_cache_mb",
     # mode c2s: how the low band is carried over a grid change; the forwards per grid given by hand
     "handover",
     "stage_forwards",
@@ -1148,6 +1151,10 @@ class C2SRequest:
     - `windows_fixed`: every forward of a full-grid stage attends through one window, the stage's middle
       forward's (the plan's or the request's window at that forward; dense when that one is), so a step cache's
       block-0 change is not moved by the window changing between forwards. The coarse stages keep their windows.
+    - `mask_cache_mb`: the per-chip DRAM budget of the cache of uploaded window masks, in MB (a number above 0);
+      null = the pipeline module's `C2S_MASK_CACHE_BUDGET_BYTES` (960 MB). The cache holds as many masks of the
+      pipeline's mask size as the budget fits (at most `C2S_MAX_CACHED_MASKS`, at least 1); a request whose budget
+      gives another count than the cache was made with frees the resident masks and makes the cache anew.
 
     Mode `c2s` also takes `handover` = `{"gain": "none" | "equal" | "taper" | "equal+taper", "rho": 0.75,
     "spectra": "<json file>"}`: how the carried low band is treated when the grid grows (`C2S_HANDOVER_GAINS`;
@@ -1202,6 +1209,8 @@ class C2SRequest:
     # `attn_dense_above` given per token grid: ((h_tok, w_tok), fraction) pairs, sorted. None = the one number above.
     attn_dense_above_by_grid: tuple[tuple[tuple[int, int], float], ...] | None = None
     windows_fixed: bool = False
+    # `mask_cache_mb` as given (int or float MB per chip); None = the pipeline module's constant.
+    mask_cache_mb: int | float | None = None
     handover_gain: str = "none"
     handover_rho: float = 0.75
     handover_spectra: str | None = None
@@ -1289,6 +1298,19 @@ class C2SRequest:
             raise ValueError(f"'windows_fixed' must be true or false, got {windows_fixed!r}")
         if mode == "off" and windows_fixed:
             raise ValueError("c2s mode 'off' is the base pipeline: it takes no 'windows_fixed'")
+        mask_cache_mb = value.get("mask_cache_mb")
+        if mask_cache_mb is not None:
+            if (
+                isinstance(mask_cache_mb, bool)
+                or not isinstance(mask_cache_mb, (int, float))
+                or not math.isfinite(mask_cache_mb)
+                or mask_cache_mb <= 0
+            ):
+                raise ValueError(
+                    f"'mask_cache_mb' must be a number of MB per chip above 0 or null, got {mask_cache_mb!r}"
+                )
+            if mode == "off":
+                raise ValueError("c2s mode 'off' is the base pipeline: it takes no 'mask_cache_mb'")
         if attn_window is not None and attn_windows is not None:
             raise ValueError("give 'attn_window' (every forward) or 'attn_windows' (one per forward), not both")
         if attn_window is not None:
@@ -1329,6 +1351,7 @@ class C2SRequest:
             "attn_dense_above": attn_dense_above,
             "attn_dense_above_by_grid": attn_dense_above_by_grid,
             "windows_fixed": windows_fixed,
+            "mask_cache_mb": mask_cache_mb,
             "start": start,
             "dump_states": dump_states,
             "ref_pool": ref_pool,
@@ -1523,6 +1546,8 @@ class C2SRequest:
             },
             "apply_windows": self.apply_windows,
             "max_masks": self.max_masks,
+            # only when the request gave one, so a request without it reports what it reported before
+            **({} if self.mask_cache_mb is None else {"mask_cache_mb": self.mask_cache_mb}),
             "attention": self.attention_source,
             "handover": {
                 "gain": self.handover_gain,

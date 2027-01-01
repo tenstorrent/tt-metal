@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 from dataclasses import dataclass, field
@@ -79,6 +80,9 @@ JOB_KEYS = frozenset(
         # and the one-window-per-full-grid-stage switch (`C2SRequest.windows_fixed`, every mode but off).
         "step_cache",
         "windows_fixed",
+        # The window-mask cache's per-chip DRAM budget in MB (`C2SRequest.mask_cache_mb`, every mode but off; null =
+        # the pipeline's constant).
+        "mask_cache_mb",
     }
 )
 # `step_cache_minimax_h3.STEP_CACHE_KEYS`: the threshold on block 0's relative change, the warm-up steps, the cap on
@@ -170,6 +174,14 @@ def load_jobs(path) -> tuple:
             step_cache_setting(job)
             if not isinstance(job.get("windows_fixed", False), bool):
                 raise ValueError(f"'windows_fixed' must be true or false, got {job.get('windows_fixed')!r}")
+            budget = job.get("mask_cache_mb")
+            if budget is not None and (
+                isinstance(budget, bool)
+                or not isinstance(budget, (int, float))
+                or not math.isfinite(budget)
+                or budget <= 0
+            ):
+                raise ValueError(f"'mask_cache_mb' must be a number of MB above 0 or null, got {budget!r}")
         except ValueError as error:
             raise ValueError(f"{path}: job {name!r}: {error}") from None
     if len(set(names)) != len(names):
