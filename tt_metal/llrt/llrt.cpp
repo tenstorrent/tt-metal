@@ -795,7 +795,7 @@ bool return_to_base_firmware_and_wait_for_heartbeat(
             const auto now = std::chrono::steady_clock::now();
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
             // Base firmware has no heartbeat while it retrains a link whose other end is off or in reset
-            if (give_up_if_link_down && elapsed > 2000) {
+            if (give_up_if_link_down && heartbeat_val == previous_heartbeat_val && elapsed > 2000) {
                 uint32_t rx_link_up = 0;
                 cluster.read_reg(&rx_link_up, target, hal.get_eth_fw_mailbox_val(tt_metal::FWMailboxMsg::RX_LINK_UP));
                 if (rx_link_up == 0) {
