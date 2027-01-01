@@ -160,14 +160,22 @@ def select_checkpoints(
     step): the newest ``keep_last``, the ``keep_best`` best by the metric, and always the newest, which a resume needs.
     A metric that isn't a finite number never ranks. With neither ``keep_last`` nor ``keep_best``, every step."""
     _validate_selection_policy(keep_last, keep_best, mode)
-    entries = sorted(entries, key=lambda entry: entry[0])
+    by_step: dict[int, Optional[float]] = {}
+    for step, metric in entries:
+        val = _finite_float(metric)
+        prev = by_step.get(step)
+        if step not in by_step or (
+            val is not None and (prev is None or ((val > prev) if mode == "max" else (val < prev)))
+        ):
+            by_step[step] = val
+    deduped = sorted(by_step.items(), key=lambda entry: entry[0])
     if keep_last is None and keep_best is None:
-        return {step for step, _ in entries}
-    keep = {entries[-1][0]} if entries else set()
+        return {step for step, _ in deduped}
+    keep = {deduped[-1][0]} if deduped else set()
     if keep_last is not None:
-        keep.update(step for step, _ in entries[-keep_last:])
+        keep.update(step for step, _ in deduped[-keep_last:])
     if keep_best is not None:
-        keep.update(_top_best_steps(entries, keep_best, mode))
+        keep.update(_top_best_steps(deduped, keep_best, mode))
     return keep
 
 

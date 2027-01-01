@@ -70,6 +70,10 @@ def test_without_a_policy_every_checkpoint_stays():
 
 def test_keep_last_keeps_the_newest():
     assert select_checkpoints([(4, None), (1, None), (3, None), (2, None)], 2, None) == {3, 4}
+    # Duplicate step entries are deduplicated before slicing keep_last and keep_best.
+    assert select_checkpoints([(5, 0.9), (10, 0.5), (10, 0.2)], 2, None) == {5, 10}
+    assert select_checkpoints([(5, 0.9), (10, 0.5), (10, 0.2)], None, 2, mode="min") == {5, 10}
+    assert select_checkpoints([(5, 0.1), (10, 0.5), (10, 0.8)], None, 2, mode="max") == {5, 10}
 
 
 def test_keep_best_keeps_the_best_and_the_newest_and_breaks_ties():
