@@ -1942,7 +1942,44 @@ def test_sort_int32_preallocated_indices_sharded(device):
 
 @pytest.mark.parametrize("shape, dim", EARLY_EXIT_CASES)
 def test_sort_early_exit_int32_preallocated_indices(device, shape, dim):
-    values, indices = _early_exit_out_pair(shape, device, indices_dtype=ttnn.int32)
-    returned = ttnn.sort(_early_exit_input(shape, device), dim=dim, out=(values, indices))
-    assert indices.dtype == returned[1].dtype == ttnn.int32
-    assert not ttnn.to_torch(indices).any()
+    """The early exits write into the caller's buffers. Both start as 7, which is neither an input nor an index here."""
+    values = ttnn.from_torch(torch.full(shape, 7.0).bfloat16(), layout=ttnn.TILE_LAYOUT, device=device)
+    indices = ttnn.from_torch(
+        torch.full(shape, 7, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    addresses = values.buffer_address(), indices.buffer_address()
+    torch_input = torch.rand(shape).bfloat16()
+    tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device)
+    returned = ttnn.sort(tt_input, dim=dim, out=(values, indices))
+    for out_values, out_indices in ((values, indices), returned):
+        assert (out_values.buffer_address(), out_indices.buffer_address()) == addresses
+        assert out_indices.dtype == ttnn.int32
+        assert torch.equal(ttnn.to_torch(out_values), torch_input)
+        assert torch.equal(ttnn.to_torch(out_indices), torch.zeros(shape, dtype=torch.int32))
+
+
+@pytest.mark.parametrize("index_dtype", [ttnn.uint32, ttnn.int32], ids=["uint32", "int32"])
+def test_sort_widens_mixed_layout_indices_in_their_own_memory(device, index_dtype):
+    """With values in L1 and indices in DRAM, the cast of the indices to 32 bits doesn't take L1: the peak is the one
+    of 16-bit indices, which need no cast."""
+    torch.manual_seed(0)
+    x = torch.randn([1, 1, 512, 512]).bfloat16()
+
+    def sort_into(dtype):
+        tt_x = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, device=device)
+        kwargs = dict(layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+        values = ttnn.from_torch(torch.zeros_like(x), memory_config=ttnn.L1_MEMORY_CONFIG, **kwargs)
+        indices = ttnn.from_torch(
+            torch.zeros(x.shape, dtype=torch.int32), dtype=dtype, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs
+        )
+        ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+        ttnn.sort(tt_x, dim=-1, out=(values, indices))
+        peak_l1 = ttnn.graph.extract_peak_L1_memory_usage(ttnn.graph.end_graph_capture())
+        assert values.memory_config() == ttnn.L1_MEMORY_CONFIG
+        assert indices.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        assert indices.dtype == dtype
+        assert_equal(x.sort(-1).values, ttnn.to_torch(values))
+        assert_equal(x.sort(-1).values, torch.gather(x, -1, ttnn.to_torch(indices).to(torch.int64)))
+        return peak_l1
+
+    assert sort_into(index_dtype) <= sort_into(ttnn.uint16)

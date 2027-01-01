@@ -460,7 +460,10 @@ std::vector<Tensor> sort(
         // The device op chose the index dtype here, as it wasn't given the caller's tensors.
         const DataType indices_dtype = std::get<1>(*optional_output_tensors).dtype();
         if (results[1].dtype() != indices_dtype) {
-            results[1] = ttnn::typecast(results[1], indices_dtype);
+            // Widen in the index output's memory, so that indices kept in DRAM don't need the extra space in L1.
+            const MemoryConfig indices_mem_cfg = index_mem_cfg_override.value_or(sort_mem_cfg);
+            results[1] = ttnn::typecast(
+                results[1], indices_dtype, indices_mem_cfg.is_sharded() ? ttnn::DRAM_MEMORY_CONFIG : indices_mem_cfg);
         }
         if (results[0].layout() != values_target) {
             results[0] = ttnn::to_layout(results[0], values_target);

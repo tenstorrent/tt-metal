@@ -4,6 +4,7 @@
 
 #include "ops/embedding_op.hpp"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "autograd/auto_context.hpp"
@@ -22,6 +23,19 @@ protected:
         ttml::autograd::ctx().close_device();
     }
 };
+
+// embedding_bw takes no INT32 ids, so they are rejected in the forward pass and not when backward() runs.
+TEST_F(EmbeddingOpTest, Int32IdsAreRejectedInForward) {
+    using namespace ttml;
+
+    auto* device = &autograd::ctx().get_device();
+    autograd::TensorPtr weight = autograd::create_tensor(core::zeros(ttnn::Shape({1, 1, 32, 32}), device));
+    auto ids = core::from_vector<int32_t, ttnn::DataType::INT32>(
+        std::vector<int32_t>(32, 1), ttnn::Shape({1, 1, 1, 32}), device, ttnn::Layout::ROW_MAJOR);
+    EXPECT_THAT(
+        [&] { ops::embedding_op(autograd::create_tensor(ids), weight); },
+        ::testing::ThrowsMessage<std::exception>(::testing::HasSubstr("token ids must be UINT32 or BFLOAT16")));
+}
 
 TEST_F(EmbeddingOpTest, EmbeddingForwardBackward) {
     using namespace ttml;
