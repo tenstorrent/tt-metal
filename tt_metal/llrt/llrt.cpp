@@ -758,6 +758,42 @@ void send_msg_to_eth_mailbox(
     }
 }
 
+namespace {
+
+// Resets an Ethernet core with a hung kernel. ERISC0 then returns to base firmware through the resume address that
+// active erisc firmware left in its mailbox. Does nothing if ERISC0 does not run that firmware.
+void restart_hung_erisc0(
+    tt::tt_metal::MetalEnvImpl& env, tt::ChipId device_id, const tt::tt_metal::CoreCoord& virtual_core) {
+    using namespace tt_metal::dev_msgs;
+    constexpr auto k_CoreType = tt_metal::HalProgrammableCoreType::ACTIVE_ETH;
+    const auto& hal = env.get_hal();
+    auto& cluster = env.get_cluster();
+    const tt_cxy_pair target(device_id, virtual_core);
+    auto factory = hal.get_dev_msgs_factory(k_CoreType);
+    uint32_t resume_addr = 0, reset_pc = 0;
+    cluster.read_core(
+        &resume_addr,
+        sizeof(resume_addr),
+        target,
+        hal.get_dev_addr(k_CoreType, tt_metal::HalL1MemAddrType::MAILBOX) +
+            factory.offset_of<mailboxes_t>(mailboxes_t::Field::ncrisc_halt) +
+            factory.offset_of<ncrisc_halt_msg_t>(ncrisc_halt_msg_t::Field::resume_addr));
+    cluster.read_reg(&reset_pc, target, hal.get_eth_debug_reg_addr(tt_metal::EthDebugReg::ERISC0_RESET_PC));
+    // A chip reset changes the reset PC but can leave the mailbox as it was
+    if (resume_addr == 0 || resume_addr != reset_pc) {
+        return;
+    }
+    log_warning(
+        tt::LogMetal,
+        "Device {}: a kernel hangs on active ethernet core {}. Restarting the core to return it to base firmware",
+        device_id,
+        virtual_core.str());
+    cluster.assert_risc_reset_at_core(target, tt::umd::RiscType::ALL_TENSIX);
+    cluster.deassert_risc_reset_at_core(target, tt::umd::RiscType::ERISC0);
+}
+
+}  // namespace
+
 void return_to_base_firmware_and_wait_for_heartbeat(
     tt::tt_metal::MetalEnvImpl& env,
     tt::ChipId device_id,
@@ -782,6 +818,7 @@ void return_to_base_firmware_and_wait_for_heartbeat(
     cluster.read_reg(&previous_heartbeat_val, target, heartbeat_addr);
 
     const auto start = std::chrono::steady_clock::now();
+    bool restarted = false;
 
     // Below steps can be skipped if we already have a heartbeat from the base firmware
     while (heartbeat_val == previous_heartbeat_val) {
@@ -793,6 +830,10 @@ void return_to_base_firmware_and_wait_for_heartbeat(
         if (timeout_ms > 0) {
             const auto now = std::chrono::steady_clock::now();
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
+            if (!restarted && elapsed > 2000) {
+                restart_hung_erisc0(env, device_id, virtual_core);
+                restarted = true;
+            }
             if (elapsed > timeout_ms) {
                 print_aerisc_training_status(env, device_id, virtual_core);
                 TT_THROW(

@@ -116,23 +116,28 @@ inline void initialize_local_memory() {
 #define STR(x) #x
 #define STRINGIFY(s) STR(s)
 #define MEM_ERISC_HALT_STACK_MAILBOX_ADDRESS (MEM_AERISC_MAILBOX_BASE + 4)
-#define MEM_ERISC_L1_TEMP_STORAGE (0x00040000)
+#define COPY_WORDS(src, dst, size) \
+    "li   t0, " STRINGIFY(src) "\n\t"            \
+    "li   t1, " STRINGIFY(dst) "\n\t"            \
+    "li   t2, " STRINGIFY((size) / 4) "\n\t"     \
+    "0:\n\t"                                     \
+    "lw   t3, 0(t0)\n\t"                         \
+    "sw   t3, 0(t1)\n\t"                         \
+    "addi t0, t0, 4\n\t"                         \
+    "addi t1, t1, 4\n\t"                         \
+    "addi t2, t2, -1\n\t"                        \
+    "bnez t2, 0b\n\t"
+// Base firmware keeps its variables at the start of local memory and its stack at the end
+#define MEM_BASE_FW_STACK (MEM_LOCAL_BASE + MEM_ERISC_LOCAL_SIZE - MEM_AERISC_BASE_FW_STACK_SIZE)
+#define MEM_BASE_FW_STACK_COPY (MEM_AERISC_BASE_FW_STATE_BASE + MEM_ERISC_BASE_FW_LOCAL_SIZE)
 
 extern "C" __attribute__((naked, used)) void resume_from_reset() {
     __asm__ volatile(
-        // Restore contents of local memory from L1
+        // Restore the local memory of base firmware from L1
 	    ".option push\n"
         ".option norelax\n"
-        "li   t0, " STRINGIFY(MEM_ERISC_L1_TEMP_STORAGE) "\n\t" // src
-        "li   t1, " STRINGIFY(MEM_LOCAL_BASE) "\n\t"   // dst
-        "li   t2, 2048\n\t"
-        "0:\n\t"
-        "lw   t3, 0(t0)\n\t"
-        "sw   t3, 0(t1)\n\t"
-        "addi t0, t0, 4\n\t"
-        "addi t1, t1, 4\n\t"
-        "addi t2, t2, -1\n\t"
-        "bnez t2, 0b\n\t"
+        COPY_WORDS(MEM_AERISC_BASE_FW_STATE_BASE, MEM_LOCAL_BASE, MEM_ERISC_BASE_FW_LOCAL_SIZE)
+        COPY_WORDS(MEM_BASE_FW_STACK_COPY, MEM_BASE_FW_STACK, MEM_AERISC_BASE_FW_STACK_SIZE)
         "lw  sp, " STRINGIFY(MEM_ERISC_HALT_STACK_MAILBOX_ADDRESS) "( zero )\n"
         // Restore contents of callee-saved registers from the stack.
         "lw  ra, 0 * 4( sp )\n"
@@ -177,18 +182,11 @@ extern "C" __attribute__((naked)) void enter_reset(void) {
         "sw s11, 12 * 4( sp )\n"
         "sw gp, 13 * 4( sp )\n"
 
-        // Copy contents of local memory to L1, because local memory is cleared on reset. There is a register that in
-        // theory can be set to prevent resetting the core from clearing local memory, but the hardware doesn't support it.
-        "li   t0, " STRINGIFY(MEM_LOCAL_BASE) "\n\t"   // src
-        "li   t1, " STRINGIFY(MEM_ERISC_L1_TEMP_STORAGE) "\n\t"   // dst (256 KiB)
-        "li   t2, 2048\n\t"         // 8 KiB / 4B = 2048 words
-        "0:\n\t"
-        "lw   t3, 0(t0)\n\t"
-        "sw   t3, 0(t1)\n\t"
-        "addi t0, t0, 4\n\t"
-        "addi t1, t1, 4\n\t"
-        "addi t2, t2, -1\n\t"
-        "bnez t2, 0b\n\t"
+        // Copy the local memory of base firmware to L1, because local memory is cleared on reset. There is a register
+        // that in theory can be set to prevent resetting the core from clearing local memory, but the hardware doesn't
+        // support it.
+        COPY_WORDS(MEM_LOCAL_BASE, MEM_AERISC_BASE_FW_STATE_BASE, MEM_ERISC_BASE_FW_LOCAL_SIZE)
+        COPY_WORDS(MEM_BASE_FW_STACK, MEM_BASE_FW_STACK_COPY, MEM_AERISC_BASE_FW_STACK_SIZE)
 
         // Store stack pointer to allow restoring after reset.
         "sw sp, " STRINGIFY(MEM_ERISC_HALT_STACK_MAILBOX_ADDRESS) "( zero )\n"
@@ -198,17 +196,49 @@ extern "C" __attribute__((naked)) void enter_reset(void) {
     );
 }
 
-// Called by active_erisc-crt0 when erisc_exit() longjmps back to base FW, bypassing the return from main().
-void __attribute__((noinline)) on_erisc_exit() { set_eth_fw_stage(ETH_FW_STAGE_BASE_FW); }
+#if defined(ENABLE_2_ERISC_MODE)
+// Called by active_erisc-crt0 before it returns to base firmware
+void __attribute__((noinline)) on_erisc_exit() {
+    mailboxes->ncrisc_halt.resume_addr = 0;
+    set_eth_fw_stage(ETH_FW_STAGE_BASE_FW);
+}
 
-int __attribute__((noinline)) main(void) {
+// Resets this core and returns false. If the host resets it again, because a kernel hangs, this returns a second time,
+// with true, and the caller goes back to base firmware.
+bool __attribute__((noinline)) reset_erisc0() {
     WAYPOINT("I");
     set_eth_fw_stage(ETH_FW_STAGE_FW_INIT);
     configure_csr();
+    disable_interrupts();
+    {
+        tt_l1_ptr subordinate_map_t* const subordinate_sync = (subordinate_map_t*)mailboxes->subordinate_sync.map;
+        subordinate_sync->all = RUN_SYNC_MSG_ALL_SUBORDINATES_DONE;
+        subordinate_sync->dm1 = RUN_SYNC_MSG_INIT;
+    }
+    set_deassert_addresses();
+    deassert_all_reset();
+
+    WRITE_REG(AERISC_RESET_PC, (uint32_t)(void*)resume_from_reset);
+    enter_reset();
+    if (mailboxes->ncrisc_halt.resume_addr != 0) {
+        return true;
+    }
+    // Tells the host that it may reset this core, see restart_hung_erisc0 in llrt.cpp
+    mailboxes->ncrisc_halt.resume_addr = (uint32_t)(void*)resume_from_reset;
+    return false;
+}
+#endif
+
+int __attribute__((noinline)) main(void) {
+#if !defined(ENABLE_2_ERISC_MODE)
+    WAYPOINT("I");
+    set_eth_fw_stage(ETH_FW_STAGE_FW_INIT);
+    configure_csr();
+    disable_interrupts();
+#endif
     initialize_local_memory();
     noc_bank_table_init(MEM_AERISC_BANK_TO_NOC_SCRATCH);
 
-    disable_interrupts();
     update_next_link_status_check_timestamp();
     aerisc_ptp_trace_entry();
 
@@ -219,18 +249,10 @@ int __attribute__((noinline)) main(void) {
     risc_init();
 
 #if defined(ENABLE_2_ERISC_MODE)
-    {
-        tt_l1_ptr subordinate_map_t* const subordinate_sync = (subordinate_map_t*)mailboxes->subordinate_sync.map;
-        subordinate_sync->all = RUN_SYNC_MSG_ALL_SUBORDINATES_DONE;
-        subordinate_sync->dm1 = RUN_SYNC_MSG_INIT;
-    }
-
     // ERISC firmware >= 1.7.2 has already done this step. But on older firmware versions we need to do it here
     // and it will write to an "unused" region in base firmware.
     dynamic_noc_local_state_init();
 #endif
-
-    set_deassert_addresses();
 
     kg_noc_mode = DM_DEDICATED_NOC;
 #if defined(ENABLE_2_ERISC_MODE)
@@ -250,12 +272,6 @@ int __attribute__((noinline)) main(void) {
 #endif
     uint8_t prev_noc_mode = DM_DEDICATED_NOC;
 
-#if defined(ENABLE_2_ERISC_MODE)
-    deassert_all_reset();
-
-    WRITE_REG(AERISC_RESET_PC, (uint32_t)(void*)resume_from_reset);
-    enter_reset();
-#endif
     DEVICE_PRINT_INITIALIZE_LOCK();
     wait_subordinate_eriscs();
     flag_disable[0] = 1;
