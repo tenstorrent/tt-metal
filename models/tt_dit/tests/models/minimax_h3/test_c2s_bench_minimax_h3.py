@@ -16,9 +16,8 @@ temporal, window, apply_windows, max_masks, handover, stage_forwards, retime, th
 start, dump_states; `dump_states` writes the kept states into <job>/states/) and the harness's own keys. A mode
 `c2s` job names a `preset` or gives `spatial` and the rest by hand (a key the job gives wins over the preset's; a
 plan by hand, `stage_forwards`, needs neither):
-`"h3"` is the measured H3 setting and the one to use (the laws fitted on the served latents, delta 0.002, eta 0.7,
-window floor 17x12x21, dense above 0.75 / 0.6 of the blocks); `"paper-wan"` is the C2S paper's WAN 2.2 setting for
-comparison (its constants, delta 0.005, eta 0.1, no floor).
+`"h3"` is the measured H3 setting and the one to use, `"paper-wan"` the C2S paper's WAN 2.2 setting for comparison
+(`c2s_minimax_h3.C2S_PRESETS` holds their keys).
 
     name          folder name, unique in the file
     prompt        text, or "CALIBRATED_FOX_PROMPT" for the calibrated fox prompt (the default)
@@ -73,7 +72,11 @@ from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
-from ....models.transformers.minimax_h3.step_cache_minimax_h3 import STEP_CACHE_KEYS, TAYLORSEER_ORDERS
+from ....models.transformers.minimax_h3.step_cache_minimax_h3 import (
+    STEP_CACHE_KEYS,
+    TAYLORSEER_ORDERS,
+    step_cache_setting,
+)
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.c2s_channel_handover import file_sha256
 from ....pipelines.minimax_h3.c2s_minimax_h3 import summarize_times
@@ -94,7 +97,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
 )
 from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_SUBFOLDERS
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
-from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
+from ....pipelines.minimax_h3.weights_minimax_h3 import LORA_PATH_ENV, VSA_SPARSITY_ENV
 from . import c2s_bench_jobs
 from .c2s_bench_jobs import (
     CACHE_DIR_ENV,
@@ -111,77 +114,13 @@ from .common_av import CALIBRATED_FOX_PROMPT, clip_prompt_alignment, frames_for_
 from .test_e2e_wall_minimax_h3 import mux_mp4, rgb_frames_from_y4m, write_y4m_wav
 
 # The job-file side (keys, pipeline block, conditioning, cache key) lives in `c2s_bench_jobs`, which imports no
-# device code; the literals below stay here for the tools that read this file's key sets from its source.
+# device code; what it mirrors from the pipeline modules is checked against them here.
 assert c2s_bench_jobs.FLASH_SUBFOLDERS == FLASH_SUBFOLDERS, "c2s_bench_jobs.FLASH_SUBFOLDERS is out of date"
 assert c2s_bench_jobs.MODEL_NAME == MODEL_NAME, "c2s_bench_jobs.MODEL_NAME is out of date"
 assert c2s_bench_jobs.VSA_SPARSITY_ENV == VSA_SPARSITY_ENV, "c2s_bench_jobs.VSA_SPARSITY_ENV is out of date"
+assert c2s_bench_jobs.LORA_PATH_ENV == LORA_PATH_ENV, "c2s_bench_jobs.LORA_PATH_ENV is out of date"
 assert c2s_bench_jobs.STEP_CACHE_KEYS == STEP_CACHE_KEYS, "c2s_bench_jobs.STEP_CACHE_KEYS is out of date"
 assert c2s_bench_jobs.TAYLORSEER_ORDERS == TAYLORSEER_ORDERS, "c2s_bench_jobs.TAYLORSEER_ORDERS is out of date"
-
-_JOB_KEYS = {
-    "name",
-    "prompt",
-    "seed",
-    "steps",
-    "duration_s",
-    "aspect",
-    "mode",
-    "grid",
-    "stages",
-    "decode",
-    "audio_noise",
-    "warm",
-    "dump_latents",
-    "delete_y4m",
-    "clip",
-    "note",
-    "preset",
-    "spatial",
-    "delta",
-    "grids",
-    "noise",
-    "eta",
-    "temporal",
-    "window",
-    "apply_windows",
-    "max_masks",
-    "attn_window",
-    "attn_windows",
-    "windows",
-    "attn_force_sparse",
-    "attn_dense_above",
-    "handover",
-    "stage_forwards",
-    "retime",
-    "start",
-    "dump_states",
-    # Bench-only keys: "pipeline" (defaults only: the class to build and its create_pipeline kwargs), "sol_density"
-    # (the kept-fraction readback of the Sol pre-pass on chosen (forward, layer) calls).
-    "pipeline",
-    "sol_density",
-    # Conditioning inputs by asset file name and the reference path's request keys (`c2s_bench_jobs`).
-    "image",
-    "last_image",
-    "references",
-    "assets_dir",
-    "ref_pool",
-    "vsa_coarse",
-    # The step cache of the request (a pipeline argument, any mode) and the fixed-window switch (every mode but off).
-    "step_cache",
-    "windows_fixed",
-}
-assert _JOB_KEYS == set(c2s_bench_jobs.JOB_KEYS), "the harness and c2s_bench_jobs disagree on the job keys"
-# `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_build` handles).
-_PIPELINE_PLAIN_KEYS = (
-    "dynamic_length",
-    "trace_denoise",
-    "bucket_denoise",
-    "max_sequence_length",
-    "dit_fsdp",
-    "coresident",
-    "warmup",
-)
-assert _PIPELINE_PLAIN_KEYS == c2s_bench_jobs.PIPELINE_PLAIN_KEYS, "c2s_bench_jobs.PIPELINE_PLAIN_KEYS is out of date"
 
 
 # The pipeline class per defaults["pipeline"]["class"]; Flash and PDD are the pipeline module's own C2S classes.
@@ -220,8 +159,9 @@ _SWITCH_KEYS = ("windows_fixed",)
 
 # Denoise stage of the unchanged pipeline for the 15 s 1344x768 fox request (50 sigma points, seed 0): one measurement
 # through this harness with mode off at main b2782108 on one Blackhole galaxy (mesh 4x8) at 130 W. Rows of that shape
-# on that mesh carry their ratio against it (the power limit is not visible here); `speedup_vs_off_job_denoise` is
-# the same ratio against a mode-off job of the same run (see `_run_job`).
+# on that mesh carry their ratio against it whatever power limit they ran at (the limit this process asked for is in
+# the row's pipeline env; a row at another limit is not time-matched to the baseline); `speedup_vs_off_job_denoise`
+# is the same ratio against a mode-off job of the same run (see `_run_job`).
 BASELINE_DENOISE_S = 236.506
 BASELINE_DENOISE_SOURCE = (
     "stage_denoising_s of one mode off job at main b2782108 (15 s 1344x768, 50 sigma points, seed 0, fox prompt, "
@@ -243,12 +183,6 @@ def _mem_available_kb() -> int | None:
     except OSError:
         pass
     return None
-
-
-def load_jobs(path: str | os.PathLike) -> tuple[dict, list[dict]]:
-    """`(defaults, jobs)` of a jobs file, with the defaults merged into every job and the names, keys and
-    conditioning inputs checked (`c2s_bench_jobs.load_jobs`)."""
-    return c2s_bench_jobs.load_jobs(path)
 
 
 def _pipeline_build(defaults: dict, jobs: list[dict] | None = None) -> tuple[PipelineSpec, type, dict, dict]:
@@ -330,7 +264,8 @@ def _pipeline_record(
     pdd = getattr(pipeline, "pdd", None)
     return {
         "kwargs": {key: (asdict(value) if key == "sol_config" else value) for key, value in kwargs.items()},
-        # What the harness set for the build (MINIMAX_*) plus the chip power limit the process runs under.
+        # What the harness set for the build (MINIMAX_*) plus the power limit this process asked for (null = not set
+        # here; the chips keep the limit they were last given).
         "env": {
             **(env or {}),
             "TT_METAL_TDP_LIMIT_WATTS": os.environ.get("TT_METAL_TDP_LIMIT_WATTS"),
@@ -419,13 +354,14 @@ class _SolDensityProbe:
         prepass = self.prepass
         original = prepass.forward
 
-        def forward(q, k, v, *, scale, report_density=False):
+        def forward(*args, **kwargs):
             index = self.calls
             self.calls += 1
             forward_index, layer = divmod(index, self.layers_per_forward)
             probe = layer in self.layers or forward_index in self.all_layers_forwards
+            kwargs["report_density"] = kwargs.get("report_density", False) or probe
             t0 = time.perf_counter()
-            out = original(q, k, v, scale=scale, report_density=report_density or probe)
+            out = original(*args, **kwargs)
             if probe:
                 self.probed_s += time.perf_counter() - t0
                 self.records.append([forward_index, layer, prepass.last_density])
@@ -533,8 +469,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     if job.get("steps") is not None:
         gen["num_inference_steps"] = steps
     request = _c2s_request(job)
-    # The step cache (any mode): the pipeline's own argument, checked as the pipeline checks it; None = no hook.
-    step_cache = c2s_bench_jobs.step_cache_setting(job)
+    # The step cache (any mode): the pipeline's own argument through its own parser; None = no hook.
+    step_cache = step_cache_setting(job.get("step_cache"))
     if step_cache is not None:
         gen["step_cache"] = step_cache
     dump_latents = bool(job.get("dump_latents", False))
@@ -546,8 +482,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "seed": seed,
             "steps": steps,
             "steps_from": "job" if job.get("steps") is not None else "pipeline class default",
-            "retime": request.get("retime", True) if request["mode"] == "c2s" else None,
-            "step_cache_setting": step_cache,
+            "step_cache_setting": None if step_cache is None else {k: getattr(step_cache, k) for k in STEP_CACHE_KEYS},
             "windows_fixed": bool(request.get("windows_fixed", False)),
             "duration_s": duration_s,
             "frames": expected_frames,
@@ -703,6 +638,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "transitions": report.get("transitions"),
             "transitions_total_s": round(sum(t["total_s"] for t in report.get("transitions") or []), 3),
             "c2s_plan": report.get("c2s_plan"),
+            # The re-timing the request resolved to (mode c2s: the report's; None in the other modes).
+            "retime": report.get("retime"),
             # Attention windows: the request's summary (None without windows) and one record per forward
             # (window, kept fraction, whether the mask was already on the device, its build and upload seconds).
             "attention": _attention_summary(report),
@@ -806,7 +743,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
     out_dir = os.environ.get("C2S_OUT")
     if not jobs_path or not out_dir:
         pytest.skip("set C2S_JOBS (a jobs file) and C2S_OUT (an output folder)")
-    defaults, jobs = load_jobs(jobs_path)
+    defaults, jobs = c2s_bench_jobs.load_jobs(jobs_path)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     label = os.environ.get("C2S_TAG", out_root.name)
@@ -850,13 +787,24 @@ def test_c2s_bench(mesh_device, reset_seeds):
     )
     ttnn.synchronize_device(pipeline.mesh_device)
     create_s = time.perf_counter() - t_create
+    failed: list[str] = []
     built_key = pipeline._transformer_spec()["subfolder"]
     cache["key_after_build"] = built_key
     cache["key_confirmed"] = built_key == cache["key"]
+    cache["dynamic_length_confirmed"] = bool(pipeline.dynamic_length) == cache["dynamic_length"]
     cache["warmup"] = warmup
+    # The pre-check exists to stop a conversion into the shared cache: a rule it got wrong fails the run at its end
+    # (the jobs still run), so the rule in `c2s_bench_jobs` gets fixed.
     if not cache["key_confirmed"]:
+        failed.append("pipeline: converted-cache key")
         logger.error(
             f"C2S_BENCH the pipeline keyed its transformer as {built_key!r}; the pre-build check said {cache['key']!r}"
+        )
+    if not cache["dynamic_length_confirmed"]:
+        failed.append("pipeline: dynamic_length")
+        logger.error(
+            f"C2S_BENCH the pipeline resolved dynamic_length={pipeline.dynamic_length}; the pre-build check said "
+            f"{cache['dynamic_length']}"
         )
     pipeline_record = _pipeline_record(pipeline, pipeline_kwargs, pipeline_env, spec=spec, cache=cache)
     logger.info(
@@ -864,7 +812,6 @@ def test_c2s_bench(mesh_device, reset_seeds):
         f"{len(jobs)} jobs: {[job['name'] for job in jobs]}; pipeline {json.dumps(pipeline_record)}"
     )
 
-    failed: list[str] = []
     off_denoise: dict = {}  # the mode-off denoise times of this run, by (duration, steps, aspect)
     for index, job in enumerate(jobs):
         name = job["name"]

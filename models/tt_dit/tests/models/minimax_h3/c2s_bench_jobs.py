@@ -129,6 +129,8 @@ FASTH3_VSA_SPARSITY = 0.9
 DIT_FSDP_ENV = "MINIMAX_H3_DIT_FSDP"
 DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
 VSA_SPARSITY_ENV = "MINIMAX_H3_VSA_SPARSITY"
+# `weights_minimax_h3.LORA_PATH_ENV`: the adapter file the adapter classes read when no `lora_path` is given.
+LORA_PATH_ENV = "MINIMAX_H3_LORA_PATH"
 CACHE_DIR_ENV = "TT_DIT_CACHE_DIR"
 # `pipeline_minimax_h3.MODEL_NAME` and `utils.cache.CACHE_DICT_FILE` (the completeness marker of an entry).
 MODEL_NAME = "minimax-h3"
@@ -518,10 +520,8 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
                 raise ValueError("defaults['pipeline'] key 'pdd_export_dir' belongs to the 'pdd' class")
             if value is not None:
                 spec.kwargs[key] = str(value)
-        elif key in PIPELINE_PLAIN_KEYS:
+        else:  # a PIPELINE_PLAIN_KEYS key: the check against PIPELINE_BLOCK_KEYS above left no other
             spec.kwargs[key] = value
-        else:  # pragma: no cover - every key is listed above
-            raise ValueError(f"defaults['pipeline'] key {key!r} is not one this harness passes")
     if name == "flash" and "flash_path" not in spec.kwargs:
         env_path = spec.env.get(FLASH_PATH_ENV) or os.environ.get(FLASH_PATH_ENV)
         if not env_path:
@@ -536,9 +536,9 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
             f"{PDD_TRANSFORMER}/ and {PDD_CONTRACT_FILE})"
         )
     if name in ADAPTER_CLASSES and "lora_path" not in spec.kwargs:
-        env_path = os.environ.get("MINIMAX_H3_LORA_PATH")
+        env_path = spec.env.get(LORA_PATH_ENV) or os.environ.get(LORA_PATH_ENV)
         if not env_path:
-            raise ValueError(f"the {name!r} class needs defaults['pipeline']['lora_path'] (or MINIMAX_H3_LORA_PATH)")
+            raise ValueError(f"the {name!r} class needs defaults['pipeline']['lora_path'] (or {LORA_PATH_ENV})")
         spec.kwargs["lora_path"] = env_path
     return spec
 
@@ -731,6 +731,7 @@ __all__ = [
     "FLASH_PATH_ENV",
     "FLASH_SUBFOLDERS",
     "JOB_KEYS",
+    "LORA_PATH_ENV",
     "PIPELINE_BLOCK_KEYS",
     "PIPELINE_CLASSES",
     "PIPELINE_PLAIN_KEYS",
