@@ -211,6 +211,27 @@ def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_
         ttml.optimizers.create_optimizer(config, ttml.NamedParameters())
 
 
+def test_register_optimizer_rejects_builtin_duplicate_blank_and_non_callable(expect_error):
+    saved = dict(ttml.optimizers._py_optimizer_registry)
+    try:
+        creator_a = lambda cfg, params: None
+        creator_b = lambda cfg, params: None
+        with expect_error(ValueError, "non-empty name"):
+            ttml.optimizers.register_optimizer("   ", creator_a)
+        with expect_error(TypeError, "callable creator"):
+            ttml.optimizers.register_optimizer("BadOpt", 42)  # type: ignore[arg-type]
+        with expect_error(ValueError, "already registered"):
+            ttml.optimizers.register_optimizer("AdamW", creator_a)
+        ttml.optimizers.register_optimizer("UniquePyOpt", creator_a)
+        # Re-registering the identical callable is idempotent (e.g. muon_optimizer.register()); a different one fails.
+        ttml.optimizers.register_optimizer("UniquePyOpt", creator_a)
+        with expect_error(ValueError, "already registered"):
+            ttml.optimizers.register_optimizer("UniquePyOpt", creator_b)
+    finally:
+        ttml.optimizers._py_optimizer_registry.clear()
+        ttml.optimizers._py_optimizer_registry.update(saved)
+
+
 def test_param_groups_reject_non_finite_and_bad_modules(expect_error):
     params = ttml.NamedParameters()
     for bad_lr in (".nan", ".inf", float("nan")):

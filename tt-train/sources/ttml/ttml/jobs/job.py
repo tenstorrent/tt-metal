@@ -134,8 +134,6 @@ class TrainingJob:
             if self.config is not None:
                 self._cleanup(suppress_close_error=False)
             self._failed_frames.clear()
-            if not isinstance(config, Mapping):
-                raise ValueError(f"the config must be a mapping, got {config!r}")
             parsed = read_config(config, has_dataset=self._dataset is not None)
             self.config = parsed
             self._build(parsed)

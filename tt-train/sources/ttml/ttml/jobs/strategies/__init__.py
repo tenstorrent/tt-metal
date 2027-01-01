@@ -107,7 +107,7 @@ def get_strategy(name: Any) -> JobStrategy:
         if isinstance(name, str) and name in _STRATEGIES:
             return _STRATEGIES[name]
         registered = sorted(_STRATEGIES)
-    raise ValueError(f"no strategy named {name!r}; registered: {registered}")
+    raise ValueError(f"no strategy named {name!r}; registered: {registered} (see ttml.jobs.plugins)")
 
 
 def strategy_for_block(training_block: Mapping[str, Any]) -> Optional[JobStrategy]:
