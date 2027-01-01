@@ -78,7 +78,7 @@ class _StrategyPresetRules:
     register their own component schema and job mapping without changing ``Preset.from_mapping`` or ``apply_preset``."""
 
     config_key: str
-    validate_components: Callable[[Mapping[str, Any], Any, str], dict[str, Any]]
+    validate_components: Callable[[Mapping[str, Any], Any, str, Optional["TrainableModel"]], dict[str, Any]]
     apply_components: Callable[["Preset", dict[str, Any]], None]
     method_of: Callable[[Mapping[str, Any]], str]
 
@@ -487,7 +487,7 @@ class Preset:
             raise ValueError(f"{source}: LoRA under FSDP isn't supported yet")
 
         if components_block:
-            components_block = rules.validate_components(components_block, device, source)
+            components_block = rules.validate_components(components_block, device, source, trainable)
 
         return cls(
             name=header.name.strip(),
@@ -551,10 +551,11 @@ def _parse_model_source(source: str | os.PathLike | Mapping[str, Any]) -> Traina
 def _parse_preset_source(
     source: str | os.PathLike | Mapping[str, Any], *, resolve_model: Optional[Callable[[str], TrainableModel]] = None
 ) -> Preset:
+    lookup = resolve_model or _get_trainable_model_unlocked
     if isinstance(source, Mapping):
-        return Preset.from_mapping(source, "a preset mapping", resolve_model=resolve_model)
+        return Preset.from_mapping(source, "a preset mapping", resolve_model=lookup)
     path = Path(source)
-    return Preset.from_mapping(_load_yaml_source(path), str(path), resolve_model=resolve_model)
+    return Preset.from_mapping(_load_yaml_source(path), str(path), resolve_model=lookup)
 
 
 def _load_builtin_models() -> None:
@@ -622,15 +623,7 @@ def register_trainable_model(source: str | os.PathLike | Mapping[str, Any]) -> T
         return entry
 
 
-def trainable_models() -> list[TrainableModel]:
-    """Every registered trainable model, built-ins included, sorted by id."""
-    with _lock:
-        _load_builtin_models()
-        return [_MODELS[model_id] for model_id in sorted(_MODELS)]
-
-
-def get_trainable_model(model_id: str) -> TrainableModel:
-    """The trainable model registered as *model_id*; ``ValueError`` naming the registered ones when missing."""
+def _get_trainable_model_unlocked(model_id: str) -> TrainableModel:
     with _lock:
         _load_builtin_models()
         if isinstance(model_id, str) and model_id in _MODELS:
@@ -640,6 +633,25 @@ def get_trainable_model(model_id: str) -> TrainableModel:
         f"no trainable model named {model_id!r}; registered: {registered} "
         "(register it with ttml.jobs.register_trainable_model)"
     )
+
+
+def trainable_models() -> list[TrainableModel]:
+    """Every registered trainable model, built-ins and plug-ins included, sorted by id."""
+    from .plugins import load_plugins
+
+    load_plugins()
+    with _lock:
+        _load_builtin_models()
+        return [_MODELS[model_id] for model_id in sorted(_MODELS)]
+
+
+def get_trainable_model(model_id: str) -> TrainableModel:
+    """The trainable model registered as *model_id* (loading plug-ins first); ``ValueError`` naming the registered ones
+    when missing."""
+    from .plugins import load_plugins
+
+    load_plugins()
+    return _get_trainable_model_unlocked(model_id)
 
 
 def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
@@ -657,7 +669,10 @@ def register_preset(source: str | os.PathLike | Mapping[str, Any]) -> Preset:
 
 
 def presets() -> list[Preset]:
-    """Every registered preset, the built-in ones included, by name."""
+    """Every registered preset, built-ins and plug-ins included, by name."""
+    from .plugins import load_plugins
+
+    load_plugins()
     with _lock:
         _load_builtins()
         return [_PRESETS[name] for name in sorted(_PRESETS)]
@@ -830,7 +845,12 @@ class SFTComponentsBlock(_NonNullBlock):
     loss: Optional[LossComponentBlock] = None
 
 
-def _validate_sft_components(components: Mapping[str, Any], device: Any, source: str) -> dict[str, Any]:
+def _validate_sft_components(
+    components: Mapping[str, Any],
+    device: Any,
+    source: str,
+    trainable: Optional[TrainableModel] = None,
+) -> dict[str, Any]:
     """Validate ``components`` for the built-in ``sft`` preset strategy via strict Pydantic ``Block`` schemas."""
     from .config import read_transformer
 
@@ -848,6 +868,17 @@ def _validate_sft_components(components: Mapping[str, Any], device: Any, source:
                 transformer = read_transformer({"training_config": {}, "transformer_config": tf_fields})
             except (TypeError, ValueError, RuntimeError) as error:
                 raise ValueError(f"{source}: {error}") from None
+            if parsed.model.provider in (None, "hf") and transformer.embedding_placement is not None:
+                known_type = transformer.model_type
+                if known_type is None and trainable is not None and trainable.hf_config is not None:
+                    raw_hf_type = trainable.hf_config.get("model_type")
+                    if isinstance(raw_hf_type, str) and raw_hf_type.strip():
+                        known_type = raw_hf_type.strip()
+                if known_type is not None and known_type != "llama":
+                    raise ValueError(
+                        f"{source}: components.model.embedding_placement is only supported for 'llama' models, "
+                        f"not {known_type!r}"
+                    )
             if transformer.embedding_placement not in (None, "replicated") and not device.enable_tp:
                 raise ValueError(
                     f"{source}: components.model.embedding_placement {transformer.embedding_placement!r} "

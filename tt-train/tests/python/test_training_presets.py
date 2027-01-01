@@ -55,7 +55,15 @@ PRESET = {
 
 @pytest.fixture(autouse=True)
 def _isolate_plugin_env(monkeypatch):
+    from importlib import metadata
+
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
+    real = metadata.entry_points
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda **kw: () if kw.get("group") == "ttml.jobs.plugins" else real(**kw),
+    )
 
 
 @pytest.fixture
@@ -795,6 +803,17 @@ def test_a_plugin_registers_its_presets(registry, tmp_path, monkeypatch):
         "from ttml.jobs import register_preset\n"
         "register_preset(Path(__file__).parent / 'presets_get' / 'two.yaml')\n"
     )
+    name_catalog = f"bringup_cat_{uuid.uuid4().hex[:8]}"
+    (tmp_path / f"{name_catalog}.py").write_text(
+        "from ttml.jobs import register_preset, register_trainable_model\n"
+        "register_trainable_model({'id': 'org/plugin-cat-model'})\n"
+        "register_preset({\n"
+        "    'preset': {'name': 'test/plugin-cat-preset', 'model': 'org/plugin-cat-model', 'method': 'lora'},\n"
+        "    'device': {'type': 'p150', 'mesh_shape': [1, 1]},\n"
+        "    'limits': {'general': {'max_sequence_length': 128}},\n"
+        "})\n"
+    )
+    importlib.invalidate_caches()
     monkeypatch.syspath_prepend(str(tmp_path))
     try:
         # Standalone find_presets() discovers plug-ins from TTML_JOBS_PLUGINS without an explicit load_plugins() call.
@@ -804,12 +823,17 @@ def test_a_plugin_registers_its_presets(registry, tmp_path, monkeypatch):
         merged = apply_preset("test/two-devices-lora", _job())
         assert merged["transformer_config"]["runner_type"] == "memory_efficient"
 
-        # Standalone get_preset() also discovers plug-ins from TTML_JOBS_PLUGINS directly.
+        # Standalone get_preset(), presets(), trainable_models(), and get_trainable_model() also discover plug-ins.
         monkeypatch.setenv("TTML_JOBS_PLUGINS", name_get)
         assert get_preset("test/plugin-get-lora").source.endswith("two.yaml")
+        monkeypatch.setenv("TTML_JOBS_PLUGINS", name_catalog)
+        assert get_trainable_model("org/plugin-cat-model").id == "org/plugin-cat-model"
+        assert any(m.id == "org/plugin-cat-model" for m in trainable_models())
+        assert any(p.name == "test/plugin-cat-preset" for p in presets())
     finally:
         sys.modules.pop(name, None)
         sys.modules.pop(name_get, None)
+        sys.modules.pop(name_catalog, None)
 
 
 def test_the_command_line_lists_presets_and_rejects_bad_cli_args(tmp_path, capsys, expect_error):
@@ -1020,6 +1044,22 @@ def test_presets_normalize_whitespace_under_mpi_env_freeze_collections_and_rollb
         register_trainable_model({"model": {"id": "org/mixed"}, 1: "a", "extra": "b"})
     with expect_error(ValueError, r"unexpected \['extra'\]"):
         register_trainable_model({"model": {"id": "org/extra"}, "extra": 1})
+
+    # embedding_placement on built-in hf provider requires model_type == 'llama' (checked at registration time).
+    register_trainable_model({"id": "org/qwen3-model", "hf_config": {"model_type": "qwen3"}})
+    for model_id, model_comp in (
+        ("org/guarded", {"model_type": "qwen3", "embedding_placement": "vocab_parallel"}),
+        ("org/qwen3-model", {"embedding_placement": "vocab_parallel"}),
+    ):
+        with expect_error(ValueError, "only supported for 'llama' models"):
+            register_preset(
+                {
+                    "preset": {"name": f"test/bad-embed-{model_id}", "model": model_id, "method": "lora"},
+                    "device": {"type": "p300", "mesh_shape": [1, 2], "enable_tp": True},
+                    "limits": {"general": {"max_sequence_length": 128}},
+                    "components": {"model": model_comp},
+                }
+            )
 
     broken_models = tmp_path / "broken_models"
     broken_models.mkdir()

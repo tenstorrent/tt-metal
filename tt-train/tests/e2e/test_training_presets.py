@@ -90,9 +90,11 @@ def test_device_type_env_names_known_presets():
 
 
 @pytest.mark.timeout(780)
-@pytest.mark.requires_device
 @pytest.mark.skipif(not DEVICE_TYPES, reason="TT_TRAINING_DEVICE_TYPE is not set")
-@pytest.mark.skipif(not Path("/dev/tenstorrent").exists(), reason="requires Tenstorrent device")
+@pytest.mark.skipif(
+    not (Path("/dev/tenstorrent").is_dir() and any(Path("/dev/tenstorrent").iterdir())),
+    reason="requires Tenstorrent device",
+)
 @pytest.mark.parametrize("preset", PRESETS, ids=[preset.name for preset in PRESETS])
 def test_a_preset_trains_at_its_limits(preset):
     hf_dir = _resolve_model_dir(preset)
@@ -124,4 +126,6 @@ def test_a_preset_trains_at_its_limits(preset):
     print(f"{preset.name}: validation loss {losses}")
     assert len(losses) == 2, f"{preset.name}: expected validation before step 1 and after step {STEPS}, got {losses}"
     assert all(math.isfinite(x) for x in losses), f"{preset.name}: non-finite validation loss {losses}"
-    assert losses[1] < losses[0], f"{preset.name}: validation loss did not fall ({losses[0]:.4f} -> {losses[1]:.4f})"
+    assert (
+        losses[1] < 0.7 * losses[0]
+    ), f"{preset.name}: validation loss did not fall by >30% ({losses[0]:.4f} -> {losses[1]:.4f})"
