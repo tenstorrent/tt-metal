@@ -256,6 +256,10 @@ FORCE_INLINE AcceptOutcome accept_copy_turn(
 FORCE_INLINE uint32_t accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     uint32_t done_changed = 0u;
     while (!txn_ring.full()) {
+        // Under a chunk free: wait for a retire rather than carve a transaction that may not fit.
+        if (bounce_arena.free_bytes() < abi::CHUNK_SIZE) {
+            return;
+        }
         if (turn_bytes >= abi::CHUNK_SIZE) {
             uint32_t picked;
             if (!pick_client(picked)) {
