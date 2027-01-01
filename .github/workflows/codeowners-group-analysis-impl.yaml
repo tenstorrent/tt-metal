@@ -1175,14 +1175,13 @@ jobs:
        (needs.team-members.result == 'skipped' && needs.find-teams.outputs.has-teams != 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Serial per PR on the checkbox path, as the old single job was: two runs
-    # never edit the summary or ping at the same time. Own group name, so a
-    # pending find-teams of another run cannot replace a pending write job.
+    # Serial per PR on every path: two runs never edit the summary or ping at the
+    # same time. The summary rewrite carries the ping record forward from the
+    # comment it read, so an overlapping run could drop an entry another run had
+    # just appended. Own group name, so a pending find-teams of another run cannot
+    # replace a pending write job.
     concurrency:
-      group: >-
-        codeowners-post-${{ github.event_name == 'workflow_run'
-        && format('checkbox-{0}', needs.checkbox-gate.outputs.pr-number)
-        || github.run_id }}
+      group: codeowners-post-pr-${{ needs.find-teams.outputs.pr-number }}
       cancel-in-progress: false
     permissions:
       contents: read
@@ -1694,6 +1693,15 @@ jobs:
 
           # Most recent comment with our marker, posted by us or the old PAT user.
           EXISTING_COMMENT_ID=$(echo "$ALL_COMMENTS" | jq -r '[.[] | select((.user.login == "github-actions[bot]" or .user.login == "tenstorrent-github-bot") and (.body | contains("CodeOwners-Workflow-Bot")))] | sort_by(.created_at) | reverse | .[0].id')
+
+          # The summary is regenerated from scratch, so copy the hidden codeowners-ping-record block across from the
+          # comment it replaces. Without one this still runs: it defuses a block spelled out in a file name.
+          OLD_COMMENT_FILE=$(mktemp)
+          if [ -n "$EXISTING_COMMENT_ID" ] && [ "$EXISTING_COMMENT_ID" != "null" ]; then
+            echo "$ALL_COMMENTS" | jq -r --argjson id "$EXISTING_COMMENT_ID" '.[] | select(.id == $id) | .body' > "$OLD_COMMENT_FILE"
+          fi
+          python3 .github/scripts/codeowners_ping_record.py carry "$RUNNER_TEMP/codeowners_comment.md" "$OLD_COMMENT_FILE"
+          rm -f "$OLD_COMMENT_FILE"
 
           # Use jq to properly escape the comment for JSON (use temp file for large comments)
           TEMP_JSON_FILE=$(mktemp)
@@ -2319,6 +2327,8 @@ jobs:
           SLACK_USERS_FILE: ${{ runner.temp }}/slack_users.json
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
           GITHUB_TOKEN: ${{ github.token }}
+          # Per-rule record of this selection; appended to the PR once Slack accepts the ping.
+          PING_RECORD_FILE: ${{ runner.temp }}/ping_record.json
         run: |
           # TEAMS and INDIVIDUALS: the CODEOWNERS result of job find-teams (artifact).
           TEAMS="$(cat "$RUNNER_TEMP/codeowners_teams.txt" 2>/dev/null || true)" \
@@ -2801,6 +2811,14 @@ jobs:
               echo "✅ Successfully sent Slack notification to channel $SLACK_CHANNEL (message ts: $SLACK_TS)"
               echo "📋 Notified users: $SELECTED_OWNERS"
               echo "📋 Notified groups: $SELECTED_SLACK_GROUPS"
+
+              # Record who was pinged in a hidden block on the CodeOwners bot
+              # comment, for the follow-up reminder. Best effort: never fails the step.
+              PR_NUMBER="$PR_NUMBER" \
+              PING_RECORD_FILE="${RUNNER_TEMP}/ping_record.json" \
+              GITHUB_TOKEN="${{ github.token }}" \
+              GITHUB_REPOSITORY="${{ github.repository }}" \
+                python3 .github/scripts/codeowners_ping_record.py append || true
             else
               SLACK_ERROR=$(echo "$SLACK_RESPONSE" | jq -r '.error // "Unknown error"')
               echo "❌ Failed to send Slack notification: $SLACK_ERROR"
