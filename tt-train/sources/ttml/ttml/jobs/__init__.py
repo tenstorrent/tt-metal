@@ -16,10 +16,20 @@
 A run's config uses ``train.py``'s layout with a subset of its keys (``training_config``, ``device_config``,
 ``transformer_config``), plus a registered strategy block in ``training_config`` (``sft_config`` is built in).
 ``ttml.jobs.config`` describes it; ``read_config`` validates every block with strict Pydantic schemas and no device.
+Each component is a module of its own (``job``, ``callbacks``, ``config``, ``device``, ``checkpoint``, ``export``,
+``model``, ``data``, ``plugins``, and ``strategies/``), and components a model bring-up or service adds are registered
+by name:
 
-Note: The component and strategy registries exported here (``register_model_provider``, ``register_dataset_provider``,
-``register_loss``, ``register_strategy``) are provisional while the layer-level registries (#71311, #71312, #71313)
-and trainer-registration contract (#71316) are finalized.
+- a training strategy (e.g. a fused model+loss trainer): ``register_strategy``;
+- a model provider: ``register_model_provider``;
+- a dataset provider: ``register_dataset_provider``;
+- a loss: ``register_loss``;
+- an optimizer: ``ttml.optimizers.register_optimizer``.
+
+Code outside ttml registers them as a plug-in, which ``load_plugins`` loads (see ``ttml.jobs.plugins``).
+
+Note: The component and strategy registries exported here are provisional while the layer-level registries (#71311,
+#71312, #71313) and trainer-registration contract (#71316) are finalized.
 """
 
 from ._block import Block, EmptyOptions
@@ -34,6 +44,7 @@ from .data import (
     register_dataset_provider,
 )
 from .device import MeshPlan
+from .export import export_training_checkpoint
 from .job import TrainingJob
 from .model import (
     BuiltModel,
@@ -65,6 +76,7 @@ __all__ = [
     "SFTSettings",
     "TrainingJob",
     "dataset_provider_names",
+    "export_training_checkpoint",
     "load_plugins",
     "read_config",
     "register_dataset_provider",

@@ -69,6 +69,7 @@ DATASET_METADATA = "dataset_metadata.json"
 STEP_PREFIX = "ckpt-step-"
 IDENTITY = "job"  # validated resume_identity in the dcp state header
 RUN_CONFIG = "job_config"  # non-identity run settings logged when they change across a resume
+JOB_HEADER_SCHEMA_VERSION = 1
 
 # Single allowlist of mutable optimizer hyperparameters that may change across a resume and are re-applied on load
 # (never resets progress scalars like "steps", "param_groups.0.steps", "loss_scale", or custom optimizer state).

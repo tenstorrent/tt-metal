@@ -72,8 +72,14 @@ class ModelProvider(Protocol):
 
     Attributes:
         tokenizer: What the data is tokenized with; None when the model ships none.
-        base_model: Optional base model identifier recorded by downstream checkpoint/export integrations.
-        exports_hf: Whether ``build()`` provides an ``hf_spec`` for HF/PEFT export.
+        base_model: The base model's name in checkpoints (``adapter_config.json``, ``trainer_state.json``); may be
+            None for non-HF providers using ``tt`` checkpoints.
+        exports_hf: Whether ``build()`` gives an ``hf_spec``, which the ``peft`` and ``hf`` formats need. Such a
+            provider also gives, with no device, ``hf_source_dir`` (the HF directory whose config and tokenizer files
+            an ``hf`` checkpoint copies) and ``hf_spec(parameter_names=None)`` (must accept ``None``, matching
+            ``ModelClass.hf_spec(config, parameter_names=None)`` — ``ttml.jobs.export`` passes ``None`` for
+            ``trainable_only`` LoRA DCP states whose index holds only adapter keys, and passes checkpoint parameter
+            names for full fine-tunes).
     """
 
     tokenizer: Any
@@ -112,11 +118,48 @@ def build_model_provider(
     return _MODEL_PROVIDERS.get(settings.provider)(replace(settings, options=parsed_options), mesh)
 
 
-def resolve_hf_dir(name: str, revision: Optional[str] = None) -> str:
-    """Delegate to :func:`ttml.formats.hf.resolve_hf_dir`."""
+def _has_export_factory(factory: Any) -> bool:
+    fn = getattr(factory, "for_export", None)
+    if not callable(fn):
+        return False
+    if factory is HfModelProvider:
+        return True
+    if isinstance(factory, type) and issubclass(factory, HfModelProvider):
+        return any("for_export" in cls.__dict__ for cls in factory.__mro__ if cls is not HfModelProvider)
+    return True
+
+
+def provider_uses_export_factory(name: str) -> bool:
+    """Whether the registered model provider *name* defines its own ``for_export`` constructor."""
+    factory = _MODEL_PROVIDERS._factories.get(name)
+    return factory is not None and _has_export_factory(factory)
+
+
+def build_model_provider_for_export(
+    settings: ModelSettings,
+    mesh: MeshPlan,
+    *,
+    hf_source_dir: Optional[str] = None,
+    where: str = "model.options",
+) -> ModelProvider:
+    """Construct *settings.provider* for offline export, using ``factory.for_export`` when the registered provider
+    defines one."""
+    factory = _MODEL_PROVIDERS.get(settings.provider)
+    if _has_export_factory(factory):
+        if factory is HfModelProvider:
+            return HfModelProvider.for_export(settings, mesh, hf_source_dir=hf_source_dir)
+        parsed_options = _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
+        return factory.for_export(replace(settings, options=parsed_options), mesh, hf_source_dir=hf_source_dir)
+    return build_model_provider(settings, mesh, where=where)
+
+
+def resolve_hf_dir(name: str, revision: Optional[str] = None, *, include_weights: bool = True) -> str:
+    """Delegate to :func:`ttml.formats.hf.resolve_hf_dir` (omitting ``*.safetensors`` when *include_weights* is
+    ``False``)."""
     from ttml.formats.hf import resolve_hf_dir as _resolve_hf_dir
 
-    return _resolve_hf_dir(name, revision)
+    patterns = None if include_weights else ("*.json", "*.model", "*.txt", "*.jinja")
+    return _resolve_hf_dir(name, revision, allow_patterns=patterns)
 
 
 def _hf_tokenizer(directory: str) -> Any:
@@ -218,10 +261,70 @@ class HfModelProvider:
         self.base_model = settings.name.strip()
         self.vocab_size: Optional[int] = getattr(self.spec.config, "vocab_size", None)
 
+    @classmethod
+    def for_export(
+        cls,
+        settings: ModelSettings,
+        mesh: MeshPlan,
+        *,
+        hf_source_dir: Optional[str | Path] = None,
+    ) -> "HfModelProvider":
+        """Build a lightweight provider for offline checkpoint export: reads ``config.json`` only (never downloads or
+        validates base ``.safetensors`` weights and never loads ``AutoTokenizer``)."""
+        from ttml.models import check_hf
+
+        if cls is HfModelProvider and not isinstance(settings.options, EmptyOptions):
+            read_block(EmptyOptions, settings.options, "model.options")
+        if hf_source_dir is not None:
+            from ttml.common.utils import resolve_str_path
+
+            source = resolve_str_path(hf_source_dir, "hf_source_dir")
+            revision = None
+        else:
+            if not isinstance(settings.name, str) or not settings.name.strip():
+                raise ValueError("training_config.model_source must name the model: a HuggingFace directory or hub id")
+            source = settings.name
+            revision = settings.revision
+        directory = resolve_hf_dir(source, revision, include_weights=False)
+        overrides = {**_runner_overrides(settings), **_placement_overrides(settings, mesh, directory)}
+        spec = check_hf(
+            directory,
+            max_sequence_length=settings.max_sequence_length,
+            tp_strategy=mesh.tp_strategy,
+            tp_size=mesh.tp_size if mesh.tensor_parallel else None,
+            lora=None,
+            model_type=settings.model_type,
+            check_checkpoint=False,
+            **overrides,
+        )
+        obj = cls.__new__(cls)
+        obj.settings, obj.mesh = settings, mesh
+        obj.directory = directory
+        obj.overrides = overrides
+        obj.lora = settings.lora
+        obj.spec = spec
+        obj.tokenizer = None
+        obj.base_model = (
+            settings.name.strip() if isinstance(settings.name, str) and settings.name.strip() else directory
+        )
+        return obj
+
+    @property
+    def hf_source_dir(self) -> str:
+        return self.directory
+
+    def hf_spec(self, parameter_names: Any = None) -> Any:
+        """The declarative HF spec for this model's parameters (accepting ``None``), from its config, with no device."""
+        return self.spec.model_cls.hf_spec(self.spec.config, parameter_names)
+
     def build(self) -> BuiltModel:
         from ttml.models import from_hf
 
-        built = from_hf(self.spec)
+        built = from_hf(
+            self.spec,
+            fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None,
+            fsdp_lazy_init=self.mesh.lazy_parameter_init,
+        )
         return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
 
 

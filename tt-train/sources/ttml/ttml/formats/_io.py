@@ -59,15 +59,51 @@ def reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
 
 def check_rank_zero(caller: str) -> None:
     """Prevent concurrent multi-rank writes into the same output directory."""
-    if not ttnn.distributed_context_is_initialized():
+    if ttnn.distributed_context_is_initialized():
+        size = int(ttnn.distributed_context_get_size())
+        if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
+            rank = int(ttnn.distributed_context_get_rank())
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
         return
-    size = int(ttnn.distributed_context_get_size())
-    if size > 1 and int(ttnn.distributed_context_get_rank()) != 0:
-        rank = int(ttnn.distributed_context_get_rank())
-        raise RuntimeError(
-            f"{caller} writes from rank 0 only (called on rank {rank} of {size}); "
-            "guard the call with `if rank == 0:` or run offline in a single process"
-        )
+    if os.environ.get("TT_METAL_MPI_INIT") == "never":
+        return
+    # Reject any nonzero launcher rank first (e.g. `srun --mpi=pmix` sets PMIX_RANK without PMIX_SIZE).
+    for rank_var in ("OMPI_COMM_WORLD_RANK", "PMIX_RANK"):
+        raw_rank = os.environ.get(rank_var)
+        if not raw_rank:
+            continue
+        try:
+            rank = int(raw_rank)
+        except ValueError:
+            continue
+        if rank != 0:
+            raise RuntimeError(
+                f"{caller} writes from rank 0 only (called on rank {rank} via {rank_var}); "
+                "guard the call with `if rank == 0:` or run offline in a single process"
+            )
+    # Fail closed when a multi-rank world size is set without an explicit rank=0 variable.
+    for size_var, rank_var in (("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK"), ("PMIX_SIZE", "PMIX_RANK")):
+        raw_size = os.environ.get(size_var)
+        if not raw_size:
+            continue
+        try:
+            size = int(raw_size)
+        except ValueError:
+            continue
+        if size > 1:
+            raw_rank = os.environ.get(rank_var)
+            try:
+                rank = int(raw_rank) if raw_rank else None
+            except ValueError:
+                rank = None
+            if rank != 0:
+                raise RuntimeError(
+                    f"{caller} writes from rank 0 only ({size_var}={size} with {rank_var}={raw_rank!r}); "
+                    "guard the call with `if rank == 0:` or run offline in a single process"
+                )
 
 
 def export_dtype(

@@ -49,6 +49,7 @@ from ..checkpoint import (
     CheckpointFormat,
     Checkpoints,
     CheckpointSettings,
+    JOB_HEADER_SCHEMA_VERSION,
     optimizer_identity,
     precision_identity,
     validate_checkpoint_format,
@@ -207,6 +208,13 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
             f"{BLOCK}.checkpoint",
         )
 
+    device = read_device(yaml_config)
+    if device.enable_fsdp and block.lora is not None:
+        raise ValueError(
+            f"LoRA under FSDP isn't supported yet: shard a full fine-tune (no {BLOCK}.lora), or train LoRA without "
+            "device_config.enable_fsdp"
+        )
+
     lora_cfg: Optional[LoraConfig] = None
     if block.lora is not None:
         from ttml.modules import LoraConfig
@@ -230,7 +238,7 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
             lora=lora_cfg,
             embedding_placement=transformer.embedding_placement,
         ),
-        device=read_device(yaml_config),
+        device=device,
         data=DataSettings(
             provider=block.data.provider,
             batch_size=tc.batch_size,
@@ -301,9 +309,6 @@ def sft_run_config(config: SFTSettings) -> dict[str, Any]:
         "model_save_interval": config.checkpoint.every if config.checkpoint is not None else 0,
         "checkpoint_format": config.checkpoint.format if config.checkpoint is not None else None,
     }
-
-
-JOB_HEADER_SCHEMA_VERSION = 1
 
 
 def sft_resume_identity(config: SFTSettings, *, examples: Optional["Examples"] = None) -> dict[str, Any]:
