@@ -33,9 +33,6 @@ private:
     static constexpr float quiet_nan = std::numeric_limits<float>::quiet_NaN();
     static constexpr float infinity = std::numeric_limits<float>::infinity();
 
-    // One vector per trip of the rolled vector loop, and the face loop rolled.
-    static constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(0).create();
-
 public:
     /**
      * @brief Reset the SFPU config and the read/write counters for @ref execute.
@@ -79,7 +76,7 @@ public:
         const sfpi::vFloat pole = sfpi::sFloat16b(infinity);
         const sfpi::vUInt exponent_mask = dest_bf16_exponent;
 
-        eltwise_binary<shape, padding, options>(
+        eltwise_binary<shape, padding>(
             output,
             input,
             grad,
