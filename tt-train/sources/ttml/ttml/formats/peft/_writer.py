@@ -250,14 +250,25 @@ def export_peft_from_checkpoint(
         layers.append(layer)
     if not layers:
         raise ValueError(f"{ckpt_dir} holds no LoRA adapters")
+    lora_names = {name for layer in layers for name in (layer.a, layer.b)}
     if index.trainable_only:
-        lora_names = {name for layer in layers for name in (layer.a, layer.b)}
         extra_trainable = sorted(name for name in entries if name not in lora_names)
-        if extra_trainable:
-            raise ValueError(
-                "export_peft_from_checkpoint writes bias='none' and modules_to_save=None, so it would drop "
-                f"trainable non-LoRA parameters saved in the checkpoint: {extra_trainable[:4]}"
-            )
+    else:
+        extra_trainable = sorted(
+            {
+                ref[len("model/") :]
+                for entry in index.entries.values()
+                if entry.role == "optimizer_state"
+                and isinstance(ref := getattr(entry, "param_ref", None), str)
+                and ref.startswith("model/")
+                and ref[len("model/") :] not in lora_names
+            }
+        )
+    if extra_trainable:
+        raise ValueError(
+            "export_peft_from_checkpoint writes bias='none' and modules_to_save=None, so it would drop "
+            f"trainable non-LoRA parameters saved in the checkpoint: {extra_trainable[:4]}"
+        )
     if unknown := sorted(wanted - seen):
         raise ValueError(f"target_modules names {unknown}, which no adapter in the checkpoint adapts")
     config = adapter_config(layers, base_model_name_or_path, use_rslora, lora_dropout, revision, spec=spec)

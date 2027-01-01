@@ -1184,18 +1184,17 @@ def test_export_peft_from_checkpoint_shared_a_and_unknown_target(tmp_path, monke
         )
 
 
-def test_export_peft_from_checkpoint_full_rslora(tmp_path, monkeypatch):
+def test_export_peft_from_checkpoint_full_rslora(tmp_path, monkeypatch, expect_error):
     spec = _small_llama_spec()
     full_a = "LoraModel/model/blocks/0/attention/out_linear/lora_A"
     full_b = "LoraModel/model/blocks/0/attention/out_linear/lora_B"
+    base_w = "LoraModel/model/blocks/0/attention/out_linear/weight"
     full_idx = SimpleNamespace(
         trainable_only=False,
         entries={
             f"model/{full_a}": make_fake_dcp_entry(f"model/{full_a}", (1, 1, 5, 64)),
             f"model/{full_b}": make_fake_dcp_entry(f"model/{full_b}", (1, 1, 64, 5)),
-            "model/LoraModel/model/blocks/0/attention/out_linear/weight": make_fake_dcp_entry(
-                "model/LoraModel/model/blocks/0/attention/out_linear/weight", (1, 1, 64, 64)
-            ),
+            f"model/{base_w}": make_fake_dcp_entry(f"model/{base_w}", (1, 1, 64, 64)),
         },
     )
     full_arrays = {full_a: np.ones((5, 64), dtype=np.float32), full_b: np.full((64, 5), 0.5, dtype=np.float32)}
@@ -1205,6 +1204,18 @@ def test_export_peft_from_checkpoint_full_rslora(tmp_path, monkeypatch):
     )
     rs_cfg = json.loads((rs_out / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8"))
     assert rs_cfg["use_rslora"] is True and rs_cfg["r"] == 5 and rs_cfg["lora_alpha"] == 10
+
+    # A trainable_only=False checkpoint whose optimizer_state tracks a non-LoRA parameter is refused.
+    trained_non_lora_idx = SimpleNamespace(
+        trainable_only=False,
+        entries={
+            **full_idx.entries,
+            f"optim/m/{base_w}": SimpleNamespace(role="optimizer_state", param_ref=f"model/{base_w}"),
+        },
+    )
+    _mock_offline_checkpoint(monkeypatch, trained_non_lora_idx, full_arrays)
+    with expect_error(ValueError, "trainable non-LoRA parameters"):
+        export_peft_from_checkpoint(tmp_path / "ckpt", spec, tmp_path / "bad_full", "base", ["o_proj"], 10.0)
 
 
 # ── Device: load_peft and export_peft_from_checkpoint round-trips ──
