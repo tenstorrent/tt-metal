@@ -131,24 +131,27 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
         static_assert(!high_fidelity, "High fidelity is not supported for ELWMUL");
         math_op = TT_OP_ELWMUL(0 /*clear_dvalid*/, 0 /*dest_accum_en*/, broadcast_type, addr_mod, dst_math_offset);
     }
+    // Replay lengths: the Dest -> SrcA face reload is one stall and four four-row MOVD2A; the copy is two eight-row
+    // MOVA2D and one stall.
+    constexpr std::uint32_t replay_len = (mode == DeepseekMoeGateEltwiseBinaryMode::RELOAD) ? 5 : 3;
+    TTI_REPLAY(ckernel::math::replay_buf_offset, replay_len /*len*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
     if constexpr (mode == DeepseekMoeGateEltwiseBinaryMode::RELOAD)
     {
-        // Replay length of the Dest -> SrcA face reload: one stall and four four-row MOVD2A.
-        constexpr std::uint32_t reload_replay_len = 5;
-        TTI_REPLAY(ckernel::math::replay_buf_offset, reload_replay_len /*len*/, 0 /*execute_while_loading*/, 1 /*load_mode*/);
         deepseek_moe_gate_eltwise_binary_reuse_dest_as_src<EltwiseBinaryReuseDestType::DEST_TO_SRCA>();
-        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, reload_replay_len /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
-        ckernel_template tmp(outerloop, innerloop, math_op);
-        tmp.set_start_op(replay_instr);
-        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB));
-        tmp.program();
     }
     else
     {
-        ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(0 /*dest_32b_lo*/, 0 /*src*/, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0 /*dst*/), math_op);
-        tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB));
-        tmp.program();
+        // Copy the face and stall once before the eltwise ops: without it, a copy after an fp32 Dest op leaves some FPU lanes
+        // accumulating too high in 16-bit Dest until the next fp32 Dest op. Empirical fix, root cause unknown: tt-metal#72127.
+        TTI_MOVA2D(0 /*dest_32b_lo*/, 0 /*src*/, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0 /*dst*/);
+        TTI_MOVA2D(0 /*dest_32b_lo*/, 8 /*src*/, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 8 /*dst*/);
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
     }
+    const std::uint32_t replay_instr = TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_len /*len*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+    ckernel_template tmp(outerloop, innerloop, math_op);
+    tmp.set_start_op(replay_instr);
+    tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0 /*rwc_d*/, 0 /*rwc_b*/, 0 /*rwc_a*/, p_setrwc::SET_AB));
+    tmp.program();
 }
 
 template <EltwiseBinaryType eltwise_binary_type, DeepseekMoeGateEltwiseBinaryMode mode, MathFidelity math_fidelity>
