@@ -1897,6 +1897,67 @@ def test_eltwise_binary_sfpu_asin_bw_every_grad(xs):
     )
 
 
+# Four Dest blocks of bf16 tiles, each run once out of place.
+_ASIN_BW_OUT_OF_PLACE_TILES = 32
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "vector_mode,iterations",
+    # The whole tile, the face subsets, and faces of 8 and 4 rows: the coverage table's shapes.
+    [
+        (VectorMode.RC, _BW_WHOLE_TILE_ITERATIONS),
+        (VectorMode.R, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.C, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.None_, _BW_PER_FACE_ITERATIONS),
+        (VectorMode.R, 4),
+        (VectorMode.R, 2),
+    ],
+)
+@pytest.mark.parametrize(
+    # The x and grad tiles' distance from the output: both before it, one before and one after
+    # it, the in-place layout, grad on the output's own tile, and x and grad on one tile.
+    "out_of_place",
+    [(-2, -1), (-2, 1), (0, 1), (1, 0), (-1, -1)],
+)
+def test_eltwise_binary_sfpu_asin_bw_out_of_place(
+    out_of_place, vector_mode, iterations
+):
+    """asin_bw_tile<shape>(output, input, grad): the walked lanes of the output tile get the
+    result from the x and grad tiles; every other lane keeps its own input."""
+    tile_cnt = _ASIN_BW_OUT_OF_PLACE_TILES
+    rng = np.random.default_rng(1)
+    # Random x- and grad-like words, drawn for every tile on its own, so a read of the wrong
+    # tile or a lane left unwritten shows.
+    tiles = np.stack(
+        [
+            np.where(
+                rng.random(_ELEMENTS_PER_TILE) < 0.5,
+                *_asin_bw_random_words(rng, _ELEMENTS_PER_TILE),
+            )
+            for _ in range(tile_cnt)
+        ]
+    ).astype(np.uint16)
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuAsinBw,
+        tiles,
+        out_of_place=out_of_place,
+        vector_mode=vector_mode,
+        iterations=iterations,
+    )
+    walked = _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=False)
+    _, num_tiles_in_block = _bw_bf16_blocks(tile_cnt)
+    want = _bf16_round_trip(tiles)
+    x_offset, grad_offset = out_of_place
+    for block in range(0, tile_cnt, num_tiles_in_block):
+        out = block + _OUT_OF_PLACE_TILE
+        result = _asin_bw_expected(tiles[out + x_offset], tiles[out + grad_offset])
+        # The stimulus tells the output's own words from the result on most walked lanes.
+        assert np.count_nonzero((result != want[out]) & walked) > walked.sum() // 2
+        want[out] = np.where(walked, result, want[out])
+    _assert_bw_tiles(f"asin_bw out of place {out_of_place}", tiles, got, want)
+
+
 @parametrize(**EQ_NE_SWEEP)
 def test_eltwise_binary_sfpu_eq_ne(formats, dest_acc, mathop, **run_kwargs):
     # Eq/Ne(a, b) with a = tile0, b = tile1. Crafted paired stimuli give a non-constant 0/1
