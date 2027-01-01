@@ -892,7 +892,7 @@ def test_harness_classes_and_default_steps():
     assert issubclass(pdd, MiniMaxH3C2SMixin) and issubclass(pdd, MiniMaxH3PDDPipeline)
     assert pdd.c2s_references and pdd.c2s_vsa_full_grid and flash.c2s_references and not flash.c2s_vsa_full_grid
     # The default step counts without an instance: Flash's is a constant, PDD's reads the export's contract.
-    assert flash._c2s_default_num_inference_steps(object()) == FLASH_DEFAULT_FORWARDS + 1 == 7
+    assert flash.default_num_inference_steps(object()) == FLASH_DEFAULT_FORWARDS + 1 == 7
     assert flash._base_partitions("t2va") == ("text_encoder", "vae", "audio_vae")
     assert pdd._base_partitions("ref2va") == ("text_encoder", "vae", "audio_vae")
     assert harness._PIPELINE_CLASSES["base"]._base_partitions("ref2va")[0] == "transformer_ref"

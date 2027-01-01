@@ -277,7 +277,7 @@ def _pipeline_record(
     """What the pipeline was built with and resolved to (for the row): the denoise path, the attention backends,
     the class and its adapter, the task and the converted-cache entry, and the sigma grid a request without
     `num_inference_steps` runs on."""
-    steps = pipeline._c2s_default_num_inference_steps()
+    steps = pipeline.default_num_inference_steps()
     video_scheduler, audio_scheduler = pipeline._build_schedulers(steps)
     hyperflow = getattr(pipeline, "hyperflow", None)
     lora_path = getattr(pipeline, "lora_path", None)
@@ -483,7 +483,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     seed = int(job.get("seed", 0))
     # No "steps": the class's own sigma points, and the key is left out of the call (mode off = the plain class).
     steps = job.get("steps")
-    steps = pipeline._c2s_default_num_inference_steps() if steps is None else int(steps)
+    steps = pipeline.default_num_inference_steps() if steps is None else int(steps)
     duration_s = float(job.get("duration_s", 15))
     aspect = tuple(job.get("aspect", (16, 9)))
     height, width = resolve_canvas_size(*aspect)

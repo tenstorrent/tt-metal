@@ -2321,6 +2321,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     # ------------------------------------------------------------------ the call
 
+    def default_num_inference_steps(self) -> int:
+        """Sigma grid points of a request that gives no `num_inference_steps`: the base model's 50. A student's
+        class returns its own grid."""
+        return 50
+
     @torch.no_grad()
     def __call__(
         self,
@@ -2334,12 +2339,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
-        num_inference_steps: int = 50,
+        num_inference_steps: int | None = None,
         seed: int = 0,
         on_event: PipelineEventCallback | None = None,
         step_cache: Mapping | StepCacheSetting | None = None,
     ) -> MiniMaxH3Output:
         """`image` and/or `last_image` select `fl2va`; `references` selects `ref2va`; neither `t2va`.
+
+        `num_inference_steps` counts sigma grid points; left out, the class's `default_num_inference_steps()`.
 
         `reference_resize_mode` applies to ref2va image references; only `match` is served.
 
@@ -2347,6 +2354,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `warmup`, `max_consecutive`, `taylorseer`, or a `StepCacheSetting`; a threshold of 0 is off). Left out,
         MINIMAX_H3_STEP_CACHE decides, as a threshold alone; unset, every step computes and nothing is hooked in.
         """
+        if num_inference_steps is None:
+            num_inference_steps = self.default_num_inference_steps()
         self._step_cache_setting = resolve_step_cache_setting(step_cache)
         try:
             return self._generate(

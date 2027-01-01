@@ -140,9 +140,14 @@ def test_c2s_module_source_claims():
     classes = {node.name: node for node in tree.body if isinstance(node, ast.ClassDef)}
     flash = classes["MiniMaxH3C2SFlashPipeline"]
     assert [base.id for base in flash.bases] == ["MiniMaxH3C2SMixin", "MiniMaxH3FlashPipeline"]
-    methods = {node.name: node for node in flash.body if isinstance(node, ast.FunctionDef)}
-    default = methods["_c2s_default_num_inference_steps"]
-    returned = default.body[-1]
+    # The step count is the plain class's own (`default_num_inference_steps`); the C2S class adds none.
+    assert "default_num_inference_steps" not in {node.name for node in flash.body if isinstance(node, ast.FunctionDef)}
+    plain = ast.parse(_source("pipeline_minimax_h3_flash"))
+    plain_flash = next(
+        node for node in plain.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3FlashPipeline"
+    )
+    methods = {node.name: node for node in plain_flash.body if isinstance(node, ast.FunctionDef)}
+    returned = methods["default_num_inference_steps"].body[-1]
     assert isinstance(returned, ast.Return) and ast.unparse(returned.value) == "FLASH_DEFAULT_FORWARDS + 1"
     exported = next(node for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "__all__")
     assert "MiniMaxH3C2SFlashPipeline" in ast.literal_eval(exported.value)
@@ -629,7 +634,7 @@ def test_mixin_stand_in_run_with_keyframes():
     null_plan = clean_request(delta=None, return_latents=True)
     with stand_in.patched():
         flash = stand_in.make_pipeline(mod.MiniMaxH3C2SFlashPipeline, flash_layout=types.SimpleNamespace(gate=0.25))
-        assert flash._c2s_default_num_inference_steps() == flash_mod.FLASH_DEFAULT_FORWARDS + 1 == 7
+        assert flash.default_num_inference_steps() == flash_mod.FLASH_DEFAULT_FORWARDS + 1 == 7
         assert (
             type(flash).__mro__[1] is mod.MiniMaxH3C2SMixin
             and type(flash).__mro__[2] is flash_mod.MiniMaxH3FlashPipeline

@@ -7,8 +7,8 @@ a request may run its denoise on a smaller latent grid, or as a list of stages w
 list each. The released checkpoint is used as it is; nothing here changes the model.
 
 The hooks live in `MiniMaxH3C2SMixin`, first in the class list of one thin class per pipeline: base, Turbo,
-HyperFlow, Fast, Flash and PDD. A class gives its own default step count (`_c2s_default_num_inference_steps`) and
-the plan is built on the schedule it builds, so a stage may hold a single forward. HyperFlow and Flash take their
+HyperFlow, Fast, Flash and PDD. The plan is built on the class's own step count (`default_num_inference_steps`)
+and the schedule it builds, so a stage may hold a single forward. HyperFlow and Flash take their
 `_step_endpoints` per stage (the stage slices share their boundaries with the student's grid). Fast and PDD run
 their VSA on the full-grid stage only (coarse stages dense unless `vsa_coarse`) and refuse C2S windows. PDD keys
 its head block on the forward's index over the request and pre-scales on the first stage only.
@@ -132,10 +132,10 @@ from .pipeline_minimax_h3 import (
     keyframe_sources,
     prepare_keyframes,
 )
-from .pipeline_minimax_h3_fast import FASTH3_NUM_GRID_POINTS, MiniMaxH3FastPipeline
-from .pipeline_minimax_h3_flash import FLASH_DEFAULT_FORWARDS, MiniMaxH3FlashPipeline
+from .pipeline_minimax_h3_fast import MiniMaxH3FastPipeline
+from .pipeline_minimax_h3_flash import MiniMaxH3FlashPipeline
 from .pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
-from .pipeline_minimax_h3_turbo import LIGHTX2V_NUM_GRID_POINTS, MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
+from .pipeline_minimax_h3_turbo import MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
 from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .references import reference_condition_shapes, resolve_num_frames
 from .scheduler import MiniMaxH3Scheduler
@@ -145,9 +145,6 @@ from .scheduler import MiniMaxH3Scheduler
 # request's `mask_cache_mb` replaces the budget (never the ceiling) for the cache it runs with (`_window_mask_cache`).
 C2S_MAX_CACHED_MASKS = 32
 C2S_MASK_CACHE_BUDGET_BYTES = 960_000_000
-
-#: The base `MiniMaxH3Pipeline.__call__`'s default number of sigma points.
-BASE_NUM_GRID_POINTS = 50
 
 
 @dataclass
@@ -301,10 +298,6 @@ class MiniMaxH3C2SMixin:
         self._c2s_mask_cache: C2SWindowMaskCache | None = None  # made by the first request with a window
         super().__init__(**kwargs)
 
-    def _c2s_default_num_inference_steps(self) -> int:
-        """Sigma points of a request that gives no `num_inference_steps`: what the plain class would run."""
-        return BASE_NUM_GRID_POINTS
-
     # ------------------------------------------------------------------ the call
 
     @torch.no_grad()
@@ -363,7 +356,7 @@ class MiniMaxH3C2SMixin:
             # The class's own step count unless the request gives one (a student's grid, the base's 50).
             steps = kwargs.get("num_inference_steps")
             if steps is None:
-                steps = self._c2s_default_num_inference_steps()
+                steps = self.default_num_inference_steps()
                 kwargs["num_inference_steps"] = steps
             steps = int(steps)
             ctx.num_inference_steps = steps
@@ -1536,17 +1529,9 @@ class MiniMaxH3C2SPipeline(MiniMaxH3C2SMixin, MiniMaxH3Pipeline):
     c2s_references = True
 
 
-def _turbo_default_num_grid_points(pipeline: MiniMaxH3TurboPipeline) -> int:
-    """What `MiniMaxH3TurboPipeline.__call__` fills in for `num_inference_steps=None`."""
-    return LIGHTX2V_NUM_GRID_POINTS if pipeline.hyperflow is None else pipeline.hyperflow.num_grid_points
-
-
 class MiniMaxH3C2STurboPipeline(MiniMaxH3C2SMixin, MiniMaxH3TurboPipeline):
     """`MiniMaxH3TurboPipeline` (a lightx2v adapter: 5 sigma points, or a HyperFlow file's own grid) plus
     `c2s=` requests."""
-
-    def _c2s_default_num_inference_steps(self) -> int:
-        return _turbo_default_num_grid_points(self)
 
 
 class MiniMaxH3C2SHyperFlowPipeline(MiniMaxH3C2SMixin, MiniMaxH3HyperFlowPipeline):
@@ -1554,9 +1539,6 @@ class MiniMaxH3C2SHyperFlowPipeline(MiniMaxH3C2SMixin, MiniMaxH3HyperFlowPipelin
     plus `c2s=` requests; references in mode `c2s`."""
 
     c2s_references = True
-
-    def _c2s_default_num_inference_steps(self) -> int:
-        return _turbo_default_num_grid_points(self)
 
 
 class MiniMaxH3C2SFastPipeline(MiniMaxH3C2SMixin, MiniMaxH3FastPipeline):
@@ -1566,9 +1548,6 @@ class MiniMaxH3C2SFastPipeline(MiniMaxH3C2SMixin, MiniMaxH3FastPipeline):
 
     c2s_vsa_full_grid = True
 
-    def _c2s_default_num_inference_steps(self) -> int:
-        return FASTH3_NUM_GRID_POINTS
-
 
 class MiniMaxH3C2SFlashPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
     """`MiniMaxH3FlashPipeline` (its own pruned checkpoint per task, `FLASH_DEFAULT_FORWARDS` + 1 sigma points,
@@ -1576,9 +1555,6 @@ class MiniMaxH3C2SFlashPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
     HyperFlow; another step count is refused by the class's `_build_schedulers`. References in mode `c2s`."""
 
     c2s_references = True
-
-    def _c2s_default_num_inference_steps(self) -> int:
-        return FLASH_DEFAULT_FORWARDS + 1
 
 
 class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
@@ -1591,9 +1567,6 @@ class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
 
     c2s_vsa_full_grid = True
     c2s_references = True
-
-    def _c2s_default_num_inference_steps(self) -> int:
-        return self.pdd.num_forwards + 1
 
     def _pdd_step_index(self, step: int) -> int:
         """The forward's index over the whole request: the running call's first forward plus the loop index (0 in
@@ -1612,7 +1585,6 @@ class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
 
 
 __all__ = [
-    "BASE_NUM_GRID_POINTS",
     "MiniMaxH3C2SFastPipeline",
     "MiniMaxH3C2SFlashPipeline",
     "MiniMaxH3C2SHyperFlowPipeline",

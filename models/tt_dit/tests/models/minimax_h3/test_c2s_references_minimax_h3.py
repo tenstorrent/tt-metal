@@ -316,12 +316,19 @@ def test_c2s_module_source_claims_references():
     )
     assert [base.id for base in pdd_class.bases] == ["MiniMaxH3C2SMixin", "MiniMaxH3PDDPipeline"]
     methods = {node.name: node for node in pdd_class.body if isinstance(node, ast.FunctionDef)}
-    assert {"_c2s_default_num_inference_steps", "_pdd_step_index", "_pdd_prescale"} <= set(methods)
-    assert ast.unparse(methods["_c2s_default_num_inference_steps"].body[-1].value) == "self.pdd.num_forwards + 1"
+    assert {"_pdd_step_index", "_pdd_prescale"} <= set(methods) and "default_num_inference_steps" not in methods
     assert ast.unparse(methods["_pdd_step_index"].body[-1].value) == "int(ctx.current.first_forward) + int(step)"
     assert ast.unparse(methods["_pdd_prescale"].body[-1].value) == "(1.0, 1.0)"
     assert "int(ctx.current.first_forward) == 0" in ast.unparse(methods["_pdd_prescale"])
     pdd_source = _source("pipeline_minimax_h3_pdd")
+    # The step count is the plain class's own: the export's forwards + 1.
+    plain_pdd = next(
+        node
+        for node in ast.parse(pdd_source).body
+        if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3PDDPipeline"
+    )
+    plain_methods = {node.name: node for node in plain_pdd.body if isinstance(node, ast.FunctionDef)}
+    assert ast.unparse(plain_methods["default_num_inference_steps"].body[-1].value) == "self.pdd.num_forwards + 1"
     assert "transformer.set_output_projections(self._step_heads()[self._pdd_step_index(step)])" in pdd_source
     assert "video_scale, audio_scale = self._pdd_prescale(scheduler, audio_scheduler)" in pdd_source
     assert "return float(scheduler.sigmas[0]), float(audio_scheduler.sigmas[0])" in pdd_source
@@ -1264,7 +1271,7 @@ def test_pdd_stand_in_hooks():
     null_plan = clean_request(delta=None, return_latents=True, vsa_coarse=True)
     with stand_in.patched():
         pdd = stand_in.make_pipeline(mod.MiniMaxH3C2SPDDPipeline, pdd=contract, _pdd_heads=heads)
-        assert pdd._c2s_default_num_inference_steps() == 9 and pdd.c2s_references and pdd.c2s_vsa_full_grid
+        assert pdd.default_num_inference_steps() == 9 and pdd.c2s_references and pdd.c2s_vsa_full_grid
         refs = stand_in.request_references()
         canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
         video_nodes, audio_nodes = contract.node_sigmas("video"), contract.node_sigmas("audio")

@@ -234,10 +234,8 @@ class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
             audio_shift=AUDIO_SHIFT,
         )
 
-    def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        if num_inference_steps is None:
-            num_inference_steps = FLASH_DEFAULT_FORWARDS + 1
-        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+    def default_num_inference_steps(self) -> int:
+        return FLASH_DEFAULT_FORWARDS + 1
 
     def _read_config(self, subfolder: str) -> dict:
         if subfolder != self.transformer_subfolder:

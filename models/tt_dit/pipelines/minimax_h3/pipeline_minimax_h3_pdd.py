@@ -83,11 +83,9 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
 
-    def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps` counts sigma grid points and defaults to the export's forwards + 1."""
-        if num_inference_steps is None:
-            num_inference_steps = self.pdd.num_forwards + 1
-        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+    def default_num_inference_steps(self) -> int:
+        """The export's forwards + 1 sigma grid points."""
+        return self.pdd.num_forwards + 1
 
     # ------------------------------------------------------------------ weights
 
