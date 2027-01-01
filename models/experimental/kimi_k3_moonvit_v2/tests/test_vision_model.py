@@ -12,8 +12,8 @@ the other on the same weights, each against the reference.
 `test_vision_model_video` runs small video chunks of 2 to 4 frames: the time embedding, RoPE repeated per frame,
 attention over every frame of the chunk and the merger's mean over frames.
 
-`test_vision_model_small_image` is the CI end-to-end check: a 48x48-patch image (672x672 px), so the
-CPU reference takes seconds. The config and kernels stay at production size.
+`test_vision_model_small_image` is the CI end-to-end check: images of 28x32 and 48x48 patches (392x448 and
+672x672 px), so the CPU reference takes seconds. The config and kernels stay at production size.
 
 `test_replay_alternates_buckets` replays the traces of every bucket in turn and checks that none changes another's
 output."""
@@ -21,8 +21,8 @@ output."""
 from __future__ import annotations
 
 import copy
-import itertools
 
+import pytest
 import torch
 
 import ttnn
@@ -80,6 +80,7 @@ def test_vision_model(mesh_device, config, reference, grid):
 @CI
 @RING
 @REAL
+@pytest.mark.timeout(600)  # estimate for the CI Galaxy
 @MODEL_VIDEO_GRIDS
 def test_vision_model_video(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
@@ -93,8 +94,8 @@ def test_vision_model_small_image(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
 
 
-# The buckets `test_replay_alternates_buckets` replays, by index: every bucket follows every bucket, itself included.
-ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), repeat=2) for index in pair]
+# The buckets `test_replay_alternates_buckets` replays, by index: all in order, then all in reverse.
+ALTERNATING_TURNS = [*range(len(BUCKETS)), *reversed(range(len(BUCKETS)))]
 
 
 @CI

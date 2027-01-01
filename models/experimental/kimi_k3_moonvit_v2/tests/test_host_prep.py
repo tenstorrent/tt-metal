@@ -131,7 +131,7 @@ def test_window_order_merges_video_by_reshape(config, grid):
 
 @EACH_BUCKET
 def test_prepare_host_inputs(config, tower, bucket):
-    h, w = 40, 100
+    h, w = 20, 44  # 880 patches: every bucket holds it
     pixels, grid_thws = random_patches(config, [(1, h, w)])
     n, rows = h * w, bucket.padded_length
     inputs = host_prep.prepare_host_inputs(config, tower.patch_embed.pos_emb.weight, pixels, grid_thws, rows)

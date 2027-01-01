@@ -17,13 +17,13 @@ the resize: a frame is resized to a quarter of an image's patches, so the item c
 the shape of its pixels.
 
 The encoder runs on a (1, 4) ring of Blackhole chips, since attention is ring attention. Every grid is padded to the
-rows of the shortest bucket that holds it, 6,144, 24,576 or 73,728 (`tt/bucket_config.py:BUCKETS`), and `logical_n` is
-a device tensor, so one encoder trace per bucket (patch embed through the final norm,
-`TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and projector
-(`merge_and_project`) depend on the grid's frame count t, 1 for an image and up to `pos_emb_time` for a video segment,
-so `load` captures one small merge-and-project trace per bucket and t, each reading its bucket's encoder trace's
-output; encode replays the encoder trace of the item's bucket, then its merge-and-project trace of the item's t
-(`tt/trace.py:ModelTraces`). Only the encoder traces have collectives (ring attention).
+rows of the shortest bucket that serves its frame count and holds it, one of 16 lengths from 1,024 to 73,728
+(`tt/bucket_config.py:BUCKETS`), and `logical_n` is a device tensor, so one encoder trace per bucket (patch embed
+through the final norm, `TT_MoonViT_Vision_Model.encode`), captured in `load`, serves every size in it. The merger and
+projector (`merge_and_project`) depend on the grid's frame count t, 1 for an image and up to `pos_emb_time` for a video
+segment, so `load` captures one small merge-and-project trace per bucket and t it serves, each reading its bucket's
+encoder trace's output; encode replays the encoder trace of the item's bucket, then its merge-and-project trace of the
+item's t (`tt/trace.py:ModelTraces`). Only the encoder traces have collectives (ring attention).
 
 ttnn is imported only where the chips are used, in `device_params` and `load`: `prepare`, `prepare_image`,
 `plan_video`, `prepare_video_segment`, `expansion` and `stored_nbytes` must also run in a process without ttnn, and
@@ -267,7 +267,7 @@ class KimiK3Media:
 
         kind must be "image": media is non-empty uint8 RGB [height, width, 3], any size, resized as HF's processor
         does, bit for bit (`tt/image_prep.py:resize_array`): the largest grid it makes (67,320 patches) fits the
-        device's longest bucket, 73,728 rows. An image converted to RGB before this call has lost its alpha and, if it
+        device's 67,584-row bucket. An image converted to RGB before this call has lost its alpha and, if it
         is resized, may differ from HF in other modes too: `prepare_image` takes the image itself. A video goes through
         `plan_video` and `prepare_video_segment`.
         """
@@ -356,9 +356,9 @@ class KimiK3Media:
         return media_format.stored_nbytes(item.n_tokens, self.hidden)
 
     def load(self, mesh_device, weights_path: str, kind: str, options: dict) -> None:
-        """Put the vision weights on `mesh_device`, run the model once in every bucket for every frame count and capture
-        its traces: per bucket, the encoder trace, and a merge-and-project trace (merger and projector) per frame count
-        t, 1 to `pos_emb_time`.
+        """Put the vision weights on `mesh_device`, run the model once in every bucket for every frame count it serves
+        and capture its traces: per bucket, the encoder trace, and a merge-and-project trace (merger and projector) per
+        frame count t it serves.
 
         mesh_device: the (1, 4) ring, opened by the service with `device_params`; it is not opened, closed or reset
         here, and any other width along axis 1, or 4 chips wired as a line, raises ValueError. weights_path: the

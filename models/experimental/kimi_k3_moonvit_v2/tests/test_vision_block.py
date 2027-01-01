@@ -12,9 +12,8 @@ import ttnn
 from models.experimental.kimi_k3_moonvit_v2.tests.common import CI, REAL, RING, SAMPLED_LAYERS, SYNTHETIC
 from models.experimental.kimi_k3_moonvit_v2.tests.ring_layer import check_ring_layer
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
-    ATTENTION_GRIDS,
+    BUCKET_ATTENTION_GRIDS,
     BUCKET_IMAGES_ON_EVERY_CHIP,
-    EACH_BUCKET,
     bucket_grid,
 )
 from models.experimental.kimi_k3_moonvit_v2.tt.vision_block import TT_Vision_Block
@@ -44,8 +43,7 @@ def check_vision_block(mesh_device, config, reference, layer, bucket, grid, **kw
 @SYNTHETIC
 @REAL
 @SAMPLED_LAYERS
-@EACH_BUCKET
-@ATTENTION_GRIDS
+@BUCKET_ATTENTION_GRIDS
 def test_vision_block(mesh_device, config, reference, bucket, grid, layer):
     check_vision_block(mesh_device, config, reference, layer, bucket, grid, real_rows_from_each_chip=False)
 

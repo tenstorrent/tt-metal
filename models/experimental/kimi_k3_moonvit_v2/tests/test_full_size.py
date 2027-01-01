@@ -15,8 +15,8 @@ length, so it is not recomputed here: generate it once per size with
 The tests that check outputs skip when `$MOONVIT_GOLDEN_DIR` is unset, or the saved outputs or the
 checkpoint are missing; `test_model_trace_perf` needs only the checkpoint.
 
-Every chip holds real rows (18,432 on chips 0-2; on chip 3, 10,240 at 256x256, 12,024 at 510x132 and
-16,128 at 144x496),
+Every chip holds real rows (at 256x256 and 510x132, 16,896 on chips 0-2, and 14,848 and 16,632 on chip 3; at 144x496,
+18,432 on chips 0-2 and 16,128 on chip 3),
 so besides the PCC over the whole image each chip's real rows (in window order, as the device splits
 it) are checked on their own; a wrong chip cannot hide behind three right ones.
 
@@ -373,6 +373,7 @@ def test_full_size_model_trace(mesh_device, config, reference, saved, image_grid
 @CI
 @RING_TRACE
 @REAL
+@pytest.mark.timeout(600)  # estimate for the CI Galaxy
 def test_model_trace_perf(mesh_device, config, reference):
     """The full model traced as the service traces it, timed in every bucket on its PERF_CASES. For time only: no saved
     outputs, no output checks. Asserts each time per replay (the encoder trace, then the merge-and-project trace of the

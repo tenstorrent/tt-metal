@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 from .bucket_config import (
     BUCKETS,
-    LONG_BUCKET_LENGTH,
+    LONGEST_BUCKET_LENGTH,
     MERGE_KERNEL_SIZE,
     ONE_DEVICE_MAX_PATCHES,
     TILE_SIZE,
@@ -65,7 +65,7 @@ class MoonViTConfig:
     in_patch_limit: int = IN_PATCH_LIMIT
     # The most patches one grid may have; a grid over it is rejected. The default holds every grid the processor
     # makes, and the largest video chunk (`MAX_CHUNK_PATCHES`).
-    max_patches: int = LONG_BUCKET_LENGTH
+    max_patches: int = LONGEST_BUCKET_LENGTH
     # The padded lengths: a grid is padded to the rows of the shortest bucket that holds it (`select_bucket`), and
     # ring attention masks the padding.
     buckets: tuple[BucketConfig, ...] = BUCKETS

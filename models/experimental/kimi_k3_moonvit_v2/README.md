@@ -25,30 +25,47 @@ cluster axis (`tt/rms_norm.py`).
 
 ## Buckets
 
-A grid is padded to one of three lengths, or buckets: the shortest that serves its frame count and holds its t\*h\*w
+A grid is padded to one of 16 lengths, or buckets: the shortest that serves its frame count and holds its t\*h\*w
 patches (`tt/bucket_config.py`: `BUCKETS`, `select_bucket`).
 
-| Bucket | Rows per chip | Frame counts | Holds |
+| Bucket | Rows per chip | Frame counts | Example inputs (patches) |
 |---|---|---|---|
-| 6,144 | 1,536 | 1 to 4 | Up to 6,144 patches, such as a 1024x1024 image (5,476) |
-| 24,576 | 6,144 | 1 to 4 | Up to 24,576 patches, such as a 1920x1080 image (10,764) or four 1280x720 frames (19,136) |
-| 73,728 | 18,432 | 1 to 4 | Every image the processor makes and every video chunk |
+| 1,024 | 256 | 1, 2 | Icons and thumbnails, two 224x224 frames (512) |
+| 2,048 | 512 | 1, 2, 4 | 512x512 (1,444), 640x480 (1,656) |
+| 4,096 | 1,024 | 1, 2, 4 | 768x768 (3,136) |
+| 6,144 | 1,536 | 1 to 4 | 1024x1024 (5,476), 1280x720 (4,784), four 640x360 frames (4,784) |
+| 8,192 | 2,048 | 1, 2, 4 | 1536x1024 (8,140) |
+| 10,240 | 2,560 | 1, 2, 4 | Four 854x480 frames (8,928) |
+| 12,288 | 3,072 | 1 to 4 | 1920x1080 (10,764), an A4 page at 150 dpi (11,340) |
+| 16,384 | 4,096 | 1, 2, 4 | 1170x2532 phone screenshot (15,288) |
+| 20,480 | 5,120 | 1, 2, 4 | 2560x1440 (19,136), four 1280x720 frames (19,136) |
+| 24,576 | 6,144 | 1 to 4 | 2048x2048 (21,904) |
+| 30,720 | 7,680 | 1 to 4 | 2880x1800 (26,780) |
+| 36,864 | 9,216 | 1 to 4 | Images between the sizes above and below |
+| 45,056 | 11,264 | 1, 2, 4 | 3840x2160 (43,056), an A4 page at 300 dpi (44,856), four 1920x1080 frames (43,056) |
+| 55,296 | 13,824 | 1 to 4 | Images between the sizes above and below |
+| 67,584 | 16,896 | 1 to 4 | Every image the processor makes (at most 67,320), four 3840x2160 frames (67,424) |
+| 73,728 | 18,432 | 1 to 4 | Every video chunk (at most 71,424) |
+
+A grid whose frame count its shortest fitting bucket does not serve goes to the next that does: 3-frame chunks start at
+6,144. Every frame count needs a bucket that holds `max_patches`, the most patches a grid may have, so the longest
+serves all four. The processor's own inputs never use some of the pairs: images in 73,728, 2-frame chunks in 45,056 and
+longer, and 3-frame chunks in 67,584 and 73,728 (`processor_reaches` in `tests/grids.py`).
 
 The model graph and the weights are shared. Each bucket has its own device inputs, op configs, ring attention gather
 buffers and traces: one encoder trace, and one merge-and-project trace per frame count. The op configs (`OpConfigs`:
 the attention chunk sizes and every linear's block sizes) are arguments of the modules' `forward`. All buckets have
-the same values, which are not tuned for the two shorter ones.
+the same values.
 
 A bucket's length must be a multiple of 512 rows (4 chips x 4 patches per merge window x 32 rows per tile) times the
 least common multiple of the frame counts it serves: 512 for images only, 6,144 for all four
-(`bucket_length_multiple`).
-Every frame count needs a bucket that holds `max_patches`, the most patches a grid may have. The attention chunk sizes
-must be multiples of 32, and their buffers must fit in a core's L1: with K chunks of 512 rows, Q chunks can be at most
-192. They do not have to divide a chip's rows, but then a chunk is partly empty.
+(`bucket_length_multiple`). The attention chunk sizes must be multiples of 32, and their buffers must fit in a core's
+L1: with K chunks of 512 rows, Q chunks can be at most 192. They do not have to divide a chip's rows, but then a chunk
+is partly empty: Q = 192 divides them only in the buckets that serve every frame count, and K = 512 in all but 1,024.
 
 To add a bucket, add a `BucketConfig` to `BUCKETS`, with its own full set of op configs: there are no defaults.
 Then add its test grids to `BUCKET_GRIDS` in `tests/grids.py`, the one table the per-bucket tests use.
-Also add its two perf grids, with their time limits, to `PERF_CASES` there.
+Also add its two perf grids to `PERF_CASES` there, with their time limits.
 
 `ModelTraces` (`tt/trace.py`) allocates and captures all of them together, in an order that keeps a replay of one from
 writing over what another needs; the output of a replay must be read before the next one. All traces share the trace
@@ -56,31 +73,32 @@ region, `TRACE_REGION_SIZE`.
 
 ## How the values were chosen
 
+How the bucket lengths were picked:
+
+- **Longest two:** 73,728 is the largest video chunk, 71,424 patches, rounded up to a multiple of 6,144. 67,584 is the
+  largest image, 67,320 patches, rounded up the same way.
+- **Most of the others:** a little above the patch counts of common image and video sizes (the table above).
+- **36,864 and 55,296:** between two of those, to keep the steps small. From 6,144 up, each bucket is at most a
+  third longer than the one before.
+
 How the op configs, the same in every bucket of `BUCKETS`, were picked:
 
-- **Block sizes:** swept on one Blackhole chip (12x10 worker grid) at each layer's production shape at the time: one
-  ring chip's share of a 67,584-row padded length, 16,896 rows (a quarter of that for the projector), with each layer's
-  kernel config and with its input and output in DRAM or L1 as in the model. `wqkv` and `fc0` read their norm's output
-  from L1, and `wo` and `fc1` write theirs to L1; an L1 tensor and the matmul's circular buffers share each core's L1,
-  which caps the block sizes those four can use. Subblocks hold at most 4 tiles, since fp32 accumulation halves the
-  destination register. `wqkv` was swept on its own with `minimal_matmul_split`. Patch embed uses `ttnn.linear`, which
-  was faster than `minimal_matmul` in that sweep.
-- **Attention chunk sizes:** Q = 192 and K = 512, swept together on a LoudBox ring at production shapes, with real patch
-  counts from 1,024 to 67,320. Both divide a chip's rows in every bucket. K chunks of 1,024 did not fit in L1 with any Q
-  chunk size swept.
+- **Block sizes:** the fastest for each layer at the shape of one ring chip's share of the 67,584 bucket, 16,896 rows (a
+  quarter of that for the projector). `wqkv` and `fc0` read their norm's output from L1, and `wo` and `fc1` write theirs
+  to L1; an L1 tensor and the matmul's circular buffers share each core's L1, which caps the block sizes those four can
+  use. Subblocks hold at most 4 tiles, since fp32 accumulation halves the destination register. Patch embed uses
+  `ttnn.linear`, which is faster there than `minimal_matmul`.
+- **Attention chunk sizes:** Q = 192 and K = 512, the fastest pair on the ring that fits in L1. K chunks of 1,024 do not
+  fit.
 
 Two other choices were made for speed:
 
 - **Fabric packets** (`tt/ccl.py`): 15,232 bytes instead of the default 4,352. Ring attention's K/V all-gather moves
-  each chip's whole padded K and V on every call; in a sweep on a LoudBox ring the op was faster with the larger
-  packets, most of all at small images, and its outputs were unchanged.
-- **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which was faster on one chip at the production shape
-  than a reshape of the tiled tensor.
+  each chip's whole padded K and V on every call, and larger packets make it faster, most of all at small images.
+- **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which is faster than a reshape of the tiled tensor.
 
-The LoudBox time limits in `PERF_CASES` (`tests/grids.py`) are set around the average of three separate runs with real
-weights: about 5% either side in the two longer buckets, and about 15% in the shortest, because a small image's time
-differed by that much between two days. The headroom keeps run-to-run noise from failing the test. The two shorter
-buckets have no Galaxy limits: they have not been timed there.
+The LoudBox time limits in `PERF_CASES` (`tests/grids.py`) leave about 15% either side of the expected time in the
+buckets up to 6,144, and about 5% in the longer ones: short replays vary more.
 
 ## Structure
 
@@ -143,7 +161,7 @@ of 255 and 180, `reference/preprocessor_config.json`); the rest are converted to
 resized it can differ from HF in other modes too (Pillow resizes P and 1 with nearest neighbour). HF's resize keeps
 the image's whole patches to `in_patch_limit` (65,536), but it rounds them down and pads to 28 px
 afterwards, so the padded grid can be larger: at most 67,320 patches (510x132, from a 1889x7377
-image). The longest bucket also holds every video chunk: a 4-frame chunk is one sequence, each frame
+image). The longest bucket holds every video chunk too: a 4-frame chunk is one sequence, each frame
 resized to `in_patch_limit_each_frame` (16,384), and the largest chunk is 4 x 17,856 = 71,424 patches
 (496x36 frames, from a 489x7081 frame). The longest bucket, and
 `max_patches`, is that rounded up to a multiple of 6,144, the multiple for every frame count: 73,728.
@@ -176,18 +194,9 @@ test runs all 27 (`@ALL_LAYERS`) and ignores the variable.
 
 Each test runs a TT module and the reference on the same input and compares them with
 `assert_quality` (`tests/common.py`): PCC and relative RMSE (RMS error over the reference's standard
-deviation) are asserted, CCC and the largest differences are logged. Each relative RMSE limit is about twice the largest
-value measured on Blackhole over the test's cases, rounded up, except those of `test_media_encoder.py` (below).
-
-The relative RMSE limits in `test_media_encoder.py` come from these errors against the fp32 reference, with the real
-weights on noise inputs:
-
-| Input | Device | bf16 reference |
-|---|---|---|
-| Video chunks of 4 frames | 3.6-6.0% | 2.2-6.2% (all chunks) |
-| Video chunks of 1 to 3 frames | Up to 8.8% | 2.2-6.2% (all chunks) |
-| 4x6-patch image | 13.3% | 8.8% |
-| 10x4-patch image | 6.5% | 2.5% |
+deviation) are asserted, CCC and the largest differences are logged. Each relative RMSE limit is about twice the
+largest error over the test's cases, rounded up, except those of `test_media_encoder.py`: small inputs have larger
+errors there, in the bf16 reference too, so its limits also allow for the bf16 reference's own error.
 
 ```bash
 # CPU
@@ -226,16 +235,16 @@ Ring tests (`ring1x4`) run on row 0 of any system mesh 4 chips wide (LoudBox 2x4
 elsewhere. CI (Blaze models prefill, `kimi_k3_moonvit`) runs the tests marked `@CI`, with real weights only
 (`-m "ci and real"` on the `tests` folder), on a Galaxy with the MXFP4 checkpoint on Weka (`KIMI_K3_HF_MODEL`, set in
 the job). To add a test to CI, mark it `@CI`.
-`test_vision_model_small_image` runs the full model on a 48x48-patch
+`test_vision_model_small_image` runs the full model on a 28x32-patch and a 48x48-patch
 image against an fp32 CPU reference computed in the test; `test_model_trace_perf` (real weights only) loads and traces
-the model once, times an image and a 4-frame video chunk in every bucket (`PERF_CASES`), and asserts each time is within
+the model once, times an image and a video chunk in every bucket (`PERF_CASES`), and asserts each time is within
 the case's limits for the system mesh (lower and upper). It checks no output. A grid with no limits for
 the system mesh only logs its time.
 CI runs it on `bh_sc1`, the 8 kW (power-capped) Galaxy pool.
 Row-wise tests run on one P150 (`p150`) standing in for one ring chip: it runs that chip's
-quarter of the padded sequence (`ChipRows`), 1,536, 6,144 or 18,432 rows.
+quarter of the padded sequence (`ChipRows`), 256 to 18,432 rows.
 
-Row-wise, attention and block tests run each bucket (ids `6144`, `24576` and `73728`), and `test_vision_model.py` runs
+Row-wise, attention and block tests run each bucket (ids `1024` to `73728`), and `test_vision_model.py` runs
 each grid in every bucket that holds it. Buckets are compared with the reference, not with each other: their outputs
 can differ slightly. Within a bucket, traced and untraced outputs must match exactly. `test_replay_alternates_buckets`
 replays every bucket's traces in turn; run it with `TT_METAL_TRACE_ALLOC_TRACKING=1` to also have ttnn check for
@@ -245,23 +254,23 @@ Input shapes, all in `tests/grids.py`:
 
 | Tag | Used by | Images | Golden |
 |---|---|---|---|
-| `BUCKET_GRIDS` | Every test that runs bucket by bucket | The one table of grids per bucket, by frame count and name. The model picks that bucket for all but the small ones (checked by `test_buckets.py`). The media module tests and `test_replay_alternates_buckets` use the `large` grid of each frame count and let the model pick the bucket | For those: the untraced run, bit for bit |
-| `BUCKET_IMAGES` | RoPE, patch embed and patch merger | The images of `BUCKET_GRIDS`, per bucket (6,144 / 24,576 / 73,728): `full` 64x96 / 128x192 / 256x288 and `max_side` 512x12 / 512x48 / 512x144 fill it, `large` 70x86 / 150x150 / 250x250 ends inside a tile, `small` 16x20 / 40x40 / 40x100 is mostly padding | The real rows of the quarter the P150 runs (the last ring chip holding real rows) |
+| `BUCKET_GRIDS` | Every test that runs bucket by bucket | The one table of grids per bucket, by frame count and name. The model picks that bucket for all but the small ones (checked by `test_buckets.py`). The media module tests and `test_replay_alternates_buckets` use the `large` grid of each frame count and let the model pick the bucket; the media module tests skip those the processor's inputs never go to (`processor_reaches`) | For those: the untraced run, bit for bit |
+| `BUCKET_IMAGES` | RoPE, patch embed and patch merger | The images of `BUCKET_GRIDS`, per bucket: `full` and `max_side` (512 patches high) fill it, `large` ends inside a tile, `small` is mostly padding | The real rows of the quarter the P150 runs (the last ring chip holding real rows) |
 | `BUCKET_PATCH_COUNTS` | Linear, norm, MLP and projector | `BUCKET_IMAGES` without `max_side`: their input depends only on the number of patches, which `full` shares | As above |
-| `BUCKET_VIDEOS` | Patch merger | The video chunks of `BUCKET_GRIDS`: `large` 2x48x64 / 2x96x128 / 2x128x100, 3x40x44 / 3x84x90 / 3x100x94 and 4x32x46 / 4x92x52 / 4x496x36, `small` 2x8x12 | As above |
+| `BUCKET_VIDEOS` | Patch merger | The video chunks of `BUCKET_GRIDS`: `large` for every frame count of the bucket, `small` 2x8x12 | As above |
 | `BUCKET_IMAGES_ON_EVERY_CHIP` | `*_real_rows_from_each_chip` attention and block tests | The `full`, `max_side` and `large` images of `BUCKET_GRIDS` | fp32 on `SAMPLED_ROWS_PER_CHIP` rows of each chip, checked chip by chip |
 | `SHARED_GRIDS` | Attention, block, full model | The one table of grids that belong to no one bucket: each runs in every bucket that holds it. Grouped by the tests that run them | fp32 on every row; kept small because the golden builds L x L scores |
-| `ATTENTION_GRIDS` | Attention, block, full model | The `attention_block_model` group of `SHARED_GRIDS`, 64x64 and 40x100; all real rows on chip 0 of the two longer buckets | As above |
-| `MODEL_SMALL_IMAGE_GRIDS`, `MODEL_VIDEO_GRIDS` | Full model | The `model_small_image` group, 48x48, and the `model_video` group, 2x24x24, 3x16x20, 4x24x24 and 4x70x68 | As above |
-| `SERVICE_INPUTS` | Media module | Small images and videos in pixels, in the 6,144 bucket | Every row |
-| `FULL_SIZE_IMAGES` | `test_full_size.py` | 256x256, 510x132 and 144x496, in the 73,728 bucket | Saved outputs, see below |
-| `PERF_CASES` | `test_model_trace_perf` | With their time limits: an image and a 4-frame video chunk per bucket (6,144 / 24,576 / 73,728): 64x96 / 128x192 / 144x496 and 4x32x46 / 4x92x52 / 4x496x36 | None, time only |
+| `ATTENTION_GRIDS`, `BUCKET_ATTENTION_GRIDS` | Full model; attention and block | The `attention_block_model` group of `SHARED_GRIDS`, 28x32, 64x64 and 40x100, and the same with every bucket that holds each; all real rows on chip 0 in the buckets of 16,384 rows and more | As above |
+| `MODEL_SMALL_IMAGE_GRIDS`, `MODEL_VIDEO_GRIDS` | Full model | The `model_small_image` group, 28x32 and 48x48, and the `model_video` group, 2x20x24, 3x16x20, 4x20x24 and 4x70x68 | As above |
+| `SERVICE_INPUTS` | Media module | Small images and videos in pixels, each in the shortest bucket that serves its frame count: 1,024, 2,048 or 6,144 | Every row |
+| `FULL_SIZE_IMAGES` | `test_full_size.py` | 256x256 and 510x132, in the 67,584 bucket, and 144x496, in the 73,728 one | Saved outputs, see below |
+| `PERF_CASES` | `test_model_trace_perf` | An image and a video chunk per bucket, with their time limits: the chunk has 4 frames, 2 in the 1,024 bucket | None, time only |
 | `SIMULATOR_GRID` | `_small` tests | 6x20 in a test bucket of 512 rows (128 per chip) | Every row |
 | `HOST_PREP_GRIDS` | CPU tests of the host prep | By frame count; not tied to a bucket | Every row |
 
 Full size (`test_full_size.py`, LoudBox, checkpoint only): three images, each with real rows on every
-chip: 256x256 (65,536 of the 73,728 rows), 510x132 (67,320 rows, the largest grid the processor makes) and
-144x496 (71,424 rows, the patch count of the largest video chunk, as one image).
+chip: 256x256 (65,536 of the 67,584 rows), 510x132 (67,320 rows, the largest grid the processor makes) and
+144x496 (71,424 of the 73,728 rows, the patch count of the largest video chunk, as one image).
 Each layer, the full encoder and the full model are compared against reference outputs saved once
 by `tests/goldens.py`. They are fp32 because the bf16 reference rounds more than the device in
 deeper layers. The tests skip until the outputs exist:
