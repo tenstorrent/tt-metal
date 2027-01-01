@@ -844,7 +844,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     ex = Examples(examples(4, seed=0), examples(2, seed=1), 2)
     mesh = plan_mesh(parsed.device)
 
-    build_trainer(parsed, built, ex, mesh, None, 6, [Record()])
+    build_trainer(parsed, built, ex, mesh, None, 6, [Record()], None)
     assert len(seen_loss_opts) == 1 and isinstance(seen_loss_opts[0], _ScaleOpts) and seen_loss_opts[0].scale == 2.5
     call = captured[-1]
     assert call["sft_cfg"].eval_interval == 2 and call["sft_cfg"].max_grad_norm == pytest.approx(0.75)
@@ -854,7 +854,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     assert call["lr_lambda"](5) < 1.0
 
     # Built-in cross_entropy selects SFTTrainer's own default loss (compute_loss_func=None).
-    build_trainer(dc_replace(parsed, loss=LossSettings(type="cross_entropy")), built, ex, mesh, None, 6, [])
+    build_trainer(dc_replace(parsed, loss=LossSettings(type="cross_entropy")), built, ex, mesh, None, 6, [], None)
     assert captured[-1]["compute_loss_func"] is None
 
     # A custom loss factory returning None raises TypeError.
@@ -864,7 +864,7 @@ def test_build_trainer_wires_schedule_clipping_eval_and_loss(hf_dir, registries,
     _returns_none.Options = EmptyOptions  # type: ignore[attr-defined]
     register_loss("returns_none", _returns_none)
     with expect_error(TypeError, "must return a callable"):
-        build_trainer(dc_replace(parsed, loss=LossSettings(type="returns_none")), built, ex, mesh, None, 6, [])
+        build_trainer(dc_replace(parsed, loss=LossSettings(type="returns_none")), built, ex, mesh, None, 6, [], None)
 
 
 def test_register_strategy_guards(registries, expect_error):
@@ -883,7 +883,23 @@ def test_register_strategy_guards(registries, expect_error):
     with expect_error(TypeError, "callable prepare"):
         register_strategy(
             SimpleNamespace(
-                name="s", config_key="k", read_config=lambda c: c, prepare=None, build_trainer=lambda *a: None
+                name="s",
+                config_key="k",
+                read_config=lambda c: c,
+                resume_identity=lambda c: {},
+                prepare=None,
+                build_trainer=lambda *a: None,
+            )
+        )
+    with expect_error(TypeError, "callable resume_identity"):
+        register_strategy(
+            SimpleNamespace(
+                name="s",
+                config_key="k",
+                read_config=lambda c: c,
+                resume_identity=None,
+                prepare=lambda c, dataset=None: None,
+                build_trainer=lambda *a: None,
             )
         )
     with expect_error(ValueError, "already registered by strategy 'sft'"):
@@ -892,6 +908,7 @@ def test_register_strategy_guards(registries, expect_error):
                 name="s2",
                 config_key="sft_config",
                 read_config=lambda c: c,
+                resume_identity=lambda c: {},
                 prepare=lambda c, dataset=None: None,
                 build_trainer=lambda *a: None,
             )
@@ -999,6 +1016,9 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
 
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fake")
+
+        def resume_identity(self, cfg):
+            return {}
 
         def prepare(self, cfg, *, dataset=None):
             from ttml.jobs import PreparedRun
@@ -1207,6 +1227,9 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg):
             return SimpleNamespace(strategy="fused")
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
             from ttml.jobs import PreparedRun
 
@@ -1241,7 +1264,12 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg, *, has_dataset=False):
             return SimpleNamespace(strategy="kw_ds", has_dataset=has_dataset)
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
+            from ttml.jobs import PreparedRun
+
             return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
 
         def build_trainer(self, prepared, built, callbacks):
@@ -1254,7 +1282,12 @@ def test_training_job_lifecycle_error_hooks_grad_mode_and_asyncio_cleanup(regist
         def read_config(self, cfg, **kwargs):
             return SimpleNamespace(strategy="varkw_ds", kwargs=kwargs)
 
+        def resume_identity(self, cfg):
+            return {}
+
         def prepare(self, cfg, *, dataset=None):
+            from ttml.jobs import PreparedRun
+
             return PreparedRun(strategy=self, config=cfg, seed=0, mesh=_FakeMesh(), model_provider=None)
 
         def build_trainer(self, prepared, built, callbacks):
@@ -1515,51 +1548,14 @@ def test_gradient_checkpointing_trains_as_the_default_runner_does(hf_dir):
 
 
 @pytest.mark.requires_device
-def test_a_non_hf_model_and_qwen3_train_through_training_job(qwen3_hf_dir, registries):
-    """Built-in Qwen3 and a custom non-HF ModelProvider (no model_source, exports_hf=False) train through TrainingJob."""
+def test_qwen3_trains_through_training_job(qwen3_hf_dir):
+    """Built-in Qwen3 trains through TrainingJob (non-HF ModelProvider is covered in test_jobs_checkpoint.py)."""
     from hf_io_test_helpers import QWEN3_VOCAB
-    from sft_test_helpers import tiny_llama
 
     qwen_rec = Record()
     run_job(TrainingJob([qwen_rec], dataset=provider(vocab=QWEN3_VOCAB)), job_config(qwen3_hf_dir, max_steps=2))
     qwen_losses = [qwen_rec.step_losses[s] for s, _ in qwen_rec.of("step")]
-    assert len(qwen_losses) == 2 and all(math.isfinite(x) and x > 0 for x in qwen_losses)
-
-    class RandomLlamaProvider:
-        Options = EmptyOptions
-        tokenizer = None
-        base_model = None
-        exports_hf = False
-
-        def __init__(self, settings, mesh):
-            self.seq = settings.max_sequence_length
-
-        def build(self):
-            model = tiny_llama(num_hidden_layers=1, vocab_size=128, seq_len=self.seq)
-            return BuiltModel(model=model, base=model, hf_spec=None, hf_source_dir=None)
-
-    register_model_provider("random_llama", RandomLlamaProvider)
-    non_hf = {
-        "training_config": {
-            "seed": 0,
-            "batch_size": 2,
-            "validation_batch_size": 2,
-            "max_steps": 2,
-            "eval_every": 0,
-            "optimizer": {"type": "AdamW", "lr": 1e-3},
-            "sft_config": {
-                "model": {"provider": "random_llama"},
-                "data": {"provider": "in_memory"},
-                "eval_on_start": False,
-                "eval_on_end": False,
-            },
-        },
-        "transformer_config": {"max_sequence_length": SEQ},
-    }
-    rec = Record()
-    run_job(TrainingJob([rec], dataset=provider()), non_hf)
-    losses = [rec.step_losses[step] for step, _ in rec.of("step")]
-    assert len(losses) == 2 and all(math.isfinite(x) and x > 0 for x in losses) and rec.of("end") == [()]
+    assert len(qwen_losses) == 2 and all(math.isfinite(x) and x > 0 for x in qwen_losses) and qwen_rec.of("end") == [()]
 
 
 @pytest.mark.timeout(600)

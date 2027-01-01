@@ -9,6 +9,7 @@ cleanup). Everything specific to a training method lives behind a :class:`JobStr
 
 - ``read_config(yaml_config)`` parses and validates the config with no device open, returning a settings object whose
   ``.strategy == self.name``;
+- ``resume_identity(config)`` returns the JSON-serializable dict recorded in DCP checkpoint headers;
 - ``prepare(config, dataset=...)`` runs all pre-device checks and returns a :class:`PreparedRun`;
 - ``build_trainer(prepared, built, callbacks)`` builds the trainer on the open device.
 
@@ -23,6 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Optional, Protocol, Sequence
 
 if TYPE_CHECKING:
+    from ..checkpoint import Checkpoints
     from ..device import MeshPlan
     from ..model import BuiltModel
 
@@ -37,6 +39,8 @@ class PreparedRun:
     mesh: "MeshPlan"
     model_provider: Optional[Any] = None
     total_steps: Optional[int] = None
+    checkpoints: Optional["Checkpoints"] = None
+    resume_path: Optional[str] = None
     state: Any = None  # strategy-owned payload passed to build_trainer (e.g. SFT Examples)
 
 
@@ -49,6 +53,9 @@ class JobStrategy(Protocol):
     def read_config(self, yaml_config: Mapping[str, Any]) -> Any:
         """Parse and run all zero-I/O, zero-device checks on *yaml_config*; returned settings must carry
         ``.strategy == self.name``."""
+        ...
+
+    def resume_identity(self, config: Any) -> dict[str, Any]:
         ...
 
     def prepare(self, config: Any, *, dataset: Any = None) -> PreparedRun:
@@ -71,7 +78,7 @@ def register_strategy(strategy: JobStrategy) -> None:
         raise ValueError(f"a strategy needs a non-empty name, got {name!r}")
     if not isinstance(config_key, str) or not config_key.strip():
         raise ValueError(f"strategy {name!r} needs a non-empty config_key, got {config_key!r}")
-    for method in ("read_config", "prepare", "build_trainer"):
+    for method in ("read_config", "resume_identity", "prepare", "build_trainer"):
         if not callable(getattr(strategy, method, None)):
             raise TypeError(f"strategy {name!r} must implement callable {method}()")
     with _LOCK:

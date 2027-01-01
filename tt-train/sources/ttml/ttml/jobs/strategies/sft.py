@@ -22,11 +22,13 @@ orchestrates SFT through the generic strategy contract.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional, Sequence
 
+import numpy as np
 from pydantic import Field, field_validator
 
 from ttml.common.utils import NON_SEQ_ITERABLES, UINT32_MAX
@@ -42,6 +44,14 @@ from .._block import (
     read_block,
 )
 from .._registry import Registry
+from ..checkpoint import (
+    CheckpointFormat,
+    Checkpoints,
+    CheckpointSettings,
+    optimizer_identity,
+    precision_identity,
+    validate_checkpoint_format,
+)
 from ..config import (
     RunSettings,
     TrainingConfigBlock,
@@ -139,6 +149,7 @@ class SFTBlock(Block):
     loss: Optional[LossSettings] = None
     eval_on_start: StrictBool = True
     eval_on_end: StrictBool = True
+    checkpoint: Optional[CheckpointFormat] = None
 
 
 class SFTTrainingBlock(TrainingConfigBlock):
@@ -156,6 +167,7 @@ class SFTSettings:
     data: DataSettings
     optimizer: dict
     run: RunSettings
+    checkpoint: Optional[CheckpointSettings]
     loss: Optional[LossSettings]
     precision: Optional[dict]
     strategy: str = "sft"
@@ -173,6 +185,25 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
 
     validation_batch_size = tc.validation_batch_size if tc.validation_batch_size is not None else tc.batch_size
     transformer = read_transformer(yaml_config)
+
+    checkpoint: Optional[CheckpointSettings] = None
+    if block.checkpoint is None and tc.model_save_interval > 0:
+        raise ValueError(
+            f"training_config.model_save_interval is {tc.model_save_interval}, but {BLOCK}.checkpoint is not set; "
+            f"set {BLOCK}.checkpoint (with format 'peft', 'hf', or 'tt') or set model_save_interval: 0"
+        )
+    if block.checkpoint is not None:
+        validate_checkpoint_format(
+            block.checkpoint.format,
+            has_lora=block.lora is not None,
+            where=f"{BLOCK}.checkpoint",
+            lora_where=f"{BLOCK}.lora",
+        )
+        checkpoint = read_block(
+            CheckpointSettings,
+            {**block.checkpoint.model_dump(), "output_dir": tc.checkpoint_dir, "every": tc.model_save_interval or None},
+            f"{BLOCK}.checkpoint",
+        )
 
     lora_cfg: Optional[LoraConfig] = None
     if block.lora is not None:
@@ -207,11 +238,103 @@ def read_sft(yaml_config: Mapping[str, Any], *, check_dataset: bool = True) -> S
         ),
         optimizer=tc.optimizer.model_dump(),
         run=run_settings_from_block(tc, block.eval_on_start, block.eval_on_end),
+        checkpoint=checkpoint,
         loss=block.loss,
         precision=dict(tc.precision) if tc.precision is not None else None,
     )
     validate_sft(settings, check_dataset=check_dataset)
     return settings
+
+
+def _lora_identity(lora: Optional[LoraConfig]) -> Optional[dict[str, Any]]:
+    if lora is None:
+        return None
+    return {
+        "r": lora.rank,
+        "alpha": lora.alpha,
+        "dropout": lora.lora_dropout,
+        "target_modules": list(lora.target_modules),
+        "use_rslora": lora.use_rslora,
+    }
+
+
+def _hash_examples(examples: "Examples") -> str:
+    """Deterministic SHA-256 digest of in-memory training/validation examples (for ``TrainingJob(dataset=...)``)."""
+    digest = hashlib.sha256()
+    for split_name, split in (("train", examples.train), ("val", examples.validation)):
+        digest.update(split_name.encode("ascii"))
+        if split is None:
+            digest.update(b"\x00")
+            continue
+        n = len(split)
+        digest.update(n.to_bytes(8, "little"))
+        for idx in range(n):
+            ex = split[idx]
+            ids = np.asarray(ex["input_ids"], dtype=np.int64)
+            lbs = np.asarray(ex["labels"], dtype=np.int64)
+            digest.update(ids.size.to_bytes(8, "little"))
+            digest.update(ids.tobytes())
+            digest.update(lbs.tobytes())
+    return digest.hexdigest()
+
+
+def sft_run_config(config: SFTSettings) -> dict[str, Any]:
+    """Non-identity SFT run settings recorded in the checkpoint header so resume can log what changed."""
+    run = config.run
+    return {
+        "max_steps": run.max_steps,
+        "num_epochs": run.num_epochs,
+        "max_grad_norm": run.max_grad_norm,
+        "eval_interval": run.eval_interval,
+        "eval_on_start": run.eval_on_start,
+        "eval_on_end": run.eval_on_end,
+        "scheduler_type": run.scheduler_type,
+        "warmup_steps": run.warmup_steps,
+        "warmup_ratio": run.warmup_ratio,
+        "min_lr_ratio": run.min_lr_ratio,
+        "lr_schedule_steps": run.lr_schedule_steps,
+        "validation_batch_size": config.data.validation_batch_size,
+        "optimizer": dict(config.optimizer),
+        "loss": {"type": config.loss.type, "options": dict(config.loss.options)} if config.loss is not None else None,
+        "model_save_interval": config.checkpoint.every if config.checkpoint is not None else 0,
+        "checkpoint_format": config.checkpoint.format if config.checkpoint is not None else None,
+    }
+
+
+JOB_HEADER_SCHEMA_VERSION = 1
+
+
+def sft_resume_identity(config: SFTSettings, *, examples: Optional["Examples"] = None) -> dict[str, Any]:
+    """What a run resuming an SFT DCP state must share with the run that saved it.
+
+    Keyed by canonical component concepts with an explicit ``schema_version`` (independent of the transitional
+    ``training_config`` / ``sft_config`` YAML layout).
+    """
+    model, data = config.model, config.data
+    data_id: dict[str, Any] = {"provider": data.provider, "options": dict(data.options), "shuffle": data.shuffle}
+    if examples is not None:
+        data_id["examples_sha256"] = _hash_examples(examples)
+    return {
+        "schema_version": JOB_HEADER_SCHEMA_VERSION,
+        "strategy": config.strategy,
+        "model": {
+            "source": model.name,
+            "provider": model.provider,
+            "revision": model.revision,
+            "options": dict(model.options),
+            "model_type": model.model_type,
+            "max_sequence_length": model.max_sequence_length,
+        },
+        "lora": _lora_identity(model.lora),
+        "data": data_id,
+        "optimizer": optimizer_identity(config.optimizer),
+        "precision": precision_identity(config.precision),
+        "run": {
+            "seed": config.run.seed,
+            "batch_size": data.batch_size,
+            "gradient_accumulation_steps": config.run.gradient_accumulation_steps,
+        },
+    }
 
 
 _LOSSES: Registry = Registry("loss", "loss.type")
@@ -293,15 +416,17 @@ def build_trainer(
     tokenizer: Any,
     total_steps: int,
     callbacks: Sequence[Any],
+    checkpoints: Optional[Checkpoints],
     *,
     vocab_size: Optional[int] = None,
 ) -> Any:
     """The run's ``SFTTrainer``, on the open device: the data loaders, the optimizer and the precision it is applied
-    with, the LR schedule, the loss, and validation at the start and end of the run."""
+    with, the LR schedule, the loss, validation at the start and end of the run, saving on interval and at the end, and
+    the checkpoints' saver and loader."""
     from ttml.datasets import InMemoryDataloader, sft_collate_fn
     from ttml.trainers import SFTConfig, SFTTrainer
 
-    run = config.run
+    run, ckpt = config.run, config.checkpoint
     max_len = config.model.max_sequence_length
     pad_id = _pad_token_id(tokenizer, vocab_size=vocab_size)
     # One tile-aligned length for every batch: device attention needs it, and the programs compile once.
@@ -338,12 +463,13 @@ def build_trainer(
             max_steps=total_steps,
             gradient_accumulation_steps=run.gradient_accumulation_steps,
             eval_interval=run.eval_interval if val_loader is not None else 0,
-            save_interval=0,
+            save_interval=(ckpt.every or 0) if ckpt else 0,
+            checkpoint_dir=str(checkpoints.output_dir) if checkpoints else "checkpoints",
             max_grad_norm=run.max_grad_norm,
             disable_progress_bar=True,
             eval_on_start=run.eval_on_start,
             eval_on_end=run.eval_on_end,
-            save_on_end=False,
+            save_on_end=ckpt is not None and ckpt.save_last,
         ),
         # The trainer applies the precision (master weights' dtype) to the model, then creates the optimizer.
         optimizer=dict(config.optimizer),
@@ -351,6 +477,8 @@ def build_trainer(
         lr_lambda=lr_lambda(run, total_steps),
         callbacks=list(callbacks),
         compute_loss_func=loss,
+        checkpoint_saver=checkpoints.save if checkpoints else None,
+        checkpoint_loader=checkpoints.load if checkpoints else None,
     )
 
 
@@ -363,15 +491,33 @@ class SFTStrategy:
     def read_config(self, yaml_config: Mapping[str, Any], *, has_dataset: bool = False) -> SFTSettings:
         return read_sft(yaml_config, check_dataset=not has_dataset)
 
+    def resume_identity(self, config: SFTSettings) -> dict[str, Any]:
+        return sft_resume_identity(config)
+
     def prepare(self, config: SFTSettings, *, dataset: Any = None) -> PreparedRun:
         # Pure in-memory checks (also run by read_config(); repeated here for direct prepare() callers).
         mesh = validate_sft(config, check_dataset=dataset is None)
 
-        # Resolve model and data (still with no device open).
+        # Resolve model, checkpoints, and data (still with no device open).
         model = build_model_provider(config.model, mesh)
         tokenizer = getattr(model, "tokenizer", None)
         vocab_size = getattr(model, "vocab_size", None)
         _pad_token_id(tokenizer, vocab_size=vocab_size)
+        run_cfg = sft_run_config(config)
+        checkpoints: Optional[Checkpoints] = None
+        resume_path: Optional[str] = None
+        if config.checkpoint is not None and dataset is None:
+            checkpoints = Checkpoints(
+                config.checkpoint,
+                self.resume_identity(config),
+                model,
+                lora=config.model.lora,
+                revision=config.model.revision,
+                provider_name=config.model.provider,
+                run_config=run_cfg,
+            )
+            # Validate any existing local resume state before loading/tokenizing the dataset.
+            resume_path = checkpoints.find_resume()
         data_provider = (
             dataset
             if dataset is not None
@@ -391,6 +537,20 @@ class SFTStrategy:
                 config.run.eval_interval,
             )
         total_steps = run_length(config.run, examples.batches_per_epoch)
+        if config.checkpoint is not None:
+            if checkpoints is None:
+                checkpoints = Checkpoints(
+                    config.checkpoint,
+                    sft_resume_identity(config, examples=examples),
+                    model,
+                    lora=config.model.lora,
+                    revision=config.model.revision,
+                    provider_name=config.model.provider,
+                    run_config=run_cfg,
+                )
+                resume_path = checkpoints.find_resume(total_steps)
+            elif resume_path is not None:
+                checkpoints.warn_if_finished(resume_path, total_steps)
         return PreparedRun(
             strategy=self,
             config=config,
@@ -398,6 +558,8 @@ class SFTStrategy:
             mesh=mesh,
             model_provider=model,
             total_steps=total_steps,
+            checkpoints=checkpoints,
+            resume_path=resume_path,
             state=examples,
         )
 
@@ -412,6 +574,7 @@ class SFTStrategy:
             getattr(prepared.model_provider, "tokenizer", None),
             prepared.total_steps,
             callbacks,
+            prepared.checkpoints,
             vocab_size=getattr(prepared.model_provider, "vocab_size", None),
         )
 
