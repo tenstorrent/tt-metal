@@ -55,8 +55,8 @@ class MoEBlock:
     combine planner gives (moe_block_plan, which also picks the dispatch's row group);
     ``max_tokens_per_expert``: the flat routed experts' capacity (their activation is the resources' dims');
     ``layout`` / ``combine``: FlatLayoutOptions / CombineConfig (combine.accumulator_count is set to ``accumulators``).
-    Capacity and layout default to max(chunk, 256) and FlatLayoutOptions() - the combine fits the flat plan into its
-    arena (the largest free L1 block less the static CBs below it; FlatLayoutOptions.arena_bytes).
+    Capacity defaults to max(chunk, 256), layout to FlatLayoutOptions's own defaults - the combine fits the flat plan into its arena (the largest
+    free L1 block less the static CBs below it; FlatLayoutOptions.arena_bytes).
 
     Row blocks: a chunk whose rows do not fit the MoE head's L1 at once runs as the head's row blocks - the head's own
     choice (plan_moe_head's HeadFit.row_blocks), one launch whose kernels loop over the blocks; the tail follows the
@@ -108,8 +108,14 @@ class MoEBlock:
         logger.info(
             f"MoEBlock: accumulators {self.accumulators}, dispatch group {self.plan.l1.dispatch_group} ({self.plan.note})"
             + (f", the head in {self.row_blocks} row blocks" if self.row_blocks > 1 else "")
-            + (f", {self.splits} splits of {resources.config.split_tokens} tokens" if self.splits > 1 else "")
         )
+        tokens = resources.config.split_tokens
+        logger.info(
+            f"MOE_BLOCK_CHUNK_SPLITS: {self.splits} - {self.splits} calls of {tokens} tokens"
+            if self.splits > 1
+            else f"MOE_BLOCK_CHUNK_SPLITS: none - {tokens} tokens in one call"
+        )
+        logger.info(f"DOWN_PROJECTION_K_SPLIT: {self.plan.flat_plan.as_dict()['down_projection_k_split_summary']}")
         self.chunk_words = None  # (a padded chunk's scalars given as ints: two persistent device words, rewritten)
         self.chunk_words_values = None  # (the (start, end) chunk_words hold)
         self.meta_words = None  # (a forward given as host chunks: its metadata words, a persistent device tensor)
