@@ -86,6 +86,13 @@ include(${CMAKE_CURRENT_LIST_DIR}/fetch_cli11.cmake)
 # spdlog
 ####################################################################################################################
 
+# Match third_party/CMakeLists.txt: spdlog uses the same fmt target as tt-metal.
+if(TT_METAL_FMT_HEADER_ONLY)
+    set(TTML_SPDLOG_FMT_OPTION "SPDLOG_FMT_EXTERNAL_HO ON")
+else()
+    set(TTML_SPDLOG_FMT_OPTION "SPDLOG_FMT_EXTERNAL ON")
+endif()
+
 set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME spdlog-dev)
 CPMAddPackage(
     NAME spdlog
@@ -93,7 +100,7 @@ CPMAddPackage(
     VERSION 1.15.2
     OPTIONS
         "CMAKE_MESSAGE_LOG_LEVEL NOTICE"
-        "SPDLOG_FMT_EXTERNAL_HO ON"
+        "${TTML_SPDLOG_FMT_OPTION}"
         "SPDLOG_INSTALL ON"
         "BUILD_SHARED_LIBS OFF"
 )
@@ -105,8 +112,9 @@ set(CMAKE_INSTALL_DEFAULT_COMPONENT_NAME ${DEFAULT_COMPONENT_NAME})
 CPMAddPackage(
     NAME tt-logger
     GITHUB_REPOSITORY tenstorrent/tt-logger
-    VERSION 1.1.8
+    VERSION 1.1.10
     OPTIONS
+        "TT_LOGGER_FMT_HEADER_ONLY ${TT_METAL_FMT_HEADER_ONLY}"
         "TT_LOGGER_INSTALL ON"
         "TT_LOGGER_BUILD_TESTING OFF"
 )
