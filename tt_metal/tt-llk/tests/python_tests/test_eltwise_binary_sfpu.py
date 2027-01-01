@@ -4439,3 +4439,90 @@ def test_eltwise_binary_sfpu_asinh_bw_every_grad(xs):
     _assert_bw_words(
         "asinh_bw", x_words, grad_words, got, _asinh_bw_expected(x_words, grad_words)
     )
+
+
+def _asinh_bw_stimulus_tiles(tile_cnt, seed):
+    """*tile_cnt* tiles of the edge words and random x- and grad-like words, each tile drawn on its own, so
+    no two tiles match and every edge word meets every other in some lane."""
+    rng = np.random.default_rng(seed)
+    random = _bf16_nearest_even(
+        np.concatenate(
+            (
+                rng.normal(0.0, 4.0, 256),
+                rng.choice((-1.0, 1.0), 256) * np.exp2(rng.uniform(-20.0, 70.0, 256)),
+            )
+        )
+    )
+    pool = np.concatenate(
+        (
+            np.array(_ASINH_BW_EDGE_X + _ASINH_BW_EDGE_GRAD, dtype=np.uint16),
+            random,
+        )
+    )
+    return rng.choice(pool, size=(tile_cnt, _ELEMENTS_PER_TILE))
+
+
+@skip_for_quasar
+@pytest.mark.parametrize("vector_mode", _BW_VECTOR_MODES, ids=lambda mode: mode.name)
+def test_eltwise_binary_sfpu_asinh_bw_vector_mode(vector_mode):
+    """In place over part of the tile: 8 iterations per face over the vector mode's faces of 16 x 16. The
+    other faces keep their x."""
+    tiles = _asinh_bw_stimulus_tiles(16, seed=1)
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuAsinhBw,
+        tiles,
+        iterations=_BW_PER_FACE_ITERATIONS,
+        vector_mode=vector_mode,
+    )
+    calls = [(t, t, t + 1) for t in range(0, len(tiles), 2)]
+    want = _bw_expected_tiles(
+        tiles,
+        calls,
+        _bw_walked_lanes(vector_mode, _BW_PER_FACE_ITERATIONS, whole_tile_at_32=True),
+        _asinh_bw_expected,
+    )
+    _assert_bw_tiles("asinh_bw", tiles, got, want)
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    # The x and grad tiles' distance from the output, in a block of 8: both before it, one before and one
+    # after it, the output's own x with the next tile's grad, the next tile's x with the output's own
+    # values as grad, and one tile as both x and grad.
+    "out_of_place",
+    [(-2, -1), (-2, 1), (0, 1), (1, 0), (-1, -1)],
+    ids=_bw_offsets_id,
+)
+@pytest.mark.parametrize(
+    "vector_mode,iterations",
+    # The vector modes' faces of 16 rows, and R faces of 8 and 4 rows: the coverage table's shapes.
+    [(mode, _BW_PER_FACE_ITERATIONS) for mode in _BW_VECTOR_MODES]
+    + [(VectorMode.R, 4), (VectorMode.R, 2)],
+    ids=lambda value: value.name if isinstance(value, VectorMode) else str(value),
+)
+def test_eltwise_binary_sfpu_asinh_bw_out_of_place(
+    out_of_place, vector_mode, iterations
+):
+    """One call per Dest block, out of place, over the rows and faces the vector mode and iteration
+    count walk. In place, a lane the op fails to store can still hold the right value; here it keeps the
+    output tile's own word, and so does every lane outside the walk. Every other tile keeps its
+    words."""
+    tiles = _asinh_bw_stimulus_tiles(16, seed=2)
+    _, num_tiles_in_block = _bw_bf16_blocks(len(tiles))
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuAsinhBw,
+        tiles,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        out_of_place=out_of_place,
+    )
+    x, grad = out_of_place
+    outputs = range(_OUT_OF_PLACE_TILE, len(tiles), num_tiles_in_block)
+    calls = [(output, output + x, output + grad) for output in outputs]
+    want = _bw_expected_tiles(
+        tiles,
+        calls,
+        _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=True),
+        _asinh_bw_expected,
+    )
+    _assert_bw_tiles("asinh_bw", tiles, got, want)
