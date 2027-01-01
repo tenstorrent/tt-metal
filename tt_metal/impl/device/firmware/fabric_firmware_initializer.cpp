@@ -397,8 +397,37 @@ void FabricFirmwareInitializer::configure() {
         tt::tt_fabric::sync_fabric_hosts(
             descriptor_->env_impl().full_world_distributed_context(), "pre-router-sync", pre_router_sync_config);
         wait_for_fabric_router_sync(get_fabric_router_sync_timeout_ms());
+        if (has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::TERMINATE_FABRIC)) {
+            arm_termination_on_exit();
+        }
     }
     initialized_.test_and_set();
+}
+
+void FabricFirmwareInitializer::arm_termination_on_exit() {
+    // When the last handle to a Blackhole chip closes, the chip stops its Tensix clocks. Routers still sending to
+    // Tensix cores then hang the NoC, and the chip needs a reset before it can be opened again.
+    if (cluster_.arch() != tt::ARCH::BLACKHOLE || cluster_.get_target_device_type() != tt::TargetDevice::Silicon) {
+        return;
+    }
+    const auto& builder_ctx = control_plane_.get_fabric_context().get_builder_context();
+    const auto [address, signal] = builder_ctx.get_fabric_router_termination_address_and_signal();
+    try {
+        for (const auto* dev : devices_) {
+            if (builder_ctx.get_num_fabric_initialized_routers(dev->id()) == 0) {
+                continue;
+            }
+            termination_on_exit_.push_back(std::make_unique<tt::umd::NocCleanupWrite>(
+                cluster_.get_driver()->get_tt_device(dev->id())->get_communication_device_id(),
+                cluster_.get_soc_desc(dev->id()).get_eth_core_for_channel(
+                    builder_ctx.get_fabric_master_router_chan(dev->id()), CoordSystem::TRANSLATED),
+                /*noc=*/0,
+                address,
+                signal));
+        }
+    } catch (const std::exception& e) {
+        log_warning(tt::LogMetal, "Fabric routers will keep running if this process is killed: {}", e.what());
+    }
 }
 
 void FabricFirmwareInitializer::teardown(std::unordered_set<InitializerKey>& init_done) {
@@ -479,6 +508,7 @@ void FabricFirmwareInitializer::reset_state(std::unordered_set<InitializerKey>& 
     fabric_programs_.clear();
     // End this launch's build session; the next launch starts a new one.
     build_session_.reset();
+    termination_on_exit_.clear();
     devices_.clear();
     initialized_.clear();
     init_done.erase(key);

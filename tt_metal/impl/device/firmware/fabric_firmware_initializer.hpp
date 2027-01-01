@@ -11,6 +11,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <tt-umd/utils/noc_cleanup_write.hpp>
+
 #include "device/device_impl.hpp"
 #include "firmware_initializer.hpp"
 
@@ -71,6 +73,9 @@ private:
     // Return the fixed device-side fabric router handshake timeout.
     uint32_t get_fabric_router_sync_timeout_ms() const;
 
+    // Have the KMD stop each device's routers if this process dies without tearing the fabric down.
+    void arm_termination_on_exit();
+
     // Drop all per-device state and mark this initializer as torn down.
     void reset_state(std::unordered_set<InitializerKey>& init_done);
 
@@ -82,6 +87,8 @@ private:
     // Builder state for the current fabric launch. Created before the per-device compiles (which only read it)
     // and destroyed in reset_state(), so each launch, including a relaunch after teardown, gets a fresh one.
     std::unique_ptr<tt::tt_fabric::FabricBuildSession> build_session_;
+    // One per device with routers, see arm_termination_on_exit().
+    std::vector<std::unique_ptr<tt::umd::NocCleanupWrite>> termination_on_exit_;
     std::atomic_flag initialized_;
 };
 
