@@ -160,12 +160,10 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             **kwargs,
         )
 
-    def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps=None` takes a HyperFlow adapter's own grid; a plain Turbo adapter
-        publishes none, so it runs the published adapters' `LIGHTX2V_NUM_GRID_POINTS`."""
-        if num_inference_steps is None:
-            num_inference_steps = LIGHTX2V_NUM_GRID_POINTS if self.hyperflow is None else self.hyperflow.num_grid_points
-        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+    def default_num_inference_steps(self) -> int:
+        """A HyperFlow adapter's own grid; a plain Turbo adapter publishes none, so the published adapters'
+        `LIGHTX2V_NUM_GRID_POINTS`."""
+        return LIGHTX2V_NUM_GRID_POINTS if self.hyperflow is None else self.hyperflow.num_grid_points
 
     def _dit_weight_mode(self) -> str:
         return f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"

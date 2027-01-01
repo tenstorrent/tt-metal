@@ -83,11 +83,9 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     def _base_partitions(cls, task: str) -> tuple[str, ...]:
         return ("text_encoder", "vae", "audio_vae")
 
-    def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps` counts sigma grid points and defaults to the export's forwards + 1."""
-        if num_inference_steps is None:
-            num_inference_steps = self.pdd.num_forwards + 1
-        return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+    def default_num_inference_steps(self) -> int:
+        """The export's forwards + 1 sigma grid points."""
+        return self.pdd.num_forwards + 1
 
     # ------------------------------------------------------------------ weights
 
@@ -160,12 +158,24 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         audio_scheduler.set_timesteps(sigmas=self.pdd.node_sigmas("audio"))
         return scheduler, audio_scheduler
 
+    def _pdd_step_index(self, step: int) -> int:
+        """The head block forward `step` of this `_denoise` call runs with: the loop index (one call per request).
+        A staged subclass offsets it by the call's first forward."""
+        return step
+
+    def _pdd_prescale(self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler) -> tuple[float, float]:
+        """The factors the target video and audio rows are multiplied by before the loop: the first node sigma of
+        each modality (the students are trained from the first node's noise level). A staged subclass returns 1.0
+        for every call but the first stage's."""
+        return float(scheduler.sigmas[0]), float(audio_scheduler.sigmas[0])
+
     def _denoise(
         self, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
     ):
         # The students are trained from the first node's noise level, not unit noise; conditioning rows stay as drawn.
-        video_rows[layout.num_condition_video_rows :] *= float(scheduler.sigmas[0])
-        audio_rows[layout.num_condition_audio_rows :] *= float(audio_scheduler.sigmas[0])
+        video_scale, audio_scale = self._pdd_prescale(scheduler, audio_scheduler)
+        video_rows[layout.num_condition_video_rows :] *= video_scale
+        audio_rows[layout.num_condition_audio_rows :] *= audio_scale
         try:
             return super()._denoise(
                 transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
@@ -174,7 +184,7 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
             transformer.set_output_projections(None)
 
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
-        transformer.set_output_projections(self._step_heads()[step])
+        transformer.set_output_projections(self._step_heads()[self._pdd_step_index(step)])
 
 
 __all__ = ["MiniMaxH3PDDPipeline"]

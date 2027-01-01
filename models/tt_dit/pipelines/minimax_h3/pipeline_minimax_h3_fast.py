@@ -52,14 +52,15 @@ class MiniMaxH3FastPipeline(MiniMaxH3TurboPipeline):
         # Warmup's forced generations pass keyframes; they only compile.
         if (kwargs.get("image") is not None or kwargs.get("last_image") is not None) and not self._warming:
             raise ValueError("FastH3 was distilled for text-to-video+audio only; it takes no image or last_image")
-        if num_inference_steps is None:
-            num_inference_steps = FASTH3_NUM_GRID_POINTS
         # Warmup's forced generations run 2 grid points on the base grid; they only compile.
-        if num_inference_steps != FASTH3_NUM_GRID_POINTS and not self._warming:
+        if num_inference_steps not in (None, FASTH3_NUM_GRID_POINTS) and not self._warming:
             raise ValueError(
                 f"FastH3 was distilled for {FASTH3_NUM_GRID_POINTS} grid points, got num_inference_steps={num_inference_steps}"
             )
         return super().__call__(prompt, num_inference_steps=num_inference_steps, **kwargs)
+
+    def default_num_inference_steps(self) -> int:
+        return FASTH3_NUM_GRID_POINTS
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         if self._warming:

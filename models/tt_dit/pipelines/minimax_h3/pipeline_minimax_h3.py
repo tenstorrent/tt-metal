@@ -87,6 +87,12 @@ from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
 from ...models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
+from ...models.transformers.minimax_h3.step_cache_minimax_h3 import (
+    STEP_CACHE_ENV,
+    H3StepCache,
+    StepCacheSetting,
+    resolve_step_cache_setting,
+)
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
@@ -867,6 +873,25 @@ def ref2va_layout_from_inputs(
     return layout, video_grid, segments_from_layout(layout, reference_condition_spec(prepared), video_grid)
 
 
+def keyframe_sources(image, last_image) -> tuple[tuple[str, ...], list[Image.Image]]:
+    """The anchors of an `fl2va` request in packed order (`"first"`, `"last"`) and their source images,
+    EXIF-transposed and RGB before anything else. `prepare_keyframe_image` does neither, and both matter: a phone
+    photo carries its rotation in EXIF and would encode sideways, and a palette or RGBA PNG would reach
+    `normalize_keyframe_pixels`'s channel permute with the wrong channel count. The reference's setup block does
+    both here too."""
+    anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
+    sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
+    return anchors, sources
+
+
+def prepare_keyframes(sources: Sequence[Image.Image], height: int, width: int) -> list[Image.Image]:
+    """The keyframes at the canvas. `stretch` keys on position in the list, not on the anchor name: the FIRST
+    keyframe given is the geometry anchor and is stretched to the canvas, and any later one is cover-cropped to
+    follow it. So a lone `last_image` is stretched. That is the reference's behaviour and it looks like a bug until
+    you see the `last`-only case pass."""
+    return [prepare_keyframe_image(k, height, width, stretch=(i == 0)) for i, k in enumerate(sources)]
+
+
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
@@ -1008,6 +1033,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         self._tt_logical_n = StateTensor()
         # True during `warmup`, whose output is discarded.
         self._warming = False
+        # The step cache of the request being served (`__call__`'s `step_cache`) and what the last `_denoise` call's
+        # cache did (None when it ran without one).
+        self._step_cache_setting: StepCacheSetting | None = None
+        self.last_step_cache_report: dict | None = None
         # One repository holds both partitions -- `transformer/` for t2va/fl2va and
         # `transformer_ref/` for ref2va -- with byte-identical `config.json`, so only the
         # weights differ. Fixed at construction because each is 62 GB and switching would
@@ -2290,6 +2319,11 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
     # ------------------------------------------------------------------ the call
 
+    def default_num_inference_steps(self) -> int:
+        """Sigma grid points of a request that gives no `num_inference_steps`: the base model's 50. A student's
+        class returns its own grid."""
+        return 50
+
     @torch.no_grad()
     def __call__(
         self,
@@ -2303,13 +2337,59 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         height: int | None = None,
         width: int | None = None,
         reference_resize_mode: str = "match",
-        num_inference_steps: int = 50,
+        num_inference_steps: int | None = None,
         seed: int = 0,
         on_event: PipelineEventCallback | None = None,
+        step_cache: Mapping | StepCacheSetting | None = None,
     ) -> MiniMaxH3Output:
         """`image` and/or `last_image` select `fl2va`; `references` selects `ref2va`; neither `t2va`.
 
+        `num_inference_steps` counts sigma grid points; left out, the class's `default_num_inference_steps()`.
+
         `reference_resize_mode` applies to ref2va image references; only `match` is served.
+
+        `step_cache` turns the step cache on for this request (`step_cache_minimax_h3`: a dict of `threshold`,
+        `warmup`, `max_consecutive`, `taylorseer`, or a `StepCacheSetting`; a threshold of 0 is off). Left out,
+        MINIMAX_H3_STEP_CACHE decides, as a threshold alone; unset, every step computes and nothing is hooked in.
+        """
+        if num_inference_steps is None:
+            num_inference_steps = self.default_num_inference_steps()
+        self._step_cache_setting = resolve_step_cache_setting(step_cache)
+        try:
+            return self._generate(
+                prompt,
+                image=image,
+                last_image=last_image,
+                references=references,
+                num_frames=num_frames,
+                aspect_ratio=aspect_ratio,
+                height=height,
+                width=width,
+                reference_resize_mode=reference_resize_mode,
+                num_inference_steps=num_inference_steps,
+                seed=seed,
+                on_event=on_event,
+            )
+        finally:
+            self._step_cache_setting = None
+
+    def _generate(
+        self,
+        prompt: str,
+        *,
+        image: Image.Image | None,
+        last_image: Image.Image | None,
+        references: Sequence[MiniMaxH3Reference] | None,
+        num_frames: int | None,
+        aspect_ratio: tuple[int, int] | None,
+        height: int | None,
+        width: int | None,
+        reference_resize_mode: str,
+        num_inference_steps: int,
+        seed: int,
+        on_event: PipelineEventCallback | None,
+    ) -> MiniMaxH3Output:
+        """`__call__`'s body: the request's setup, its encodes, then `_denoise_and_decode` (`_call_ref2va` for ref2va).
 
         Note that `fl2va` at a given seed does **not** reproduce `t2va` at that seed, even with a
         keyframe that contributes nothing: the conditioning noise is the first draw off the request
@@ -2346,12 +2426,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError("num_frames may only be left to the references, and only for ref2va")
 
         # 1. Setup: keyframes, canvas, frame alignment and the derived latent geometry.
-        # EXIF-transpose and RGB before anything else. `prepare_keyframe_image` does neither, and both
-        # matter: a phone photo carries its rotation in EXIF and would encode sideways, and a palette or
-        # RGBA PNG would reach `normalize_keyframe_pixels`'s channel permute with the wrong channel
-        # count. The reference's setup block does both here too.
-        keyframe_anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
-        sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
+        keyframe_anchors, sources = keyframe_sources(image, last_image)
 
         if height is not None:
             height, width = self._resolve_explicit_canvas(height, width)
@@ -2366,11 +2441,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
 
-        # `stretch` keys on position in the list, not on the anchor name: the FIRST keyframe given is
-        # the geometry anchor and is stretched to the canvas, and any later one is cover-cropped to
-        # follow it. So a lone `last_image` is stretched. That is the reference's behaviour and it looks
-        # like a bug until you see the `last`-only case pass.
-        keyframes = [prepare_keyframe_image(k, height, width, stretch=(i == 0)) for i, k in enumerate(sources)]
+        keyframes = prepare_keyframes(sources, height, width)
         flavor = "t2va" if not keyframes else ("fl2va" if image is not None else "fl2va_last_frame")
         self._log(
             f"{flavor} {width}x{height}, {num_frames} frames ({num_frames / MINIMAX_H3_FPS:.2f} s), "
@@ -3277,9 +3348,46 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         transformer = self._transformer
         if transformer is None:
             return False
-        run_blocks = type(transformer).run_blocks
-        tracers = run_blocks._tracers_keyed.get(transformer, {})
+        block_range = type(transformer)._block_range  # the traced block loop: one trace per (rung, map present)
+        tracers = block_range._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
+
+    def _open_step_cache(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        rung: int,
+        sequence_length: int,
+        vsa_geometry: MiniMaxH3VSAGeometry | None,
+        steps: int,
+    ) -> H3StepCache | None:
+        """This denoise's step cache (`step_cache_minimax_h3`, whose docstring has the measure rules and the refusals)
+        when the request turned it on (`__call__` resolved its `step_cache` argument, else MINIMAX_H3_STEP_CACHE);
+        None otherwise, and in the warm-up (its forced lengths are nobody's request)."""
+        setting = self._step_cache_setting
+        if setting is None or self._warming:
+            return None
+        if self.trace_denoise or ttnn.using_distributed_env():
+            raise RuntimeError(
+                "the step cache serves the untraced single-host denoise only (it decides each step from a host "
+                "readback): build the pipeline with trace_denoise off, or leave step_cache and "
+                f"{STEP_CACHE_ENV} unset"
+            )
+        if vsa_geometry is not None:
+            raise RuntimeError(
+                "the step cache does not serve a VSA forward: its rows are permuted, so the rows it would measure "
+                "are not the packed sequence's; run the request dense or without the cache"
+            )
+        return H3StepCache(
+            transformer,
+            setting,
+            mesh_device=self.mesh_device,
+            steps=steps,
+            sequence_length=sequence_length,
+            pad_to=rung,
+            sp_factor=self.sp_factor,
+            sp_axis=self.sp_axis,
+            dynamic_length=self.dynamic_length,
+        )
 
     def _denoise(
         self,
@@ -3304,6 +3412,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         region), None otherwise. Left out, it is derived as one `"video"` block covering the layout's video
         condition rows -- exactly `t2va` and `fl2va`.
         """
+        self.last_step_cache_report = None
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
         if condition_spec is None:
@@ -3575,6 +3684,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
             else nullcontext()
         )
+        # Without a step cache the loop calls the transformer itself: nothing else is hooked into the forward.
+        step_cache = self._open_step_cache(transformer, rung, layout.sequence_length, vsa_geometry, len(timesteps))
+        run = transformer if step_cache is None else step_cache.forward
         with transient:
             try:
                 if precompute_adaln_modulation:
@@ -3598,7 +3710,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                     t_step = time.time()
                     self._before_step(transformer, i)
                     try:
-                        video_velocity, audio_velocity = transformer(
+                        video_velocity, audio_velocity = run(
                             video_1BVC=self._tt_video.value,
                             audio_1BAC=self._tt_audio.value,
                             assembly_indices=state.assembly_idx.value,
@@ -3642,7 +3754,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             finally:
                 if precompute_adaln_modulation:
                     transformer.release_modulation()
+                if step_cache is not None:
+                    step_cache.release()
             state.warm = True
+            if step_cache is not None:
+                self.last_step_cache_report = step_cache.report()
+                self._log(step_cache.summary_line())
             steady_steps = max(len(timesteps) - 1, 1)
             self._log(
                 f"denoise breakdown: preamble {t_preamble:.1f}s (rope {t_rope:.1f}s) | "

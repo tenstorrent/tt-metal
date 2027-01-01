@@ -223,6 +223,10 @@ class MiniMaxH3Attention(Module):
                 ccl_manager=ccl_manager,
             )
 
+        # Static block routing: a host-made block mask bound with `set_static_block_routing`. None (the default)
+        # leaves every forward as it is.
+        self.static_block_routing: dict | None = None
+
         # Sol-Attn: every forward runs the block-sparse ring attention over `sol_prepass`'s mask. The transformer's
         # layers share the pre-pass, which bakes the request length into host constants, so the length is bucketed.
         if (sol_config is None) != (sol_prepass is None):
@@ -555,6 +559,26 @@ class MiniMaxH3Attention(Module):
         assert self.vsa_config is not None, "set_vsa_prepass requires the attention to be built with vsa_config"
         self.vsa_prepass = prepass
 
+    def set_static_block_routing(self, routing: dict | None) -> None:
+        """Bind a host-made block mask: `{"block_mask", "block_counts", "block_size"}` as
+        `ttnn.transformer.sparse_ring_sdpa` takes them (`block_counts` may be None: the mask is laid out at the
+        gather capacity's `nb_pad` and the length tensor hides the pad tail). The forward then runs the block-sparse
+        ring attention over it, kept blocks only, with no gate and no coarse branch, and leaves the tensors
+        allocated: they are the caller's. None restores the dense ring attention. Dynamic-length ring attention
+        only, eager only, and not while a VSA or Sol pre-pass is bound."""
+        if routing is not None:
+            if not self.use_ring:
+                raise ValueError("a static block routing needs a sequence-parallel (ring) attention")
+            if not self.dynamic_length:
+                raise ValueError(
+                    "a static block routing needs dynamic_length: only the length tensor hides the pad tail"
+                )
+            if self.vsa_prepass is not None or self.sol_prepass is not None:
+                raise ValueError("a static block routing cannot be bound while a VSA or Sol pre-pass is")
+            if ttnn.is_trace_capture_active(self.mesh_device):
+                raise RuntimeError("a static block routing is eager-only: a trace would bake in the mask's address")
+        self.static_block_routing = routing
+
     def _vsa_program_config(self) -> ttnn.SDPAProgramConfig:
         # q_chunk is the op's 64-row block. k_chunk unset: the op derives it from the rows (256 up to 32768 rows per
         # device, the smallest block multiple that keeps 128 pieces per shard above).
@@ -565,9 +589,13 @@ class MiniMaxH3Attention(Module):
             min_blocked_pack_tiles=2,
         )
 
-    def _sparse_attention(self, q_BHNE, k_BHNE, v_BHNE, routing: dict, logical_n: ttnn.Tensor | None) -> ttnn.Tensor:
+    def _sparse_attention(
+        self, q_BHNE, k_BHNE, v_BHNE, routing: dict, logical_n: ttnn.Tensor | None, *, block_size: int | None = None
+    ) -> ttnn.Tensor:
         """Block-sparse ring attention over `routing["block_mask"]`, kept blocks only, a mask entry per VSA tile of
         `tile_size` rows; `block_counts` are per 64-row block and mask the real tail and the pad rows of partial blocks.
+        `block_size` is the rows per mask entry of a routing that has no VSA config (a static block routing); None
+        takes the VSA tile size.
 
         On the bucketed path `logical_n` is the rung, compiled into the rung's program. With `dynamic_length` the op
         reads the length from the `logical_n` state tensor and takes the per-device rows at run time, so one program
@@ -603,7 +631,7 @@ class MiniMaxH3Attention(Module):
             ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
             use_column_major_ccl=True,
             block_counts=routing["block_counts"],
-            block_size=self.vsa_config.tile_size,
+            block_size=self.vsa_config.tile_size if block_size is None else block_size,
             **dynamic,
         )
 
@@ -708,6 +736,16 @@ class MiniMaxH3Attention(Module):
             spatial_BHNE, coarse_1BND = self._vsa_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
         elif self.sol_prepass is not None:
             spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
+        elif self.static_block_routing is not None:
+            # The mask is the caller's: it is not freed here, unlike the VSA pre-pass's.
+            spatial_BHNE = self._sparse_attention(
+                q_BHNE,
+                k_BHNE,
+                v_BHNE,
+                self.static_block_routing,
+                logical_n,
+                block_size=self.static_block_routing["block_size"],
+            )
         elif self.use_ring:
             spatial_BHNE = self._ring_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
         else:
