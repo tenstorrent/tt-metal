@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Where a session builds, and which of its artefacts another session can reuse.
+"""Where a session builds, and which of its artifacts another session can reuse.
 
 The shared objects are skipped when their done marker exists, so two sessions must
 only share a shared directory when they would build the same objects into it.

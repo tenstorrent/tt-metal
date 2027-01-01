@@ -349,7 +349,7 @@ def test_facade_plugin_registers_the_harness_hooks_exactly_once(pytestconfig):
     things can go wrong and neither shows up as an import error:
 
     * the forwarding stops working, and the consumer silently runs with no
-      ``--compile-producer``, no arch markers and no artefact wiring;
+      ``--compile-producer``, no arch markers and no artifact wiring;
     * the facade starts re-exporting the hook functions instead of forwarding
       to the module, so pytest registers the same hooks under two plugin names
       and every hook runs twice.
@@ -456,7 +456,7 @@ def test_register_golden_is_the_harness_decorator():
 
 
 def test_absolute_driver_path_is_accepted_and_keyed_safely():
-    """An absolute ``test_name`` is the driver; the artefact key must stay a
+    """An absolute ``test_name`` is the driver; the artifact key must stay a
     tame ``sources/<basename>`` path so the harness never mkdirs through a
     ``.cpp`` file."""
     driver = cpp_source("out_of_tree_contract_test.cpp")
@@ -586,7 +586,7 @@ def test_per_variant_include_dirs_override_suite_wide_ones():
     # A consumer debugging its own kernel needs the compiler's diagnostics, not
     # a bare non-zero exit. Match the *shape* of a gcc diagnostic rather than
     # the bare filename: RuntimeError from run_shell_command echoes the whole
-    # argv, which already contains ``-I<artefact dir>/out_of_tree_contract_test.cpp/...``,
+    # argv, which already contains ``-I<artifact dir>/out_of_tree_contract_test.cpp/...``,
     # so a substring check on the name would pass on the echo alone and prove
     # nothing about stderr.
     assert re.search(r"out_of_tree_contract_test\.cpp:\d+:\d+: error:", message), (

@@ -1409,7 +1409,7 @@ def merge_main(argv=None):
 
     ap = argparse.ArgumentParser(description=merge_main.__doc__)
     ap.add_argument(
-        "--in-dir", required=True, help="dir of downloaded per-shard artefacts"
+        "--in-dir", required=True, help="dir of downloaded per-shard artifacts"
     )
     ap.add_argument("--out-dir", required=True, help="dir to write the merged files to")
     ap.add_argument("--prefix", default="llk_perf_", help="uploaded object name prefix")

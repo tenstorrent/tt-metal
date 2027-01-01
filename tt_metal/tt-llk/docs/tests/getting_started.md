@@ -33,7 +33,7 @@ Here are explanations of important terms used throughout entirety of this doc:
 
 # Overview
 
-LLK testing infrastructure uses `Python`, more specifically it's testing framework called `pytest` to enumerate test variants from tests provided, compile necessary artefacts, and evaluate whether test kernels produce results in expected error bounds. Kernels themselves are written in `C++` using LLK API, and are compiled using our custom RISC-V compiler, called [`SFPI`](https://github.com/tenstorrent/sfpi), into `elf` files that are loaded to and executed on device using this test infrastructure's runtime.
+LLK testing infrastructure uses `Python`, more specifically it's testing framework called `pytest` to enumerate test variants from tests provided, compile necessary artifacts, and evaluate whether test kernels produce results in expected error bounds. Kernels themselves are written in `C++` using LLK API, and are compiled using our custom RISC-V compiler, called [`SFPI`](https://github.com/tenstorrent/sfpi), into `elf` files that are loaded to and executed on device using this test infrastructure's runtime.
 
 # Functional Tests
 
@@ -487,7 +487,7 @@ There are few custom `pytest` command line arguments exposed that enable alterin
 | `--skip-codegen` | Skip C++ code generation for fused tests and use existing files. TODO @mradosavljeviTT explain further what this does |
 | `--no-debug-symbols` | Compile elfs without debug symbols (`-g` sfpi flag) to save disk space |
 | `--logging-level [TRACE \| DEBUG \| INFO \| WARNING \| ERROR \| CRITICAL]` | Sets loguru log level. Overrides `LOGURU_LEVEL` env var. Default: INFO |
-| `--detailed-artefacts` | Adds `-save-temps=obj -fdump-tree-all -fdump-rtl-all -v` compilation flags when compiling kernel elfs, allowing generation of compiler level debug information, used when debugging compiler bugs |
+| `--detailed-artifacts` | Adds `-save-temps=obj -fdump-tree-all -fdump-rtl-all -v` compilation flags when compiling kernel elfs, allowing generation of compiler level debug information, used when debugging compiler bugs (the other spelling `--detailed-artefacts` is also accepted) |
 | `--op=OP` | Run only tests for the given op(s), matched by `MathOperation` name (case-insensitive, exact). Repeatable: `--op=exp --op=log` |
 
 ## Host-only tests
@@ -545,7 +545,7 @@ For collecting code coverage data, you just pass `--coverage` flag to both `pyte
 # Where do my compilation artifacts end up?
 
 Default build directory is `/tmp/tt-llk-build-<uid>/` (your user id, mode 0700), or `$RUNNER_TEMP/tt-llk-build/` when `RUNNER_TEMP` is set. Your test's artifacts will be at the same path as the one provided in the `test_name` argument in the `TestConfig`/`ProfilerConfig` object. All variants will be placed in folders corresponding to the hash of their compile time arguments. Header file `build.h` generated using passed configuration parameters is placed in its variant's folder.
-If coverage is enabled, all coverage data is merged at the end of execution of tests and placed in the `/tmp/tt-llk-build-<uid>/merged_coverage.info` file. For more details consult [this section](infra_architecture.md#file-and-artefact-paths)
+If coverage is enabled, all coverage data is merged at the end of execution of tests and placed in the `/tmp/tt-llk-build-<uid>/merged_coverage.info` file. For more details consult [this section](infra_architecture.md#file-and-artifact-paths)
 
 # How do I see what code did my tests cover?
 
@@ -596,7 +596,7 @@ An external pytest suite should:
    `add_include_dirs` is header `-I`. `add_src_include_dirs` is the `tests/helpers/src` role (`#include <trisc.cpp>`), not the test driver path. Extra src-include dirs are prepended ahead of in-tree `helpers/src`.
    `-I` is not recursive: `llk_tree_include_roots` expands one `tt_llk_<arch>` tree into `llk_lib`, `common/inc`, and `common/inc/sfpu` (Quasar has no `common/inc/sfpu`). Extra dirs are prepended so they win over in-tree `experimental/` copies. Eltwise SFPU kernels (`ckernel_sfpu_<op>.h`) belong in `tt_metal/hw/ckernels/<arch>/metal/llk_api/llk_sfpu/`, which the harness puts on every test's include path, not in `common/inc/sfpu`, which is for shared SFPU helpers and `experimental/`.
 
-3. Point `TestConfig` at an out-of-tree C++ driver with an **absolute** `test_name`. Relative names still mean `tests/<name>` inside tt-llk. Absolute paths are quote-included; artefacts are stored under `/tmp/tt-llk-build-<uid>/sources/<basename>/` so the harness never `mkdir`s through the `.cpp` file.
+3. Point `TestConfig` at an out-of-tree C++ driver with an **absolute** `test_name`. Relative names still mean `tests/<name>` inside tt-llk. Absolute paths are quote-included; artifacts are stored under `/tmp/tt-llk-build-<uid>/sources/<basename>/` so the harness never `mkdir`s through the `.cpp` file.
 
 The C++ driver must follow the usual `LLK_TRISC_UNPACK` / `MATH` / `PACK` + `run_kernel()` contract and call the underscored LLK APIs. Reuse the existing venv (`tests/.venv`) and build with the SFPI release the LLK tree pins (see [The SFPI toolchain](#the-sfpi-toolchain)); do not introduce a second compiler.
 

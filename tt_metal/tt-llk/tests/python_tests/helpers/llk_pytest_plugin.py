@@ -314,9 +314,10 @@ def pytest_addoption(parser):
     )
 
     parser.addoption(
+        "--detailed-artifacts",
         "--detailed-artefacts",
         action="store_true",
-        help="Insert few more compilation flags to produce binary artefacts suitable for debugging",
+        help="Add additional compilation flags to preserve artifacts for debugging",
     )
 
     parser.addoption(

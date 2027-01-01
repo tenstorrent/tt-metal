@@ -187,8 +187,8 @@ class TestConfig:
     CHIP_ARCH: ClassVar[ChipArchitecture]
     DATA_FORMAT_ENUM: ClassVar[dict]
 
-    # Artefact directories. Prefer GHA RUNNER_TEMP (disk) over the system temp
-    # directory (often tmpfs) so compile artefacts do not accumulate in RAM and
+    # Artifact directories. Prefer GHA RUNNER_TEMP (disk) over the system temp
+    # directory (often tmpfs) so compile artifacts do not accumulate in RAM and
     # OOM the runner (exit 137). Outside CI the temp directory is shared by every
     # user, so the default root is per user.
     DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = TEMP_DIR / f"tt-llk-build-{os.getuid()}"
@@ -276,7 +276,7 @@ class TestConfig:
     STIMULI_ADDRESS_MAP: ClassVar[dict[str, int]] = {}
     SIMULATOR_TIMEOUT: ClassVar[int] = 600
 
-    # When the infrastructure itself needs to be tested, some functionality like compiling the artefacts and writing them
+    # When the infrastructure itself needs to be tested, some functionality like compiling the artifacts and writing them
     # to tmpfs can be skipped (eg. object, elf and coverage data files etc.). This flag is used to skip such code to enable fast execution of infra tests.
     INFRA_TESTING: ClassVar[bool] = False
 
@@ -469,7 +469,7 @@ class TestConfig:
 
     @staticmethod
     def _perf_counters_suffix() -> str:
-        """Counters on compiles BRISC and the kernels differently (counters.h), so its artefacts never mix with counters off."""
+        """Counters on compiles BRISC and the kernels differently (counters.h), so its artifacts never mix with counters off."""
         if not TestConfig.ENABLE_PERF_COUNTERS:
             return ""
         suffix = f"-counters-l1mux{TestConfig.PERF_L1_MUX_GROUP}-l1client{TestConfig.PERF_L1_CLIENT_SEL}"
@@ -540,7 +540,7 @@ class TestConfig:
         else:
             root = TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         # A gathering build compiles every kernel and the shared firmware differently, and the
-        # artefact cache is keyed by variant, not by compile options: keep it in its own tree.
+        # artifact cache is keyed by variant, not by compile options: keep it in its own tree.
         if TestConfig.gathering_build():
             root = root / "gathering"
         return root
@@ -623,7 +623,7 @@ class TestConfig:
         )
         TestConfig.SHARED_OBJ_DIR = TestConfig.SHARED_DIR / "obj"
         TestConfig.SHARED_ELF_DIR = TestConfig.SHARED_DIR / "elf"
-        # Profiler builds need separate shared artefacts (trisc.cpp compiles differently with -DLLK_PROFILER)
+        # Profiler builds need separate shared artifacts (trisc.cpp compiles differently with -DLLK_PROFILER)
         TestConfig.PROFILER_SHARED_DIR = (
             TestConfig.ARTEFACTS_DIR / f"shared-profiler{variant_suffix}"
         )
@@ -857,7 +857,7 @@ class TestConfig:
 
     @staticmethod
     def _safe_artefact_key(source_path: str) -> str:
-        """Artefact dir under ``ARTEFACTS_DIR`` for an absolute driver path.
+        """Artifact dir under ``ARTEFACTS_DIR`` for an absolute driver path.
 
         The basename is used when it is a single safe token; otherwise it is
         sanitized and disambiguated so ``VARIANT_DIR`` never carries spaces
@@ -1299,8 +1299,8 @@ class TestConfig:
             runtimes = []
             compile_time_formats = True
 
-        # Artefact directory is always relative to ARTEFACTS_DIR. An absolute
-        # test_name is the C++ driver path; keep a sources/<basename> artefact
+        # Artifact directory is always relative to ARTEFACTS_DIR. An absolute
+        # test_name is the C++ driver path; keep a sources/<basename> artifact
         # key so we don't mkdir through a .cpp file.
         if os.path.isabs(test_name):
             TestConfig._reject_unsafe_cpp_include_path(test_name)
@@ -1708,7 +1708,7 @@ class TestConfig:
     def resolve_shared_compile_options(self) -> tuple[str, str, str]:
         """Flags for brisc/coverage. Process-wide ``INCLUDES`` only.
 
-        Shared artefacts are keyed by ``SHARED_DIR`` / ``.shared_complete``,
+        Shared artifacts are keyed by ``SHARED_DIR`` / ``.shared_complete``,
         not ``variant_id``. Per-variant ``include_dirs`` must not leak in.
         """
         return self._compose_compile_options(list(TestConfig.INCLUDES))
@@ -1808,12 +1808,12 @@ class TestConfig:
 
         done_marker = shared_obj_dir / ".shared_complete"
 
-        # Fast path: if shared artefacts are already built
+        # Fast path: if shared artifacts are already built
         if done_marker.exists():
             TestConfig.SHARED_ARTEFACTS_AVAILABLE = True
             return
 
-        # Acquire lock for building shared artefacts
+        # Acquire lock for building shared artifacts
         lock = FileLock(lock_file)
 
         with lock:
@@ -1868,7 +1868,7 @@ class TestConfig:
                 logger.trace(compile_command)
                 run_shell_command(compile_command, TestConfig.TESTS_WORKING_DIR)
 
-            # Mark shared artefacts as complete
+            # Mark shared artifacts as complete
             done_marker.touch()
             TestConfig.SHARED_ARTEFACTS_AVAILABLE = True
 
@@ -2169,7 +2169,7 @@ class TestConfig:
         falls back to a plain compile.
 
         Headers reached through `-I` are not in the key. This is safe only because the
-        artefacts directory is cleared at session start. A copied ELF keeps the debug info
+        artifacts directory is cleared at session start. A copied ELF keeps the debug info
         of the variant that built it, so with `-g` its bytes depend on build order. A
         build.h error in a constant no TRISC reaches is not reported. Set
         LLK_TRISC_REUSE=0 to compile every variant, or LLK_TRISC_REUSE=check to compile
@@ -2476,7 +2476,7 @@ class TestConfig:
                 with open(VARIANT_DIR / "build.h", "w") as f:
                     f.write(header_content)
 
-            # Use correct shared artefact directory based on profiler build
+            # Use correct shared artifact directory based on profiler build
             shared_obj_dir = (
                 TestConfig.PROFILER_SHARED_OBJ_DIR
                 if self.profiler_build == ProfilerBuild.Yes
@@ -2644,7 +2644,7 @@ class TestConfig:
                         TestConfig.TESTS_WORKING_DIR,
                     )
 
-            # Mark build as complete so other processes know they can use the artefacts
+            # Mark build as complete so other processes know they can use the artifacts
             done_marker.touch()
 
     def read_coverage_data_from_device(self):
