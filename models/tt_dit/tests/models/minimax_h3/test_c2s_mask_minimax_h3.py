@@ -807,7 +807,9 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
     mask, stats = layout.build((8, 24, 42))
     assert mask.shape == (8, 256, 2048) and round(100 * stats.kept_fraction, 2) == TABLE_15S[8][0]
 
-    packed = SimpleNamespace(sequence_length=109101, num_condition_video_rows=0, num_condition_audio_rows=0)
+    packed = SimpleNamespace(
+        sequence_length=109101, num_condition_video_rows=0, num_condition_audio_rows=0, video_indices=None
+    )
     same = C2SSparseLayout.for_packed_sequence(
         packed, grid=(107, 24, 42), padded_rows=109312, sp_factor=8, max_sequence_length=120320, heads=14
     )
