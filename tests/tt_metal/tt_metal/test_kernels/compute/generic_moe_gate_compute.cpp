@@ -4,9 +4,14 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
-#include "api/compute/experimental/2_0/generic_moe_gate.h"
 #include "api/dataflow/circular_buffer.h"
+// The 2.0 API (LLKOperand bias overload) is Blackhole and Quasar only, so Wormhole builds the CB overload alone.
+#if defined(ARCH_WORMHOLE)
+#include "api/compute/experimental/generic_moe_gate.h"
+#else
+#include "api/compute/experimental/2_0/generic_moe_gate.h"
 #include "tests/tt_metal/tt_metal/test_kernels/compute/cb_operand_helpers.h"
+#endif
 
 void kernel_main() {
     constexpr std::uint32_t selected = get_compile_time_arg_val(1);

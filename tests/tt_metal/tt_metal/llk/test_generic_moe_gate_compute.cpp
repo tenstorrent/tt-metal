@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <stdexcept>
@@ -59,9 +60,7 @@ Program make_generic_moe_gate_compile_program(
     return program;
 }
 
-}  // namespace
-
-TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateRejectsFp32DestAcc) {
+void check_rejects_fp32_dest_acc(distributed::MeshDevice& mesh_device) {
     // Compile-time contract test; these programs are never launched. The SFPU top-k pairs the
     // expert id and score in one LReg lane and moves them with LO16_ONLY/HI16_ONLY loads and
     // stores, which address Dest as 16-bit rows, so the gate only works with a 16-bit Dest; an
@@ -76,16 +75,16 @@ TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateRejectsFp32DestAcc) {
         SCOPED_TRACE(
             ::testing::Message() << "fp32_dest_acc_en=" << c.fp32_dest_acc_en
                                  << " explicit_fp32_false=" << c.explicit_fp32_false);
-        auto program = make_generic_moe_gate_compile_program(this->device(), c.fp32_dest_acc_en, c.explicit_fp32_false);
+        auto program = make_generic_moe_gate_compile_program(mesh_device, c.fp32_dest_acc_en, c.explicit_fp32_false);
         if (c.must_compile) {
-            EXPECT_NO_THROW(program.impl().compile(&this->device()));
+            EXPECT_NO_THROW(program.impl().compile(&mesh_device));
         } else {
-            EXPECT_THROW(program.impl().compile(&this->device()), std::runtime_error);
+            EXPECT_THROW(program.impl().compile(&mesh_device), std::runtime_error);
         }
     }
 }
 
-TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateBiasedScorePayload) {
+void check_biased_score_payload(distributed::MeshDevice& mesh_device, std::initializer_list<bool> bias_operand_cases) {
     constexpr float raw_score = 1.0f / 16;
     // Allow for SFPU reciprocal approximation and BF16 truncation when normalizing.
     constexpr float normalized_relative_tolerance = 1.0f / 64;
@@ -101,13 +100,13 @@ TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateBiasedScorePayload) {
     for (const std::uint32_t selected : {4u, 12u}) {
         for (const bool normalize : {false, true}) {
             for (const bool scores_include_bias : {false, true}) {
-                for (const bool bias_operand : {false, true}) {
+                for (const bool bias_operand : bias_operand_cases) {
                     SCOPED_TRACE(
                         ::testing::Message()
                         << "selected=" << selected << ", normalize=" << normalize
                         << ", scores_include_bias=" << scores_include_bias << ", bias_operand=" << bias_operand);
                     const auto packed = unit_tests::llk::single_core::run_binary(
-                        *devices_.at(0),
+                        mesh_device,
                         pack_bfloat16_vec_into_uint32_vec(scores),
                         pack_bfloat16_vec_into_uint32_vec(biases),
                         /*num_tiles=*/1,
@@ -148,6 +147,29 @@ TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateBiasedScorePayload) {
             }
         }
     }
+}
+
+}  // namespace
+
+TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateRejectsFp32DestAcc) { check_rejects_fp32_dest_acc(this->device()); }
+
+TEST_F(LLKBlackholeSingleCardFixture, GenericMoeGateBiasedScorePayload) {
+    check_biased_score_payload(this->device(), {false, true});
+}
+
+// Wormhole builds the kernel from the 1.0 header alone, so it has no LLKOperand bias case (that overload is 2.0 only).
+TEST_F(LLKMeshDeviceSingleCardFixture, GenericMoeGateRejectsFp32DestAccWormhole) {
+    if (this->arch_ != tt::ARCH::WORMHOLE_B0) {
+        GTEST_SKIP() << "Blackhole runs the LLKBlackholeSingleCardFixture case; Quasar has no MoE gate LLKs";
+    }
+    check_rejects_fp32_dest_acc(this->device());
+}
+
+TEST_F(LLKMeshDeviceSingleCardFixture, GenericMoeGateBiasedScorePayloadWormhole) {
+    if (this->arch_ != tt::ARCH::WORMHOLE_B0) {
+        GTEST_SKIP() << "Blackhole runs the LLKBlackholeSingleCardFixture case; Quasar has no MoE gate LLKs";
+    }
+    check_biased_score_payload(this->device(), {false});
 }
 
 }  // namespace tt::tt_metal
