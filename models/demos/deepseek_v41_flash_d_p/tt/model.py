@@ -1189,6 +1189,7 @@ class TtDS41Model:
         # (TtDS41Block.kv_only) and the rest is skipped; every decoder layer's window cache notes the skipped positions
         self.decoder, self.kv_only = [], frozenset()
         self._skip = False  # this chunk skips the decoder (set per chunk by begin_chunk)
+        self.warming = False  # runtime.compile: its junk chunks may start where no carry is kept
         self._snap = True  # WINDOW_KV_KEEP=snapshot128 (P.42): this chunk rewrites the served window snapshots
         self._last = False  # P.43: the caller marked this chunk the request's last (begin_chunk(.., last=True))
         self._req = 0  # P.43: the start of the running request when this chunk is its first (0 or a replay start)
@@ -1435,9 +1436,9 @@ class TtDS41Model:
             self.end_packed()
         g = int(start) if write_start is None else int(write_start)
         if g > start:
-            if self.skip_mode != "decode":
+            if not self.takes_replay():
                 raise ValueError(
-                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode "
+                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode / fill "
                     f"(this model: {self.skip_mode})"
                 )
             assert g % 32 == 0, f"global_write_start {g} must be 32-aligned (a kv block)"
@@ -1504,10 +1505,10 @@ class TtDS41Model:
             if not c.history:
                 c.origin = start
             if start > 0 and i in reads:
-                if replay and (self.replay or self.skip_mode == "decode" or st.keep == "none"):
+                if replay and (self.replay or self.takes_replay() or st.keep == "none"):
                     want = start
                 elif not c.carry_ready(start):
-                    if self.skip_mode == "off" and c.history and not (c.origin is not None and start <= c.origin):
+                    if not self.warming and self.skip_mode in ("off", "fill") and c.history and not (c.origin is not None and start <= c.origin):
                         refused.append(i)
                     want = start
             cut[i] = want
@@ -1515,7 +1516,7 @@ class TtDS41Model:
             c = st.window[refused[0]]
             held = sorted(p for p in c.ring.pos if p is not None)
             raise ValueError(
-                f"WINDOW_KV_KEEP={st.keep}, DECODER_SKIP=off: the chunk at {start} needs the window rows "
+                f"WINDOW_KV_KEEP={st.keep}, DECODER_SKIP={self.skip_mode}: the chunk at {start} needs the window rows "
                 f"[{max(0, start - self.cfg.window)}, {start}) of layers {refused}, which are not kept (layer "
                 f"{refused[0]} keeps positions {held[:1] and [held[0], held[-1] + 32]}, last write ending at "
                 f"{c.ring.end}); refused rather than computed without them: start where the carry is kept, or run "
@@ -1526,6 +1527,10 @@ class TtDS41Model:
         st.cut = start if any(v is not None for v in cut.values()) else None
 
     # ------------------------------------------------------------------ SKIP_TAIL_START (P.43)
+    def takes_replay(self) -> bool:
+        """A chunk may start below the engine's global_write_start (an encoder replay)."""
+        return self.skip_mode in ("decode", "fill")
+
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written
         (begin_chunk's write_start when above ``start``, else ``start``)."""

@@ -42,7 +42,7 @@ model runs layers 0-19, layer 20's KV / index head (kv_only) and skips layers 21
 once per chunk (tt-d-gen does not know which layers ran). The chunk's optional ``global_write_start`` (the frontier of
 the long-range caches decode / the prefix cache hold; missing = actual_start: no replay) goes to begin_chunk: no
 history-cache row below it is written, and a chunk starting below it is an encoder replay (windows truncated at
-actual_start). Other DECODER_SKIP values refuse a global_write_start above actual_start (ValueError).
+actual_start), as does DECODER_SKIP=fill, which runs every layer. Other DECODER_SKIP values refuse a global_write_start above actual_start (ValueError).
 
 Model load (FIX.29, OWNER 2026-11-13 "LOAD THE MODEL ONLY ONCE"): ``load_model`` is the model's one load path; the
 runtime and the bring-up hook (bringup/hooks.py device_model: the ladder, determinism, the model's tests) both call it.
@@ -433,8 +433,12 @@ class DS41PrefillRuntime:
 
         # CC.1: the index top-k runs on the whole grid outside gather-hide regions and on their 11 x 10 compute grid
         # inside: every top-k of the warm-up builds both programs (whether a site runs in a region is runtime data)
-        with warm_topk_grids(self.mesh_device):
-            self._compile(kv_cache)
+        self.model.warming = True
+        try:
+            with warm_topk_grids(self.mesh_device):
+                self._compile(kv_cache)
+        finally:
+            self.model.warming = False
 
     def _compile(self, kv_cache: DS41KvCaches) -> None:
         from ..page_copy import on as pos_dynamic
@@ -448,7 +452,7 @@ class DS41PrefillRuntime:
                 chunks.append((c, 2 * c, None))
             tail = c * 5 // 16 // 32 * 32  # (a pulled-back last chunk's new rows: 1600 of 5120)
             if 2 * c + tail + 32 <= m and tail >= 64:
-                ws = 2 * c if self.model.skip_mode == "decode" else None
+                ws = 2 * c if self.model.takes_replay() else None
                 chunks.append((c + tail + 32, 2 * c + tail + 20, ws))  # (end 20 past a block: cap < end)
         from ..indexer import force_block_select
 
@@ -505,7 +509,7 @@ class DS41PrefillRuntime:
             from ..packed import GLUED_MAX
 
             slots = list(range(min(GLUED_MAX, int(kv_cache.contract.num_users))))
-            descs = list(warm_glued_chunks(c, slots, m, self.mesh_device, replay=self.model.skip_mode == "decode"))
+            descs = list(warm_glued_chunks(c, slots, m, self.mesh_device, replay=self.model.takes_replay()))
             # PB.BM: the first layout twice more, on the block path and on the plain one (both paths' programs)
             for n_, desc in enumerate(descs[:1] * 2 + descs):
                 ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]

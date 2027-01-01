@@ -883,7 +883,7 @@ TABLE = {
     ),
     "DECODER_SKIP": Setting(
         "off",
-        ("off", "exact", "replay128", "decode"),
+        ("off", "exact", "replay128", "decode", "fill"),
         "P.30 (owner 2026-11-03, the Causal Encoder-Decoder's decoder skip, arXiv 2609.19969; default off until the "
         "owner decides). off = every layer on every chunk (the caller's ``last`` is ignored). exact = on a chunk the "
         "caller marks not the request's last (TtDS41Model.begin_chunk(tokens, start, last=False)) layers 0-19 run in "
@@ -908,7 +908,10 @@ TABLE = {
         "Replay; no history-cache row below g is written: compressed KV, index keys, layer 20's caches; layer 20's KV "
         "head does not run on a chunk wholly below g); p >= g as today. Layers 0-19's window snapshot is written on "
         "every chunk; layers 20-39's never (decode recomputes their windows). The model's own callers (the ladder, "
-        "the profile: last unset) run every layer, as off; BRINGUP_CHUNK_LAST=0 times the skipped chunk",
+        "the profile: last unset) run every layer, as off; BRINGUP_CHUNK_LAST=0 times the skipped chunk. "
+        "fill = every layer on every chunk, as off, and a global_write_start above the chunk's start is an encoder "
+        "replay of every layer, as decode's: every layer's window snapshot is served, so decode replays nothing below "
+        "the cut",
     ),
     "WINDOW_KV_KEEP": Setting(
         "snapshot128",
