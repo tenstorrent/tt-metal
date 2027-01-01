@@ -49,6 +49,15 @@ class NumericChipNames(unittest.TestCase):
         got = [(c["pci"], c["tray"], c["ubb"], c["dev"]) for c in r["chips"].values()]
         self.assertEqual(got, [(None, None, None, "?"), (None, None, None, "?")])
 
+    def test_a_ccl_group_is_found_without_pci_addresses(self):
+        chips = [dict(metal=m, pci=None, mismatched=2, bad_parts=["h3"]) for m in (16, 24)]
+        rows = [
+            dict(event="setup", mesh=[1, 2], mesh_ids=[16, 24], chips=chips),
+            dict(event="verify", k=0, chips=dict(enumerate(chips))),
+        ]
+        groups = chunk_sched.ccl_groups(rows, chunk_sched.numeric(rows))
+        self.assertEqual(groups, [("the whole mesh", ["metal16", "metal24"])])
+
 
 if __name__ == "__main__":
     unittest.main()

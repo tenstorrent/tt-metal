@@ -687,7 +687,7 @@ def ccl_groups(rows, chips, skip=()):
     st = next((r for r in rows if r.get("event") == "setup" and r.get("mesh") and r.get("mesh_ids")), None)
     try:
         nr, nc = (int(x) for x in st["mesh"])
-        pci = {c["metal"]: c["pci"] for c in st.get("chips") or []}
+        pci = {c["metal"]: c.get("pci") or f"metal{c['metal']}" for c in st.get("chips") or []}  # the keys of numeric()
         pos = [pci.get(m) for m in st["mesh_ids"]]
     except (TypeError, ValueError, KeyError):
         return []
