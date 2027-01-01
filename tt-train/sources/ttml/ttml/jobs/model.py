@@ -104,11 +104,11 @@ def check_model_options(settings: ModelSettings, where: str = "training_config.s
     return _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
 
 
-def build_model_provider(settings: ModelSettings, mesh: MeshPlan) -> ModelProvider:
+def build_model_provider(
+    settings: ModelSettings, mesh: MeshPlan, where: str = "training_config.sft_config.model.options"
+) -> ModelProvider:
     """The provider ``settings.provider`` names, made with no device open and parsed ``settings.options``."""
-    parsed_options = _MODEL_PROVIDERS.validate_options(
-        settings.provider, settings.options, "training_config.sft_config.model.options"
-    )
+    parsed_options = _MODEL_PROVIDERS.validate_options(settings.provider, settings.options, where)
     return _MODEL_PROVIDERS.get(settings.provider)(replace(settings, options=parsed_options), mesh)
 
 

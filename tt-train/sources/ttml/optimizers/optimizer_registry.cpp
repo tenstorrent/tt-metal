@@ -96,15 +96,14 @@ std::vector<ParamGroup> resolve_param_groups(const YAML::Node& config, const ser
             if (!mod_node.IsScalar() || mod_node.IsNull()) {
                 throw std::invalid_argument("Every entry in param group 'modules' must be a string");
             }
-            try {
-                modules.push_back(mod_node.as<std::string>());
-            } catch (const YAML::BadConversion&) {
-                throw std::invalid_argument("Every entry in param group 'modules' must be a string");
-            }
+            modules.push_back(mod_node.as<std::string>());
         }
         group_modules.emplace_back(modules.begin(), modules.end());
         ParamGroup group;
         for (const auto& entry : group_config) {
+            if (!entry.first.IsScalar() || entry.first.IsNull()) {
+                throw std::invalid_argument("Param group option keys must be strings");
+            }
             const auto key = entry.first.as<std::string>();
             if (key == "modules") {
                 continue;
@@ -159,6 +158,9 @@ void reject_unknown_keys(
     }
     std::vector<std::string> unknown;
     for (const auto& entry : config) {
+        if (!entry.first.IsScalar() || entry.first.IsNull()) {
+            throw std::invalid_argument(fmt::format("Optimizer {} option keys must be strings", optimizer_name));
+        }
         const auto key = entry.first.as<std::string>();
         if (!allowed.contains(key)) {
             unknown.push_back(key);
@@ -179,24 +181,27 @@ void reject_unknown_keys(
 // The options every AdamW variant has. Keys missing from the YAML keep the config struct's own defaults.
 template <typename Config>
 Config parse_adamw_config(const YAML::Node& config) {
-    std::unordered_set<std::string> allowed = {
-        "type",
-        "lr",
-        "beta1",
-        "beta2",
-        "epsilon",
-        "weight_decay",
-        "amsgrad",
-        "param_groups",
-        "allow_empty_param_groups",
-    };
+    static const std::unordered_set<std::string> allowed = [] {
+        std::unordered_set<std::string> keys = {
+            "type",
+            "lr",
+            "beta1",
+            "beta2",
+            "epsilon",
+            "weight_decay",
+            "amsgrad",
+            "param_groups",
+            "allow_empty_param_groups",
+        };
+        if constexpr (requires(Config c) { c.stochastic_rounding; }) {
+            keys.insert("stochastic_rounding");
+        }
+        if constexpr (requires(Config c) { c.kahan_summation; }) {
+            keys.insert("kahan_summation");
+        }
+        return keys;
+    }();
     Config adamw_config;
-    if constexpr (requires { adamw_config.stochastic_rounding; }) {
-        allowed.insert("stochastic_rounding");
-    }
-    if constexpr (requires { adamw_config.kahan_summation; }) {
-        allowed.insert("kahan_summation");
-    }
     const auto optimizer_name = config["type"].as<std::string>("AdamW");
     reject_unknown_keys(config, allowed, optimizer_name);
     adamw_config.lr = read_option<float>(config, "lr", adamw_config.lr, optimizer_name);

@@ -344,6 +344,16 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
     if kind not in py_registry:
         opt_dict = dict(optimizer)
         _validate_cpp_optimizer_yaml(opt_dict, "training_config.optimizer")
+        raw_groups = opt_dict.get("param_groups")
+        if isinstance(raw_groups, list):
+            for idx, group in enumerate(raw_groups):
+                if isinstance(group, Mapping) and isinstance(group.get("modules"), list):
+                    for mod_idx, mod in enumerate(group["modules"]):
+                        if not isinstance(mod, str):
+                            raise ValueError(
+                                f"training_config.optimizer.param_groups[{idx}].modules[{mod_idx}]: "
+                                f"Every entry in param group 'modules' must be a string, got {type(mod).__name__}"
+                            )
         try:
             ttml.optimizers.create_optimizer(opt_dict, ttml.NamedParameters())
         except (ValueError, RuntimeError) as error:
@@ -353,7 +363,7 @@ def check_optimizer(optimizer: Mapping[str, Any]) -> None:
             raise ValueError(
                 f"training_config.optimizer: weight_decay_skip_1d is not supported by optimizer type {kind!r}"
             )
-        if "param_groups" in optimizer:
+        if optimizer.get("param_groups") is not None:
             raise ValueError(f"training_config.optimizer: param_groups is not supported by optimizer type {kind!r}")
 
 
@@ -452,11 +462,18 @@ def _multi_rank_active() -> bool:
     if ttnn.distributed_context_is_initialized():
         return int(ttnn.distributed_context_get_size()) > 1
     if os.environ.get("TT_METAL_MPI_INIT") != "never":
-        for var in ("OMPI_COMM_WORLD_SIZE", "PMIX_SIZE"):
+        for var, threshold in (
+            ("OMPI_COMM_WORLD_SIZE", 1),
+            ("PMIX_SIZE", 1),
+            ("SLURM_NTASKS", 1),
+            ("PMI_SIZE", 1),
+            ("OMPI_COMM_WORLD_RANK", 0),
+            ("PMIX_RANK", 0),
+        ):
             raw = os.environ.get(var)
             if raw is not None:
                 stripped = raw.strip()
-                if stripped.isascii() and stripped.isdigit() and int(stripped) > 1:
+                if stripped.isascii() and stripped.isdigit() and int(stripped) > threshold:
                     return True
     return False
 

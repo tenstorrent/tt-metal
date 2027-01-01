@@ -210,11 +210,29 @@ void py_module(nb::module_& m) {
                         "weight_decay_skip_1d was removed, use a param group with weight_decay: 0.0 instead "
                         "(see tt-train/configs/README.md)");
                 }
-                // They also have no param groups, so reject the key or it silently does nothing.
-                if (config.contains("param_groups")) {
+                // They also have no param groups, so reject non-null values or they silently do nothing.
+                if (config.contains("param_groups") && !config["param_groups"].is_none()) {
                     throw std::runtime_error("param_groups is not supported by optimizer type: " + type);
                 }
                 return py_registry[type.c_str()](config, std::move(params));
+            }
+            if (config.contains("param_groups") && (nb::isinstance<nb::list>(config["param_groups"]) ||
+                                                    nb::isinstance<nb::tuple>(config["param_groups"]))) {
+                for (nb::handle group_handle : config["param_groups"]) {
+                    if (!nb::isinstance<nb::dict>(group_handle)) {
+                        continue;
+                    }
+                    auto group = nb::borrow<nb::dict>(group_handle);
+                    if (!group.contains("modules") ||
+                        (!nb::isinstance<nb::list>(group["modules"]) && !nb::isinstance<nb::tuple>(group["modules"]))) {
+                        continue;
+                    }
+                    for (nb::handle mod_handle : group["modules"]) {
+                        if (!nb::isinstance<nb::str>(mod_handle)) {
+                            throw std::invalid_argument("Every entry in param group 'modules' must be a string");
+                        }
+                    }
+                }
             }
             return nb::cast(create_optimizer(ttml::nanobind::util::obj_to_yaml(config), std::move(params)));
         },

@@ -70,9 +70,11 @@ def check_dataset_options(settings: DataSettings, where: str = DATA_OPTIONS) -> 
     return _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
 
 
-def build_dataset_provider(settings: DataSettings, tokenizer: Any, max_sequence_length: int) -> DatasetProvider:
+def build_dataset_provider(
+    settings: DataSettings, tokenizer: Any, max_sequence_length: int, where: str = DATA_OPTIONS
+) -> DatasetProvider:
     """The provider ``settings.provider`` names, given its parsed ``Options`` block."""
-    parsed_options = _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, DATA_OPTIONS)
+    parsed_options = _DATASET_PROVIDERS.validate_options(settings.provider, settings.options, where)
     return _DATASET_PROVIDERS.get(settings.provider)(parsed_options, tokenizer, max_sequence_length)
 
 

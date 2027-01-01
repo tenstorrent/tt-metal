@@ -179,6 +179,14 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
             {"type": "AdamW", "param_groups": [{"modules": [None]}]},
             r"Every entry in param group 'modules' must be a string",
         ),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [0]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
+        (
+            {"type": "AdamW", "param_groups": [{"modules": [True]}]},
+            r"Every entry in param group 'modules' must be a string",
+        ),
     ],
     ids=[
         "adamw_lr_str",
@@ -194,6 +202,8 @@ def test_builtin_optimizers_reject_unknown_top_level_keys(config, bad_key, expec
         "param_groups_scalar",
         "param_groups_non_map_entry",
         "param_groups_null_module_elem",
+        "param_groups_int_module_elem",
+        "param_groups_bool_module_elem",
     ],
 )
 def test_builtin_optimizers_reject_invalid_option_types(config, pattern, expect_error):

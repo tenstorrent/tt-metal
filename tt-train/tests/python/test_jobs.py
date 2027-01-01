@@ -405,7 +405,26 @@ def test_multi_rank_context_and_mpi_env_are_refused(monkeypatch, expect_error):
 
     monkeypatch.setattr(ttnn, "distributed_context_is_initialized", lambda: False)
     monkeypatch.delenv("TT_METAL_MPI_INIT", raising=False)
+    for var in (
+        "OMPI_COMM_WORLD_SIZE",
+        "PMIX_SIZE",
+        "SLURM_NTASKS",
+        "PMI_SIZE",
+        "OMPI_COMM_WORLD_RANK",
+        "PMIX_RANK",
+    ):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    with expect_error(ValueError, "multi-rank distributed context"):
+        read_config(job_config(), has_dataset=True)
+    monkeypatch.delenv("OMPI_COMM_WORLD_SIZE")
+    # srun --mpi=pmix -n 2 sets PMIX_RANK + SLURM_NTASKS without PMIX_SIZE: refuse both rank 0 and rank 1.
+    monkeypatch.setenv("PMIX_RANK", "0")
+    monkeypatch.setenv("SLURM_NTASKS", "2")
+    with expect_error(ValueError, "multi-rank distributed context"):
+        read_config(job_config(), has_dataset=True)
+    monkeypatch.delenv("SLURM_NTASKS")
+    monkeypatch.setenv("PMIX_RANK", "1")
     with expect_error(ValueError, "multi-rank distributed context"):
         read_config(job_config(), has_dataset=True)
     monkeypatch.setenv("TT_METAL_MPI_INIT", "never")
@@ -561,7 +580,16 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
     refused_before_device(cfg_qwen_place, ValueError, "only supported for 'llama' models", expect_error)
     monkeypatch.undo()
 
-    # Python-registered optimizers reject unsupported param_groups / weight_decay_skip_1d right in read_config().
+    # Non-string entries inside param_groups[*].modules are rejected pre-device (not coerced to "0"/"true").
+    for bad_mod in (0, True):
+        with expect_error(ValueError, "must be a string"):
+            read_config(
+                job_config(hf_dir, optimizer={"type": "AdamW", "param_groups": [{"modules": [bad_mod]}]}),
+                has_dataset=True,
+            )
+
+    # Python-registered optimizers reject unsupported param_groups / weight_decay_skip_1d right in read_config(),
+    # while treating param_groups: None as unset (matching built-in C++ optimizers).
     py_reg = getattr(ttml.optimizers, "_py_optimizer_registry", {})
     ttml.optimizers.register_optimizer("_JobsTestPyOpt", lambda cfg, params: None)
     try:
@@ -571,6 +599,9 @@ def test_pre_device_checks_refuse_missing_model_bad_providers_tp_and_batch_split
         ]:
             with expect_error(ValueError, pat):
                 read_config(job_config(hf_dir, optimizer=bad_py_opt), has_dataset=True)
+        assert read_config(
+            job_config(hf_dir, optimizer={"type": "_JobsTestPyOpt", "param_groups": None}), has_dataset=True
+        ).optimizer == {"type": "_JobsTestPyOpt", "param_groups": None}
     finally:
         py_reg.pop("_JobsTestPyOpt", None)
 
