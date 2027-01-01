@@ -28,6 +28,8 @@ from concurrent.futures import ThreadPoolExecutor
 import numpy as np
 import torch
 
+from models.demos.deepseek_v41_flash_d_p.reference.ngram import NO_ROW
+
 BLOCK = 32  # fp8 block (32 x 32) and fp4 / engram scale group (32 along the row)
 _DTYPES = {
     "F8_E4M3": torch.float8_e4m3fn,
@@ -187,10 +189,11 @@ class EngramTable:
         """ids [...] int64 -> rows [..., dim] fp32 (bf16-exact): fp8 value times its group's scale, as the inference
         ParallelEngramEmbedding computes it (then casts to bf16, which keeps every value)."""
         flat = ids.reshape(-1)
-        assert int(flat.min()) >= 0 and int(flat.max()) < self.num_rows, "engram row out of range"
+        assert int(flat.min()) >= NO_ROW and int(flat.max()) < self.num_rows, "engram row out of range"
         order = torch.argsort(flat)  # sorted reads: neighbouring rows share pages
-        w = torch.empty(flat.numel(), self.dim, dtype=torch.uint8)
-        s = torch.empty(flat.numel(), self.scale.shape[1], dtype=torch.uint8)
+        order = order[int((flat == NO_ROW).sum()) :]
+        w = torch.zeros(flat.numel(), self.dim, dtype=torch.uint8)
+        s = torch.zeros(flat.numel(), self.scale.shape[1], dtype=torch.uint8)
         w[order] = self.weight[flat[order]]
         s[order] = self.scale[flat[order]]
         v = w.view(torch.float8_e4m3fn).float().view(flat.numel(), -1, BLOCK)

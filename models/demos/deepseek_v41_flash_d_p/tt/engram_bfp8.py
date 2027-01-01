@@ -226,6 +226,9 @@ def _hash_kernel():
                 j = tail_len - shift + t  # (position in [tail | token_map[ids]])
                 src = tail[j] if j < tail_len else token_map[ids[j - tail_len]]
                 if src == dead:
+                    if shift == 0:  # (a dead position: NO_ROW)
+                        out[t, :] = -1
+                        break
                     blocked = True
                 tok = pad_id if blocked else src
                 prod = tok * mult[shift]  # (int64, wraps as torch's int64 multiply)
@@ -292,7 +295,7 @@ def _tile_chips_kernel():
         bad = 0
         for t in numba.prange(min(valid, s)):  # (the range check the reference path does with h.min / h.max)
             for j in range(slots):
-                if ids[t, j] < 0 or ids[t, j] >= packed.shape[0]:
+                if ids[t, j] < -1 or ids[t, j] >= packed.shape[0]:
                     bad += 1
         if bad:
             return bad

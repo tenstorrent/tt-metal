@@ -414,7 +414,8 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_start,
     const std::optional<Tensor>& actual_end,
     uint32_t split,
-    const std::optional<Tensor>& metadata) {
+    const std::optional<Tensor>& metadata,
+    const std::optional<Tensor>& router_bias) {
     ZoneScopedN("moe_head: entry");
     using namespace moe_head_entry_detail;
     TT_FATAL(
@@ -430,6 +431,9 @@ MoEHeadOutputs moe_head(
         .arena = arena ? *arena : default_arena(resources, setup),
         .split = split};
     auto inputs = call_inputs(setup, x, weights);
+    if (router_bias) {
+        inputs.router_bias = *router_bias;
+    }
     inputs.actual_start = actual_start;
     inputs.metadata = metadata;
     inputs.actual_end = actual_end;

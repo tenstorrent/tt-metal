@@ -736,6 +736,8 @@ class TtDS41Block:
             pk = ctx.extra.get("packed")
             span = None if pk is None else pk.moe_span
             kw = {} if span is None else {"span": span}
+            if self.model.image_mask is not None:
+                kw["image_mask"] = self.model.image_mask
             if ctx.extra.pop("ffn_fed", False):  # FFN_FEED=on (P.36): attn_residual's pass wrote the head's x
                 return self.moe_block(x, fed=True, **kw)
             return self.moe_block(x, **kw)
@@ -1128,6 +1130,8 @@ class TtDS41Model:
         )
         self._pf_start = None
         self._sg_start = None  # GS.1 (SINGLE_GATHER_ENGINE): the single chunk's start until its first executed layer
+        self.image_spans, self.image_mask, self._splice_now = [], None, False  # (set_images)
+        self._image_splice = self._image_mask_buf = None  # (made at the first chunk with images)
         self._packed = None  # PB.3 (PACKED=on): the running packed chunk (tt/packed_device.PackedChunk), else None
         self._kpf_start = None  # P.76 (INDEX_K_SOURCE=served): the chunk's start until prefetch_index_keys ran
         # embedding: [V, H/TP] bf16 ROW_MAJOR per chip (the chip's hidden columns), replicated over SP
@@ -1349,6 +1353,28 @@ class TtDS41Model:
         self, max_seq: int, slabs: dict | None = None, keep_history: bool = True, keep: str | None = None
     ) -> DS41DeviceState:
         return DS41DeviceState(self, max_seq, slabs=slabs, keep_history=keep_history, keep=keep)
+
+    def set_images(self, images, start: int, end: int) -> None:
+        """This chunk's images (tt/image_tokens.ChunkImages; None: none), before embed. Holds until the next call."""
+        from .image_tokens import ImageSplice, clip_spans
+
+        spans = clip_spans(images.refs, start, end) if images is not None else []
+        self.mask_images(spans, start)
+        self._splice_now = bool(spans)
+        if spans:
+            if self._image_splice is None:
+                self._image_splice = ImageSplice(self.mesh, self.cfg.dim, self.chunk)
+            self._image_splice.stage(images.refs, images.rows_of, start, end)
+
+    def mask_images(self, spans, start: int) -> None:
+        """The chunk's image positions for the router (image_mask, None without any)."""
+        from .image_tokens import ImageMask
+
+        self.image_spans, self.image_mask = spans, None
+        if spans:
+            if self._image_mask_buf is None:
+                self._image_mask_buf = ImageMask(self.mesh, self.chunk)
+            self.image_mask = self._image_mask_buf.write(spans, start)
 
     def begin_chunk(
         self,
@@ -2214,6 +2240,12 @@ class TtDS41Model:
     def _embed_rest(self, e) -> DevH:
         rows, w = self.chunk // self.sp, self.cfg.dim // self.tp
         e4 = ttnn.reshape(e, [1, 1, rows, w], sub_core_grids=sub_cores(e))
+        if self._splice_now:
+            spliced = self._image_splice.apply(e4)
+            dealloc(e4)
+            if e.is_allocated():
+                dealloc(e)
+            e = e4 = spliced
         # OWN_ROWS (P.23): the chip's own rows, whole hidden (one all_to_all over TP a chunk)
         er = cols_to_rows(self.mesh, e4)
         if er is not e4:
@@ -2299,6 +2331,7 @@ class TtDS41Model:
             for c in ts.window.values():
                 c.truncate(dec)
             x = self._to_tail(h, dec - start, end - dec)
+            tail.mask_images([(max(a, dec), b) for a, b in self.image_spans if b > dec], dec)
             out = tail.blocks[i](x, dec, ts, end)
         else:
             assert (

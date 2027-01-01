@@ -187,6 +187,7 @@ struct HashArgs {
 };
 
 constexpr int64_t kHashBlock = 256;
+constexpr int64_t kNoRow = -1;  // (reference/ngram.NO_ROW)
 
 // engram_bfp8._hash_kernel: per position the rolling XOR of tok * mult[shift] (int64 multiply wrapping), the
 // remainder with Python's sign rule (the divisor's sign), plus the (n, head) offset. Returns ids outside the vocab;
@@ -214,6 +215,10 @@ int64_t hash_block(const HashArgs& a, int64_t blk, std::atomic<int64_t>& bad_row
                 }
             }
             if (src == a.dead) {
+                if (shift == 0) {  // (a dead position: an image token - no row, so zeros)
+                    std::fill_n(a.out + t * width, width, kNoRow);
+                    break;
+                }
                 blocked = true;
             }
             const int64_t tok = blocked ? a.pad_id : src;
@@ -308,7 +313,7 @@ int64_t count_bad(const TileArgs& a, int threads) {
         const int64_t e = std::min(n, (b + 1) * 1024) * a.slots;
         int64_t c = 0;
         for (int64_t i = b * 1024 * a.slots; i < e; ++i) {
-            c += (a.ids[i] < 0) | (a.ids[i] >= a.num_rows);
+            c += (a.ids[i] < kNoRow) | (a.ids[i] >= a.num_rows);
         }
         if (c) {
             bad += c;
