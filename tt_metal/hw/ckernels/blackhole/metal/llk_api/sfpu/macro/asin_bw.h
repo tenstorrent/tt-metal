@@ -36,9 +36,6 @@ private:
     // One vector per trip of the rolled vector loop, and the face loop rolled.
     static constexpr EltwiseOptions::Struct options = EltwiseOptions().unroll_vectors(0).create();
 
-    /// 1 - x * x.
-    [[gnu::always_inline]] static sfpi::vFloat one_minus_square(const sfpi::vFloat x) { return -x * x + 1.0f; }
-
 public:
     /**
      * @brief Reset the SFPU config and the read/write counters for @ref execute.
@@ -91,9 +88,11 @@ public:
                     using sfpi::vFloat;
                     using sfpi::vInt;
                     using sfpi::vUInt;
+                    // q is kept for the domain checks below.
+                    const vFloat x = x_in;
+                    const vFloat q = -x * x + 1.0f;
                     vFloat factor;
                     {
-                        const vFloat q = one_minus_square(x_in);
                         const vInt shifted = sfpi::as<vInt>(sfpi::as<vUInt>(q) >> 1);
                         vFloat y = sfpi::as<vFloat>(seed - shifted);
                         const vFloat c = -y * (q * y);
@@ -107,17 +106,14 @@ public:
                     v_if(sfpi::is_nan(g)) { g = quiet_nan; }
                     v_endif;
                     vFloat result = sfpi::convert<sfpi::vFloat16b>(g * factor, sfpi::RoundMode::Nearest);
-                    {
-                        const vFloat q = one_minus_square(x_in);
-                        v_if(q < 0.0f) { result = quiet_nan; }
-                        v_endif;
-                        v_if(sfpi::setsgn(q, 0) == 0.0f) {
-                            result = sfpi::copysgn(pole, g);
-                            v_if(sfpi::setsgn(g, 0) == 0.0f) { result = quiet_nan; }
-                            v_endif;
-                        }
+                    v_if(q < 0.0f) { result = quiet_nan; }
+                    v_endif;
+                    v_if(sfpi::setsgn(q, 0) == 0.0f) {
+                        result = sfpi::copysgn(pole, g);
+                        v_if(sfpi::setsgn(g, 0) == 0.0f) { result = quiet_nan; }
                         v_endif;
                     }
+                    v_endif;
                     // An infinite or NaN x, by its Dest word.
                     const vUInt raw = x_in.mode<sfpi::DataLayout::U16>();
                     v_if((raw & exponent_mask) == dest_bf16_exponent) { result = quiet_nan; }
