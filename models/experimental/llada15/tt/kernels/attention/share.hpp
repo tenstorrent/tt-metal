@@ -51,6 +51,10 @@ public:
             noc_async_write_multicast(l1, get_noc_multicast_addr(x0_, y0_, x1_, y1_, l1), bytes, others_);
             noc_async_writes_flushed();  // the last part's semaphore value has left too
             *sem(ready_) = part + 1;
+            // Read it back: only then is the store sure to land before the NoC takes the word. The others would wait
+            // forever for an old value.
+            while (*sem(ready_) != part + 1) {
+            }
             noc_semaphore_set_multicast(ready_, get_noc_multicast_addr(x0_, y0_, x1_, y1_, ready_), others_);
         } else {
             noc_semaphore_wait_min(sem(ready_), part + 1);

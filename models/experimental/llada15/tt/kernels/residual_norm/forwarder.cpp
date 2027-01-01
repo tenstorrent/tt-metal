@@ -90,6 +90,10 @@ void kernel_main() {
     noc_async_writes_flushed();
     const uint32_t flag = get_semaphore(GATHERED);
     noc_semaphore_set(word(flag), 1);
+    // Read it back: only then is the store sure to land before the NoC takes the word. The group would wait forever for
+    // an old value.
+    while (*word(flag) != 1) {
+    }
     noc_semaphore_set_multicast(flag, get_noc_multicast_addr(x0, y0, x1, y1, flag), receivers);
     fabric.close_start();
     noc_async_write_barrier();
