@@ -168,19 +168,23 @@ class MiniMaxH3AdaLayerNormOut(Module):
 
 
 class H3Carry(NamedTuple):
-    """What `prologue` hands the later pieces of a forward (the block stack and `epilogue`)."""
+    """What `prologue` hands the later pieces of a forward: the block stack's inputs besides the hidden state
+    (`run_blocks` passes them to `_block_range`) and `epilogue`'s."""
 
-    # `_block_range`'s arguments after `hidden`, as `run_blocks` passes them.
-    stack_args: tuple
-    stack_kwargs: dict
+    logical_n: ttnn.Tensor
+    temb: ttnn.Tensor
+    adaln_indices: ttnn.Tensor
+    rope_cos: ttnn.Tensor
+    rope_sin: ttnn.Tensor
+    eye: ttnn.Tensor
+    adaln_tile_map: ttnn.Tensor | None
+    adaln_expanded_indices: ttnn.Tensor | None
+    modulation_row_indices: ttnn.Tensor | None
+    # The block loop's trace: one per `(pad_to, tile-row map present)`.
     trace_key: tuple
     timestep_idx: ttnn.Tensor
     video_out_indices: ttnn.Tensor
     audio_out_indices: ttnn.Tensor
-
-    @property
-    def temb(self) -> ttnn.Tensor:
-        return self.stack_args[1]
 
 
 def _as_indices(t: ttnn.Tensor) -> ttnn.Tensor:
@@ -622,19 +626,15 @@ class MiniMaxH3Transformer3DModel(Module):
         eye = eye_state.value
 
         carry = H3Carry(
-            stack_args=(logical_n, temb, adaln_idx, rope_cos, rope_sin),
-            stack_kwargs={
-                "eye": eye,
-                "adaln_tile_map": adaln_tile_map,
-                "adaln_expanded_indices": (
-                    _as_indices(adaln_expanded_indices) if adaln_expanded_indices is not None else None
-                ),
-                **(
-                    {}
-                    if modulation_row_indices is None
-                    else {"modulation_row_indices": _as_indices(modulation_row_indices)}
-                ),
-            },
+            logical_n=logical_n,
+            temb=temb,
+            adaln_indices=adaln_idx,
+            rope_cos=rope_cos,
+            rope_sin=rope_sin,
+            eye=eye,
+            adaln_tile_map=adaln_tile_map,
+            adaln_expanded_indices=_as_indices(adaln_expanded_indices) if adaln_expanded_indices is not None else None,
+            modulation_row_indices=_as_indices(modulation_row_indices) if modulation_row_indices is not None else None,
             trace_key=(pad_to, adaln_tile_map is not None),
             timestep_idx=timestep_idx,
             video_out_indices=video_out_indices,
@@ -741,7 +741,23 @@ class MiniMaxH3Transformer3DModel(Module):
         runs in: `forward` takes every block, as one trace with `traced`, and a step cache takes its ranges untraced
         (`dbcache_runner.CachedTransformer`, `step_cache_minimax_h3`)."""
         hidden = self._block_range(
-            start, end, hidden, *carry.stack_args, **carry.stack_kwargs, traced=traced, tracer_trace_key=carry.trace_key
+            start,
+            end,
+            hidden,
+            carry.logical_n,
+            carry.temb,
+            carry.adaln_indices,
+            carry.rope_cos,
+            carry.rope_sin,
+            eye=carry.eye,
+            adaln_tile_map=carry.adaln_tile_map,
+            adaln_expanded_indices=carry.adaln_expanded_indices,
+            # Passed only when given, as the forward's inputs pass it: a trace's keyword set is fixed at capture.
+            **(
+                {} if carry.modulation_row_indices is None else {"modulation_row_indices": carry.modulation_row_indices}
+            ),
+            traced=traced,
+            tracer_trace_key=carry.trace_key,
         )
         if end < self.num_blocks:
             # A block's output may sit in a CCL ping-pong buffer that the later blocks write again.
