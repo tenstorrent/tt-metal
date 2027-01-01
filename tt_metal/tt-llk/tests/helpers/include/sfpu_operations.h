@@ -77,6 +77,7 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp.h"
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
+#include "llk_sfpu/ckernel_sfpu_logit_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
@@ -193,7 +194,6 @@
 #include "llk_sfpu/ckernel_sfpu_log2_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_log_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_log_sigmoid_bw_bf16.h"
-#include "llk_sfpu/ckernel_sfpu_logit_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_multigammaln_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_reciprocal_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_relu6_bw_bf16.h"
@@ -232,7 +232,6 @@
     X(LOG1P_BW, log1p)               \
     X(LOG2_BW, log2)                 \
     X(LOG_SIGMOID_BW, log_sigmoid)   \
-    X(LOGIT_BW, logit)               \
     X(MULTIGAMMALN_BW, multigammaln) \
     X(RECIPROCAL_BW, reciprocal)     \
     X(RELU_BW, relu)                 \
@@ -2034,6 +2033,11 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // gcd_init records the per-iteration REPLAY buffer used by the binary-GCD loop.
         SFPU_BINARY_INIT_FN_NO_ARGS(add1, sfpu::calculate_sfpu_gcd_init);
     }
+    else if constexpr (BINOP == BinaryOp::LOGIT_BW)
+    {
+        // logit_bw_tile_init().
+        SFPU_UNARY_INIT(unused);
+    }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
     {
@@ -2574,6 +2578,15 @@ void call_binary_sfpu_operation(
     {
         // int32 gcd via the binary-GCD REPLAY loop recorded in gcd_init.
         SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_gcd, (PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::LOGIT_BW)
+    {
+        // logit_bw_tile(idst): one call per tile reads x from tile idst and grad from the tile after it, and
+        // writes grad * logit'(x) over x, whatever vector_mode is.
+        static_assert(!DST_ACCUM_MODE, "logit_bw_tile evaluates a BF16 Dest");
+        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "logit_bw: x at in0, grad at in0 + 1, result in place");
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_logit_bw_bf16, (WHOLE_TILE_ITERATIONS), dst_index_in0, VectorMode::None);
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (is_bw_bf16_binop(BINOP))
