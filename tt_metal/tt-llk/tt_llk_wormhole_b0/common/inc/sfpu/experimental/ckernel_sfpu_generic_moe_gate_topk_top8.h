@@ -36,8 +36,6 @@ inline void _generic_moe_gate_top8_rebuild_and_merge_16x8_to_8x8_()
 inline void _generic_moe_gate_top8_merge_instances_()
 {
     TTI_SFPCONFIG(0, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     // Wormhole has no SFPSHFT2 SHFLROR1 interlock: no instruction here reads the previous SHFLROR1 destination on the next
     // cycle (Wormhole ISA, SFPSHFT2 instruction scheduling), so the chain needs no SFPNOP.
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
@@ -46,13 +44,9 @@ inline void _generic_moe_gate_top8_merge_instances_()
     TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     _generic_moe_gate_top8_rebuild_and_merge_16x8_to_8x8_();
 
     TTI_SFPCONFIG(0, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
@@ -63,13 +57,9 @@ inline void _generic_moe_gate_top8_merge_instances_()
     TTI_SFPSHFT2(0, p_sfpu::LREG6, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG7, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     _generic_moe_gate_top8_rebuild_and_merge_16x8_to_8x8_();
 
     TTI_SFPCONFIG(0, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
@@ -88,21 +78,15 @@ inline void _generic_moe_gate_top8_merge_instances_()
     TTI_SFPSHFT2(0, p_sfpu::LREG6, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG7, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     _generic_moe_gate_top8_rebuild_and_merge_16x8_to_8x8_();
 
     TTI_SFPCONFIG(0, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
 
     TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
 }
 
 template <int num_selected_experts, bool full_sort>

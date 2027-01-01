@@ -84,27 +84,29 @@ inline void _generic_moe_gate_top16_store_16_rows_reverse_()
     TTI_SFPSTORE(p_sfpu::LREG7, InstrModLoadStore::HI16_ONLY, ADDR_MOD_3, generic_moe_gate_scores_tile + 0 + offset);
 }
 
-inline void _generic_moe_gate_top16_shift_left_once_()
+template <std::uint32_t lane_shifts>
+inline void _generic_moe_gate_top16_shift_left_()
 {
     // Index tracking must be disabled for SHFT2, so shift value and
     // score/index LREGs explicitly before restoring tracking.
+    // Only SFPSWAP needs tracking, so it stays off across all shifts.
     TTI_SFPCONFIG(0, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
-    // Wormhole has no SFPSHFT2 SHFLROR1 interlock: no instruction here reads the previous SHFLROR1 destination on the next
-    // cycle (Wormhole ISA, SFPSHFT2 instruction scheduling), so the chain needs no SFPNOP.
-    TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+#pragma GCC unroll 4
+    for (std::uint32_t shift = 0; shift < lane_shifts; ++shift)
+    {
+        // Wormhole has no SFPSHFT2 SHFLROR1 interlock: no instruction here reads the previous SHFLROR1 destination on the
+        // next cycle (Wormhole ISA, SFPSHFT2 instruction scheduling), so the chain needs no SFPNOP.
+        TTI_SFPSHFT2(0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG2, p_sfpu::LREG2, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG3, p_sfpu::LREG3, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
 
-    TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG6, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
-    TTI_SFPSHFT2(0, p_sfpu::LREG7, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG6, p_sfpu::LREG6, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+        TTI_SFPSHFT2(0, p_sfpu::LREG7, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SUBVEC_SHFLROR1);
+    }
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
 }
 
 template <std::uint32_t offset>
@@ -142,11 +144,7 @@ inline void _generic_moe_gate_top16_reduce_lanes_()
     _generic_moe_gate_top16_bitonic16_directional_<0>();
     _generic_moe_gate_store_16_rows_even_odd_split_<0>();
 
-#pragma GCC unroll 4
-    for (std::uint32_t shift = 0; shift < lane_shifts; ++shift)
-    {
-        _generic_moe_gate_top16_shift_left_once_();
-    }
+    _generic_moe_gate_top16_shift_left_<lane_shifts>();
     // Horizontal shifts preserve row order; reverse the descending run
     // into the ascending half required by the bitonic merge.
     _generic_moe_gate_top16_reverse_sort_order_();
@@ -261,7 +259,7 @@ inline void _generic_moe_gate_top16_merge_instances_()
     _generic_moe_gate_top16_reduce_lanes_<4, false>();
 
     // Move the final surviving lane into output column 0.
-    _generic_moe_gate_top16_shift_left_once_();
+    _generic_moe_gate_top16_shift_left_<1 /*lane_shifts*/>();
     _generic_moe_gate_top16_store_outputs_();
 }
 

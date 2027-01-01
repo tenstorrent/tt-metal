@@ -215,9 +215,6 @@ inline void _generic_moe_gate_normalize_(std::uint32_t eps, std::uint32_t scale,
     TTI_SFPNOP;
 
     TTI_SFPCONFIG(0, 0xF, 1);
-    // Two SFPNOPs after each LaneConfig write, as in WH ckernel_sfpu_topk.h; the required count is unverified on WH.
-    TTI_SFPNOP;
-    TTI_SFPNOP;
     sfpi::vFloat l0          = sfpi::l_reg[sfpi::LRegs::LReg0];
     sfpi::vFloat eps_value   = Converter::as_float(eps);
     l0                       = l0 + eps_value;
@@ -421,9 +418,9 @@ inline void _generic_moe_gate_topk_(std::uint32_t eps, std::uint32_t scale, std:
         _topk_moe_generate_indices_<padded_num_total_experts>();
     }
     _generic_moe_gate_pad_bias_tail_<num_total_experts, padded_num_total_experts>();
+    // No SFPNOP after the LaneConfig writes: Wormhole needs one only when a DISABLE_BACKDOOR_LOAD change affects the
+    // next instruction (ISA, SFPCONFIG instruction scheduling), and no write here is followed by one with VD >= 12.
     TTI_SFPCONFIG(0x4, 0xF, 1);
-    TTI_SFPNOP;
-    TTI_SFPNOP;
 
     if constexpr (num_selected_experts > 8)
     {
