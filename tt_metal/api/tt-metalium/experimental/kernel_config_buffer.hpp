@@ -84,7 +84,7 @@ using KernelConfigBufferAddresses =
 // Every Tensix core with kernels on this host's devices needs an address, and no other core of those devices may have
 // one. Addresses for devices of other hosts are skipped, and addresses for a device that runs none of the workload's
 // programs are refused. Throws, naming what holds the range, when a shard's range is not free, and then allocates
-// nothing.
+// nothing. Only the host whose device refuses a shard throws; the other hosts keep their shards.
 KernelConfigBuffer CreateKernelConfigBuffer(
     distributed::MeshDevice& device, distributed::MeshWorkload& workload, const KernelConfigBufferAddresses& addresses);
 

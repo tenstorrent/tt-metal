@@ -1009,6 +1009,9 @@ std::array<bool, 2> place_on_both_coowners(
     BufferType buffer_type = BufferType::L1) {
     SimulatedCoOwners owners;
     const std::vector<int> ranks{0, 1};
+    const bool per_core_allocation = per_core::is_per_core_allocation(args[0]);
+    const std::string refusal =
+        fmt::format("Cannot allocate {}{}", per_core_allocation ? "per-core " : "", enchantum::to_string(buffer_type));
     std::array<bool, 2> placed{};
     std::array<std::string, 2> errors;
     auto place = [&](int rank) {
@@ -1017,8 +1020,15 @@ std::array<bool, 2> place_on_both_coowners(
         const distributed::DeviceLocalBufferConfig config{
             .page_size = kPage, .buffer_type = buffer_type, .sharding_args = args[rank]};
         try {
-            placed[rank] = distributed::allocate_lockstep_backing_buffer(
-                               *meshes[rank], config, kPage * num_pages, &coowners) != nullptr;
+            if (per_core_allocation) {
+                placed[rank] =
+                    !distributed::allocate_per_core_device_buffers(
+                         *meshes[rank], config, kPage * num_pages, BufferImpl::allocate_unique_id(), &coowners)
+                         .empty();
+            } else {
+                placed[rank] = distributed::allocate_lockstep_backing_buffer(
+                                   *meshes[rank], config, kPage * num_pages, &coowners) != nullptr;
+            }
         } catch (const std::exception& e) {
             errors[rank] = e.what();
         }
@@ -1031,8 +1041,7 @@ std::array<bool, 2> place_on_both_coowners(
     for (int rank : ranks) {
         EXPECT_EQ(owners.returned(rank), 1) << "co-owner " << rank;
         if (!errors[rank].empty()) {
-            EXPECT_TRUE(contains(errors[rank], fmt::format("Cannot allocate {}", enchantum::to_string(buffer_type))))
-                << "co-owner " << rank << ": " << errors[rank];
+            EXPECT_TRUE(contains(errors[rank], refusal)) << "co-owner " << rank << ": " << errors[rank];
         }
     }
     return placed;
@@ -1097,6 +1106,36 @@ TEST_F(AddressedAllocationTest, CoOwnersAgreeOnAPlacementAtAGivenAddress) {
         addressed::set_allocation_address(range_lockstep, address);
         EXPECT_EQ(place_on_both_coowners(meshes, range_lockstep, 2), both);
     }
+}
+
+// Co-owners agree on a per-core placement at given addresses as on a lockstep one: a core taken on one of them refuses
+// it on both and leaves nothing placed, as do requests for different addresses.
+TEST_F(AddressedAllocationTest, CoOwnersAgreeOnAPerCorePlacementAtGivenAddresses) {
+    if (this->devices_.size() < 2) {
+        GTEST_SKIP() << "Needs two devices, one for each simulated co-owner";
+    }
+    const std::array<distributed::MeshDevice*, 2> meshes{this->devices_[0].get(), this->devices_[1].get()};
+    const std::array<IDevice*, 2> devices{meshes[0]->impl().get_devices()[0], meshes[1]->impl().get_devices()[0]};
+    const DeviceAddr base = free_l1(devices[0], 2);
+    ASSERT_EQ(free_l1(devices[1], 2), base);
+    const auto request = [&](DeviceAddr on_core0, DeviceAddr on_core1) {
+        auto args = two_core_args(/*per_core_allocation=*/true);
+        addressed::set_per_core_allocation_addresses(args, {{kCore0, on_core0}, {kCore1, on_core1}});
+        return args;
+    };
+    const BufferShardingArgs args = request(base, base + kPage);
+    const std::array<bool, 2> neither{false, false};
+    const std::array<bool, 2> both{true, true};
+
+    for (IDevice* device : devices) {
+        auto held = per_core_l1_at(device, kCore1, base + kPage);
+        EXPECT_EQ(place_on_both_coowners(meshes, args, 2), neither);
+    }
+    EXPECT_EQ(
+        place_on_both_coowners(meshes, std::array<BufferShardingArgs, 2>{args, request(base + kPage, base)}, 2),
+        neither);
+    // Nothing the refusals placed is left.
+    EXPECT_EQ(place_on_both_coowners(meshes, args, 2), both);
 }
 
 // Co-owners agree on a DRAM placement at a given address as on an L1 one: DRAM one of them holds on its device refuses

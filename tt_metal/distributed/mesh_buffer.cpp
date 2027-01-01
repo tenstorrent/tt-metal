@@ -35,9 +35,11 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 namespace per_core_allocation = tt::tt_metal::experimental::per_core_allocation;
@@ -220,6 +222,78 @@ std::mutex& lazy_device_buffer_mutex(const MeshBuffer* mesh_buffer) {
     return mutexes[(key * 0x9E3779B97F4A7C15ULL) >> (64 - kNumMutexBits)];
 }
 
+// The ranks that share `mesh_device`'s devices, or nullopt when this rank drives all of them.
+std::optional<MeshCoOwners> coowners_of(const MeshDevice& mesh_device) {
+    const auto& ranks = mesh_device.impl().coowner_ranks();
+    if (ranks.empty()) {
+        return std::nullopt;
+    }
+    return MeshCoOwners{ranks, *mesh_device.impl().coowner_context()};
+}
+
+// Ends a placement at caller-given addresses on a co-owned mesh. Each co-owner sees only the devices it drives, so each
+// places its part against what they hold, and the co-owners keep it only if every one of them placed the same request:
+// the same answer on every rank, for the union of their devices. Called with this rank's part placed, or with the
+// `error` that refused it. Throws on every co-owner unless all keep it, and the caller then frees its part before any
+// later collective. `requested` is equal on two ranks when they ask for the same addresses; with
+// `requested_is_address` it is the one address each asks for. No CrossAllocatorPlacement may be held here: a rank that
+// waits for another must not hold up this process's other placements.
+void require_every_coowner_placed(
+    const MeshCoOwners& coowners,
+    const std::string& what,
+    uint64_t requested,
+    bool requested_is_address,
+    const std::exception_ptr& error) {
+    const auto num_ranks = static_cast<size_t>(*coowners.context.size());
+    // Each rank's {placed, requested}.
+    std::array<uint64_t, 2> vote{error == nullptr, requested};
+    std::vector<uint64_t> votes(vote.size() * num_ranks, 0);
+    coowners.context.all_gather(ttsl::Span<uint64_t>(vote), ttsl::Span<uint64_t>(votes));
+    std::string refused;
+    std::string elsewhere;
+    for (size_t index = 0; index < num_ranks; index++) {
+        const int rank = index < coowners.ranks.size() ? coowners.ranks[index] : static_cast<int>(index);
+        if (votes[2 * index] == 0) {
+            refused += fmt::format("{}{}", refused.empty() ? "" : ", ", rank);
+        }
+        if (votes[2 * index + 1] != requested) {
+            elsewhere += fmt::format("{}{}", elsewhere.empty() ? "" : ", ", rank);
+            if (requested_is_address) {
+                elsewhere += fmt::format(" (at {:#x})", votes[2 * index + 1]);
+            }
+        }
+    }
+    TT_FATAL(
+        elsewhere.empty(),
+        "Cannot allocate {} on a mesh its ranks co-own: rank(s) {} ask for other addresses",
+        what,
+        elsewhere);
+    if (error) {
+        std::rethrow_exception(error);
+    }
+    TT_FATAL(
+        refused.empty(),
+        "Cannot allocate {} on a mesh its ranks co-own: rank(s) {} cannot place it there, so none does",
+        what,
+        refused);
+}
+
+// A value equal on two ranks when `addresses` are: FNV-1a over them in core order, since the map's own order and
+// std::hash may differ between processes.
+uint64_t digest_of(const std::unordered_map<CoreCoord, DeviceAddr>& addresses) {
+    const std::map<CoreCoord, DeviceAddr> in_core_order(addresses.begin(), addresses.end());
+    uint64_t digest = 14695981039346656037ULL;
+    for (const auto& [core, address] : in_core_order) {
+        for (const uint64_t value : {uint64_t{core.x}, uint64_t{core.y}, uint64_t{address}}) {
+            for (int byte = 0; byte < 8; byte++) {
+                digest ^= (value >> (8 * byte)) & 0xFF;
+                digest *= 1099511628211ULL;
+            }
+        }
+    }
+    return digest;
+}
+
 }  // namespace
 
 std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
@@ -268,11 +342,6 @@ std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
         return create();
     }
 
-    // A given address on a co-owned mesh. Each co-owner sees only the devices it drives, so each places the buffer
-    // against what they hold, and the co-owners keep it only if every one of them placed it at the same address: the
-    // same answer on every rank, for the union of their devices. A rank that placed it releases it before any later
-    // collective. They vote once create() has let go of its CrossAllocatorPlacement: a rank that waits for another must
-    // not hold up this process's other placements.
     std::shared_ptr<Buffer> buffer;
     std::exception_ptr error;
     try {
@@ -281,43 +350,62 @@ std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
         error = std::current_exception();
     }
     hybrid_scope.reset();
+    require_every_coowner_placed(
+        *coowners,
+        fmt::format("{} at {:#x}", enchantum::to_string(config.buffer_type), *requested_address),
+        *requested_address,
+        /*requested_is_address=*/true,
+        error);
+    return buffer;
+}
 
-    const auto num_ranks = static_cast<size_t>(*coowners->context.size());
-    // Each rank's {placed, requested address}.
-    std::array<uint64_t, 2> vote{buffer != nullptr, *requested_address};
-    std::vector<uint64_t> votes(vote.size() * num_ranks, 0);
-    coowners->context.all_gather(ttsl::Span<uint64_t>(vote), ttsl::Span<uint64_t>(votes));
-    const auto rank_at = [&](size_t index) {
-        return index < coowners->ranks.size() ? coowners->ranks[index] : static_cast<int>(index);
+std::vector<std::pair<MeshCoordinate, std::shared_ptr<Buffer>>> allocate_per_core_device_buffers(
+    MeshDevice& mesh_device,
+    const DeviceLocalBufferConfig& config,
+    DeviceAddr size,
+    size_t mesh_buffer_id,
+    const MeshCoOwners* coowners) {
+    std::vector<std::pair<MeshCoordinate, std::shared_ptr<Buffer>>> buffers;
+    // The mesh-level lockstep allocator queries the devices' per-bank ranges at allocation time, so no explicit
+    // mirroring is needed.
+    auto create = [&] {
+        for (const auto& coord : MeshCoordinateRange(mesh_device.shape())) {
+            if (!mesh_device.impl().is_local(coord)) {
+                continue;
+            }
+            buffers.emplace_back(
+                coord,
+                BufferImpl::create_for_mesh_buffer(
+                    mesh_device.impl().get_device(coord),
+                    size,
+                    config.page_size,
+                    config.buffer_type,
+                    config.sharding_args,
+                    config.bottom_up,
+                    config.sub_device_id,
+                    mesh_buffer_id));
+        }
     };
-    std::string refused;
-    std::string elsewhere;
-    for (size_t index = 0; index < num_ranks; index++) {
-        if (votes[2 * index] == 0) {
-            refused += fmt::format("{}{}", refused.empty() ? "" : ", ", rank_at(index));
-        }
-        if (votes[2 * index + 1] != *requested_address) {
-            elsewhere += fmt::format(", rank {} at {:#x}", rank_at(index), votes[2 * index + 1]);
-        }
+    const auto& requested_addresses =
+        tt::tt_metal::experimental::addressed_allocation::get_per_core_allocation_addresses(config.sharding_args);
+    if (coowners == nullptr || requested_addresses.empty()) {
+        create();
+        return buffers;
     }
-    if (refused.empty() && elsewhere.empty()) {
-        return buffer;
+
+    std::exception_ptr error;
+    try {
+        create();
+    } catch (...) {
+        error = std::current_exception();
     }
-    buffer.reset();
-    TT_FATAL(
-        elsewhere.empty(),
-        "Cannot allocate {} on a mesh its ranks co-own at different addresses: this rank asks for {:#x}{}",
-        enchantum::to_string(config.buffer_type),
-        *requested_address,
-        elsewhere);
-    if (error) {
-        std::rethrow_exception(error);
-    }
-    TT_THROW(
-        "Cannot allocate {} at {:#x} on a mesh its ranks co-own: rank(s) {} cannot place it there, so none does",
-        enchantum::to_string(config.buffer_type),
-        *requested_address,
-        refused);
+    require_every_coowner_placed(
+        *coowners,
+        "per-core L1 at the given addresses",
+        digest_of(requested_addresses),
+        /*requested_is_address=*/false,
+        error);
+    return buffers;
 }
 
 std::weak_ptr<const void> MeshBuffer::devices_lifetime_of(MeshDevice& mesh_device) {
@@ -404,33 +492,25 @@ std::shared_ptr<MeshBuffer> MeshBuffer::create(
         mesh_buffer = std::shared_ptr<MeshBuffer>(
             new MeshBuffer(mesh_buffer_config, device_local_config, /*address=*/0, device_local_size, mesh_device));
         mesh_buffer->unique_id_ = BufferImpl::allocate_unique_id();
-        // Per-core: each device allocates independently. The mesh-level lockstep allocator queries
-        // device per-bank ranges at allocation time, so no explicit mirroring is needed.
-        for (auto& [coord, device_buffer] : mesh_buffer->buffers_) {
-            if (!mesh_device->impl().is_local(coord)) {
-                continue;
-            }
-            auto* device = mesh_device->impl().get_device(coord);
-            auto buffer = BufferImpl::create_for_mesh_buffer(
-                device,
-                device_local_size,
-                device_local_config.page_size,
-                device_local_config.buffer_type,
-                device_local_config.sharding_args,
-                device_local_config.bottom_up,
-                device_local_config.sub_device_id,
-                *mesh_buffer->unique_id_);
-            device_buffer = MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
+        // Only a request at given addresses needs the co-owners: first fit chooses on each device alone.
+        const bool at_addresses = !tt::tt_metal::experimental::addressed_allocation::get_per_core_allocation_addresses(
+                                       device_local_config.sharding_args)
+                                       .empty();
+        const auto coowners = at_addresses ? coowners_of(*mesh_device) : std::nullopt;
+        for (auto& [coord, buffer] : allocate_per_core_device_buffers(
+                 *mesh_device,
+                 device_local_config,
+                 device_local_size,
+                 *mesh_buffer->unique_id_,
+                 coowners ? &*coowners : nullptr)) {
+            mesh_buffer->buffers_.at(coord) = MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
         }
     } else if (!address.has_value()) {
         const bool is_hybrid = mesh_device->allocator_impl()->get_config().allocator_mode == AllocatorMode::HYBRID;
-        std::optional<MeshCoOwners> coowners;
-        if (requested_address.has_value() || (is_hybrid && device_local_config.buffer_type == BufferType::L1)) {
-            const auto& ranks = mesh_device->impl().coowner_ranks();
-            if (!ranks.empty()) {
-                coowners.emplace(MeshCoOwners{ranks, *mesh_device->impl().coowner_context()});
-            }
-        }
+        const auto coowners =
+            requested_address.has_value() || (is_hybrid && device_local_config.buffer_type == BufferType::L1)
+                ? coowners_of(*mesh_device)
+                : std::nullopt;
         std::shared_ptr<Buffer> backing_buffer = allocate_lockstep_backing_buffer(
             *mesh_device, device_local_config, device_local_size, coowners ? &*coowners : nullptr);
 
