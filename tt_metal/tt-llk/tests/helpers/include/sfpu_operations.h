@@ -77,7 +77,6 @@
 #include "llk_sfpu/ckernel_sfpu_logaddexp.h"
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"
 #include "llk_sfpu/ckernel_sfpu_logical_not.h"
-#include "llk_sfpu/ckernel_sfpu_logit_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_logsigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_mac.h"
 #include "llk_sfpu/ckernel_sfpu_mask.h"
@@ -140,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/logit_bw.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -2036,7 +2036,7 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     else if constexpr (BINOP == BinaryOp::LOGIT_BW)
     {
         // logit_bw_tile_init().
-        SFPU_UNARY_INIT(unused);
+        llk::sfpu::LogitBw::init();
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
@@ -2283,7 +2283,9 @@ void call_binary_sfpu_operation(
     // therefore be 8 (one face's worth of SFPU rows), not 32 (a full tile),
     // matching how every production llk_math_eltwise_binary_sfpu_* wrapper
     // dispatches into _calculate_sfpu_binary_ / _calculate_*_shift_.
-    static_assert(ITERATIONS == 8 || ITERATIONS == 32, "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
+    static_assert(
+        ITERATIONS == 8 || ITERATIONS == 32 || BINOP == BinaryOp::LOGIT_BW,
+        "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
     static_assert(
         DST_ROUNDING == ckernel::DstRoundingMode::Default || ((BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && !DST_ACCUM_MODE),
         "A non-Default DST_ROUNDING is applied only for ADD/SUB/RSUB with a 16-bit Dest");
@@ -2581,12 +2583,22 @@ void call_binary_sfpu_operation(
     }
     else if constexpr (BINOP == BinaryOp::LOGIT_BW)
     {
-        // logit_bw_tile(idst): one call per tile reads x from tile idst and grad from the tile after it, and
-        // writes grad * logit'(x) over x, whatever vector_mode is.
+        // x from in0 and grad from in1, grad * logit'(x) to out. 32 iterations are logit_bw_tile(idst), one call
+        // over the whole tile, whatever vector_mode is; any other count walks the shape with_legacy_shape maps the
+        // vector mode and count to.
         static_assert(!DST_ACCUM_MODE, "logit_bw_tile evaluates a BF16 Dest");
-        LLK_ASSERT(dst_index_in1 == dst_index_in0 + 1 && dst_index_out == dst_index_in0, "logit_bw: x at in0, grad at in0 + 1, result in place");
         constexpr int WHOLE_TILE_ITERATIONS = 32;
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_logit_bw_bf16, (WHOLE_TILE_ITERATIONS), dst_index_in0, VectorMode::None);
+        if constexpr (ITERATIONS == WHOLE_TILE_ITERATIONS)
+        {
+            llk::sfpu::LogitBw::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(dst_index_out, dst_index_in0, dst_index_in1);
+        }
+        else
+        {
+            llk::sfpu::detail::with_legacy_shape<ITERATIONS>(
+                vector_mode,
+                [&](auto shape) __attribute__((always_inline))
+                { llk::sfpu::LogitBw::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index_out, dst_index_in0, dst_index_in1); });
+        }
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (is_bw_bf16_binop(BINOP))
