@@ -196,6 +196,7 @@ Trigonometric functions
   asin_tile
   atan_tile
   acos_tile
+  acos_bw_tile
   acosh_tile
   selu_tile
 
