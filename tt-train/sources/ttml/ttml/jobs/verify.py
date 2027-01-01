@@ -118,7 +118,16 @@ def _logits(model: Any, ids: np.ndarray, mesh: Any) -> np.ndarray:
         else:
             values = logits.to_numpy(ttnn.DataType.FLOAT32)
     finally:
-        ttml.autograd.AutoContext.get_instance().reset_graph()
+        unwinding = sys.exc_info()[0] is not None
+        try:
+            from ttml.distributed_checkpointing._state_dict import reshard_fsdp_modules
+
+            reshard_fsdp_modules(model)
+        except Exception:
+            if not unwinding:
+                raise
+        finally:
+            ttml.autograd.AutoContext.get_instance().reset_graph()
     return values.reshape(ids.size, -1)
 
 
@@ -461,7 +470,12 @@ def verify_model(
         if check_reuse:
             import ttml
 
-            ttml.core.distributed.release_metal_env()
+            if not _run(
+                checks,
+                "the device environment releases after device checks",
+                lambda: (ttml.core.distributed.release_metal_env(), "released")[1],
+            ):
+                return checks
     if check_reuse:
         checks += _reuse_checks(
             hf_dir,

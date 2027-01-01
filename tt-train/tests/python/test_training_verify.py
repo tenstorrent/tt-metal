@@ -55,7 +55,15 @@ pytest.importorskip("transformers")
 
 @pytest.fixture(autouse=True)
 def _isolate_plugin_env(monkeypatch):
+    from importlib import metadata
+
     monkeypatch.delenv("TTML_JOBS_PLUGINS", raising=False)
+    real = metadata.entry_points
+    monkeypatch.setattr(
+        metadata,
+        "entry_points",
+        lambda **kw: () if kw.get("group") == "ttml.jobs.plugins" else real(**kw),
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -1517,3 +1525,57 @@ def test_external_provider_back_to_back_reuse_checks(hf_dir, tmp_path, registrie
     assert checks["its presets apply to a job"].ok
     assert checks["back-to-back TrainingJob runs release the device cleanly"].ok
     assert "2 jobs (1 aborted mid-step" in checks["back-to-back TrainingJob runs release the device cleanly"].detail
+
+
+def test_verify_records_release_metal_env_failure_and_logits_reshards_fsdp(hf_dir, monkeypatch):
+    """If release_metal_env() fails between --device and --check-reuse, prior checks are returned with a failed
+    release check instead of crashing; and _logits() reshards gathered FSDP submodules even when forward raises."""
+    import ttml
+    from ttml.jobs import verify as verify_mod
+
+    device_sentinel = verify_mod.Check("device sentinel", True, "ok")
+    reuse_called = []
+    monkeypatch.setattr(verify_mod, "_device_checks", lambda *a, **kw: [device_sentinel])
+    monkeypatch.setattr(verify_mod, "_reuse_checks", lambda *a, **kw: reuse_called.append(True) or [])
+    monkeypatch.setattr(
+        ttml.core.distributed,
+        "release_metal_env",
+        lambda: (_ for _ in ()).throw(RuntimeError("Cannot destroy MetalContext while devices are still open")),
+    )
+    checks = verify_model(hf_dir, max_sequence_length=32, on_device=True, check_reuse=True)
+    by_name = _by_name(checks)
+    assert by_name["device sentinel"].ok is True
+    assert by_name["the device environment releases after device checks"].ok is False
+    assert "devices are still open" in by_name["the device environment releases after device checks"].detail
+    assert not reuse_called
+
+    import contextlib
+
+    resharded: list[bool] = []
+    reset_called: list[bool] = []
+
+    class _FakeFsdpModel:
+        _fsdp_state = object()
+
+        def named_modules(self):
+            return [("", self)]
+
+        def reshard(self):
+            resharded.append(True)
+
+        def __call__(self, *_a, **_kw):
+            raise RuntimeError("boom in forward")
+
+    monkeypatch.setattr(ttml.autograd.Tensor, "from_numpy", staticmethod(lambda *a, **kw: object()))
+    monkeypatch.setattr("ttml.common.utils.build_causal_mask", lambda *a, **kw: object())
+    monkeypatch.setattr("ttml.common.utils.no_grad", contextlib.nullcontext)
+    monkeypatch.setattr(
+        ttml.autograd.AutoContext,
+        "get_instance",
+        lambda: SimpleNamespace(reset_graph=lambda: reset_called.append(True)),
+    )
+    with pytest.raises(RuntimeError, match="boom in forward"):
+        verify_mod._logits(
+            _FakeFsdpModel(), np.array([1, 2], dtype=np.int64), SimpleNamespace(mesh=SimpleNamespace(shape=(1, 1)))
+        )
+    assert resharded == [True] and reset_called == [True]
