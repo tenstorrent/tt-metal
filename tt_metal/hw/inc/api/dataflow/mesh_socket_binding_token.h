@@ -6,7 +6,8 @@
 
 #include <cstdint>
 
-#include "hostdev/socket.h"
+struct SocketSenderInterface;
+struct SocketReceiverInterface;
 
 class MeshSocketBindingToken;
 

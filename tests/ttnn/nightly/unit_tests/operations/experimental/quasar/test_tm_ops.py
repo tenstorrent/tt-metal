@@ -137,6 +137,21 @@ def test_quasar_slice_row_major_height_sharded_nontile_aligned(shape, begins, en
     _run_quasar_slice(shape, begins, ends, step, imc, omc, device)
 
 
+# Misaligned W-begin with an output row that is already a multiple of 2x the buffer alignment
+# (32 B L1/DRAM on WH, 64 B DRAM on BH): the per-stick staging must still hold row + misalignment bytes.
+@pytest.mark.parametrize(
+    "shape, begins, ends",
+    [
+        ((1, 1, 64, 160), (0, 0, 0, 1), (1, 1, 64, 33)),
+        ((1, 1, 64, 160), (0, 0, 0, 1), (1, 1, 64, 65)),
+        ((1, 2, 40, 160), (0, 0, 0, 3), (1, 2, 40, 131)),
+    ],
+)
+@pytest.mark.parametrize("mem_config", [ttnn.DRAM_MEMORY_CONFIG, L1_INTERLEAVED], ids=["dram", "l1"])
+def test_quasar_slice_row_major_misaligned_begin_aligned_row(shape, begins, ends, mem_config, device):
+    _run_quasar_slice(shape, begins, ends, (1, 1, 1, 1), mem_config, mem_config, device)
+
+
 # B/W-sharded RM buffers with a shard row that isn't a multiple of the buffer alignment (12 bf16 =
 # 24B). W stays tile-aligned and width-begin is 0, so only the shard-row check routes these through
 # L1 interleaved; natively the TensorAccessor strides pages by the aligned page size while
@@ -631,6 +646,157 @@ def test_quasar_reshape_nd_input_last_dim_change_is_not_a_view(device):
     _assert_reshape(torch_output, actual, ttnn.bfloat16)
 
 
+@_SKIP_BLOCK_FLOAT_ON_QUASAR
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bf8_b", "bf4_b"])
+@pytest.mark.parametrize("sharded_output", [False, True], ids=["interleaved", "height_sharded"])
+def test_quasar_reshape_block_float_tile(device, dtype, sharded_output):
+    input_shape, output_shape = (1, 1, 64, 64), (1, 1, 32, 128)
+    tt_input = ttnn.from_torch(
+        torch.rand(input_shape, dtype=torch.bfloat16), dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    # 16-element shared-exponent groups stay intact for this reshape, so the re-quantization is exact.
+    expected = ttnn.to_torch(tt_input).reshape(output_shape)
+    memory_config = (
+        ttnn.create_sharded_memory_config(
+            output_shape, core_grid=ttnn.CoreGrid(x=1, y=1), strategy=ttnn.ShardStrategy.HEIGHT
+        )
+        if sharded_output
+        else ttnn.DRAM_MEMORY_CONFIG
+    )
+    tt_output = ttnn.experimental.quasar.reshape(tt_input, output_shape, memory_config=memory_config)
+    assert tt_output.dtype == dtype
+    assert torch.equal(ttnn.to_torch(tt_output), expected)
+
+
+def _sharded_mc(layout, buffer_type, end_x, end_y, shard_shape):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(end_x, end_y))})
+    return ttnn.MemoryConfig(layout, buffer_type, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR))
+
+
+@pytest.mark.parametrize(
+    "shape, in_mc, out_mc",
+    [
+        # L1 width-sharded -> DRAM height-sharded (ND copy-local, local = input): tiles copy page-to-page.
+        (
+            (1, 1, 64, 128),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 1, 0, (64, 64)),
+            _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, 1, 0, (32, 128)),
+        ),
+        # DRAM width-sharded -> L1 width-sharded: must not take the L1-only legacy generic reader.
+        (
+            (1, 1, 64, 256),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, 1, 0, (64, 128)),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 3, 0, (64, 64)),
+        ),
+        # DRAM height-sharded -> L1 width-sharded.
+        (
+            (1, 1, 64, 128),
+            _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, 1, 0, (32, 128)),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 1, 0, (64, 64)),
+        ),
+    ],
+    ids=["l1_width_to_dram_height", "dram_width_to_l1_width", "dram_height_to_l1_width"],
+)
+def test_quasar_reshard_tile_dram_involved(device, shape, in_mc, out_mc):
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=in_mc
+    )
+    tt_output = ttnn.experimental.quasar.reshard(tt_input, out_mc)
+    assert tt_output.memory_config() == out_mc
+    assert torch.equal(ttnn.to_torch(tt_output), torch_input)
+
+
+def test_quasar_reshard_dram_block_sharded_rejected(device, expect_error):
+    shape = (1, 1, 64, 64)
+    in_mc = _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, 1, 0, (32, 64))
+    out_mc = _sharded_mc(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.DRAM, 1, 0, (64, 32))
+    tt_input = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in_mc,
+    )
+    with expect_error(RuntimeError, "DRAM block sharding"):
+        ttnn.experimental.quasar.reshard(tt_input, out_mc)
+
+
+@pytest.mark.parametrize(
+    "shape, in_mc, out_mc",
+    [
+        # Padded row-major width shards need the L1-only generic factory, so DRAM input must be rejected.
+        (
+            (1, 1, 64, 96),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, 1, 0, (64, 64)),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 2, 0, (64, 32)),
+        ),
+        # ND copy-local copies page N to page N, which is wrong for unequal row-major page widths.
+        (
+            (1, 1, 64, 128),
+            _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, 1, 0, (32, 128)),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 1, 0, (64, 64)),
+        ),
+    ],
+    ids=["padded_dram_width_to_l1_width", "dram_height_to_l1_width"],
+)
+def test_quasar_reshard_row_major_dram_unequal_pages_rejected(device, expect_error, shape, in_mc, out_mc):
+    tt_input = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=in_mc,
+    )
+    with expect_error(RuntimeError, "pages must match|same page size"):
+        ttnn.experimental.quasar.reshard(tt_input, out_mc)
+
+
+@pytest.mark.parametrize(
+    "shape, in_mc, out_mc",
+    [
+        (
+            (1, 1, 64, 128),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, 1, 0, (64, 64)),
+            _sharded_mc(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, 3, 0, (64, 32)),
+        ),
+        (
+            (1, 1, 64, 128),
+            _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, 1, 0, (32, 128)),
+            _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, 3, 0, (16, 128)),
+        ),
+    ],
+    ids=["dram_width_to_l1_width", "dram_height_to_l1_height"],
+)
+def test_quasar_reshard_row_major_dram_to_l1(device, shape, in_mc, out_mc):
+    torch_input = torch.arange(torch.Size(shape).numel(), dtype=torch.float32).reshape(shape).to(torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_mc
+    )
+    tt_output = ttnn.experimental.quasar.reshard(tt_input, out_mc)
+    assert torch.equal(ttnn.to_torch(tt_output), torch_input)
+
+
+@pytest.mark.parametrize("input_sharded", [False, True], ids=["from_interleaved", "from_sharded"])
+def test_quasar_to_memory_config_dram_block_sharded_rejected(device, expect_error, input_sharded):
+    shape = (1, 1, 64, 64)
+    in_mc = (
+        _sharded_mc(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, 1, 0, (32, 64))
+        if input_sharded
+        else ttnn.DRAM_MEMORY_CONFIG
+    )
+    out_mc = _sharded_mc(ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.DRAM, 1, 0, (64, 32))
+    tt_input = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in_mc,
+    )
+    with expect_error(RuntimeError, "DRAM block sharding"):
+        ttnn.experimental.quasar.to_memory_config(tt_input, out_mc)
+
+
 _qsr_prim_fold = ttnn._ttnn.operations.experimental.quasar._prim_fold
 _qsr_is_tile_native_fold_supported = ttnn._ttnn.operations.experimental.quasar._is_tile_native_fold_supported
 
@@ -716,6 +882,80 @@ def test_quasar_pad_rm_sharded_width_only_bfloat16_value(device, pad_value):
 
     expected = torch.nn.functional.pad(torch_input_tensor, (0, pad_to_shape[-1] - input_shape[-1]), value=pad_value)
     assert torch.equal(tt_output, expected)
+
+
+@pytest.mark.skipif(is_quasar(), reason="Quasar has no UInt16 DFB format")
+@pytest.mark.parametrize("pad_value", [7, 1000])
+def test_quasar_pad_rm_sharded_width_only_uint16_value(device, pad_value):
+    input_shape, pad_to_shape = (1, 1, 12, 8), (1, 1, 12, 64)
+    core_grid = ttnn.CoreGrid(x=2, y=6)
+    if device.core_grid.x < core_grid.x or device.core_grid.y < core_grid.y:
+        pytest.skip("core grid for this test is not compatible with the device")
+
+    torch_input_tensor = torch.randint(0, 100, input_shape, dtype=torch.int32)
+    mem_config = ttnn.create_sharded_memory_config(input_shape, core_grid=core_grid, strategy=ttnn.ShardStrategy.HEIGHT)
+    tt_input = ttnn.interleaved_to_sharded(
+        ttnn.from_torch(torch_input_tensor, dtype=ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device),
+        mem_config,
+        keep_l1_aligned=True,
+    )
+    tt_output = ttnn.to_torch(
+        ttnn.to_memory_config(
+            ttnn.experimental.quasar.pad(tt_input, pad_to_shape, (0, 0, 0, 0), pad_value), ttnn.L1_MEMORY_CONFIG
+        )
+    ).to(torch.int32)
+
+    expected = torch.nn.functional.pad(torch_input_tensor, (0, pad_to_shape[-1] - input_shape[-1]), value=pad_value)
+    assert torch.equal(tt_output, expected)
+
+
+@pytest.mark.parametrize(
+    "memory_layout, grid_end, in_shard, out_shard",
+    [
+        (ttnn.TensorMemoryLayout.WIDTH_SHARDED, (1, 0), (64, 32), (64, 64)),
+        (ttnn.TensorMemoryLayout.BLOCK_SHARDED, (1, 1), (32, 32), (32, 64)),
+    ],
+)
+def test_quasar_pad_rm_width_or_block_sharded_width_pad_keeps_layout(
+    device, memory_layout, grid_end, in_shard, out_shard
+):
+    input_shape, pad_to_shape, value = (1, 1, 64, 64), (1, 1, 64, 128), 2.0
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(*grid_end))})
+
+    def sharded(shard_shape):
+        shard_spec = ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+        return ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1, shard_spec)
+
+    torch_input_tensor = torch.rand(input_shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input_tensor,
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=sharded(in_shard),
+    )
+    out_mc = sharded(out_shard)
+    tt_output = ttnn.experimental.quasar.pad(tt_input, pad_to_shape, (0, 0, 0, 0), value, memory_config=out_mc)
+    assert tt_output.memory_config() == out_mc
+
+    expected = torch.nn.functional.pad(torch_input_tensor, (0, pad_to_shape[-1] - input_shape[-1]), value=value)
+    assert torch.equal(ttnn.to_torch(tt_output), expected)
+
+
+@pytest.mark.parametrize(
+    "input_shape, pad_to_shape", [((1, 1, 128, 96), (1, 1, 128, 128)), ((1, 1, 30, 64), (1, 2, 32, 96))]
+)
+@pytest.mark.parametrize("value", [1.0, -3.5])
+def test_quasar_pad_rm_interleaved_nonzero_value(device, input_shape, pad_to_shape, value):
+    torch_input_tensor = torch.rand(input_shape, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    tt_output = ttnn.experimental.quasar.pad(tt_input, pad_to_shape, (0, 0, 0, 0), value)
+
+    torch_padding = []
+    for in_dim, out_dim in zip(reversed(input_shape), reversed(pad_to_shape)):
+        torch_padding += [0, out_dim - in_dim]
+    expected = torch.nn.functional.pad(torch_input_tensor, torch_padding, value=value)
+    assert torch.equal(ttnn.to_torch(tt_output), expected)
 
 
 @_SKIP_BLOCK_FLOAT_ON_QUASAR
@@ -990,6 +1230,29 @@ def test_quasar_tilize_with_val_padding_32_bit_dest_each_factory(device, case, d
     assert torch.equal(ttnn.from_device(output).to_torch_with_padded_shape(), expected)
 
 
+# FP8_E4M3 has 1-byte elements, so a row of 63 elements is 63 bytes and the width padding starts at an odd address.
+# That is the case where a fill that does not clamp short, unaligned ranges writes outside the padding (#70486).
+# The block-interleaved reader that fill belongs to is not selected today (see the factory notes in the op), so this
+# runs through the Default factory; it will cover the block reader once that factory is selected again.
+@pytest.mark.skipif(not is_quasar(), reason="Quasar-only test: it uses the Quasar tilize_with_val_padding op")
+def test_quasar_tilize_with_val_padding_fp8_unaligned_row_width(device):
+    input_shape = [1, 1, 32, 63]
+    padded_shape = [1, 1, 32, 64]
+    pad_value = 2.0  # exactly representable in FP8_E4M3 (0x40), and nonzero so a missing fill is caught
+
+    torch.manual_seed(0)
+    torch_input = (torch.rand(input_shape) * 2 - 1).to(torch.float32)
+    input_tensor = ttnn.from_torch(torch_input, dtype=ttnn.fp8_e4m3, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    tiled = ttnn.experimental.quasar.tilize_with_val_padding(input_tensor, padded_shape, pad_value, use_multicore=True)
+    output = ttnn.to_torch(ttnn.untilize(tiled)).float()
+
+    # The device-quantized FP8 values are the golden for the real data; the padding column must be exactly pad_value.
+    golden = ttnn.to_torch(ttnn.to_dtype(input_tensor.cpu(), ttnn.float32)).float()
+    assert torch.equal(output[..., :63], golden)
+    assert torch.all(output[..., 63:] == pad_value), output[..., 63:].unique()
+
+
 @pytest.mark.parametrize("dtype", _PAD_DTYPES, ids=["bf16", "int32"])
 @pytest.mark.parametrize("shard_orient", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
 def test_quasar_pad_rm_sharded_height_only_non_contiguous_grid(device, shard_orient, dtype):
@@ -1262,6 +1525,29 @@ def test_quasar_untilize_with_unpadding_l1_output_reserved_in_budget(device, inp
         assert_with_ulp(expected_result=golden, actual_result=ttnn.to_torch(result.cpu()), ulp_threshold=0)
     finally:
         ttnn.deallocate(resident)
+
+
+# Wt = 481 rows do not fit in L1, so both ops take the block factory. On an 8x8 grid its split gives
+# full blocks of 23 tiles and a cliff-row block of 21 (coprime): one buffer shared across both widths
+# would need LCM = 483 tiles per side, far beyond L1, so each width needs its own buffer pair.
+@pytest.mark.parametrize("op", ["untilize", "untilize_with_unpadding"])
+def test_quasar_untilize_block_coprime_block_widths(device, op):
+    tile_dim, Wt, Ht = 32, 481, 48
+    H, W = Ht * tile_dim, Wt * tile_dim
+    torch.manual_seed(0)
+    x = torch.rand((1, 1, H, W), dtype=torch.bfloat16)
+    ttnn_in = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+    if op == "untilize":
+        result = ttnn.experimental.quasar.untilize(ttnn_in, use_multicore=True)
+        golden = x
+    else:
+        out_h, out_w = H - 5, W - 40
+        result = ttnn.experimental.quasar.untilize_with_unpadding(
+            ttnn_in, (0, 0, out_h - 1, out_w - 1), use_multicore=True
+        )
+        golden = x[..., :out_h, :out_w]
+    assert result.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert_with_ulp(expected_result=golden, actual_result=ttnn.to_torch(result.cpu()), ulp_threshold=0)
 
 
 # Rank > 4 inputs are squeezed to 4D for the device op, so output_tensor_end has to survive both the squeeze

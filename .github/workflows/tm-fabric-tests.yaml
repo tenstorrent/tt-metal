@@ -103,7 +103,8 @@ on:
           BH ubench - Fabric BW && Latency ,
           T3K ubench - Fabric Mux BW ,
           Fabric ubench - Mux V2 Throughput ,
-          Fabric Collectives ubench - Point to Point
+          Fabric Collectives ubench - Point to Point ,
+          BH ubench - Host RDMA throughput
         required: false
         default: ""
         type: string

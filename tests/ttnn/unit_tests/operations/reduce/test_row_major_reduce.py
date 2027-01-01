@@ -1056,3 +1056,25 @@ def test_rm_reduce_sum_fp32_keeps_full_precision(device, dim):
     tt_output = ttnn.sum(tt_input, dim=dim, keepdim=True)
 
     assert torch.equal(ttnn.to_torch(tt_output), torch_input.sum(dim=dim, keepdim=True))
+
+
+@pytest.mark.parametrize("reduce_op", ["sum", "mean"])
+@pytest.mark.parametrize(
+    "dim, shape, single_core",
+    [(-1, (1, 1, 32, 262144), False), (-2, (1, 1, 262144, 32), False), (-2, (1, 1, 262144, 32), True)],
+    ids=["w", "h", "h_single_core"],
+)
+def test_rm_reduce_bf16_long_axis_keeps_fp32_partials(device, reduce_op, dim, shape, single_core):
+    # With fp32 accumulation, the partial sums kept across chunks stay fp32: a bf16 partial stops growing at 2**17 (#62662).
+    # Over H, a grid of cores splits the axis and its first stage outputs fp32 anyway; one core keeps bf16 partials.
+    sub_core_grids = ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (0, 0))}) if single_core else None
+    torch_input = torch.ones(shape, dtype=torch.bfloat16)
+    compute_kernel_config = ttnn.init_device_compute_kernel_config(
+        device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True
+    )
+    tt_input = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    tt_output = getattr(ttnn, reduce_op)(
+        tt_input, dim=dim, compute_kernel_config=compute_kernel_config, sub_core_grids=sub_core_grids
+    )
+    expected = getattr(torch_input.float(), reduce_op)(dim=dim)
+    assert torch.equal(ttnn.to_torch(tt_output).float().reshape(expected.shape), expected)

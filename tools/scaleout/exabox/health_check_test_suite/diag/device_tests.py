@@ -11,17 +11,21 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Sequence
 
 from . import telemetry_record
-from .common import emit_result, emit_running, log
+from .common import emit_result, emit_running, kill_process_group, log
 from .galaxy import format_link_end, name_chips
 from .hooks import capture
 from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
@@ -32,9 +36,10 @@ from .model import FAIL, PASS, SKIP, WARN, Check, Phase, setup_error
 ETH_LINK_UP = "eth_link_up"
 ETH_BANDWIDTH = "eth_bandwidth"
 ETH_DATA_INTEGRITY = "eth_data_integrity"
-NOC_INTEGRITY = "noc_integrity"
 PCIE_READ = "pcie_read"
 PCIE_WRITE = "pcie_write"
+PCIE_READ_ALL = "pcie_read_all"
+PCIE_WRITE_ALL = "pcie_write_all"
 GDDR_FAST = "gddr_fast"
 GDDR_FULL = "gddr_full"
 GDDR_ACT_C3 = "gddr_act_c3"
@@ -56,19 +61,27 @@ DEPLOYMENT_BIN_CANDIDATES = [
 # They need slow dispatch too: fast dispatch to active ethernet cores was
 # removed, and under fast dispatch each eth test skips itself and exits 0.
 # eth_data_integrity is one way only: the both-ways test mismatches every word on healthy links.
-# Each entry: gtest filter, the check's ip, and optional env for that run only (data.env_overrides).
+# Each entry: gtest filter, the check's ip, and optional env for that run only (data.env_overrides), and optionally
+# timeout_s in place of STEP_TIMEOUT_S.
 SLOW_DISPATCH = {"TT_METAL_SLOW_DISPATCH_MODE": "1"}
+# The DramDeployment gtests run ~1 min at their 32 MB default; --gddr-mbytes raises the bytes tested per controller up
+# to ~4 GB, which takes far longer.
+GDDR_GTEST_TIMEOUT_S = 90 * 60
+# Past the default, each further 32 MB loop adds about a healthy run's time; the limit allows 3x that. At the test's
+# own cap (GDDR_TEST_MAX_MBYTES, 4 GB - 16 MB - 2 KB rounded up) one loop's limit is 90 + 127 x 3 min, about 7.9 h.
+GDDR_TIMEOUT_PER_32MB_S = 3 * 60
+GDDR_TEST_MAX_MBYTES = 4080
 TESTS = {
     ETH_LINK_UP: {"filter": "*TensixDeploymentEthernet*LinkUp", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_BANDWIDTH: {"filter": "*TensixDeploymentEthernet*Bandwidth*", "env": SLOW_DISPATCH, "ip": "eth"},
     ETH_DATA_INTEGRITY: {"filter": "*TensixDeploymentEthernet03DataIntegrityDram", "env": SLOW_DISPATCH, "ip": "eth"},
-    NOC_INTEGRITY: {"filter": "*TensixDeploymentNoc*", "env": SLOW_DISPATCH, "ip": "asic"},
     GDDR_FAST: {
         "filter": "*DramDeployment_PersistentOptimalWorkersAllDramBanks",
         "env": {"DRAM_TEST_FAST": "1"},
         "ip": "gddr",
+        "timeout_s": GDDR_GTEST_TIMEOUT_S,
     },
-    GDDR_FULL: {"filter": "*DramDeployment_*", "ip": "gddr"},
+    GDDR_FULL: {"filter": "*DramDeployment_*", "ip": "gddr", "timeout_s": GDDR_GTEST_TIMEOUT_S},
 }
 
 # Host <-> chip 0 PCIe bandwidth as the deployment test measures it: mem_bench (<build>/tools),
@@ -78,11 +91,20 @@ _BENCH_ARGS = "size:1073741824/page_size:32768/readers:{}/writers:{}/host_copy:0
 BENCHES = {
     PCIE_READ: f"Device Reading Host/{_BENCH_ARGS.format(1, 0)}",
     PCIE_WRITE: f"Device Writing Host/{_BENCH_ARGS.format(0, 1)}",
+    # The deployment test's own (test_runner.sh): every MMIO chip at once, in mem_bench's --full set.
+    PCIE_READ_ALL: "All MMIO Devices Reading Host/size:1073741824/page_size:32768/readers:1/writers:0/iterations:5/manual_time",
+    PCIE_WRITE_ALL: "All MMIO Devices Writing Host/size:1073741824/page_size:32768/readers:0/writers:1/iterations:5/manual_time",
 }
+# mem_bench arguments that pick the chips, and how the check names them: chip 0 unless listed.
+BENCH_CHIP_0 = (["--device-id=0"], "chip 0")
+BENCH_CHIPS = {PCIE_READ_ALL: (["--full"], "all MMIO chips"), PCIE_WRITE_ALL: (["--full"], "all MMIO chips")}
 
 # Without a mesh graph descriptor the deployment fixtures' suite setup fails on a Galaxy
 # and every test skips. The deployment test's runner passes this one; a caller's own wins.
 MGD_ENV = "TT_MESH_GRAPH_DESC_PATH"
+# Ethernet links each chip must have up, read by the TensixDeploymentEthernet gtests; unset, they do not count them.
+ETH_EXPECTED_LINKS_ENV = "ETH_TEST_EXPECTED_LINKS"
+ETH_TESTS = (ETH_LINK_UP, ETH_BANDWIDTH, ETH_DATA_INTEGRITY)
 MGD = "tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto"
 
 # The GDDR entries (the DramDeployment_* gtests).
@@ -105,7 +127,14 @@ DRAM_TEST_ENV_KEYS = (
 # overridden, so a variable inherited from the caller's environment is on the
 # record too.
 GTEST_ENV_KEYS = tuple(
-    dict.fromkeys([MGD_ENV, *(k for spec in TESTS.values() for k in spec.get("env", {})), *DRAM_TEST_ENV_KEYS])
+    dict.fromkeys(
+        [
+            MGD_ENV,
+            ETH_EXPECTED_LINKS_ENV,
+            *(k for spec in TESTS.values() for k in spec.get("env", {})),
+            *DRAM_TEST_ENV_KEYS,
+        ]
+    )
 )
 
 
@@ -113,7 +142,8 @@ GTEST_ENV_KEYS = tuple(
 # (python_env/bin/pytest, falling back to PATH) instead of the gtest binary.
 # Each entry is a pytest node id plus its extra args and, optionally, environment
 # set for that run only ("{logs_dir}" in a value becomes the check's log
-# directory), recorded in the check as env_overrides like a gtest's.
+# directory), recorded in the check as env_overrides like a gtest's, and
+# timeout_s in place of STEP_TIMEOUT_S.
 PYTESTS = {
     # fabric_all_gather_matmul_galaxy: all-gather fused with a matmul on the full
     # (8, 4) mesh, each call checked on every device, along each axis in turn:
@@ -139,12 +169,19 @@ PYTESTS = {
         "ip": "gddr",
         "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_c3_screen",
         "args": ["-s"],
+        # The JSON reports, with the failing addresses, go to the check's log directory (as test_runner.sh's did).
+        "env": {"STRESS_OUT_DIR": "{logs_dir}"},
     },
     # Superset of gddr_act_c3: all 8 ctrls, then corner ctrls 7, 3, 4, 0 alone, 300 s each (~25.5 min).
     GDDR_ACT_ALL: {
         "ip": "gddr",
         "target": "tests/dram/test_dram_act_patterns.py::test_dram_act_all_ctrls_screen",
         "args": ["-s"],
+        # The JSON reports, with the failing addresses, go to the check's log directory (as test_runner.sh's did).
+        "env": {"STRESS_OUT_DIR": "{logs_dir}"},
+        # Above the test's own @pytest.mark.timeout(3600), so a slow but live screen fails through pytest-timeout
+        # and writes its report; this limit also counts start-up, collection and device open.
+        "timeout_s": 90 * 60,
     },
     # gddr_retention: 99.9999% of each DRAM bank is written once, then read
     # back and compared 2, 4 and 6 s later. gddr_fast/gddr_full read each
@@ -163,15 +200,19 @@ PYTESTS = {
 # tests/didt/didt_runner.py, keyed like TESTS: every DIDT ND/hang screen of one runner config, each with its
 # fallbacks (daily: throttle, pin_core; weekly: throttle on a hang, a full-mesh VF sweep of the ND chips), and a
 # status.json naming each failing chip by BDF, tray and ASIC. The runner resets the galaxy before each of its attempts.
-# Measured on BH galaxies: the daily config (minimal matmul, 1000 iterations) ~7 min when it passes; the weekly config
-# (8 screens) ~18-28 min when everything passes, up to 45 min more when chips need a VF sweep (budget_s bounds all
-# sweeping in the run). timeout_s bounds a wedged run; the fleet harness's own 30-minute wall still applies.
+# Measured on BH galaxies: the daily config (minimal matmul, 3000 iterations) ~7 min when it passes; the weekly config
+# (8 DIDT screens, then the 5 NOC integrity screens, ~23 min with their resets) ~49-50 min when everything passes, up
+# to 60 min more when chips need a VF sweep (budget_s bounds all sweeping in the run), and up to ~5 min more when a NOC
+# screen hangs (its launch wait, or at once when a chip stops answering MMIO; not swept). timeout_s bounds a wedged
+# run; the fleet harness's own 30-minute wall still applies.
 DIDT_RUNNER = "tests/didt/didt_runner.py"
 # The runner configs a health check may start: its --config argument is looked up here, never passed on as given.
-DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly"}
+DIDT_CONFIGS = {"daily": "daily", "weekly": "weekly", "install": "install"}
 DIDT_RUNNERS = {
     "didt_runner_daily": {"config": "daily", "timeout_s": 45 * 60},
     "didt_runner_weekly": {"config": "weekly", "timeout_s": 120 * 60},
+    # The deployment test's: the install config (tests/didt/runner_configs/install.json), screened like weekly.
+    "didt_runner_install": {"config": "install", "timeout_s": 120 * 60},
 }
 DIDT_CONFIG_DIR = "tests/didt/runner_configs"
 # A Galaxy resets with tt-smi -glx_reset, never tt-smi -r, so a runner fallback's hang reset becomes this there.
@@ -189,6 +230,11 @@ GTEST_OK_RE = re.compile(r"\[\s*OK\s*\]\s+(\S+\.\S+)")
 GTEST_FAIL_RE = re.compile(r"\[\s*FAILED\s*\]\s+(\S+\.\S+)")
 GTEST_SKIP_RE = re.compile(r"\[\s*SKIPPED\s*\]\s+(\S+\.\S+)")
 SETUP_THROW_RE = re.compile(r'exception with description "(.*)" thrown in SetUpTestSuite')
+# The ETH tests' count check (deployment/eth/common.hpp): a chip came up with fewer active links than expected.
+MISSING_LINKS_RE = re.compile(r"missing links: chip\[(\d+) \(([^)]*)\), [^]]*\]: expected (\d+) links, got (\d+)")
+# tt-metal could not place the test's mesh on the chips' live ETH links (ports down, a chip missing). The test never
+# reached the chips, so it is graded not run and names no fault of its own: the ETH checks name the links.
+MESH_PLACEMENT_RE = re.compile(r"SAT placement: (.+?)(?: \([\w./]+:\d+\))?$", re.M)
 
 
 # pytest progress markers. Counts come from the end-of-run summary line
@@ -209,7 +255,188 @@ ETH_FAILING_RE = re.compile(r"Sender device (\d+), receiver device (\d+),")
 DETAIL_LINKS = 2  # links named in a check's details; data["links"] has them all
 
 
+SKIPPED_ONLY = "skipped_only"  # data key: a step that failed only because testcases skipped (Tier.skipped_fails)
 MEM_BENCH_TIMEOUT_S = 1800  # far above a healthy run's minutes
+
+# A TESTS or PYTESTS step's wall-clock limit, unless its entry sets timeout_s: far above a healthy run's minutes.
+# pytest's own --timeout needs a live interpreter, and a process wedged on a chip (a bus error on a PCIe read, a
+# completion that never comes) never ends by itself, so without this one stuck step held the rest of the suite, and its
+# report, until something outside killed the whole run. A step past its limit gets SIGTERM, then SIGKILL, and is a
+# FAIL with exit code STEP_TIMEOUT_RC; the run goes on to the next step.
+STEP_TIMEOUT_S = 30 * 60
+STEP_TIMEOUT_RC = 124  # as timeout(1), and as run_bench records a hung mem_bench
+STEP_KILL_GRACE_S = 30  # for each of SIGTERM and SIGKILL
+STEP_FORWARDED_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+# SIGTERM to SIGKILL for a step the suite takes down with it: inside diag_execution.py's 5 s cancel grace.
+STEP_CANCEL_GRACE_S = 4
+# A Ctrl-C (SIGINT) reaches the step as SIGINT first, and SIGTERM only after this: the DramDeployment gtests stop
+# after their current work on SIGINT and print what they have. The fleet harness cancels with SIGTERM, which skips it;
+# a second Ctrl-C skips it too.
+STEP_INTERRUPT_GRACE_S = 30
+# A step that hung most likely left a chip wedged (a PCIe read that never completes), so the steps after it on the
+# same boards are suspect until a reset.
+STEP_TIMEOUT_ADVICE = (
+    "chips likely still wedged: reset the boards (tt-smi -glx_reset) before trusting the steps after it"
+)
+
+
+def run_step_output(proc: subprocess.Popen, timeout_s: float, on_line) -> tuple[int, str]:
+    """Pass each line of *proc*'s stdout to *on_line* until it exits, within *timeout_s* in all.
+
+    Returns (rc, note): *proc*'s exit code and an empty note, or STEP_TIMEOUT_RC and a note for the check's details
+    when the deadline passed first, while it was still writing, silent, or exiting (a process can close its output
+    and then block in the kernel releasing a chip). It is then stopped (stop_step). The pipe is read on a thread of its
+    own, so a child that stops writing cannot block the caller past the deadline; *on_line* runs on the calling thread.
+    Start *proc* with text output and errors="replace", so a line that is not UTF-8 cannot stop the reader."""
+    lines: queue.Queue = queue.Queue()
+
+    def pump() -> None:
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                lines.put(line)
+        finally:
+            lines.put(None)  # end of output, or the reader failed: either way, stop waiting for lines
+
+    threading.Thread(target=pump, daemon=True).start()
+    deadline = time.monotonic() + timeout_s
+    timed_out = False
+    while True:
+        # Checked before each line too: a hung step that keeps logging must not hold the loop past the deadline.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            break
+        try:
+            line = lines.get(timeout=remaining)
+        except queue.Empty:
+            timed_out = True
+            break
+        if line is None:
+            break
+        on_line(line)
+    if not timed_out:
+        try:
+            return proc.wait(timeout=max(0.0, deadline - time.monotonic())), ""
+        except subprocess.TimeoutExpired:
+            pass
+    left_behind = stop_step(proc)
+    # What it printed while it was stopped (a FAILED line, a backtrace from its signal handler) still goes to the log,
+    # until the group is gone and the pipe closes, or a grace period if something stuck still holds the pipe.
+    end = time.monotonic() + STEP_KILL_GRACE_S
+    while (left := end - time.monotonic()) > 0:
+        try:
+            line = lines.get(timeout=left)
+        except queue.Empty:
+            break
+        if line is None:
+            break
+        on_line(line)
+    return STEP_TIMEOUT_RC, f" timeout after {timeout_s} s{left_behind}; {STEP_TIMEOUT_ADVICE}"
+
+
+def gddr_timeout_s(base_s: int, env: dict) -> int:
+    """A DramDeployment step's limit: *base_s* covers the 32 MB, one-loop default, and each further 32 MB loop adds
+    GDDR_TIMEOUT_PER_32MB_S. DRAM_TEST_MBYTES is clamped as the test clamps it (GDDR_TEST_MAX_MBYTES)."""
+
+    def knob(key: str, default: int) -> int:
+        n = c_uint(str(env.get(key, "")))
+        return default if n is None else max(default, n)
+
+    units = -(-min(knob("DRAM_TEST_MBYTES", 32), GDDR_TEST_MAX_MBYTES) // 32) * knob("DRAM_TEST_LOOPS", 1)
+    return base_s + GDDR_TIMEOUT_PER_32MB_S * (units - 1)
+
+
+def c_uint(text: str) -> int | None:
+    """*text* read as the test reads its knobs (strtoul, base 0): a leading decimal, 0x hex or 0 octal number, the rest
+    ignored; None when it starts with no number."""
+    m = re.match(r"\s*\+?(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)", text)
+    if not m:
+        return None
+    tok = m[1]
+    return int(tok, 16) if tok[:2] in ("0x", "0X") else int(tok, 8) if tok.startswith("0") else int(tok)
+
+
+def stop_step(proc: subprocess.Popen) -> str:
+    """SIGTERM *proc*'s process group, then SIGKILL what is left of it: a test's children (a kernel compile, a forked
+    worker) can keep the chips open after the test itself exits. Empty if the group is gone; otherwise a note for the
+    check's details. A process still there after SIGKILL is stuck in the kernel, usually on a device, and is left
+    behind: the run goes on without it."""
+    kill_process_group(proc, STEP_KILL_GRACE_S)
+    end = time.monotonic() + STEP_KILL_GRACE_S
+    while time.monotonic() < end:
+        try:
+            os.killpg(proc.pid, 0)
+        except OSError:  # the group is gone
+            return ""
+        time.sleep(0.1)
+    return f"; process group {proc.pid} still there after SIGKILL (stuck on a device)"
+
+
+@contextmanager
+def step_group_follows_suite(proc: subprocess.Popen):
+    """While *proc* runs, the suite stopping takes *proc*'s process group with it. In a session of its own, the step is
+    out of the suite's group and terminal, so neither the whole-suite timeout's SIGKILL to that group
+    (diag_execution.py) nor a Ctrl-C or a dropped session would reach it. A SIGTERM, SIGINT or SIGHUP to the suite stops
+    the step's group (SIGTERM, then SIGKILL after STEP_CANCEL_GRACE_S; a SIGINT is passed on as SIGINT first, for up
+    to STEP_INTERRUPT_GRACE_S, or until a second one), then goes on to whatever handled it before; a signal the suite
+    ignores is left alone. Any exception out of the block (KeyboardInterrupt, a full disk in the
+    log) stops the group the same way before it propagates."""
+
+    state = {"interrupting": False, "hurry": False}
+
+    def group_gone_within(seconds: float, hurry_ends_wait: bool = False) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not (hurry_ends_wait and state["hurry"]):
+            proc.poll()  # reap the leader, or a dead leader keeps its group alive
+            try:
+                os.killpg(proc.pid, 0)
+            except OSError:  # the group is gone
+                return True
+            time.sleep(0.05)
+        return False
+
+    def kill_group(first: int = signal.SIGTERM) -> None:
+        if first == signal.SIGINT:
+            # A Ctrl-C: the step's own SIGINT handling first (a DRAM test stops after its current work).
+            with suppress(OSError):
+                os.killpg(proc.pid, signal.SIGINT)
+            if group_gone_within(STEP_INTERRUPT_GRACE_S, hurry_ends_wait=True):
+                return
+        # SIGTERM, so the test can close its devices; SIGKILL within the grace of the suite's own cancel.
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGTERM)
+        if group_gone_within(STEP_CANCEL_GRACE_S):
+            return
+        with suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+    old: dict[int, object] = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in STEP_FORWARDED_SIGNALS:
+            prev = signal.getsignal(sig)
+            if prev is signal.SIG_IGN:  # the suite ignores it (nohup, a background job): so does the step
+                continue
+            old[sig] = signal.SIG_DFL if prev is None else prev
+
+            def on_signal(signum, frame) -> None:
+                if state["interrupting"]:  # a second signal while the step stops: no more waiting
+                    state["hurry"] = True
+                    return
+                state["interrupting"] = True
+                kill_group(signum)
+                signal.signal(signum, old[signum])
+                os.kill(os.getpid(), signum)  # on to whatever handled it before
+
+            signal.signal(sig, on_signal)
+    try:
+        yield
+    except BaseException:
+        kill_group()
+        raise
+    finally:
+        for sig, prev in old.items():
+            signal.signal(sig, prev)
 
 
 def fault_parts(lines) -> tuple[list[str], list[str]]:
@@ -238,7 +465,11 @@ def fault_parts(lines) -> tuple[list[str], list[str]]:
 
 
 def grade(rc: int, passed: int, failed: int, log_path: Path, details: str) -> tuple[str, str]:
-    """PASS or FAIL; a target where nothing passed or failed is a FAIL "not run" (why, from its log): nothing was tested."""
+    """PASS or FAIL; a target where nothing passed or failed is a FAIL "not run" (why, from its log): nothing was tested.
+    So is one where nothing passed because its mesh could not be placed on the live ETH links, whatever it counted as
+    failed or however it exited: the chips were never reached, so it is no finding of its own."""
+    if not passed and (why := mesh_placement_failure(log_path)):
+        return FAIL, f"not run: {MESH_NOT_PLACED} ({why}) {details}"
     if passed or failed or rc not in (0, 1, 4, 5):
         return (PASS if rc == 0 and not failed else FAIL), details
     try:
@@ -253,6 +484,42 @@ def grade(rc: int, passed: int, failed: int, log_path: Path, details: str) -> tu
         elif line.startswith("E   "):
             reasons.append(line[4:].strip())
     return FAIL, f"not run: {(reasons or ['no test matched'])[0]} {details}"
+
+
+MESH_NOT_PLACED = "the mesh could not be placed on the live ETH links: see the eth_links_up snapshot check"
+
+
+MISSING_LINKS_HINT = (
+    "QSFP ports not cabled, or links down (the eth_links_up snapshot check names any internal link that is down); "
+    "--eth-expected-links 0 runs the ETH tests on a partly cabled system"
+)
+
+
+def missing_links(log_path: Path) -> list[dict]:
+    """The chips an ETH test's log says came up with fewer active links than it expected, in log order."""
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return []
+    # Keyed by chip id: a chip whose BDF the test cannot name prints "unknown".
+    found = {
+        m[1]: {"chip": int(m[1]), "bdf": m[2], "expected": int(m[3]), "got": int(m[4])}
+        for m in MISSING_LINKS_RE.finditer(text)
+    }
+    return list(found.values())
+
+
+def mesh_placement_failure(log_path: Path) -> str:
+    """tt-metal's reason when the log says it could not place the mesh on the live ETH links and logs no other error,
+    else empty: a step whose testcases also logged a data error (a GDDR compare, a NoC timeout) is graded on those."""
+    try:
+        text = log_path.read_text(errors="replace")
+    except OSError:
+        return ""
+    m = MESH_PLACEMENT_RE.search(text)
+    if not m or any(FAULT_LINE_RE.search(l) and "SAT placement" not in l for l in text.splitlines()):
+        return ""
+    return m.group(1)
 
 
 def name_faults(log_path: Path, details: str, data: dict, hits=()) -> tuple[str, list[str]]:
@@ -352,6 +619,7 @@ def run_pytest_test(
     telemetry_record.mark("test", name, edge="start")
 
     result_path.unlink(missing_ok=True)
+    timeout_s = spec.get("timeout_s", STEP_TIMEOUT_S)
     t0 = time.time()
     passed = 0
     failed = 0
@@ -363,35 +631,42 @@ def run_pytest_test(
             stderr=subprocess.STDOUT,
             bufsize=1,
             text=True,
+            errors="replace",
             env=test_env,
             cwd=str(tt_metal),
+            start_new_session=True,  # a group of its own, so a timeout stops its children too (stop_step)
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
+
+        def on_line(line: str) -> None:
+            nonlocal passed, failed
             # All pytest output goes to the log file only — keep the console clean.
             logf.write(line)
             if m := PYTEST_FAILED_LINE_RE.match(line):
                 failures.append(m.group(1))
             elif (counts := parse_pytest_summary_counts(line)) is not None:
                 passed, failed = counts
-        rc = proc.wait()
+
+        with step_group_follows_suite(proc):
+            rc, timeout_note = run_step_output(proc, timeout_s, on_line)
     # A node can appear in both a live FAILED line and the short summary.
     failures = list(dict.fromkeys(failures))
     dt = time.time() - t0
 
     # Nothing passed (rc=5: 0 collected; rc=4: conftest import failed): graded not run.
-    details = f"target={target} rc={rc} dur={dt:.1f}s " f"passed={passed} failed={failed} log={log_path}"
+    details = f"target={target} rc={rc} dur={dt:.1f}s " f"passed={passed} failed={failed}{timeout_note} log={log_path}"
     status, details = grade(rc, passed, failed, log_path, details)
     telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
     suffix = f"({dt:.1f}s)"
-    if failed:
-        suffix += f"  passed={passed} failed={failed}"
+    if failed or timeout_note:
+        suffix += f"  passed={passed} failed={failed}{timeout_note}"
     emit_result(name, status, suffix=suffix)
     data = {
         "target": target,
         "command": cmdline,
         "rc": rc,
         "duration_s": dt,
+        "timeout_s": timeout_s,
+        "timed_out": bool(timeout_note),
         "env_overrides": env_overrides,
         "log_file": str(log_path),
         "testcases": {"passed": passed, "failed": failed, "failures": failures},
@@ -417,6 +692,15 @@ def read_result_summary(path: Path) -> dict | None:
     return summary if isinstance(summary, dict) else None
 
 
+# A step that could not run for want of a part of the install (an option or test the runtime lacks, a missing module,
+# a kernel source missing or not building).
+SETUP_ERR = re.compile(
+    r"unrecognized arguments: [^\n]*|ERROR: (?:file or directory )?not found: [^\n]*"
+    r"|fatal error: [^\n]*No such file or directory|Failed to (?:build|compile)[^\n]*|No module named [^\n]*"
+    r"|Kernel file [^\n]* doesn't exist[^\n]*",
+    re.I,
+)
+
 # The reason the runner gives a step whose pytest id does not collect (a test module that does not import, a binary
 # that is not built): the step never ran, so it says nothing about the chips.
 RUNNER_NOT_COLLECTED = "does not collect"
@@ -424,16 +708,25 @@ RUNNER_NOT_COLLECTED = "does not collect"
 
 def didt_runner_counts(status_json: Path) -> tuple[int, int, list[str], list[str]]:
     """(passed, failed, failures, not_run) over the runner steps. A step PASSes or WARNs, or FAILs or HANGs; a FAIL
-    whose test does not collect never ran and goes to not_run; steps left out by the config or by the user (SKIP)
-    count as none of these."""
+    whose test does not collect, or that failed on a missing part of the install (SETUP_ERR), never ran its workload
+    and goes to not_run; steps left out by the config or by the user (SKIP) count as none of these."""
     doc = json.loads(status_json.read_text())
     passed, failed, failures, not_run = 0, 0, [], []
     for step in doc.get("steps", []):
-        status = step.get("status")
-        line = f"{step.get('key')}: {status} {step.get('reason', '')}".rstrip()
+        status, reason = step.get("status"), str(step.get("reason", ""))
+        # A per-chip step has one "device N ...: cause" line per failed chip; its reason has the cause only when
+        # several chips share it.
+        chips = [d for d in step.get("details", []) if d.startswith("device ")]
+        if chips and not SETUP_ERR.search(reason) and all(SETUP_ERR.search(d) for d in chips):
+            reason += f" ({chips[0]})"
+        line = f"{step.get('key')}: {status} {reason}".rstrip()
         if status in ("PASS", "WARN"):
             passed += 1
-        elif status == "FAIL" and str(step.get("reason", "")).startswith(RUNNER_NOT_COLLECTED):
+        elif status == "FAIL" and (
+            reason.startswith(RUNNER_NOT_COLLECTED)
+            # an uncorrected GDDR error the runner appended (tests/didt/runner/checks.py) is a fault even so
+            or (SETUP_ERR.search(reason) and "uncorrected GDDR EDC" not in reason)
+        ):
             not_run.append(line)
         elif status in ("FAIL", "HANG", "PENDING", "RUN"):
             failed += 1
@@ -458,12 +751,21 @@ def didt_config_arg(config: str, tt_metal: Path, copy_path: Path) -> str:
 
 
 def run_didt_runner(
-    name: str, spec: dict, tt_metal: Path, env: dict, phase: Phase, dry_run: bool, logs_dir: Path
+    name: str,
+    spec: dict,
+    tt_metal: Path,
+    env: dict,
+    phase: Phase,
+    dry_run: bool,
+    logs_dir: Path,
+    mgd: Path | None = None,
 ) -> None:
     """Run one DIDT_RUNNERS entry. PASS needs exit code 0, the runner's status.json, and at least one step that
     passed with none failed. A step that failed or hung, or a timeout, is a FAIL. A run that failed no step but
-    never wrote its status, ran nothing, or had a step whose test does not collect is a setup error: not a fault of
-    the unit, and never a PASS."""
+    never wrote its status, ran nothing, or had a step whose test does not collect or that failed on a missing part
+    of the install is a setup error: not a fault of the unit, and never a PASS. ``mgd`` (--mgd) goes to the runner as
+    its --mgd: it drops an inherited TT_MESH_GRAPH_DESC_PATH, so the caller's descriptor reaches its full-mesh steps
+    only that way."""
     out_dir = logs_dir.parent / name
     # cmd is built exclusively from the DIDT_CONFIGS and DIDT_RUNNERS tables, the DIDT_RUNNER constant, this
     # interpreter, the run's own logs dir and the config copy didt_config_arg writes there (no user-controlled input),
@@ -473,6 +775,8 @@ def run_didt_runner(
     config = DIDT_CONFIGS[spec["config"]]
     config_arg = didt_config_arg(config, tt_metal, logs_dir / f"{name}_config.json")
     cmd = [sys.executable, DIDT_RUNNER, "--config", config_arg, "--out", str(out_dir)]
+    if mgd is not None:
+        cmd += ["--mgd", str(mgd)]
     test_env = env.copy()
     test_env.setdefault("PYTHONPATH", str(tt_metal))
     log_path = logs_dir / f"{name}.log"
@@ -579,11 +883,18 @@ def run_tests(
     name_suffix: str = "",
     skip_reset: bool = False,
     gddr_mbytes: int | None = None,
+    eth_expected_links: int | None = None,
+    skipped_fails: bool = False,
+    mgd: Path | None = None,
 ) -> None:
     """Run the named TESTS / PYTESTS / DIDT_RUNNERS entries, in order. ``name_suffix`` keeps a rerun's checks and logs apart.
     ``skip_reset`` (--skip-reset) skips the DIDT_RUNNERS entries: the runner resets the galaxy before every attempt.
     ``gddr_mbytes``, if set, is passed to the GDDR entries as DRAM_TEST_MBYTES: the MB tested per GDDR controller, in
-    place of the test's 32 MB default."""
+    place of the test's 32 MB default. ``eth_expected_links``, if set, is passed to the ETH entries as
+    ETH_TEST_EXPECTED_LINKS: the links each chip must have up (0: not counted). ``skipped_fails`` FAILs a gtest entry
+    with any skipped testcase, as the deployment test does; otherwise only one where nothing ran FAILs. ``mgd``
+    (--mgd), if set, is the mesh graph descriptor every entry opens the mesh with, in place of the caller's
+    TT_MESH_GRAPH_DESC_PATH or the single-galaxy default."""
     binary = next(
         (tt_metal / c for c in DEPLOYMENT_BIN_CANDIDATES if (tt_metal / c).is_file()),
         None,
@@ -604,10 +915,14 @@ def run_tests(
     env = os.environ.copy()
     env["TT_METAL_HOME"] = str(tt_metal)
     env["TT_METAL_RUNTIME_ROOT"] = str(tt_metal)  # newer name post-rename
+    if mgd is not None:
+        env[MGD_ENV] = str(mgd)
     env.setdefault(MGD_ENV, str(tt_metal / MGD))
     if binary is not None:
-        # LD_LIBRARY_PATH: match the build dir of the binary we picked
-        env.setdefault("LD_LIBRARY_PATH", str(binary.parent.parent.parent / "lib"))
+        # LD_LIBRARY_PATH: the build dir of the binary we picked comes first. run_diag.sh and the test_runner.sh shim
+        # both set build/lib, which would load another build's libraries when the binary is build_Release's.
+        lib = str(binary.parent.parent.parent / "lib")
+        env["LD_LIBRARY_PATH"] = lib + (f":{env['LD_LIBRARY_PATH']}" if env.get("LD_LIBRARY_PATH") else "")
 
     logs_dir.mkdir(parents=True, exist_ok=True)
 
@@ -625,7 +940,7 @@ def run_tests(
             # keeps the hang guard from taking those chips off PCIe while it runs.
             capture("reset", name, "-")
             try:
-                run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir)
+                run_didt_runner(name, DIDT_RUNNERS[test], tt_metal, env, phase, dry_run, logs_dir, mgd=mgd)
             finally:
                 capture("reset", name, "done")
             continue
@@ -639,6 +954,8 @@ def run_tests(
         test_env = {**env, **spec.get("env", {})}
         if gddr_mbytes is not None and test in GDDR_TESTS:
             test_env["DRAM_TEST_MBYTES"] = str(gddr_mbytes)
+        if eth_expected_links is not None and test in ETH_TESTS:
+            test_env[ETH_EXPECTED_LINKS_ENV] = str(eth_expected_links)
         env_overrides = {k: test_env[k] for k in GTEST_ENV_KEYS if k in test_env}
         cmd = [str(binary), f"--gtest_filter={filt}"]
         log_path = logs_dir / f"{name}.log"
@@ -672,10 +989,11 @@ def run_tests(
         emit_running(name)
         telemetry_record.mark("test", name, edge="start", filter=filt)
 
+        timeout_s = spec.get("timeout_s", STEP_TIMEOUT_S)
+        if test in GDDR_TESTS:
+            timeout_s = gddr_timeout_s(timeout_s, test_env)
         t0 = time.time()
-        passed = 0
-        failed = 0
-        skipped = 0
+        counts = {"passed": 0, "failed": 0, "skipped": 0}
         failures: list[str] = []
         in_flight: set[str] = set()  # testcases that have started but not yet ended
         with log_path.open("w") as logf:
@@ -685,11 +1003,13 @@ def run_tests(
                 stderr=subprocess.STDOUT,
                 bufsize=1,
                 text=True,
+                errors="replace",
                 env=test_env,
                 cwd=str(tt_metal),
+                start_new_session=True,  # a group of its own, so a timeout stops its children too (stop_step)
             )
-            assert proc.stdout is not None
-            for line in proc.stdout:
+
+            def on_line(line: str) -> None:
                 # All gtest output goes to the log file only — keep the console clean.
                 logf.write(line)
                 # Per-testcase accounting (dedup against double-counting from gtest's
@@ -699,42 +1019,66 @@ def run_tests(
                 elif m := GTEST_OK_RE.search(line):
                     if m.group(1) in in_flight:
                         in_flight.discard(m.group(1))
-                        passed += 1
+                        counts["passed"] += 1
                 elif m := GTEST_FAIL_RE.search(line):
                     if m.group(1) in in_flight:
                         in_flight.discard(m.group(1))
-                        failed += 1
+                        counts["failed"] += 1
                         failures.append(m.group(1))
                 elif m := GTEST_SKIP_RE.search(line):
                     if m.group(1) in in_flight:
                         in_flight.discard(m.group(1))
-                        skipped += 1
-            rc = proc.wait()
+                        counts["skipped"] += 1
+
+            with step_group_follows_suite(proc):
+                rc, timeout_note = run_step_output(proc, timeout_s, on_line)
+        passed, failed, skipped = counts["passed"], counts["failed"], counts["skipped"]
+        # A testcase still in flight when the step ended (it crashed or timed out mid-test) is a failure.
         failed += len(in_flight)
         failures += sorted(in_flight)
         dt = time.time() - t0
 
         # No test matched, all skipped, or the suite setup threw: not run, naming why. All skipped is a FAIL.
         details = (
-            f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped} log={log_path}"
+            f"filter={filt} rc={rc} dur={dt:.1f}s passed={passed} failed={failed} skipped={skipped}{timeout_note} "
+            f"log={log_path}"
         )
         status, details = grade(rc, passed, failed, log_path, details)
+        # A step that fails only for its skips names no part: nothing in the unit failed.
+        skips_only = skipped_fails and skipped and status == PASS
+        if skips_only:
+            status, details = FAIL, f"{skipped} testcase(s) skipped {details}"
+        if status == FAIL and spec["ip"] == "eth" and (missing := missing_links(log_path)):
+            data_missing = missing
+            got = sorted({m["got"] for m in missing})
+            details = (
+                f"{len(missing)} chip(s) with fewer than {missing[0]['expected']} ETH links up "
+                f"(got {got[0]}{'-' + str(got[-1]) if len(got) > 1 else ''}): {MISSING_LINKS_HINT} {details}"
+            )
+        else:
+            data_missing = []
         telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
         suffix = f"({dt:.1f}s)"
         if status != PASS:
-            suffix += f"  passed={passed} failed={failed} skipped={skipped}"
+            suffix += f"  passed={passed} failed={failed} skipped={skipped}{timeout_note}"
         emit_result(name, status, suffix=suffix)
         data = {
             "filter": filt,
             "command": cmdline,
             "rc": rc,
             "duration_s": dt,
+            "timeout_s": timeout_s,
+            "timed_out": bool(timeout_note),
             "env_overrides": env_overrides,
             "log_file": str(log_path),
             "testcases": {"passed": passed, "failed": failed, "skipped": skipped, "failures": failures},
         }
+        if data_missing:
+            data["missing_links"] = data_missing
+        if skips_only:
+            data[SKIPPED_ONLY] = True  # a FAIL of the qualification's rules, no fault of the unit: no verdict row
         parts: list[str] = []
-        if status == FAIL and not details.startswith("not run:"):
+        if status == FAIL and not details.startswith("not run:") and not skips_only:
             details, parts = name_faults(log_path, details, data)
         phase.add(Check(name=name, status=status, details=details, data=data, ip=spec["ip"], parts=parts))
 
@@ -758,10 +1102,11 @@ def run_bench(
         return
     log_path = logs_dir / f"{name}.log"
     out_path = logs_dir / f"{name}.json"
+    chips, where = BENCH_CHIPS.get(test, BENCH_CHIP_0)
     cmd = [
         str(binary or "mem_bench"),
+        *chips,
         f"--benchmark_filter={filt}",
-        "--device-id=0",
         f"--benchmark_out={out_path}",
         "--benchmark_out_format=json",
     ]
@@ -780,12 +1125,21 @@ def run_bench(
     out_path.unlink(missing_ok=True)
     t0 = time.time()
     with log_path.open("w") as logf:
-        try:
-            rc = subprocess.run(
-                cmd, stdout=logf, stderr=subprocess.STDOUT, env=env, cwd=str(tt_metal), timeout=MEM_BENCH_TIMEOUT_S
-            ).returncode
-        except subprocess.TimeoutExpired:
-            rc = 124  # a hung chip: a FAIL, and the run goes on
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=1,
+            text=True,
+            errors="replace",
+            env=env,
+            cwd=str(tt_metal),
+            start_new_session=True,  # a group of its own, so a timeout stops its children too (stop_step)
+        )
+        with step_group_follows_suite(proc):
+            rc, timeout_note = run_step_output(
+                proc, MEM_BENCH_TIMEOUT_S, logf.write
+            )  # a hung chip: a FAIL, run goes on
     dt = time.time() - t0
     try:
         runs = json.loads(out_path.read_text()).get("benchmarks") or []
@@ -797,11 +1151,21 @@ def run_bench(
     }  # the chip's kernels' rate, bytes/s
     status = PASS if rc == 0 and runs and not errors else FAIL
     telemetry_record.mark("test", name, edge="end", status=status, rc=rc)
-    data.update(rc=rc, duration_s=dt, result_file=str(out_path), gbps=gbps, errors=errors)
+    data.update(
+        rc=rc,
+        duration_s=dt,
+        timeout_s=MEM_BENCH_TIMEOUT_S,
+        timed_out=bool(timeout_note),
+        result_file=str(out_path),
+        gbps=gbps,
+        errors=errors,
+    )
     rate = ", ".join(f"{v} GB/s" for v in gbps.values()) or "no result"
-    emit_result(name, status, suffix=f"({dt:.1f}s)  chip 0: {rate}")
+    emit_result(name, status, suffix=f"({dt:.1f}s)  {where}: {rate}")
     details = (
-        f"{'; '.join(errors) + ' ' if errors else ''}chip 0: {rate} rc={rc} dur={dt:.1f}s "
+        f"{'; '.join(errors) + ' ' if errors else ''}{where}: {rate} rc={rc} dur={dt:.1f}s{timeout_note} "
         f"passed={len(runs) - len(errors)} failed={len(errors)} log={log_path}"
     )
+    if not runs and (why := mesh_placement_failure(log_path)):
+        details = f"not run: {MESH_NOT_PLACED} ({why}) {details}"
     phase.add(Check(name=name, status=status, details=details, data=data, ip="pcie"))

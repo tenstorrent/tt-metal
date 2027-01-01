@@ -52,6 +52,7 @@ from fuser.validator import (
 from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    AccToDest,
     BroadcastType,
     MathFidelity,
     MathOperation,
@@ -91,6 +92,12 @@ from .unpacker.unpack_ab import UnpackerAB
 _broadcast_required = reject(
     lambda s, a, b: s.broadcast_type == BroadcastType.None_,
     "UnaryBroadcast requires a broadcast_type",
+)
+
+# The Quasar datacopy generator never accumulates into Dst
+_datacopy_no_acc_to_dest = reject(
+    lambda s, a, b: s.acc_to_dest == AccToDest.Yes,
+    "Quasar Datacopy does not support acc_to_dest",
 )
 
 _no_transpose_mismatch = reject(
@@ -236,6 +243,7 @@ FPU_MAP = {
             NO_REUSE_DEST,
             forced_unpackers("UnpackerA", "UnpackerTilizeA"),
             NO_BROADCAST,
+            _datacopy_no_acc_to_dest,
             NO_TRANSPOSE_UNPACK_TO_DEST,
             _no_transpose_mismatch,
             TRANSPOSE_NEEDS_FULL_TILE,
@@ -454,6 +462,13 @@ UNARY_SFPU_OPS = {
     MathOperation.Rdiv,
     MathOperation.TiledProd,
     MathOperation.Ema,
+    MathOperation.Cumprod,
+    MathOperation.FillRows,
+    MathOperation.FillRowsCt,
+    MathOperation.AddRsqrt,
+    MathOperation.AddRsqrtScaled,
+    MathOperation.CsaIndexRemap,
+    MathOperation.CsaIndexRemapOffset,
     MathOperation.Identity,
     MathOperation.CastFp32ToFp16a,
     MathOperation.AltComplexRotate90,
@@ -519,6 +534,44 @@ BINARY_SFPU_OPS = {
     MathOperation.SfpuElwLeftShift,
     MathOperation.SfpuElwLogicalRightShift,
     MathOperation.SfpuReshuffleRows,
+    MathOperation.SfpuAbsBw,
+    MathOperation.SfpuAcosBw,
+    MathOperation.SfpuAsinBw,
+    MathOperation.SfpuAsinhBw,
+    MathOperation.SfpuAtanhBw,
+    MathOperation.SfpuCoshBw,
+    MathOperation.SfpuEluBw,
+    MathOperation.SfpuErfBw,
+    MathOperation.SfpuErfinvBw,
+    MathOperation.SfpuExp2Bw,
+    MathOperation.SfpuExpm1Bw,
+    MathOperation.SfpuHardshrinkBw,
+    MathOperation.SfpuHardsigmoidBw,
+    MathOperation.SfpuHardswishBw,
+    MathOperation.SfpuHardtanhBw,
+    MathOperation.SfpuLeakyReluBw,
+    MathOperation.SfpuLogBw,
+    MathOperation.SfpuLog10Bw,
+    MathOperation.SfpuLog1pBw,
+    MathOperation.SfpuLog2Bw,
+    MathOperation.SfpuLogSigmoidBw,
+    MathOperation.SfpuLogitBw,
+    MathOperation.SfpuMultigammalnBw,
+    MathOperation.SfpuReciprocalBw,
+    MathOperation.SfpuReluBw,
+    MathOperation.SfpuRelu6Bw,
+    MathOperation.SfpuRsqrtBw,
+    MathOperation.SfpuSeluBw,
+    MathOperation.SfpuSigmoidBw,
+    MathOperation.SfpuSiluBw,
+    MathOperation.SfpuSinhBw,
+    MathOperation.SfpuSoftplusBw,
+    MathOperation.SfpuSoftshrinkBw,
+    MathOperation.SfpuSqrtBw,
+    MathOperation.SfpuSquareBw,
+    MathOperation.SfpuTanhBw,
+    MathOperation.SfpuCopyDestRows,
+    MathOperation.SfpuCopyDestRow,
 }
 
 
@@ -555,9 +608,9 @@ class QuasarUnarySfpuMathSchema(UnarySfpuMathSchema):
     _checks: ClassVar = [
         *_sfpu_tile_checks,
         reject(
-            lambda s, tile, acc: tile.tile_dims != (32, 32)
-            and s.iterations not in ("tile", tile.total_tile_size() // 32),
-            "Quasar UnarySfpu on tiny tiles requires whole-tile iterations; use iterations: tile",
+            lambda s, tile, acc: s.iterations
+            not in ("tile", tile.total_tile_size() // 32),
+            "Quasar UnarySfpu requires whole-tile iterations; use iterations: tile",
         ),
         *UNARY_SFPU_CHECKS,
     ]
@@ -569,8 +622,8 @@ class QuasarBinarySfpuMathSchema(BinarySfpuMathSchema):
     _checks: ClassVar = [
         *_sfpu_tile_checks,
         reject(
-            lambda s, tile, acc: tile.tile_dims != (32, 32) and s.iterations != 32,
-            "Quasar BinarySfpu on tiny tiles requires whole-tile iterations; use iterations: 32",
+            lambda s, tile, acc: s.iterations != 32,
+            "Quasar BinarySfpu requires whole-tile iterations; use iterations: 32",
         ),
         *BINARY_SFPU_CHECKS,
     ]

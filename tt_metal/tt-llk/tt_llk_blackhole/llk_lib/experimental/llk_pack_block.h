@@ -56,8 +56,11 @@ using namespace ckernel::packer;
  *************************************************************************/
 
 // Program the REPLAY buffer and MOP for block-contiguous packing.
+// Always inlined: the REPLAY recording must stay in the caller, where the SFPI compiler's replay
+// optimization sees it. In an out-of-line copy the compiler's own recordings can overwrite it (#58433).
 template <bool zero_output = false, bool bfp_output = false>
-inline void _llk_pack_block_contiguous_mop_config_(const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
+__attribute__((always_inline)) inline void _llk_pack_block_contiguous_mop_config_(
+    const std::uint32_t face_r_dim = FACE_R_DIM, const std::uint32_t num_faces = 4)
 {
     constexpr auto packer = hal::pack::Packer0.operation();
     namespace adc         = hal::counters::adc;

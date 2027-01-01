@@ -58,7 +58,7 @@ from diag.captures import (  # noqa: E402
 )
 from diag.common import default_tt_metal_path, log, print_phase_line, print_phase_summary  # noqa: E402
 from diag.hooks import call_hook  # noqa: E402
-from diag.device_tests import DIDT_RUNNERS, run_tests  # noqa: E402
+from diag.device_tests import DIDT_RUNNERS, ETH_EXPECTED_LINKS_ENV, run_tests  # noqa: E402
 from diag.end_open import END_FABRIC, end_delay, run_end_open  # noqa: E402
 from diag.erisc_debug import DEFAULT_ERISC_ELF_DIR, run_erisc_debug  # noqa: E402
 from diag.eth_status import run_eth_status  # noqa: E402
@@ -70,13 +70,14 @@ from diag.model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase  # noqa
 from diag.qsfp import QSFP_TOOL_BIN, run_qsfp_tests  # noqa: E402
 from diag import hooks, resets  # noqa: E402
 from diag.resets import (  # noqa: E402
+    REFUSED,
     RESET_FLAGS,
     fold_post_reset_snapshots,
     recount_chips,
     reset_loop,
     run_post_test_reset,
 )
-from diag.retest import run_retest  # noqa: E402
+from diag.retest import DEFAULT_BOOTS, run_retest  # noqa: E402
 from diag.sensors import Bmc, check_tray_power, latch_keep, read_power  # noqa: E402
 from diag.snapshot import (  # noqa: E402
     DEFAULT_TT_SMI_PROVISIONED,
@@ -102,6 +103,17 @@ def _positive_int(value: str) -> int:
     n = int(value)
     if n <= 0:
         raise argparse.ArgumentTypeError(f"must be > 0, got {value}")
+    return n
+
+
+class DiagConfigError(ValueError):
+    """A run option that names something that is not there; main() reports it as a usage error."""
+
+
+def _non_negative_int(value: str) -> int:
+    n = int(value)
+    if n < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
     return n
 
 
@@ -238,6 +250,31 @@ def build_diag_arg_parser() -> argparse.ArgumentParser:
         help=(
             "MB tested per GDDR controller by the GDDR tests (DRAM_TEST_MBYTES). Default: the test's "
             "own 32 MB of each 4 GB controller. The test clamps it to 4 GB - 16 MB - 2 KB."
+        ),
+    )
+    ap.add_argument(
+        "--boots",
+        type=_positive_int,
+        help=(
+            "Boots every retest test runs on, counting the first run, in place of the tier's counts "
+            "(install: 5). 1 runs each test once, with no retest round."
+        ),
+    )
+    ap.add_argument(
+        "--eth-expected-links",
+        type=_non_negative_int,
+        help=(
+            "Ethernet links each chip must have up in the ETH tests (ETH_TEST_EXPECTED_LINKS), in place of "
+            "the tier's (install: 10). 0 does not count them."
+        ),
+    )
+    ap.add_argument(
+        "--mgd",
+        type=Path,
+        help=(
+            "Mesh graph descriptor every test and the DIDT runner open the mesh with (TT_MESH_GRAPH_DESC_PATH), "
+            "relative to --tt-metal-path. Default: the caller's TT_MESH_GRAPH_DESC_PATH, else the single BH galaxy "
+            "descriptor (the DIDT runner: its config's)."
         ),
     )
     ap.add_argument(
@@ -461,6 +498,9 @@ def run_diag(
     tt_smi_path: str | None = None,
     tt_metal_path: Path | None = None,
     gddr_mbytes: int | None = None,
+    boots: int | None = None,
+    eth_expected_links: int | None = None,
+    mgd: Path | None = None,
     triage_dir: Path | None = None,
     triage_gating: bool = False,
     qsfp_tool_path: str | None = None,
@@ -504,6 +544,13 @@ def run_diag(
         log(f"--stage-order: running {stage_order}")
     if tt_metal_path is None:
         tt_metal_path = default_tt_metal_path()
+    # Checked before anything runs: the output directory, the captures and the background reads come next.
+    if mgd is not None:
+        mgd = (mgd if mgd.is_absolute() else tt_metal_path / mgd).resolve()
+        if not mgd.is_file():
+            raise DiagConfigError(f"--mgd: mesh graph descriptor not found: {mgd}")
+    if boots is not None and not plan.retest:
+        log(f"WARNING: --boots {boots}: tier '{tier}' reruns no test, so every test runs once")
 
     started = datetime.now(timezone.utc)
     output_dir = output.resolve().parent
@@ -538,9 +585,24 @@ def run_diag(
         pool.submit(_locked_reads),
     )
     pool.shutdown(wait=False)
+    if eth_expected_links is None:  # the caller's exported count wins over the tier's, as in the old runner
+        ambient = os.environ.get(ETH_EXPECTED_LINKS_ENV, "")
+        eth_expected_links = int(ambient) if ambient.isdigit() else plan.eth_expected_links
+    # Settings every round of tests gets, the first boot's and the retest's alike.
+    test_settings = {
+        "gddr_mbytes": gddr_mbytes,
+        "eth_expected_links": eth_expected_links,
+        "skipped_fails": plan.skipped_fails,
+        "mgd": mgd,
+    }
+    retest_boots = dict(plan.retest_boots) if boots is None else {name: boots for name in plan.retest}
     report = {
         "tool_version": "0.3.0-draft",
         "tier": tier,
+        # Boots each retest test asks for, counting the first run (DEFAULT_BOOTS when the tier does not say).
+        "retest_boots": {name: retest_boots.get(name, DEFAULT_BOOTS) for name in plan.retest},
+        "eth_expected_links": eth_expected_links,
+        "mgd": str(mgd) if mgd else None,
         "host": socket.gethostname(),
         "started_utc": started.isoformat(),
         "dry_run": dry_run,
@@ -668,6 +730,11 @@ def run_diag(
             )
 
         _guarded(reset_phase, "reset_loop", FAIL, _resets)
+        if plan.incomplete_fails:
+            # A qualification whose reset the gate refused did not test the boot it was to test: a setup error.
+            for c in reset_phase.checks:
+                if c.status == SKIP and c.details.startswith(REFUSED):
+                    c.data[SETUP_ERROR] = f"reset refused: {c.details.removeprefix(REFUSED)}"
     # reset_loop prints its own per-reset lines as they run; rollup line only.
     _finish(report, reset_phase, t0, summary=False)
     _end("reset", reset_phase)
@@ -692,7 +759,32 @@ def run_diag(
             if aer:
                 aer.rebase()
 
-    # Phase 3: the tests, in the tier's order: gtests and pytests, then the DIDT runner. Inside the AER window.
+    didt_tests = [t for t in plan.tests if t in DIDT_RUNNERS]
+
+    def run_didt(phase: Phase, error_check: str) -> None:
+        # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
+        # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
+        def body() -> None:
+            run_tests(tt_metal_path, didt_tests, phase, dry_run, logs_dir, skip_reset=skip_reset, mgd=mgd)
+
+        _guarded(phase, error_check, FAIL, body if skip_reset else lambda: aer_reset(body))
+
+    # Around the tests (and a didt_last DIDT run): the tray HSCs' input-voltage flags are read before and after, and
+    # the chips are recounted after, with a fresh snapshot that runs even under --skip-reset (a weak bus bar often
+    # drops a chip or latches a flag without failing the test that sagged it). Not on an input snapshot or a dry run:
+    # no live hardware to read.
+    live = not (input_snapshot or dry_run)
+
+    def around_tests(phase: Phase, label: str, body: Callable[[], None]) -> None:
+        hsc_before = read_hsc_status(bmc) if live else None
+        body()
+        if live:
+            _guarded(phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(bmc), phase))
+            after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_{label}.json")
+            phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
+
+    # Phase 3: the tests, in the tier's order: gtests and pytests, then the DIDT runner (after the retest instead with
+    # Tier.didt_last). Inside the AER window.
     test_phase = Phase(name="tests")
 
     t0 = _begin("tests")
@@ -704,36 +796,20 @@ def run_diag(
         test_phase.add(Check(name="tests", status=SKIP, details=f"no tests for tier '{tier}'", ip="other"))
     else:
         _start("tests")
-        # Around the tests: the tray HSCs' input-voltage flags are read before and
-        # after, and the chips are recounted after, with a fresh snapshot that
-        # runs even under --skip-reset (a weak bus bar often drops a chip or
-        # latches a flag without failing the test that sagged it). Not on an
-        # input snapshot or a dry run: no live hardware to read.
-        live = not (input_snapshot or dry_run)
-        hsc_before = read_hsc_status(bmc) if live else None
         device_tests = [t for t in plan.tests if t not in DIDT_RUNNERS]
-        didt = [t for t in plan.tests if t in DIDT_RUNNERS]
-        if device_tests:  # none when --stage-order picks only the DIDT runner
-            _guarded(
-                test_phase,
-                "tests",
-                FAIL,
-                lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir, gddr_mbytes=gddr_mbytes),
-            )
-        if didt:
-            # The runner resets the galaxy before each of its attempts: aer_reset() keeps those resets, and the AER
-            # errors they cause, out of the window. --skip-reset skips the runner, so no reset runs.
-            def run_didt() -> None:
-                run_tests(tt_metal_path, didt, test_phase, dry_run, logs_dir, skip_reset=skip_reset)
 
-            _guarded(test_phase, "tests", FAIL, run_didt if skip_reset else lambda: aer_reset(run_didt))
-        if live:
-            _guarded(
-                test_phase, "hsc_input_status", WARN, lambda: judge_hsc(hsc_before, read_hsc_status(bmc), test_phase)
-            )
+        def _tests() -> None:
+            if device_tests:  # none when --stage-order picks only the DIDT runner
+                _guarded(
+                    test_phase,
+                    "tests",
+                    FAIL,
+                    lambda: run_tests(tt_metal_path, device_tests, test_phase, dry_run, logs_dir, **test_settings),
+                )
+            if didt_tests and not plan.didt_last:
+                run_didt(test_phase, "tests")
 
-            after_out = snapshot_out.with_name(f"{snapshot_out.stem}_after_tests.json")
-            test_phase.add(recount_after_tests(lambda: take_snapshot(resolve_tt_smi(tt_smi_path), after_out)))
+        around_tests(test_phase, "tests", _tests)
     # tests phase prints its own per-test lines as they run — no inline summary.
     _finish(report, test_phase, t0, summary=False)
     _end("tests", test_phase)
@@ -746,6 +822,22 @@ def run_diag(
             retest_phase.add(
                 Check(name="retest", status=SKIP, details="--skip-tests" if skip_tests else "--skip-reset", ip="other")
             )
+        elif boots == 1:
+            retest_phase.add(Check(name="retest", status=SKIP, details="--boots 1: one boot, no retest", ip="other"))
+        elif plan.stop_at_failure and (
+            failed := [
+                c.name
+                # The last snapshot after the resets is the one the verdict judges.
+                for c in (
+                    *reset_phase.checks,
+                    *(post_reset_phases[-1][1].checks if post_reset_phases else ()),
+                    *test_phase.checks,
+                )
+                if c.status == FAIL or (plan.incomplete_fails and c.data.get(SETUP_ERROR))
+            ]
+        ):
+            details = f"{', '.join(failed)} failed or did not run on the first boot: no further boots"
+            retest_phase.add(Check(name="retest", status=SKIP, details=details, ip="other"))
         else:
 
             def _retest() -> None:
@@ -761,9 +853,10 @@ def run_diag(
                     snap_out_for_resets,
                     gate=reset_gate,
                     hook=hook,
-                    boots=dict(plan.retest_boots),
+                    boots=retest_boots,
                     around_reset=aer_reset,
-                    gddr_mbytes=gddr_mbytes,
+                    incomplete_fails=plan.incomplete_fails,
+                    **test_settings,
                 )
                 # In round order: normalize_health_report() judges the run on the last.
                 for snap_phase in snap_phases:
@@ -771,6 +864,30 @@ def run_diag(
 
             _guarded(retest_phase, "retest", FAIL, _retest)
         _finish(report, retest_phase, t0, summary=False)
+
+    # Phase 3b, last: DIDT after the last boot (Tier.didt_last), whatever the boots found, as the deployment test ran it
+    # once after all its iterations. The runner resets before each of its attempts.
+    if plan.didt_last and didt_tests:
+        didt_phase = Phase(name="didt")
+        t0 = _begin("didt")
+        # The DIDT runner resets on its own, outside the reset gate: once the gate refused a reset, it does not run.
+        refused = [
+            c["name"]
+            for name in ("reset_loop", "retest")
+            for c in report["phases"].get(name, {}).get("checks", [])
+            if c["status"] == SKIP and REFUSED in c["details"]
+        ]
+        if skip_tests:
+            didt_phase.add(Check(name="didt", status=SKIP, details="--skip-tests", ip="other"))
+        elif refused:
+            why = f"not run: the reset gate refused {', '.join(refused)}, and the DIDT runner resets"
+            data = {SETUP_ERROR: why} if plan.incomplete_fails else {}
+            didt_phase.add(Check(name="didt", status=SKIP, details=why, data=data, ip="other"))
+        else:
+            _start("didt")
+            around_tests(didt_phase, "didt", lambda: run_didt(didt_phase, "didt"))
+        _finish(report, didt_phase, t0, summary=False)
+        _end("didt", didt_phase)
 
     # Phase 3b': the bus-bar stage (diag/busbar.py): the tier's load steps with the trays' HSCs polled.
     busbar_phase = None
@@ -1105,6 +1222,18 @@ def run_diag(
     attribute_causes(report, power_causes)
     report["verdict"] = verdict_lines(report, sorted(resets.KNOWN_DROPPED))
     report["overall_status"] = overall_status(report, sorted(resets.KNOWN_DROPPED))
+    if plan.incomplete_fails:
+        # A qualification that did not run every test is no pass, whatever the unit did: its setup errors fail it.
+        incomplete = [
+            c["name"]
+            for name in ("reset_loop", "tests", "retest", "didt")
+            for c in report["phases"].get(name, {}).get("checks", [])
+            if (c.get("data") or {}).get(SETUP_ERROR)
+        ]
+        if incomplete:
+            report["incomplete"] = incomplete
+            report["overall_status"] = FAIL
+            report["verdict"].append(f"Incomplete: {', '.join(incomplete)} did not run, so the {tier} run FAILs")
 
     # Only the phases that write logs create this directory, and any of them can
     # be skipped — don't lose a completed run's report to a missing parent dir.
@@ -1155,7 +1284,15 @@ def main() -> int:
             f"{' with --stage-order ' + args.stage_order if args.stage_order is not None else ''} "
             f"does not run the bus-bar stage (tiers: {loaded})"
         )
-    rc, _report = run_diag(
+    try:
+        rc, _report = _run_from_args(args, cfg)
+    except DiagConfigError as e:
+        ap.error(str(e))
+    return rc
+
+
+def _run_from_args(args: argparse.Namespace, cfg: dict | None) -> tuple[int, dict]:
+    return run_diag(
         tier=args.tier,
         dry_run=args.dry_run,
         skip_reset=args.skip_reset,
@@ -1167,6 +1304,9 @@ def main() -> int:
         tt_smi_path=args.tt_smi_path,
         tt_metal_path=args.tt_metal_path,
         gddr_mbytes=args.gddr_mbytes,
+        boots=args.boots,
+        eth_expected_links=args.eth_expected_links,
+        mgd=args.mgd,
         triage_dir=args.triage_dir,
         triage_gating=args.triage_gating,
         qsfp_tool_path=args.qsfp_tool_path,
@@ -1190,7 +1330,6 @@ def main() -> int:
         telemetry_sources=args.telemetry_source,
         telemetry_lease_ms=args.telemetry_lease,
     )
-    return rc
 
 
 if __name__ == "__main__":

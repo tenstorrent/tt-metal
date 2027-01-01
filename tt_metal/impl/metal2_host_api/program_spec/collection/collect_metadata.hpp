@@ -4,8 +4,13 @@
 
 #pragma once
 
+#include <unordered_map>
+#include <vector>
+
 #include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+
+#include "impl/metal2_host_api/socket_bindings.hpp"
 
 namespace tt::tt_metal {
 
@@ -35,8 +40,8 @@ struct CollectedSpecData {
         sram_arena_parameter_by_name;
     std::unordered_map<experimental::PrefetcherPipeParamName, const experimental::PrefetcherPipeParameter*>
         prefetcher_pipe_by_name;
-    std::unordered_map<experimental::MeshSocketParamName, const experimental::MeshSocketParameter*>
-        mesh_socket_parameter_by_name;
+    // The MeshSocketParameters and the HostDeviceSocketParameters.
+    std::unordered_map<SocketParamName, SocketParameter> socket_parameter_by_name;
 
     // ------------------------------------------------------------------------
     // Resource -> Users lookups.
@@ -77,16 +82,16 @@ struct CollectedSpecData {
     std::unordered_map<experimental::FabricConnectionsSpecName, std::vector<const KernelSpec*>>
         fabric_connection_binders;
 
-    // MeshSocket binders (derived from kernel MeshSocket bindings).
-    // Tracks which kernels bind a given MeshSocketParameter.
+    // Socket binders (derived from kernel MeshSocket and host-device socket bindings).
+    // Tracks which kernels bind a given socket parameter.
     //
     // Invariants:
-    // - Every key is a key in mesh_socket_parameter_by_name.
+    // - Every key is a key in socket_parameter_by_name.
     // - Every vector is non-empty.
     // - Every pointer is non-nullptr.
     // - Every pointer k is the registered kernel: kernel_by_name[k->unique_id] == k.
-    // - Every kernel in a vector has a MeshSocket binding naming this key.
-    std::unordered_map<experimental::MeshSocketParamName, std::vector<const KernelSpec*>> mesh_socket_binders;
+    // - Every kernel in a vector has a socket binding naming this key.
+    std::unordered_map<SocketParamName, std::vector<const KernelSpec*>> socket_binders;
 
     // Fabric mux binders (derived from kernel fabric mux bindings), in the order of ProgramSpec::kernels.
     // Tracks which kernels bind a given FabricMuxSpec. Each node of such a kernel is one mux client.

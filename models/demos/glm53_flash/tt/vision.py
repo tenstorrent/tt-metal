@@ -1,14 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip.
+"""GLM-5.3-Flash vision tower (HF ``Glm5NextVisionModel``) on one chip. GLM-5.4's (HF ``GlmLoopVisionModel``) is the
+same tower with ``out_hidden_size=6144`` and no SwiGLU clamp (``swiglu_limit=None``).
 
 Pipeline (HF names in parentheses), all per image token unless noted:
     patches [N, 3*2*14*14] -> patch_embed (Conv3d, kernel == stride, i.e. a matmul over the already
     unfolded patches) -> 24 x [RMSNorm -> qkv (+bias) -> q/k RMSNorm per head -> 2D axial RoPE ->
-    non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> clamped SwiGLU
-    (gate/up/down with bias, limit 10) -> residual] -> post_layernorm (RMSNorm) -> downsample
+    non-causal SDPA within each image -> proj (+bias) -> residual -> RMSNorm -> SwiGLU
+    (gate/up/down with bias, clamped at 10 in GLM-5.3-Flash) -> residual] -> post_layernorm (RMSNorm) -> downsample
     (Conv2d 2x2 stride 2 over each 2x2 merge block == matmul over 4 consecutive rows) -> merger
-    (proj -> LayerNorm -> GELU -> clamped SwiGLU 10240 -> down) -> [N/4, out_hidden_size] (4096 in GLM-5.3-Flash).
+    (proj -> LayerNorm -> GELU -> SwiGLU 10240, clamped at 10 in GLM-5.3-Flash -> down) -> [N/4, out_hidden_size]
+    (4096 in GLM-5.3-Flash).
 
 Token order: the HF image processor emits patches block-major over 2x2 merge blocks, so a merge group
 is 4 consecutive rows and the RoPE position ids follow the same order (``vision_position_ids``).
@@ -51,6 +53,9 @@ from models.demos.glm53_flash.reference.checkpoint import (
 from models.demos.glm53_flash.tt.memory_plan import tower_mm_plan
 
 VISUAL_PREFIX = "model.visual."
+# The fast SDPA (``fast_sdpa_from``): its (q, k) chunk rows, and the smallest call that uses it
+FAST_SDPA_CHUNKS = (256, 512)
+FAST_SDPA_MIN_ROWS = 10240
 TILE = 32
 
 
@@ -71,7 +76,7 @@ class GLM53VisionConfig:
     spatial_merge_size: int = 2
     rms_norm_eps: float = 1e-5
     layer_norm_eps: float = 1e-5  # torch.nn.LayerNorm default (merger.post_projection_norm)
-    swiglu_limit: float = 10.0
+    swiglu_limit: float | None = 10.0  # None (or <= 0): no clamp, as in GLM-5.4
     rope_theta: float = 10000.0
     image_token_id: int = 154854
     image_start_token_id: int = 154830
@@ -114,7 +119,7 @@ class GLM53VisionConfig:
             in_channels=v["in_channels"],
             spatial_merge_size=v["spatial_merge_size"],
             rms_norm_eps=v["rms_norm_eps"],
-            swiglu_limit=v["swiglu_limit"],
+            swiglu_limit=v.get("swiglu_limit"),
             rope_theta=rope.get("rope_theta", 10000.0),
             image_token_id=cfg["image_token_id"],
             image_start_token_id=cfg["image_start_token_id"],
@@ -341,7 +346,8 @@ def _fold_rows(x: ttnn.Tensor, width: int) -> ttnn.Tensor:
 # modules
 # ---------------------------------------------------------------------------------------------
 class TtClampedSwiGLUBias(LightweightModule):
-    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger)."""
+    """``down(silu(clamp(gate, max=L)) * clamp(up, -L, L))`` with optional biases (vision MLP, merger); with ``limit``
+    None or <= 0, ``down(silu(gate) * up)``."""
 
     def __init__(
         self,
@@ -360,7 +366,7 @@ class TtClampedSwiGLUBias(LightweightModule):
         mm: TowerMatmuls | None = None,
     ):
         """``split``: gate and up as two weights (two linears, no slices) instead of the concatenated ``w13``"""
-        self.limit = float(limit)
+        self.limit = float(limit) if limit is not None and limit > 0 else None
         self.act_dtype = act_dtype
         self.intermediate = gate_w.shape[0]
         self.split, self.mm = bool(split), mm
@@ -386,8 +392,9 @@ class TtClampedSwiGLUBias(LightweightModule):
             gate = ttnn.slice(gu, [0, 0, 0, 0], [1, 1, S, self.intermediate])
             up = ttnn.slice(gu, [0, 0, 0, self.intermediate], [1, 1, S, 2 * self.intermediate])
             ttnn.deallocate(gu)
-        gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
-        up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
+        if self.limit is not None:
+            gate = ttnn.clamp(gate, min=None, max=self.limit, output_tensor=gate)
+            up = ttnn.clamp(up, min=-self.limit, max=self.limit, output_tensor=up)
         act = ttnn.silu(gate)
         ttnn.deallocate(gate)
         h = ttnn.multiply(act, up, output_tensor=act)
@@ -412,6 +419,7 @@ class TtVisionAttention(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         mm: TowerMatmuls | None = None,
     ):
         self.cfg = cfg
@@ -428,11 +436,22 @@ class TtVisionAttention(LightweightModule):
         self.compute = _compute(device)
         self.hifi4 = _compute(device, ttnn.MathFidelity.HiFi4, packer_l1_acc=False)
         grid = device.compute_with_storage_grid_size()
+
+        def sdpa(chunks, fp32_acc):
+            q_chunk, k_chunk = (int(v) for v in chunks)
+            return dict(
+                program_config=ttnn.SDPAProgramConfig(
+                    compute_with_storage_grid_size=grid,
+                    q_chunk_size=q_chunk,
+                    k_chunk_size=k_chunk,
+                    exp_approx_mode=False,
+                ),
+                compute_kernel_config=_compute(device, ttnn.MathFidelity.HiFi4, fp32_acc=fp32_acc, packer_l1_acc=False),
+            )
+
         # one K chunk per 1024-token window: no online-softmax rescaling of bf16 partials for a 448x448 image
-        q_chunk, k_chunk = (int(v) for v in sdpa_chunks)
-        self.sdpa_cfg = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=grid, q_chunk_size=q_chunk, k_chunk_size=k_chunk, exp_approx_mode=False
-        )
+        self.sdpa_kw = sdpa(sdpa_chunks, fp32_acc=True)
+        self.fast_sdpa_kw = sdpa(FAST_SDPA_CHUNKS, fp32_acc=False) if fast_sdpa else self.sdpa_kw
 
     def _norm_rope(self, x: ttnn.Tensor, w: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> ttnn.Tensor:
         """per-head RMSNorm then ``x * cos + rotate_half(x) * sin`` ([1, H, S, D], cos/sin [1, 1, S, D])."""
@@ -462,8 +481,7 @@ class TtVisionAttention(LightweightModule):
             is_causal=False,
             scale=self.scale,
             cu_window_seqlens=cu_window,
-            program_config=self.sdpa_cfg,
-            compute_kernel_config=self.hifi4,
+            **(self.fast_sdpa_kw if q.shape[-2] >= FAST_SDPA_MIN_ROWS else self.sdpa_kw),
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
@@ -487,6 +505,7 @@ class TtVisionBlock(LightweightModule):
         act_dtype,
         rot_mat,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa: bool = False,
         split_swiglu: bool = False,
         mm: TowerMatmuls | None = None,
     ):
@@ -504,6 +523,7 @@ class TtVisionBlock(LightweightModule):
             act_dtype=act_dtype,
             rot_mat=rot_mat,
             sdpa_chunks=sdpa_chunks,
+            fast_sdpa=fast_sdpa,
             mm=mm,
         )
         self.mlp = TtClampedSwiGLUBias(
@@ -569,11 +589,15 @@ class TtVisionTower(LightweightModule):
         out_dtype=ttnn.bfloat16,
         mm_l1_budget: int | None = None,
         sdpa_chunks: tuple[int, int] = (64, 1024),
+        fast_sdpa_from: int | None = None,
         split_swiglu: bool = False,
     ):
         """``mm_l1_budget`` (bytes per core): every linear with an explicit program config within it (TowerMatmuls);
         ``sdpa_chunks``: the SDPA's (q, k) chunk rows; ``split_swiglu``: the SwiGLU gate / up as two weights. The
         defaults are the validated default-L1 tower; the persistent stack's encoder sets all three (module docstring).
+        ``fast_sdpa_from``: from this block on, calls of FAST_SDPA_MIN_ROWS or more run the SDPA with FAST_SDPA_CHUNKS
+        and a 16-bit dest, which selects the op's faster streaming kernel (neither change alone helps). It rounds
+        more, and an early block's error grows through the later ones, so the first blocks should stay out.
         """
         self.device = device
         self.cfg = cfg
@@ -597,6 +621,7 @@ class TtVisionTower(LightweightModule):
                 act_dtype=act_dtype,
                 rot_mat=self.rot_mat,
                 sdpa_chunks=sdpa_chunks,
+                fast_sdpa=fast_sdpa_from is not None and i >= fast_sdpa_from,
                 split_swiglu=split_swiglu,
                 mm=self.mm,
             )

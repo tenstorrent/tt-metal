@@ -12,7 +12,6 @@ import pytest
 import torch
 
 from models.demos.common.prefill.long_context_accuracy.fp64_golden import MANIFEST, open_golden, write_manifest
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.tests.helpers import make_config, random_weights
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3 import golden_producer
@@ -22,6 +21,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3.golden_pro
     resume_state_path,
     run_golden,
 )
+from tt_py_test_utils_common.measure.accuracy import nrmse_floor
 
 TOKENS = list(range(10))
 SEGMENT = 4  # segments [0, 4), [4, 8), [8, 10): the last one is partial

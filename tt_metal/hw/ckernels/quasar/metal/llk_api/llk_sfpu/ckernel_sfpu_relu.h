@@ -9,6 +9,8 @@
 
 #include "ckernel.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_converter.h"
+#include "ckernel_sfpu_operand.h"
 #include "ckernel_trisc_common.h"
 #include "cmath_common.h"
 #include "sfpi.h"
@@ -26,6 +28,18 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
     v_endif
     return result;
 }
+
+/** @brief ReLU math policy, out = max(0, x) through SFPNONLINEAR's RELU mode; shared by Dest and SrcS. */
+struct ReluMath {
+    using value_type = sfpi::vFloat;
+    sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in) { return sfpi::rectified_linear_unit(in); }
+};
+
+/** @brief Math of op::Relu on Dest and SrcS. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::Relu, LAYOUT> {
+    using type = ReluMath;
+};
 
 // Calculates RELU for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_sfp_rows_() {
@@ -73,6 +87,33 @@ inline std::uint32_t _relu_threshold_bits_(T threshold) {
     }
 }
 
+/** @brief Leaky ReLU math policy, out = x where the sign bit is clear, else x * slope; shared by Dest and SrcS. */
+struct LeakyReluMath {
+    using value_type = sfpi::vFloat;
+
+    // The slope, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat slope;
+    };
+
+    // slope: the slope as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t slope) { return {Converter::as_float(slope)}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        // nearby(): a plain sign-bit test (SFPSETCC), so -0.0 and a negative NaN take the multiply too.
+        // The + 0.0f keeps the product in one SFPMAD (x * slope + 0).
+        v_if(sfpi::nearby(sfpi::as<sfpi::vInt>(in) < 0)) { in = in * setup.slope + 0.0f; }
+        v_endif;
+        return in;
+    }
+};
+
+/** @brief Math of op::LeakyRelu on Dest and SrcS; value: the slope as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::LeakyRelu, LAYOUT> {
+    using type = LeakyReluMath;
+};
+
 // Calculates Leaky RELU for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_lrelu_sfp_rows_() {
     TTI_SFPLOAD(
@@ -110,7 +151,7 @@ inline void _calculate_lrelu_(const std::uint32_t slope) {
 }
 
 /**
- * @brief Leaky relu with the Blackhole calculate_lrelu signature: x for x >= 0, x * slope otherwise.
+ * @brief Leaky relu: x for x >= 0, x * slope otherwise.
  *
  * @tparam APPROXIMATION_MODE: unused; keeps the compute API's (APPROX) template list.
  * @param slope: fp32 bit pattern of the negative slope.
@@ -185,6 +226,31 @@ inline void _relu_min_(T threshold) {
         }
     }
 }
+
+/** @brief ReLU-max math policy, out = max(0, min(x, threshold)); shared by Dest and SrcS. */
+struct ReluMaxMath {
+    using value_type = sfpi::vFloat;
+
+    // The threshold, kept in a register across the rows.
+    struct Setup {
+        sfpi::vFloat threshold;
+    };
+
+    // threshold: the upper bound as an fp32 bit pattern.
+    sfpi_inline static Setup setup(const std::uint32_t threshold) { return {Converter::as_float(threshold)}; }
+
+    sfpi_inline static sfpi::vFloat apply(const Setup& setup, sfpi::vFloat in) {
+        v_if(in > setup.threshold) { in = setup.threshold; }
+        v_endif;
+        return sfpi::rectified_linear_unit(in);
+    }
+};
+
+/** @brief Math of op::ReluMax on Dest and SrcS; value: the upper bound as an fp32 bit pattern. */
+template <sfpi::DataLayout LAYOUT>
+struct math_for<op::ReluMax, LAYOUT> {
+    using type = ReluMaxMath;
+};
 
 // Calculates RELU MAX for number of rows of output SFPU ops (Quasar = 2 rows)
 inline void _calculate_relu_max_sfp_rows_() {

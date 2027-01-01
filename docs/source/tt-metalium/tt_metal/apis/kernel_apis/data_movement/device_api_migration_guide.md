@@ -762,6 +762,7 @@ For performance, issue one barrier after a batch of zeros rather than per-call, 
 
 void kernel_main() {
     uint32_t src_addr = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_id = 0;
     constexpr auto tensor_args = TensorAccessorArgs<0>();
 
@@ -771,7 +772,7 @@ void kernel_main() {
     for (uint32_t tile_id = 0; tile_id < num_tiles; tile_id++) {
         cb_reserve_back(cb_id, 1);
         uint32_t l1_write_addr = get_write_ptr(cb_id);
-        noc_async_read_tile(tile_id, accessor, l1_write_addr);
+        noc_async_read_page(tile_id, accessor, l1_write_addr);
         noc_async_read_barrier();
         cb_push_back(cb_id, 1);
     }
@@ -787,6 +788,7 @@ void kernel_main() {
 
 void kernel_main() {
     uint32_t src_addr = get_arg_val<uint32_t>(0);
+    uint32_t num_tiles = get_arg_val<uint32_t>(1);
     constexpr uint32_t cb_id = 0;
     constexpr auto tensor_args = TensorAccessorArgs<0>();
 

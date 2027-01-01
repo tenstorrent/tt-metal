@@ -17,8 +17,9 @@ import torch
 
 import ttnn
 
+from .bucket_config import OpConfigs
 from .linear import Linear
-from .model_config import PROJECTOR_FC0_BLOCKS, PROJECTOR_FC1_BLOCKS, MoonViTConfig
+from .model_config import MoonViTConfig
 from .module import Module, rename_substate
 from .rms_norm import RMSNorm
 
@@ -31,14 +32,12 @@ class TT_Projector(Module):
             config.merged_dim,
             config.merged_dim,
             activation_fn="gelu",
-            blocks=PROJECTOR_FC0_BLOCKS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
         self.fc1 = Linear(
             config.merged_dim,
             config.text_hidden_size,
-            blocks=PROJECTOR_FC1_BLOCKS,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             **kwargs,
         )
@@ -56,11 +55,11 @@ class TT_Projector(Module):
         rename_substate(state, "proj.0", "fc0")
         rename_substate(state, "proj.2", "fc1")
 
-    def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, op_configs: OpConfigs) -> ttnn.Tensor:
         """[1, 1, S/(4*sp), 4096] -> [1, 1, S/(4*sp), 7168], bf16; rows are this device's shard,
         padding included. `x` is left allocated: the caller owns it."""
-        h = self.fc0(x)
-        y = self.fc1(h)
+        h = self.fc0(x, op_configs.projector_fc0)
+        y = self.fc1(h, op_configs.projector_fc1)
         ttnn.deallocate(h)
         out = self.post_norm(y)
         ttnn.deallocate(y)

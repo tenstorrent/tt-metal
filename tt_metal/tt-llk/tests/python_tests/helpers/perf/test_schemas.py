@@ -587,7 +587,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_sfpu": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "clamp_negative",
@@ -603,6 +603,7 @@ PERF_TEST_SCHEMAS = {
             "formats.sfpu_src",
             "formats.sfpu_dst",
             "fused_sort",
+            "inp_float32_arm",
             "iterations",
             "loop_factor",
             "marker",
@@ -626,6 +627,8 @@ PERF_TEST_SCHEMAS = {
         },
         "column_defaults": {
             "cumsum_compensated": False,
+            # Before the column, Float32 rows were built without INP_FLOAT32.
+            "inp_float32_arm": False,
             "scan_chain": False,
             "vector_mode": "VectorMode.None_",
         },
@@ -3195,7 +3198,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_matmul_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -3217,6 +3220,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "loop_factor",
             "marker",
             "math_fidelity",
+            "matmul_tile_mode",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3234,9 +3238,11 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        # Reports before the dest handoff cases ran every row once.
+        # Reports before the dest handoff cases ran every row once, and before the
+        # tile-mode cases ran every row as one matmul block per K step.
         "column_defaults": {
             "input_num_blocks": 1,
+            "matmul_tile_mode": False,
             "num_blocks": 1,
             "output_num_blocks": 1,
         },
@@ -3328,7 +3334,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_pack_quasar": "perf_pack_quasar"},
     },
     "perf_pack_untilize_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3347,6 +3353,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "loop_factor",
             "marker",
+            "narrow_row",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3359,6 +3366,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpacker_engine_sel",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "column_defaults": {"narrow_row": False},
         "test_name_aliases": {"perf_pack_untilize_quasar": "perf_pack_untilize_quasar"},
     },
     "perf_reduce_quasar": {

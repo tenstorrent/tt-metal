@@ -299,6 +299,65 @@ def test_bilinear_rejects_non_tile_width_channels(device, channels, expect_error
 # ============================================================================
 
 
+@pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize(
+    "input_shape, angle, center, message",
+    [
+        ((1, 16, 16, 32), float("nan"), None, "angle must be finite"),
+        ((1, 16, 16, 32), float("inf"), None, "angle must be finite"),
+        ((1, 16, 16, 32), 30.0, (float("nan"), 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 30.0, (8.0, float("-inf")), "Q16.16 range"),
+        ((1, 16, 16, 32), 0.0, (40000.0, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 0.0, (8.0, -40000.0), "Q16.16 range"),
+        # The center fits, the source coordinates do not
+        ((1, 16, 16, 32), 180.0, (-32766.5, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 180.0, (16384.5, 8.0), "Q16.16 range"),
+        ((1, 16, 16, 32), 180.0, (8.0, 16384.5), "Q16.16 range"),
+        # Only the output coordinates do not fit
+        ((1, 1, 32769, 32), 90.0, None, "Q16.16 range"),
+        ((1, 32769, 1, 32), 90.0, None, "Q16.16 range"),
+    ],
+)
+def test_rejects_fixed_point_overflow(device, input_shape, angle, center, message, interpolation_mode, expect_error):
+    """Test that angles, centers and shapes outside the Q16.16 range of the kernels are rejected."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones(input_shape, dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    with expect_error(RuntimeError, message):
+        ttnn.experimental.quasar.rotate(ttnn_input, angle=angle, center=center, interpolation_mode=interpolation_mode)
+
+
+@pytest.mark.parametrize("center", [(32700.5, 32700.5), (-32700.5, 32700.5)])
+def test_rotated_offset_overflow_rejected_for_bilinear_only(device, center, expect_error):
+    """Test that a rotated offset outside Q16.16 is rejected for bilinear, whose reader narrows it to int32."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones((1, 16, 16, 32), dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    with expect_error(RuntimeError, "Q16.16 range"):
+        ttnn.experimental.quasar.rotate(ttnn_input, angle=45.0, center=center, interpolation_mode="bilinear")
+
+    output = ttnn.to_torch(
+        ttnn.experimental.quasar.rotate(ttnn_input, angle=45.0, center=center, interpolation_mode="nearest")
+    )
+    assert torch.all(output == 0), "Every source pixel is outside the input, expected only fill"
+
+
+@pytest.mark.parametrize("interpolation_mode", ["nearest", "bilinear"])
+@pytest.mark.parametrize("center", [(16384.0, 8.0), (8.0, 16384.0), (-16375.0, 8.0)])
+def test_far_center_within_fixed_point_range(device, center, interpolation_mode):
+    """Test that far centers whose coordinates still fit Q16.16 are accepted and give only fill."""
+    ttnn_input = ttnn.from_torch(
+        torch.ones((1, 16, 16, 32), dtype=torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+    )
+
+    output = ttnn.to_torch(
+        ttnn.experimental.quasar.rotate(ttnn_input, angle=180.0, center=center, interpolation_mode=interpolation_mode)
+    )
+    assert torch.all(output == 0), "Every source pixel is outside the input, expected only fill"
+
+
 @pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG])
 def test_memory_configs(device, memory_config):
     """Test different memory configurations."""
