@@ -1149,13 +1149,21 @@ FORCE_INLINE void noc_async_write_with_state(
 
 // clang-format off
 /**
- * Returns a command buffer to non-PCIe routing by clearing NOC_RET_ADDR_MID. Call this once at the end of
- * a batch opened with \a noc_async_write_set_pcie_state. The \a noc_async_write_set_state and
- * \a noc_async_write_one_packet_set_state functions also set MID when given a PCIe-routed address, so they
- * need this too. Nothing else clears MID, since the \a _with_state issuers never write it.
+ * Returns a command buffer to non-PCIe routing by clearing NOC_RET_ADDR_MID. On Blackhole,
+ * \a noc_async_write_set_pcie_state sets MID, and so do \a noc_async_write_set_state,
+ * \a noc_async_write_one_packet_set_state and \a noc_async_write_one_packet_with_trid_set_state when given a
+ * PCIe-routed address; \a noc_async_write_with_state and \a noc_async_write_one_packet_with_state never write it.
+ * Issue the batch's writes with the same \a posted setting as the setup; \a noc_async_write_set_pcie_state always
+ * sets up non-posted writes. On Wormhole and Quasar, this call does nothing.
  *
- * Waits for NOC_CMD_CTRL to be ready, nothing else; no preceding barrier is required. No-op on
- * architectures that do not encode PCIe routing in the NOC address.
+ * On Blackhole:
+ * - Call it once, after the last write of the batch. It waits only for NOC_CMD_CTRL to be ready, so it can follow
+ *   that write directly, with no barrier first.
+ * - Pass the \a noc and \a cmd_buf that the setup used: \a noc_async_write_one_packet_with_trid_set_state takes a
+ *   \a cmd_buf, and the others use write_cmd_buf, the default here.
+ * - It does not wait for the writes, so it does not make their source buffers safe to reuse. Before reusing them,
+ *   wait for the writes on the same \a noc (see \a noc_async_writes_flushed and
+ *   \a noc_async_posted_writes_flushed for what each one waits for).
  *
  * Return value: None
  *
@@ -1180,8 +1188,9 @@ inline void noc_async_write_clear_pcie_state(uint8_t noc = noc_index, uint8_t cm
  * accepts a PCIe-routed address and already sets NOC_RET_ADDR_MID. It exists so that the PCIe setup and
  * its teardown, \a noc_async_write_clear_pcie_state, read as a pair.
  *
- * Always follow a batch with \a noc_async_write_clear_pcie_state. NOC_RET_ADDR_MID is sticky, so if it is
- * left set the next ordinary on-chip write on write_cmd_buf is misrouted to host memory.
+ * Always follow a batch with \a noc_async_write_clear_pcie_state. On architectures that encode PCIe routing in the
+ * NOC address, NOC_RET_ADDR_MID is sticky, so if it is left set the next ordinary on-chip write on write_cmd_buf is
+ * misrouted to host memory.
  *
  *     noc_async_write_set_pcie_state(pcie_dst_noc_addr);
  *     for (...) { noc_async_write_with_state(l1_src, dst_lo, size); }

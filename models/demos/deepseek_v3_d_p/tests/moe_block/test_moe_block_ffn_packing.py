@@ -35,6 +35,8 @@ def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
 
 
 FLAT = dict(
+    down_k_tiles=1,
+    down_k_first=[0] * 10,
     dram_banks=8,
     gate_up_weight_slots=8,
     column_groups_per_weight_slot=2,
@@ -207,6 +209,8 @@ def test_routed_layout_change(ops):
     assert w3 is w1
     assert w4.gate_up is not w1.gate_up and w4.head is w1.head, "a new down bank layout reused the old routed weights"
     assert len(ops.routed) == 3 and len(ops.heads) == 1 and ops.tails == 1
+    for change in ({"down_k_first": [1] * 10}, {"down_k_tiles": 2}):
+        assert ffn._routed_key(FLAT) != ffn._routed_key({**FLAT, **change})
 
 
 def test_router_bias_given_is_passed_on(ops):

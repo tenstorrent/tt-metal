@@ -20,7 +20,9 @@ Data Movement APIs
 
   noc_async_write
   noc_async_write_set_state
+  noc_async_write_set_pcie_state
   noc_async_write_with_state
+  noc_async_write_clear_pcie_state
   noc_async_write_multicast
   noc_async_write_multicast_loopback_src
   noc_async_write_one_packet

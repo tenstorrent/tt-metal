@@ -85,7 +85,7 @@ def _quiet_cpu():
 
 HOST_MARGIN = 0.15  # (host time: noisier than device time)
 # The block's host time a forward (us; GLM-5.3 8x4, chunk 5120, program-cache hits) on a Blackhole Galaxy's host.
-HOST_US = 834.1
+HOST_US = 301.5
 MOCK = "blackhole_galaxy" in os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH", "")
 
 

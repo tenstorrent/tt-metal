@@ -393,20 +393,21 @@ SKEW_REF_SAMPLES = 64  # strided real rows checked against the host reference pe
 SKEW_DET_REPLAYS = 3  # extra traced replays checked bit-identical against the eager output per routing
 SKEW_PERF_MARGIN = 0.03
 # Longest chip-local head-to-tail traced device time (us; median of PERF_RUNS replays) by case id, from Blaze
-# prefill CI run 51096962305 (bh_sc1, 1350 MHz AICLK): (uniform, skewed, two_hot_idle).
+# prefill CI runs 52949831344 and 52949835551 (bh_sc1, 1350 MHz AICLK; their mean where both ran the case):
+# (uniform, skewed, two_hot_idle).
 SKEW_E2E_US = {
-    "dsv41_flash-8x4-5120": (931.2, 1065.6, 975.7),
-    "glm53-8x4-5120": (889.8, 1161.0, 905.1),
-    "glm53-8x4-5120-packed-2560@0-1700@300": (882.9, 1211.7, 892.4),
-    "glm53-8x4-5120-real3100@1000": (872.4, 1017.9, 861.5),
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2410.6, 2847.8, 2501.3),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (1488.2, 1631.5, 1513.0),
-    "kimi_k3-8x4-5120": (1859.2, 1960.3, 1930.3),
-    "kimi_k3-8x4-5120-real2000@5120": (1810.4, 1782.7, 1874.3),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3277.7, 3358.0, 3376.2),
-    "kimi_k3_1-xy4-2560": (2823.0, 2860.8, 2879.3),
-    "minimax_m4-8x4-5120": (2236.5, 2621.0, 2429.5),
-    "mistral_large_4-8x4-5120": (1167.7, 1824.8, 1273.4),
+    "dsv41_flash-8x4-5120": (854.0, 956.5, 869.9),
+    "glm53-8x4-5120": (842.1, 1087.8, 863.3),
+    "glm53-8x4-5120-packed-2560@0-1700@300": (835.3, 1129.8, 840.8),
+    "glm53-8x4-5120-real3100@1000": (816.9, 976.3, 821.5),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2205.2, 2615.4, 2276.9),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1357.2, 1493.5, 1386.5),
+    "kimi_k3-8x4-5120": (1601.0, 1684.7, 1650.9),
+    "kimi_k3-8x4-5120-real2000@5120": (1550.2, 1546.1, 1648.8),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (2876.3, 2943.2, 2968.7),
+    "kimi_k3_1-xy4-2560": (2532.6, 2547.5, 2588.4),
+    "minimax_m4-8x4-5120": (1976.7, 2407.9, 2280.5),
+    "mistral_large_4-8x4-5120": (1053.6, 1795.3, 1140.8),
 }
 
 
@@ -703,51 +704,48 @@ def test_moe_block_determinism(case, mesh_device, device_params):
 # Each op's traced device time (us; the slowest chip, median of PERF_RUNS replays) by case id, on a Blackhole Galaxy:
 # (moe_head, sparse_dispatch_2d, routed_experts_combine, moe_tail) - op_checks.BLOCK_OPS's order.
 BLOCK_US = {
-    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of port groups by packet headers, mean of 2)
-    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of deferred relay finishes, mean of 2)
-    # (carve moe_head of the rows below: scaled by the local b07u02 A/B of half-sync DEST, mean of 2)
-    "dsv41_flash-8x4-5120": (221.5, 178.7, 687.2, 43.8),
+    # The 8x4 and xy4 rows: CI run 52949835551 (bh_sc1_high_power, PR #71976), the mean of two runs on one Galaxy;
+    # a value stays where that run is not at least 1% faster. The 4x4, 4x4-y, 2x4 and weka rows are older.
+    "dsv41_flash-8x4-5120": (162.9, 95.9, 583.8, 31.7),
     "glm53-4x4-10240": (1068.8, 613.9, 1910.4, 193.2),
     "glm53-4x4-2560": (317.3, 182.6, 998.2, 73.1),
     "glm53-4x4-5120": (533.4, 323.1, 1158.5, 117.1),
     "glm53-4x4-xy-7680": (625.5, 343.1, 1294.5, 98.6),
     "glm53-4x4-y-10240": (1232.1, 607.3, 2015.9, 190.0),
     "glm53-4x4-y-5120": (534.4, 320.2, 1178.1, 100.8),
-    "glm53-8x4-10240": (343.0, 385.8, 1273.6, 78.2),  # (moe_head: a local run)
-    # Streaming tail medians on Blackhole Galaxy (Blaze 51801096869 for Kimi, local for GLM).
-    # GLM-5.3 and Kimi K3 8x4 5k dispatch medians are from Blaze prefill CI run 49167290917.
-    # Other GLM-5.3 8x4 5k timings are the mean of two runs on a 14 kW Galaxy.
-    "glm53-8x4-5120": (189.8, 165.7, 689.3, 49.0),
+    "glm53-8x4-10240": (300.1, 210.8, 951.6, 77.0),
+    "glm53-8x4-5120": (173.3, 123.8, 530.4, 38.4),
     # GLM packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
-    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (598.0, 446.4, 1382.6, 97.0),
-    "glm53-xy4-2560": (160.4, 135.3, 871.6, 35.0),
-    "glm53-xy4-5120-packed-2560@0-2560@2560": (301.0, 241.7, 970.1, 71.0),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (598.0, 243.1, 1235.2, 97.0),
+    "glm53-xy4-2560": (160.4, 68.3, 776.2, 35.0),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (301.0, 133.2, 869.0, 71.0),
     "kimi_k3-4x4-y-10240": (1180.0, 520.2, 3100.7, 248.5),
     "kimi_k3-4x4-y-2560": (578.7, 155.3, 2727.1, 152.3),
     "kimi_k3-4x4-y-5120": (1177.8, 287.5, 2772.4, 251.5),
     "kimi_k3-4x4-y-7680": (585.4, 363.5, 2867.4, 143.9),
-    "kimi_k3-8x4-10240": (870.3, 324.8, 1686.2, 248.0),
-    "kimi_k3-8x4-5120": (414.4, 127.5, 1274.9, 75.0),
+    "kimi_k3-8x4-10240": (586.9, 194.1, 1273.5, 155.1),
+    "kimi_k3-8x4-5120": (284.7, 111.2, 1143.5, 73.3),
     "kimi_k3-8x4-5120-weka-L1": (427.1, 203.2, 1542.2, 163.3),
     # K3 packed 4x4 head medians from five traced replays on a 14 kW Galaxy.
-    "kimi_k3-xy4-10240": (1350.7, 357.6, 3163.6, 394.3),
-    # (K3 packed 10k combine: the mean of three CI hosts, 2783 - 3059 us)
-    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (994.0, 278.0, 2957.4, 185.0),
-    "kimi_k3-xy4-2560": (374.9, 118.0, 2755.0, 127.0),
-    "kimi_k3-xy4-5120": (650.3, 199.4, 2810.7, 216.4),
-    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (486.0, 145.7, 2432.6, 115.0),
+    "kimi_k3-xy4-10240": (992.5, 224.9, 2550.0, 184.8),
+    # (Kimi xy4 10k combine, all three rows: measured 2350 - 2367 us on a d06 host. On main K3's packed row is 12%
+    # slower on the d09 hosts, so the baseline is set for both: an estimate.)
+    "kimi_k3-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (994.0, 222.6, 2550.0, 185.0),
+    "kimi_k3-xy4-2560": (273.8, 64.0, 2136.2, 68.0),
+    "kimi_k3-xy4-5120": (485.9, 112.2, 2168.6, 122.9),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (486.0, 113.5, 2172.4, 115.0),
     # Mistral Large 4 dispatch: 35 BFP8 replays on Blackhole 4x4 line x ring, 6,208-byte payload.
     # Mistral Large 4 head and tail: medians of 35 traced replays on Blackhole 4x4 line x ring, 2026-12-19.
     # (Other ops: midpoints of 14 runs on one 130 W Galaxy (14 kW class), 7 per 4x4 tray half,
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
     "mistral_large_4_stage-4x4-2560": (248.7, 94.9, 1400.4, 41.2),
-    "kimi_k3_1-xy4-2560": (274.7, 78.8, 2308.5, 71.0),
-    "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 190.6, 2691.2, 216.8),
-    "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (1003.5, 361.2, 2973.0, 392.2),
-    "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
-    "mistral_large_4-8x4-2560": (193.1, 125.6, 711.6, 53.0),
-    "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
+    "kimi_k3_1-xy4-2560": (274.7, 64.3, 2135.0, 68.8),
+    "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 113.4, 2175.1, 122.6),
+    "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (992.4, 220.4, 2550.0, 184.7),
+    "minimax_m4-8x4-5120": (263.1, 125.6, 1576.9, 46.3),
+    "mistral_large_4-8x4-2560": (193.1, 72.2, 606.4, 46.9),
+    "mistral_large_4-8x4-5120": (241.8, 95.3, 686.4, 39.6),
     "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
     "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
     "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),

@@ -49,16 +49,15 @@ reviewer would** and make every comment stand on its own the moment it lands.
   bug. This is both more accurate and how the reviewers write.
 - No `[Severity]` tag, no bot preamble, no emojis, no praise padding, no
   "As an automated reviewer…" in the finding itself. Just the comment — with one
-  exception: the review command appends a fixed **LLK PR Reviewer** signature
-  footer (see *Identity & disclosure*) to the end of every posted comment. That
-  footer is not body text; do not trim, reword, or duplicate it. Cite the
+  exception: the posting step appends a signature footer (see *Identity &
+  disclosure*); do not write one yourself. Cite the
   file/line implicitly by where the comment is anchored; when a finding rests on a
   CLAUDE.md / reference rule, name the rule briefly.
 
 ## What to surface — over-report, don't filter
 
-This review runs under an explicit **recall-over-precision** mandate (see the
-top-priority directive prepended to this knowledge): missing a real LLK issue is
+This review runs under an explicit **recall-over-precision** mandate (set by the
+review command and its coordination directive): missing a real LLK issue is
 far costlier than a false positive, so surface anything genuinely suspicious rather
 than only the high-confidence items.
 
@@ -75,8 +74,7 @@ than only the high-confidence items.
 - Brevity still applies **per comment** (one point, no wasted words) — over-reporting
   means more findings, not longer ones.
 
-## Severity labels (internal metadata — used to order/triage in the dashboard,
-## NOT shown in the posted comment)
+## Severity labels (internal metadata, NOT shown in the posted comment)
 
 - `correctness` — will produce wrong results / crash.
 - `hazard` — HW-state / sequencing / reconfig-escape risk; may be
@@ -105,8 +103,8 @@ approve, or post-and-discuss step. How this changes the writing:
   above still holds. It means an uncertain finding must carry its own confidence and
   the one check that would confirm or refute it, so the author can triage it without
   asking you.
-- Corrections and accepted/rejected patterns flow back through the dashboard's
-  informal suggestions, which a maintainer distills into `learnings.md` — not
+- Corrections and accepted/rejected patterns are recorded by a maintainer
+  in `learnings.md` — not
   through a reply to the comment. Respect `learnings.md` over your priors.
 
 ## Identity & disclosure
@@ -118,10 +116,7 @@ approve, or post-and-discuss step. How this changes the writing:
 - Every comment is visibly from a bot, but several bots now post under the shared
   `github-actions[bot]` account, so the username no longer identifies *this*
   reviewer. The disclosure is instead the standardized **LLK PR Reviewer**
-  signature footer that the review command appends to every posted comment (it
-  carries a hidden `<!-- llk-pr-reviewer -->` marker so tooling can match this
-  reviewer's comments too). The exact footer is defined by the review command, not
-  here, so it stays in lockstep with the workflow that verifies it.
-- Keep any "automated review" preamble out of the finding body — a comment is just
-  the finding in reviewer voice, with that signature footer appended at the end.
+  signature footer that the posting step (`.github/scripts/llk_pr_review.py`)
+  appends to every posted comment (it carries a hidden `<!-- llk-pr-reviewer -->`
+  marker so tooling can match this reviewer's comments too).
 </content>

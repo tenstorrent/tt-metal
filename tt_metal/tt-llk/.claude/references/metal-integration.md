@@ -13,6 +13,8 @@ Layer 2:  CKernels LLK API         tt_metal/hw/ckernels/{arch}/metal/llk_api/
 Layer 1:  LLK Library (tt-llk)     tt_metal/tt-llk/tt_llk_{arch}/llk_lib/
 ```
 
+`{arch}` is `wormhole_b0`, `blackhole` or `quasar`.
+
 Changes may propagate upward; Layer 2 is almost always the first place to check. Layer 3 is commonly edited; Layer 4 rarely needs changes.
 
 ### Layer 2: CKernels LLK API Wrappers
@@ -95,8 +97,11 @@ The Compute API in Layer 3 calls the SFPU functor directly via the `SFPU_UNARY_C
 # Include the SFPU macro/op header where the compute API needs it
 Read tt_metal/hw/inc/api/compute/eltwise_unary/new_op.h
 
-# Include the new compute API header in the unary aggregator
-Read tt_metal/hw/inc/api/compute/eltwise_unary/eltwise_unary.h
+# Include the new compute API header behind its SFPU_OP_<OP>_INCLUDE guard
+Read tt_metal/hw/inc/api/compute/eltwise_unary/sfpu_split_includes.h
+
+# For a TTNN unary op, return that guard for its UnaryOpType
+Read ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp
 ```
 
 **Pattern:** Look at how an existing SFPU op (e.g., `mish`, `lgamma`) is wired through all 4 layers and replicate the pattern. Avoid using ops like `sigmoid` as templates: their compute-API entry points live inline in `compute_kernel_api.h` rather than in a dedicated `eltwise_unary/<op>.h` header, so they don't follow the standard pattern.
@@ -124,7 +129,7 @@ Grep for "{operation}" in tests/tt_metal/tt_metal/llk/ (*.cpp files)
 
 *e.g., replace `face_r_dim` / `num_faces` with `ckernel::TensorShape` on unpack/math/pack*
 
-Follow `.claude/references/tensor-shape.md` (Claude skill `tensor-shape` / Cursor rule `tensor-shape`). Coverage is TRISC-scoped — new APIs call `LLK_VALIDATE_TENSOR_SHAPE_*` with a string literal; they do **not** register in a central API list in `coverage.h`. Then continue with Scenario 1 for metal-layer propagation.
+Follow `.claude/references/tensor-shape.md` (Claude skill `tensor-shape` / Cursor rule `tensor-shape`). Then continue with Scenario 1 for metal-layer propagation.
 
 ---
 
@@ -132,14 +137,6 @@ Follow `.claude/references/tensor-shape.md` (Claude skill `tensor-shape` / Curso
 
 | What | Where |
 |------|-------|
-| CKernels wrappers (WH) | `tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/` |
-| CKernels wrappers (BH) | `tt_metal/hw/ckernels/blackhole/metal/llk_api/` |
-| CKernels wrappers (QSR) | `tt_metal/hw/ckernels/quasar/metal/llk_api/` |
-| SFPU kernels (per arch) | `tt_metal/hw/ckernels/{arch}/metal/llk_api/llk_sfpu/` |
-| Compute API | `tt_metal/hw/inc/api/compute/` |
-| Unary ops (Compute API) | `tt_metal/hw/inc/api/compute/eltwise_unary/` |
-| Metal LLK integration tests | `tests/tt_metal/tt_metal/llk/` |
-| Metal test kernel sources | `tests/tt_metal/tt_metal/test_kernels/compute/` |
 | Build system (CMake) | `tt_metal/CMakeLists.txt` (glob), `tt_metal/hw/CMakeLists.txt` (includes) |
 | HAL include paths | `tt_metal/llrt/hal/tt-1xx/wormhole/wh_hal.cpp`, `bh_hal.cpp`, `tt-2xx/quasar/qa_hal.cpp` |
 | JIT build includes | `tt_metal/jit_build/build.cpp` |

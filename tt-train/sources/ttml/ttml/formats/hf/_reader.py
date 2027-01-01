@@ -11,7 +11,6 @@ coordination.
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
@@ -24,16 +23,12 @@ import numpy as np
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES
 from ttml.formats import (
-    AddOffset,
-    CustomTransform,
     PathLike,
-    RopePermute,
     TensorRef,
-    TensorTransform,
-    Transpose,
     WeightRule,
     apply_to_ttml,
     check_canonical_shape,
+    rule_agreement_sig as _rule_agreement_sig,
 )
 
 from ._spec import (
@@ -50,6 +45,48 @@ from ._spec import (
 )
 
 SliceKey = slice | int | tuple[slice | int, ...]
+
+DEFAULT_HF_ALLOW_PATTERNS: tuple[str, ...] = ("*.json", "*.safetensors", "*.model", "*.txt", "*.jinja")
+
+
+def resolve_hf_dir(
+    name: str,
+    revision: str | None = None,
+    *,
+    allow_patterns: Sequence[str] | None = None,
+    downloader: Callable[[str, str | None], str] | None = None,
+) -> str:
+    """Resolve a HuggingFace model source: a local directory as is (expanding ``~``), or a hub id (``org/name``)
+    downloaded at *revision* (weights, config and tokenizer files only). A local path or file that is not a directory
+    is refused rather than looked up on the hub, and so is a *revision* paired with a local directory."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("model source must be a non-empty directory path or hub id")
+    stripped = name.strip()
+    expanded = Path(stripped).expanduser()
+    if expanded.is_dir():
+        if revision is not None:
+            raise ValueError(
+                f"revision ({revision!r}) picks a version of a hub model, but {name!r} is a local directory"
+            )
+        return str(expanded)
+    if (
+        expanded.exists()
+        or expanded.is_symlink()
+        or stripped.startswith(("/", ".", "~"))
+        or stripped.endswith("/")
+        or stripped.count("/") > 1
+    ):
+        raise FileNotFoundError(f"model source {name!r} is not a directory (nor a hub id: org/name)")
+    if downloader is not None:
+        return downloader(stripped, revision)
+    from huggingface_hub import snapshot_download
+
+    return snapshot_download(
+        repo_id=stripped,
+        revision=revision,
+        allow_patterns=list(allow_patterns) if allow_patterns is not None else list(DEFAULT_HF_ALLOW_PATTERNS),
+    )
+
 
 _TIED_CHECK_CHUNK_ROWS = 4096
 _DEFAULT_ALLOWED_DTYPES = tuple(HF_FLOAT_DTYPES)
@@ -300,46 +337,6 @@ def _check_missing_sources(
                 )
         raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
     return resolved
-
-
-def _fn_sig(fn: Any) -> Any:
-    if fn is None:
-        return None
-    return (
-        getattr(fn, "__module__", None),
-        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
-        type(fn).__qualname__,
-    )
-
-
-_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
-
-
-def _transform_sig(tr: TensorTransform) -> Any:
-    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
-    if type(tr) in _BUILTIN_TRANSFORMS:
-        return (
-            type(tr).__qualname__,
-            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
-        )
-    if isinstance(tr, CustomTransform):
-        return (
-            type(tr).__qualname__,
-            _fn_sig(tr.to_ttml),
-            _fn_sig(tr.to_target),
-            _fn_sig(tr.shape_to_ttml),
-            _fn_sig(tr.shape_to_target),
-        )
-    return (type(tr).__module__, type(tr).__qualname__)
-
-
-def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
-    return (
-        rule.ttml.combine,
-        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
-        rule.target.combine,
-        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
-    )
 
 
 def _validate_plan_overrides(

@@ -131,3 +131,10 @@ def tiny_llama(
     if lora:
         model = LoraModel(model, LoraConfig(rank=4, alpha=8, target_modules=["qkv_linear", "w2"]))
     return model
+
+
+def canonical_param_bytes(model) -> dict[str, bytes]:
+    """Every parameter's canonical host bytes, for bit-for-bit parity checks across runs."""
+    import ttml.distributed_checkpointing as dcp
+
+    return {name: array.tobytes() for name, array in dcp.canonical_parameters(model)}
