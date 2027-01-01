@@ -2042,6 +2042,105 @@ def test_eltwise_binary_sfpu_acos_bw_every_grad(xs):
     )
 
 
+# Tiles per run of the vector-mode and out-of-place tests: two Dest blocks.
+_ACOS_BW_PLACEMENT_TILES = 16
+# Random words their tiles draw from besides the edge words: this many x-like and as many grad-like.
+_ACOS_BW_POOL_RANDOM_WORDS = 256
+
+
+def _acos_bw_expected_tiles(tiles, calls, walked):
+    """Every tile's words after the kernel ran *calls*, (output, x, grad) tile indices in order, over
+    the *walked* lanes of each tile, as they come back to L1, and on each lane the other word allowed
+    for it."""
+    delivered = _bf16_from_srca(tiles)
+    want, other = delivered.copy(), delivered.copy()
+    for output, x, grad in calls:
+        result, alternative = _acos_bw_expected(want[x], want[grad])
+        want[output] = np.where(walked, result, want[output])
+        other[output] = np.where(walked, alternative, want[output])
+    return _bf16_packed(want), _bf16_packed(other)
+
+
+def _acos_bw_stimulus_tiles(tile_cnt, seed):
+    """*tile_cnt* tiles of the edge words and random x- and grad-like words, each tile drawn on its own,
+    so no two tiles match and every edge word meets every other in some lane."""
+    rng = np.random.default_rng(seed)
+    random = _bf16_nearest_even(
+        np.concatenate(
+            (
+                rng.uniform(*_ACOS_BW_X_RANGE, _ACOS_BW_POOL_RANDOM_WORDS),
+                rng.normal(0.0, 1.0, _ACOS_BW_POOL_RANDOM_WORDS),
+            )
+        )
+    )
+    pool = np.concatenate(
+        (np.array(_ACOS_BW_EDGE_X + _ACOS_BW_EDGE_GRAD, dtype=np.uint16), random)
+    )
+    return rng.choice(pool, size=(tile_cnt, _ELEMENTS_PER_TILE))
+
+
+@skip_for_quasar
+@pytest.mark.parametrize("vector_mode", _BW_VECTOR_MODES, ids=lambda mode: mode.name)
+def test_eltwise_binary_sfpu_acos_bw_vector_mode(vector_mode):
+    """In place over part of the tile: 8 iterations per face over the vector mode's faces of 16 x 16.
+    The other faces keep their x."""
+    tiles = _acos_bw_stimulus_tiles(_ACOS_BW_PLACEMENT_TILES, seed=1)
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuAcosBw,
+        tiles,
+        iterations=_BW_PER_FACE_ITERATIONS,
+        vector_mode=vector_mode,
+    )
+    calls = [(t, t, t + 1) for t in range(0, len(tiles), 2)]
+    want, other = _acos_bw_expected_tiles(
+        tiles,
+        calls,
+        _bw_walked_lanes(vector_mode, _BW_PER_FACE_ITERATIONS, whole_tile_at_32=True),
+    )
+    _assert_bw_tiles("acos_bw", tiles, got, want, other)
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    # The x and grad tiles' distance from the output, in a block of 8: both before it, one before and
+    # one after it, the output's own x with the next tile's grad, the next tile's x with the output's
+    # own words as grad, and one tile as both x and grad.
+    "out_of_place",
+    [(-2, -1), (-2, 1), (0, 1), (1, 0), (-1, -1)],
+    ids=_bw_offsets_id,
+)
+@pytest.mark.parametrize(
+    "vector_mode,iterations",
+    # The vector modes' faces of 16 rows, and R faces of 8 and 4 rows: the coverage table's shapes.
+    [(mode, _BW_PER_FACE_ITERATIONS) for mode in _BW_VECTOR_MODES]
+    + [(VectorMode.R, 4), (VectorMode.R, 2)],
+    ids=lambda value: value.name if isinstance(value, VectorMode) else str(value),
+)
+def test_eltwise_binary_sfpu_acos_bw_out_of_place(
+    out_of_place, vector_mode, iterations
+):
+    """One call per Dest block, out of place, over the rows and faces the vector mode and iteration
+    count walk. In place, a lane the op fails to store can still hold the right value; here it keeps the
+    output tile's own word, and so does every lane outside the walk. Every other tile keeps its
+    words."""
+    tiles = _acos_bw_stimulus_tiles(_ACOS_BW_PLACEMENT_TILES, seed=2)
+    _, num_tiles_in_block = _bw_bf16_blocks(len(tiles))
+    got = _run_bw_bf16_tiles(
+        MathOperation.SfpuAcosBw,
+        tiles,
+        iterations=iterations,
+        vector_mode=vector_mode,
+        out_of_place=out_of_place,
+    )
+    x, grad = out_of_place
+    outputs = range(_OUT_OF_PLACE_TILE, len(tiles), num_tiles_in_block)
+    calls = [(output, output + x, output + grad) for output in outputs]
+    want, other = _acos_bw_expected_tiles(
+        tiles, calls, _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=True)
+    )
+    _assert_bw_tiles("acos_bw", tiles, got, want, other)
+
+
 @skip_for_quasar
 @skip_for_wormhole
 @parametrize(**SILU_GLU_SWEEP)

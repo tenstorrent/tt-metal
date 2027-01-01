@@ -142,6 +142,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel::sfpu;
 
+#ifdef SFPU_OUT_OF_PLACE
+// The op runs once per Dest block and writes this tile, reading the tiles SFPU_OUT_OF_PLACE_LEFT and
+// SFPU_OUT_OF_PLACE_RIGHT away from it. Only the llk::sfpu op classes take three distinct tiles.
+constexpr std::uint32_t OUT_OF_PLACE_TILE = 2;
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -294,6 +300,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
+#ifdef SFPU_OUT_OF_PLACE
+                    test_utils::call_binary_sfpu_operation<
+                        DstSync::SyncHalf,
+                        is_fp32_dest_acc_en,
+                        APPROX_MODE,
+                        SFPU_BINARY_OPERATION,
+                        ITERATIONS,
+                        formats.math,
+                        SFPU_SIGN_MAGNITUDE,
+                        SFPU_DST_ROUNDING_MODE>(
+                        OUT_OF_PLACE_TILE + SFPU_OUT_OF_PLACE_LEFT, OUT_OF_PLACE_TILE + SFPU_OUT_OF_PLACE_RIGHT, OUT_OF_PLACE_TILE, VECTOR_MODE);
+#else
                     for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += 2)
                     {
                         test_utils::call_binary_sfpu_operation<
@@ -306,6 +324,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             SFPU_SIGN_MAGNITUDE,
                             SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
                     }
+#endif
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
             }
