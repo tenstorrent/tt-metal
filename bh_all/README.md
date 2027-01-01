@@ -1,28 +1,31 @@
-# Blackhole perf for eight SFPU op-class ports
+# Blackhole perf for twelve SFPU op-class ports
 
 One command measures, on a single Blackhole card, main against branch for:
 
 | Key | PR | Branch | Head |
 |---|---|---|---|
-| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `4b7e6ff1266` |
-| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `ba45aaf8be5` |
-| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `c17a826edad` |
-| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `38ecc1d85a7` |
-| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `d5949e1d072` |
-| `elubw` | #72130 elu_bw | `virdhatchani/elu_bw_sfpu_op_class` | `da96fe180cb` |
-| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `0d13f469fa7` |
-| `hwbw` | #72132 hardswish_bw | `virdhatchani/hardswish_bw_sfpu_op_class` | `236a4bd5212` |
+| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `aaa5037915e` |
+| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `4007d487913` |
+| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `9384ef6d7cf` |
+| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `6be57f2aed1` |
+| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `383590e3f1f` |
+| `elubw` | #72130 elu_bw | `virdhatchani/elu_bw_sfpu_op_class` | `dfd2ce13c94` |
+| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `b836b8f6efb` |
+| `hwbw` | #72132 hardswish_bw | `virdhatchani/hardswish_bw_sfpu_op_class` | `b18a0d20bb0` |
+| `asbw` | #72141 asin_bw | `virdhatchani/asin_bw_sfpu_op_class` | `ab27133e413` |
+| `acbw` | #72142 acos_bw | `virdhatchani/acos_bw_sfpu_op_class` | `75e73360764` |
+| `ahbw` | #72140 asinh_bw | `virdhatchani/asinh_bw_sfpu_op_class` | `bb73324eb0c` |
+| `lbw` | #72139 logit_bw | `virdhatchani/logit_bw_sfpu_op_class` | `641df2b3916` |
 
-The first four are on main `428fe72ab20`, the four backward ops (`sbw` … `hwbw`) on main `2c5cf2f7981`.
+All twelve are on main `2c5cf2f7981`. The last eight (`sbw` … `lbw`) are the backward ops.
 
 ## Prerequisites
 
 - **One Blackhole card**, with nothing else running on it. On a shared machine, set `LOCK` to the flock file the
   other jobs use (for example `/tmp/tt-llk-test-blackhole.lock`).
 - **A tt-metal checkout built with `./build_metal.sh`.** Keep the Tracy profiler on (the default; the kernel-time
-  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at `8c74ac580a4`, at main `428fe72ab20` or
-  `2c5cf2f7981`, or at any of the branches: they change device code, tt-llk tests and docs only, so the host build is
-  the same. Main's commits from `8c74ac580a4` to `2c5cf2f7981` change host files only in
+  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at `8c74ac580a4`, at main `2c5cf2f7981`,
+  or at any of the branches: they change device code, tt-llk tests and docs only, so the host build is the same. Main's commits from `8c74ac580a4` to `2c5cf2f7981` change host files only in
   `models/experimental/llama32_1b_quasar`, which nothing here loads; the host check leaves `models/` out. It needs
   a clean tree: no local changes to host code. The script uses this checkout's git only. It fetches the
   branches and adds detached worktrees under `OUT/work`. It never changes the checkout or its files.
@@ -57,11 +60,11 @@ Before starting, check that nothing else is using the card (`tt-smi -ls`, `pgrep
 
 ```bash
 cd /path/to/bh_all                                         # this directory: run_all.sh, lib/, README.md
-REPO=/path/to/tt-metal bash run_all.sh 2>&1 | tee run_all.out   # all eight PRs, in tmux or screen
+REPO=/path/to/tt-metal bash run_all.sh 2>&1 | tee run_all.out   # all twelve PRs, in tmux or screen
 ```
 
-To run some of the PRs only, name their keys: `REPO=/path/to/tt-metal bash run_all.sh sbw elubw hsbw hwbw` runs the
-four backward ops. Results go to `./results_blackhole`.
+To run some of the PRs only, name their keys: `REPO=/path/to/tt-metal bash run_all.sh sbw elubw hsbw hwbw asbw acbw
+ahbw lbw` runs the eight backward ops. Results go to `./results_blackhole`.
 
 | Knob | Default | Meaning |
 |---|---|---|
@@ -87,12 +90,15 @@ four backward ops. Results go to `./results_blackhole`.
    - `shift`: `perf_eltwise_binary_sfpu.py -k test_perf_eltwise_binary_sfpu_shift`
    - `cmp`: `perf_eltwise_unary_sfpu.py` with the six `*Zero` ops
    - `sign`: `perf_eltwise_unary_sfpu.py --op Sign`
-   - `sbw`, `elubw`, `hsbw`, `hwbw`: `perf_eltwise_binary_sfpu.py --op SfpuSigmoidBw` (`SfpuEluBw`,
-     `SfpuHardsigmoidBw`, `SfpuHardswishBw`): each op's one perf test, bfloat16
+   - `sbw`, `elubw`, `hsbw`, `hwbw`, `asbw`, `acbw`, `ahbw`, `lbw`: `perf_eltwise_binary_sfpu.py --op SfpuSigmoidBw`
+     (`SfpuEluBw`, `SfpuHardsigmoidBw`, `SfpuHardswishBw`, `SfpuAsinBw`, `SfpuAcosBw`, `SfpuAsinhBw`, `SfpuLogitBw`):
+     each op's one perf test, bfloat16
 
    Commit 0 is the parent of the op-class commit, the one whose subject reads "`[LLK] [SFPU] <Class> [as an [SFPU]] op
    class, <what> through it`". It must change only tt-llk tests; the backward ops' commit 0 may also add the op's
    value to Wormhole's `BinaryOp` enum (`ckernel_defs.h`), which the new tests need and commit 0's kernels don't use.
+   Commits after the op class (its tests, unrolling or other optimizations, the legacy kernel's removal) are all part
+   of HEAD, so commit 0 against HEAD is the whole change.
 2. **ttnn kernel time** (`<pr>/ttnn_perf.md`): the first `-KERNEL` zone start to the last zone end of each program,
    as the median of 40 calls per config. `lib/kspan.py` reads it from the raw device-profiler log and measures it
    within each group of cores that share a timer: on the Blackhole p150b used so far, one column of cores counts from
@@ -109,7 +115,8 @@ four backward ops. Results go to `./results_blackhole`.
    - `cmp`: `eqz` … `lez` and `logical_and/or/xor` (22 op/dtype pairs); `eq` … `le` on bfloat8_b and bfloat4_b;
      7 fused uses; `ttnn.moe` at its 4 test shapes
    - `sign`: `ttnn.sign` (bfloat16, float32), plus 5 fused uses
-   - `sbw`, `hsbw`, `hwbw`: `ttnn.sigmoid_bw`, `ttnn.hardsigmoid_bw`, `ttnn.hardswish_bw`, bfloat16 (only bfloat16
+   - `sbw`, `hsbw`, `hwbw`, `asbw`, `acbw`, `ahbw`, `lbw`: `ttnn.sigmoid_bw`, `ttnn.hardsigmoid_bw`,
+     `ttnn.hardswish_bw`, `ttnn.asin_bw`, `ttnn.acos_bw`, `ttnn.asinh_bw`, `ttnn.logit_bw`, bfloat16 (only bfloat16
      tiles reach the op's tile API; other dtypes run the composite)
    - `elubw`: `ttnn.elu_bw` and `ttnn.celu_bw` at alpha 1 (the same kernel), bfloat16
 3. **Bit-exactness** (`<pr>/bits.txt`): the same ops on main and on the branch, bit for bit. The inputs are every
@@ -122,9 +129,11 @@ four backward ops. Results go to `./results_blackhole`.
 ## Expected runtime
 
 These times come from the Wormhole n300 runs of these scripts. `sign` ran in full here in 8.5 min, and the first
-four ran in 21 min with `DRY_SHORT=1`; the four backward ops ran in 9 min with `DRY_SHORT=1`, and their full times
-below are scaled from that run and the PRs' own Wormhole runs. Blackhole should take about as long. Each stage's
-first run on each side also JIT-compiles its kernels, which takes 20-60 s; the times include it.
+four ran in 21 min with `DRY_SHORT=1`. For the eight backward ops, `asbw acbw ahbw lbw` ran in 10 min and `sbw` in
+2.5 min with `DRY_SHORT=1`, and `acbw` ran in full in 4.5 min (tt-llk 2 min, ttnn 1.5 min, bit-exact 45 s over its
+4.8M words). The other backward rows scale that run by each op's ttnn combos and bit-exact set. Blackhole should take
+about as long. Each stage's first run on each side also JIT-compiles its kernels, which takes 20-60 s; the times
+include it.
 
 | PR | tt-llk perf | ttnn kernel time | Bit-exact | Total |
 |---|---|---|---|---|
@@ -132,18 +141,22 @@ first run on each side also JIT-compiles its kernels, which takes 20-60 s; the t
 | `shift` | ~3 min | ~5 min | ~4 min | ~12 min |
 | `cmp` | ~4 min | ~25 min | ~10 min | ~40 min |
 | `sign` | ~2 min | ~5 min | ~1 min | ~8.5 min (measured) |
-| `sbw` | ~2 min | ~3 min | ~0.5 min | ~6 min |
-| `elubw` | ~2 min | ~4.5 min | ~1 min | ~8 min |
-| `hsbw` | ~2 min | ~3 min | ~0.5 min | ~6 min |
-| `hwbw` | ~2 min | ~3 min | ~1 min | ~6.5 min |
+| `sbw` | ~2 min | ~1.5 min | ~0.5 min | ~4.5 min |
+| `elubw` | ~2 min | ~2.5 min | ~1 min | ~5.5 min |
+| `hsbw` | ~2 min | ~1.5 min | ~0.5 min | ~4.5 min |
+| `hwbw` | ~2 min | ~1.5 min | ~1 min | ~5 min |
+| `asbw` | ~2 min | ~1.5 min | ~0.5 min | ~4.5 min |
+| `acbw` | 2 min | 1.5 min | 0.75 min | 4.5 min (measured) |
+| `ahbw` | ~2 min | ~1.5 min | ~0.5 min | ~4.5 min |
+| `lbw` | ~2 min | ~1.5 min | ~1 min | ~5 min |
 
-The first four take about 1 h 15 min, the four backward ops about 30 min.
+The first four take about 1 h 15 min, the eight backward ops about 40 min.
 
 ## What to send back
 
 - One paste file: `python3 lib/paste.py <OUT> <file.md> [key ...]` reads `OUT` only and writes `SUMMARY.md`, every
   ttnn run's per-config medians and kspan stats, the tt-llk rows, the bit-exact verdicts, `run.log` and the end of
-  each failed stage's log into one Markdown file (about 25-50 KB). Its last line, `canonical-sha256`, lets the
+  each failed stage's log into one Markdown file (about 10 KB per PR). Its last line, `canonical-sha256`, lets the
   receiver check that nothing changed in transit.
 - `results_blackhole/results.tgz`: `SUMMARY.md`, the per-PR tables, raw JSON / CSV and logs (no raw bit data,
   a few MB).
