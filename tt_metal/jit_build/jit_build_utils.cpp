@@ -100,7 +100,11 @@ std::string compiler_version(const std::string& gpp) {
     const int memfd = memfd_create("compiler-version", MFD_CLOEXEC);
     const std::unique_ptr<FILE, decltype(close_file)> output(memfd == -1 ? nullptr : fdopen(memfd, "w+"), close_file);
     if (!output) {
-        throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(errno)));
+        const int error = errno;
+        if (memfd != -1) {
+            close(memfd);
+        }
+        throw std::runtime_error(fmt::format("Cannot capture compiler version for {}: {}", gpp, std::strerror(error)));
     }
     posix_spawn_file_actions_t actions;
     int error = posix_spawn_file_actions_init(&actions);
