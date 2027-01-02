@@ -809,6 +809,7 @@ tests:
     memory_type: "l1"
     mechanism: "unicast"
     pattern: "all_to_all"
+    bandwidth_mode: "combined"
 
   320:
     name: "All from All Directed Ideal"
@@ -888,6 +889,7 @@ tests:
     memory_type: "l1"
     mechanism: "unicast"
     pattern: "all_from_all"
+    bandwidth_mode: "combined"
 
   340:
     name: "Atomic Semaphore Adjacent Bandwidth Sweep"
