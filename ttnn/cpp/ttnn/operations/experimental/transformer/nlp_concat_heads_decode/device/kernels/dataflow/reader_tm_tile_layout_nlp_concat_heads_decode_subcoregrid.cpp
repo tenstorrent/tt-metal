@@ -87,5 +87,36 @@ void kernel_main() {
         }
     }
 
+    // Zero the pad rows [batch, 2 * face_h) of every output tile this core owns, so that downstream decode
+    // matmuls see exactly-zero in0 pad rows instead of stale L1 (the reads above only fill rows
+    // q < batch). Each RISC zeroes only the faces it fills: phase 1 owns faces 0/2 (left face_w columns),
+    // phase 2 owns faces 1/3 (right face_w columns), so the two kernels touch disjoint bytes, and the
+    // zeroed rows are disjoint from the valid rows written above. Zeros come from a NoC loopback
+    // read of the MEM_ZEROS region (issued after the data reads so the read cmd-buffer state used
+    // by async_write_zeros never interleaves with the data reads).
+    constexpr uint32_t FACE_BYTES = face_hw * ELEMENT_SIZE;
+    constexpr uint32_t pad_row_face01 = batch < face_h ? batch : face_h;        // first pad row in face 0/1
+    constexpr uint32_t pad_row_face23 = batch < face_h ? 0 : (batch - face_h);  // first pad row in face 2/3
+    constexpr uint32_t pad_bytes_face01 = (face_h - pad_row_face01) * SUBTILE_LINE_BYTES;
+    constexpr uint32_t pad_bytes_face23 = pad_row_face23 < face_h ? (face_h - pad_row_face23) * SUBTILE_LINE_BYTES : 0;
+    if constexpr (batch < 2 * face_h && PHASES_TO_READ != 0) {
+        // PHASES_TO_READ == 1 -> faces 0 and 2; PHASES_TO_READ == 2 -> faces 1 and 3.
+        constexpr uint32_t phase_face_offset = PHASES_TO_READ == 2 ? FACE_BYTES : 0;
+        uint32_t tile_base = dfb_write_ptr_base + phase_face_offset;
+        for (uint32_t i = 0; i < head_size_num_tiles; ++i) {
+            if constexpr (pad_bytes_face01 > 0) {
+                noc.async_write_zeros(
+                    CoreLocalMem<uint32_t>(tile_base + pad_row_face01 * SUBTILE_LINE_BYTES), pad_bytes_face01);
+            }
+            if constexpr (pad_bytes_face23 > 0) {
+                noc.async_write_zeros(
+                    CoreLocalMem<uint32_t>(tile_base + 2 * FACE_BYTES + pad_row_face23 * SUBTILE_LINE_BYTES),
+                    pad_bytes_face23);
+            }
+            tile_base += tile_size;
+        }
+        noc.write_zeros_l1_barrier();
+    }
+
     noc.async_read_barrier();
 }

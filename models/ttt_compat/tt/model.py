@@ -127,6 +127,15 @@ class Transformer(LightweightModule):
             embd_cls = Embedding
         self.embd = embd_cls(**embd_kwargs)
 
+        # Decode pads the token batch to a full 32-row tile; rows >= max_batch_size are phantom users
+        # whose activations nobody reads. Zeroing them at the embedding output keeps them exactly zero
+        # through the decoder (residual add, RMSNorm, SiLU*mul all map zero rows to zero rows), which
+        # makes the in0 pad rows of every decode matmul zero and cuts matmul energy. The row mask is a
+        # persistent device tensor allocated once here (outside any trace), so the traced decode step
+        # only adds one ttnn.where. With max_batch_size == 32 there are no pad rows and nothing is done
+        # (likewise with a prefetcher, see _create_decode_pad_row_mask).
+        self._decode_pad_row_mask = self._create_decode_pad_row_mask()
+
         DefaultRopeSetup = HfRotarySetup if self.args.use_hf_rope else RotarySetup
         ActualRopeSetupClass = rope_setup_class if rope_setup_class is not None else DefaultRopeSetup
         # NoPE global layers (EXAONE-4.x): full-attention layers apply no rotary at
@@ -735,6 +744,30 @@ class Transformer(LightweightModule):
             )
         return tokens, current_pos_tt, rope_idxs, page_table
 
+    def _create_decode_pad_row_mask(self):
+        """[1, 1, 32, dim] bf16 tile mask in DRAM, 1.0 on rows < max_batch_size and 0.0 on pad rows,
+        sharded across the mesh exactly like the embedding output (dims=(None, 3)). None if no pad rows."""
+        active_rows = self.args.max_batch_size
+        tile_rows = 32
+        if active_rows >= tile_rows:
+            return None
+        if self.prefetcher is not None:
+            # Prefetcher decode runs on sub-devices with the embedding written straight into a sharded L1
+            # residual; a DRAM where op there would need sub-device-aware core selection. Not handled yet.
+            return None
+        mask = torch.zeros(1, 1, tile_rows, self.args.dim, dtype=torch.bfloat16)
+        mask[:, :, :active_rows, :] = 1.0
+        return ttnn.from_torch(
+            mask,
+            device=self.mesh_device,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(
+                mesh_device=self.mesh_device, dims=(None, 3), mesh_shape=self.args.cluster_shape
+            ),
+        )
+
     def _transform_decode_inputs_device(
         self,
         tokens,
@@ -753,6 +786,15 @@ class Transformer(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG if self.prefetcher is None else decode_residual_mem_cfg,
         )
         tt_tokens = ttnn.unsqueeze_to_4D(tt_tokens)
+        pad_row_mask = self._decode_pad_row_mask
+        if pad_row_mask is not None:
+            # The embedding output and the mask are both [1, 1, 32, dim/cols] DRAM-interleaved tiles, so this
+            # is a plain same-spec eltwise op; to_memory_config below then moves it to the residual config.
+            # where (select), not multiply: pad-row embeddings are finite today, but a select is exact for
+            # any value (NaN/Inf included) and leaves valid rows bit-identical.
+            masked = ttnn.where(pad_row_mask, tt_tokens, 0.0, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            ttnn.deallocate(tt_tokens)
+            tt_tokens = masked
         tt_tokens = ttnn.to_memory_config(tt_tokens, decode_residual_mem_cfg)
         return tt_tokens
 
