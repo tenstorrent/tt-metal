@@ -82,6 +82,11 @@ ALWI void rsub_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
         "Unsupported data format for rsub_int. Supported data formats are: Int32, UInt32, UInt16");
     constexpr InstrModLoadStore INSTRUCTION_MODE =
         (data_format == DataFormat::UInt16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
+#ifdef ARCH_QUASAR
+    constexpr int ITERATIONS = 8;
+    MATH((::ckernel::_sfpu_binary_check_<DST_SYNC_MODE, DST_ACCUM_MODE>(idst0, idst1, odst, VectorMode::RC)));
+    MATH((sfpu::calculate_rsub_int_tile_replay<INSTRUCTION_MODE, ITERATIONS>(idst0, idst1, odst, VectorMode::RC)));
+#else
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -91,6 +96,7 @@ ALWI void rsub_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
         idst1,
         odst,
         VectorMode::RC)));
+#endif
 }
 /**
  * Please refer to documentation for any_init.

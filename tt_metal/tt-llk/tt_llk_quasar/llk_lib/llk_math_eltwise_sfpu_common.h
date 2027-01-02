@@ -173,6 +173,49 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(
 }
 
 /**
+ * @brief Replays a recorded SFPU tile body over the faces selected by @p vector_mode, advancing Dest with an
+ *        explicit INCRWC issued after each replay (the INCRWC is not part of the recorded body).
+ *
+ * Keeping the INCRWC out of the recorded body lets the body stay in the low replay slots, below the phase-0
+ * schedule that the HiFi eltwise binary init records at the top of bank 0.
+ *
+ * @tparam REPLAYS_PER_FACE: Replay + INCRWC units that cover one face.
+ * @tparam REPLAY_START: Replay buffer slot of the recorded body.
+ * @tparam REPLAY_LEN: Length of the recorded body.
+ * @tparam INCR_ROWS: Dest rows advanced by one replay.
+ * @param vector_mode: RC replays 4 faces, R 2 faces, C faces 0 and 2, any other mode face 0.
+ */
+template <int REPLAYS_PER_FACE, std::uint32_t REPLAY_START, std::uint32_t REPLAY_LEN, std::uint32_t INCR_ROWS>
+inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_incr_faces_(const VectorMode vector_mode)
+{
+    const auto replay_face = [](const int replays)
+    {
+#pragma GCC unroll 8
+        for (int d = 0; d < replays; d++)
+        {
+            TTI_REPLAY(REPLAY_START, REPLAY_LEN, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+            TTI_INCRWC(0, 0, 0, INCR_ROWS);
+        }
+    };
+    if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R)
+    {
+        const int faces = (vector_mode == VectorMode::RC) ? 4 : 2;
+        replay_face(faces * REPLAYS_PER_FACE);
+    }
+    else if (vector_mode == VectorMode::C)
+    {
+        replay_face(REPLAYS_PER_FACE);
+        _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+        _llk_math_eltwise_sfpu_inc_dst_face_addr_();
+        replay_face(REPLAYS_PER_FACE);
+    }
+    else
+    {
+        replay_face(REPLAYS_PER_FACE);
+    }
+}
+
+/**
  * @brief Determine the stochastic-rounding conversion mode for a source -> cast format pair.
  *
  * @tparam SRC_FMT: Source data format
