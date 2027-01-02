@@ -166,16 +166,29 @@ def _golden_function_batch_norm(
         running_mean = torch.zeros(channels, dtype=input.dtype, device=input.device)
     elif running_var is None and running_mean is not None:
         running_var = torch.ones(channels, dtype=input.dtype, device=input.device)
-    return torch.nn.functional.batch_norm(
-        input,
-        running_mean,
-        running_var,
-        weight,
-        bias,
+    compute_dtype = input.dtype
+    for parameter in (running_mean, running_var, weight, bias):
+        if parameter is not None:
+            compute_dtype = torch.promote_types(compute_dtype, parameter.dtype)
+
+    mean = running_mean.to(compute_dtype) if running_mean is not None else None
+    var = running_var.to(compute_dtype) if running_var is not None else None
+    output = torch.nn.functional.batch_norm(
+        input.to(compute_dtype),
+        mean,
+        var,
+        weight.to(compute_dtype) if weight is not None else None,
+        bias.to(compute_dtype) if bias is not None else None,
         training,
         momentum,
         eps,
     )
+    if training:
+        if mean is not running_mean:
+            running_mean.copy_(mean)
+        if var is not running_var:
+            running_var.copy_(var)
+    return output.to(input.dtype)
 
 
 ttnn.attach_golden_function(ttnn.batch_norm, golden_function=_golden_function_batch_norm)
