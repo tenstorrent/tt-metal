@@ -103,7 +103,9 @@ class MotifPipelineConfig:
             topology=topology,
             num_links=num_links or preset["num_links"],
             dit_parallel_config=dit_parallel_config
-            or DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"]),
+            or DiTParallelConfig.from_tuples(
+                cfg=preset["cfg"] if cfg_enabled else (1, preset["cfg"][1]), sp=preset["sp"], tp=preset["tp"]
+            ),
             encoder_parallel_config=encoder_parallel_config or EncoderParallelConfig.from_tuple(preset["encoder_tp"]),
             vae_parallel_config=vae_parallel_config or VAEParallelConfig.from_tuple(preset["vae_tp"]),
             enable_t5_text_encoder=enable_t5_text_encoder,

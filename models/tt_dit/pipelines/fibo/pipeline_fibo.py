@@ -176,7 +176,7 @@ class FiboPipelineConfig:
         preset = preset_dict.get(tuple(mesh_shape), {}) if mesh_shape is not None else {}
 
         dit_parallel_config = dit_parallel_config or DiTParallelConfig.from_tuples(
-            cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"]
+            cfg=preset["cfg"] if cfg_enabled else (1, preset["cfg"][1]), sp=preset["sp"], tp=preset["tp"]
         )
 
         return cls(
