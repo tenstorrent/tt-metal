@@ -131,6 +131,13 @@ bool can_use_sharded_optimized_factories(
         }
     }
 
+    // Both zero-copy factories bind each output shard to the corresponding input core.
+    // The general factory can write the requested shard mapping through its tensor accessor.
+    if (operation_attributes.output_mem_config.is_sharded() &&
+        operation_attributes.output_mem_config.shard_spec() != input_tensor.shard_spec()) {
+        return false;
+    }
+
     if (memory_layout == TensorMemoryLayout::BLOCK_SHARDED) {
         const auto& out_shard = operation_attributes.output_mem_config.shard_spec().value();
         const uint32_t tile_width = operation_attributes.tile.get_width();
@@ -167,10 +174,32 @@ bool can_use_sharded_optimized_factories(
     return true;
 }
 
+bool use_single_core(
+    const TilizeDeviceOperation::operation_attributes_t& operation_attributes, const Tensor& input_tensor_a) {
+    // The single-core factory reads one full-width stick from a single page, which is only correct
+    // when a logical row lives in one page: interleaved input, or a sharded input whose shard is as
+    // wide as the row. A sharded input whose row spans several shards (WIDTH or BLOCK sharded, or
+    // ND sharded with narrow shards) must use the sharded-aware multi-core factory even when the
+    // caller asks for one core.
+    bool row_spans_shards = false;
+    if (input_tensor_a.memory_config().is_sharded()) {
+        const uint32_t logical_width = input_tensor_a.logical_shape()[-1];
+        const uint32_t shard_width = tilize_shard_width(input_tensor_a);
+        row_spans_shards = shard_width < logical_width;
+    }
+    return !row_spans_shards && (operation_attributes.use_low_perf || !operation_attributes.use_multicore ||
+                                 (operation_attributes.sub_core_grids.has_value() &&
+                                  operation_attributes.sub_core_grids.value().num_cores() < 2));
+}
+
 // The legacy sharded optimized factory writes a sharded output with the input's shard spec and padded shape.
 bool output_keeps_input_padded_shape(
     const TilizeDeviceOperation::operation_attributes_t& operation_attributes,
     const TilizeDeviceOperation::tensor_args_t& tensor_args) {
+    if (!is_retile(operation_attributes, tensor_args) &&
+        use_single_core(operation_attributes, tensor_args.input_tensor)) {
+        return false;
+    }
     const auto output_layout = operation_attributes.output_mem_config.memory_layout();
     return output_layout != TensorMemoryLayout::INTERLEAVED && output_layout != TensorMemoryLayout::ND_SHARDED &&
            can_use_sharded_optimized_factories(operation_attributes, tensor_args);
@@ -398,22 +427,7 @@ TilizeDeviceOperation::program_factory_t TilizeDeviceOperation::select_program_f
         return ttnn::prim::TilizeMultiCoreBlockProgramFactory{};
     }
 
-    // The single-core factory reads one full-width stick from a single page, which is only correct
-    // when a logical row lives in one page: interleaved input, or a sharded input whose shard is as
-    // wide as the row. A sharded input whose row spans several shards (WIDTH or BLOCK sharded, or
-    // ND sharded with narrow shards) must use the sharded-aware multi-core factory even when the
-    // caller asks for one core.
-    bool row_spans_shards = false;
-    if (input_tensor_a.memory_config().is_sharded()) {
-        const uint32_t logical_width = input_tensor_a.logical_shape()[-1];
-        const uint32_t shard_width = tilize_shard_width(input_tensor_a);
-        row_spans_shards = shard_width < logical_width;
-    }
-    bool use_single_core = !row_spans_shards &&
-                           ((operation_attributes.use_low_perf) || (!operation_attributes.use_multicore) ||
-                            (operation_attributes.sub_core_grids.has_value() &&
-                             (operation_attributes.sub_core_grids.value().num_cores() < 2)));
-    if (use_single_core) {
+    if (use_single_core(operation_attributes, input_tensor_a)) {
         return ttnn::prim::TilizeSingleCoreProgramFactory{};
     }
 
