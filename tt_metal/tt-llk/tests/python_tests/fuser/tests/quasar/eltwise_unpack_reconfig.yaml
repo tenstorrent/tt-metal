@@ -1,0 +1,69 @@
+# Chained eltwise ops whose unpacker formats change op to op, the way a metal kernel calls
+# llk_unpack_reconfig_data_format between ops. Each tile goes Elwadd on two inputs, then
+# Elwmul of a Float32 input (unpacked as Tf32) with Dest, then Elwsub of a Float16_b input
+# from Dest. Each op changes the SrcA or SrcB unpacker format, and the tile loop changes
+# them back for the next tile. The second stage reads the Float32 result and packs Float16,
+# so the packer format changes between the stages too.
+#
+# float16_b: Elwadd inputs are Float16_b. Every format here has an 8-bit exponent, so a
+# missed reconfig only loses mantissa bits; this variant is the perf measurement.
+# float16: Elwadd inputs are Float16 (5-bit exponent), so a missed SrcA reconfig fails the
+# golden. Perf skips it: MATH_ISOLATE leaves the Tf32 data of the previous op in SrcA, and
+# the simulator rejects that under a Float16 Elwadd.
+
+dest_acc: true
+
+operands:
+  - {name: a, dims: [64, 64], format: Float16_b}
+  - {name: b, dims: [64, 64], format: Float16_b}
+  - {name: scale, dims: [64, 64], format: Float32}
+  - {name: shift, dims: [64, 64], format: Float16_b}
+  - {name: mid, dims: [64, 64], format: Float32}
+  - {name: out, dims: [64, 64], format: Float16}
+
+operations:
+  - math:
+      - type: "Fpu"
+        block_size: [32, 32]
+        in0: "a"
+        in1: "b"
+        operation: "Elwadd"
+        unpacker: "UnpackerAB"
+        math_fidelity: "LoFi"
+      - type: "Fpu"
+        block_size: [32, 32]
+        in0: "scale"
+        operation: "Elwmul"
+        unpacker: "UnpackerA"
+        reuse_dest: "DEST_TO_SRCB"
+        math_fidelity: "LoFi"
+      - type: "Fpu"
+        block_size: [32, 32]
+        in0: "shift"
+        operation: "Elwsub"
+        unpacker: "UnpackerA"
+        reuse_dest: "DEST_TO_SRCA"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "mid"
+        block_size: [32, 32]
+        packer: "Packer"
+  - math:
+      - type: "Fpu"
+        block_size: [32, 32]
+        in0: "mid"
+        operation: "Datacopy"
+        unpacker: "UnpackerA"
+        math_fidelity: "LoFi"
+    pack:
+      - output: "out"
+        block_size: [32, 32]
+        packer: "Packer"
+
+variants:
+  float16_b: {}
+  float16:
+    skip_for_perf: true
+    operands:
+      a: {format: Float16}
+      b: {format: Float16}

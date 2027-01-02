@@ -5,6 +5,7 @@
 from typing import TYPE_CHECKING
 
 from fuser.fpu_node import FpuNode
+from helpers.format_config import DataFormat
 
 if TYPE_CHECKING:
     from fuser.fuser_config import GlobalConfig
@@ -19,18 +20,80 @@ def hw_configure_unpack(config: "GlobalConfig", compute_node: FpuNode) -> str:
     )
 
 
+# Mirrors is_quasar_unpack_reconfig_pair_supported (cunpack_common.h): the L1 to register format pairs the unpack reconfig
+# accepts. Pairs left out keep the full configure, which has no such check.
+_NARROW_FLOATS = {
+    DataFormat.Float16,
+    DataFormat.Float16_b,
+    DataFormat.MxFp8R,
+    DataFormat.MxFp8P,
+    DataFormat.MxInt8,
+    DataFormat.MxInt4,
+    DataFormat.MxInt2,
+}
+_HALF_FLOATS = {DataFormat.Float16, DataFormat.Float16_b}
+
+
+def _reconfig_supported(src: DataFormat, dst: DataFormat, to_dest: bool) -> bool:
+    if src == DataFormat.Float32:
+        return dst in _HALF_FLOATS | {DataFormat.Tf32} or (
+            dst == DataFormat.Float32 and to_dest
+        )
+    if src == DataFormat.Tf32:
+        return dst in _HALF_FLOATS | {DataFormat.Tf32}
+    if src in _NARROW_FLOATS:
+        return dst in _HALF_FLOATS or (dst == DataFormat.Tf32 and not to_dest)
+    if src == DataFormat.MxFp4:
+        return dst in _HALF_FLOATS or (
+            dst in (DataFormat.Tf32, DataFormat.MxFp4_2x_A, DataFormat.MxFp4_2x_B)
+            and not to_dest
+        )
+    if src == DataFormat.Int32:
+        return dst == DataFormat.Int32 and to_dest
+    if src in (DataFormat.UInt8, DataFormat.Int16):
+        return dst == src
+    if src in (DataFormat.Int8, DataFormat.Int4):
+        return dst == DataFormat.Int8
+    if src == DataFormat.UInt4:
+        return dst in (DataFormat.Int8, DataFormat.UInt8)
+    return False
+
+
+def _reconfig_unpack(
+    config: "GlobalConfig", unp_sel: str, src: DataFormat, dst: DataFormat, to_dest
+) -> str:
+    """Op-to-op format change through the reconfig LLK metal uses; the full configure for pairs it rejects."""
+    if not _reconfig_supported(src, dst, to_dest):
+        return f"_llk_unpack_configure_unary_<p_unpacr::{unp_sel}>(static_cast<DataFormat>({dst.cpp_underlying_value}));\n"
+    dest_acc = config.dest_acc.cpp_enum_value
+    to_dest_arg = ", true /*unpack_to_dest*/" if to_dest else ""
+    return f"_llk_unpack_reconfig_data_format_src_<p_unpacr::{unp_sel}, {dest_acc}>({src.cpp_underlying_value}, {dst.cpp_underlying_value}{to_dest_arg});\n"
+
+
 def configure_unpack(
     config: "GlobalConfig", compute_node: FpuNode, previous: FpuNode
 ) -> str:
-    new_A_dst, new_B_dst = compute_node.unpack_A_dst, compute_node.unpack_B_dst
     srca_changed, srcb_changed, _, _ = compute_node.unpack_changes(previous)
-    if srca_changed and srcb_changed:
-        return f"_llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(static_cast<DataFormat>({new_A_dst.cpp_underlying_value}), static_cast<DataFormat>({new_B_dst.cpp_underlying_value}));\n"
+    code = ""
     if srca_changed:
-        return f"_llk_unpack_configure_unary_<p_unpacr::UNP_A>(static_cast<DataFormat>({new_A_dst.cpp_underlying_value}));\n"
+        # Unpack to Dest shares unpacker 0 and its output format with SrcA.
+        to_dest = bool(compute_node.unpack_to_dest.value)
+        code += _reconfig_unpack(
+            config,
+            "UNP_A",
+            compute_node.unpack_A_src,
+            compute_node.unpack_A_dst,
+            to_dest,
+        )
     if srcb_changed:
-        return f"_llk_unpack_configure_unary_<p_unpacr::UNP_B>(static_cast<DataFormat>({new_B_dst.cpp_underlying_value}));\n"
-    return ""
+        code += _reconfig_unpack(
+            config,
+            "UNP_B",
+            compute_node.unpack_B_src,
+            compute_node.unpack_B_dst,
+            False,
+        )
+    return code
 
 
 def dvalid_init(config: "GlobalConfig" = None, operation: "L1Operation" = None) -> str:
