@@ -379,8 +379,9 @@ $TT_METAL_RUNTIME_ROOT/tt_metal/fabric/mesh_graph_descriptors/
 
 Common Blackhole examples in that directory include `p150_x8_mesh_graph_descriptor.textproto` (8 devices, 2×4 mesh) and `single_bh_galaxy_mesh_graph_descriptor.textproto` (32-device Galaxy, 8×4 mesh).
 
-The 1D descriptors used by several training examples are in `$TT_METAL_HOME/tt-train/configs/mgd/`:
+Descriptors used by several training examples are in `$TT_METAL_HOME/tt-train/configs/mgd/`:
 - `bh_galaxy_32_1_ring_ring.textproto` - For 32-device Galaxy setups (32×1 ring)
+- `bh_galaxy_16_2_ring_ring.textproto` - For 32-device Galaxy setups as a 16×2 mesh (ring on both axes)
 - `bh_1_8_line_line.textproto` - For 8-device setups such as a LoudBox (1×8 mesh)
 
 You can also find additional MGD files in:
