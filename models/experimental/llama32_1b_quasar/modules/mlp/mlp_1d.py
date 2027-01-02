@@ -542,31 +542,8 @@ class MLP1D(LightweightModule):
 
         # Compute memory configs for weights
         num_devices = mesh_device.get_num_devices()
-        tile_size = TILE_SIZE
-        dram_size = mesh_device.dram_grid_size()
-        dram_grid = ttnn.CoreRangeSet(
-            {
-                ttnn.CoreRange(
-                    ttnn.CoreCoord(0, 0),
-                    ttnn.CoreCoord(dram_size.x - 1, dram_size.y - 1),
-                )
-            }
-        )
-
-        w1_w3_mem_config = _create_dram_sharded_mem_config(
-            k=args.dim,
-            n=args.hidden_dim // num_devices,
-            dram_grid=dram_grid,
-            tile_size=tile_size,
-            dram_cores=dram_size.x,
-        )
-        w2_mem_config = _create_dram_sharded_mem_config(
-            k=args.hidden_dim // num_devices,
-            n=args.dim,
-            dram_grid=dram_grid,
-            tile_size=tile_size,
-            dram_cores=dram_size.x,
-        )
+        w1_w3_mem_config = ttnn.dram_sharded_memory_config(mesh_device, (args.dim, args.hidden_dim // num_devices))
+        w2_mem_config = ttnn.dram_sharded_memory_config(mesh_device, (args.hidden_dim // num_devices, args.dim))
 
         cache_dir = None if args.dummy_weights else Path(weight_cache_path) / state_dict_prefix
 
@@ -778,15 +755,6 @@ def _compute_kernel_config_hifi2_fp16() -> ttnn.WormholeComputeKernelConfig:
     )
 
 
-def _create_dram_sharded_mem_config(
-    k: int, n: int, dram_grid: ttnn.CoreRangeSet, tile_size: int = TILE_SIZE, dram_cores: int = 12
-) -> ttnn.MemoryConfig:
-    """Create DRAM-sharded memory config for weight tensors."""
-    padded_size = math.ceil(n / (tile_size * dram_cores)) * (tile_size * dram_cores)
-    shard_spec = ttnn.ShardSpec(dram_grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR)
-    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
-
-
 def _resolve_mlp1d_config(config: MLP1DConfig) -> MLP1DConfig:
     """Materialize the config to known good defaults using replace pattern."""
 
@@ -996,36 +964,14 @@ def _resolve_mlp1d_config(config: MLP1DConfig) -> MLP1DConfig:
 
     # --- Phase 5: Weight memory configs ---
 
-    dram_grid_size = mesh_device.dram_grid_size()
-    dram_grid = ttnn.CoreRangeSet(
-        {
-            ttnn.CoreRange(
-                ttnn.CoreCoord(0, 0),
-                ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1),
-            )
-        }
-    )
-
     w1_w3_memcfg = config.w1_w3_memcfg
     if w1_w3_memcfg is None:
-        w1_w3_memcfg = _create_dram_sharded_mem_config(
-            k=dim,
-            n=padded_hidden_dim // num_devices,
-            dram_grid=dram_grid,
-            tile_size=tile_size,
-            dram_cores=dram_grid_size.x,
-        )
+        w1_w3_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (dim, padded_hidden_dim // num_devices))
         to_set["w1_w3_memcfg"] = w1_w3_memcfg
 
     w2_memcfg = config.w2_memcfg
     if w2_memcfg is None:
-        w2_memcfg = _create_dram_sharded_mem_config(
-            k=padded_hidden_dim // num_devices,
-            n=dim,
-            dram_grid=dram_grid,
-            tile_size=tile_size,
-            dram_cores=dram_grid_size.x,
-        )
+        w2_memcfg = ttnn.dram_sharded_memory_config(mesh_device, (padded_hidden_dim // num_devices, dim))
         to_set["w2_memcfg"] = w2_memcfg
 
     # --- Phase 6: Resolve LazyWeights ---

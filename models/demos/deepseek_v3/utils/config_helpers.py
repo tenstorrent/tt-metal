@@ -464,19 +464,6 @@ def matmul_1d_config_from_tensor_shapes(
     )
 
 
-def get_dram_weight_grid(mesh_device):
-    """Create DRAM weight grid from mesh device."""
-    dram_grid_size = mesh_device.dram_grid_size()
-    return ttnn.CoreRangeSet(
-        {
-            ttnn.CoreRange(
-                ttnn.CoreCoord(0, 0),
-                ttnn.CoreCoord(dram_grid_size.x - 1, dram_grid_size.y - 1),
-            )
-        }
-    )
-
-
 def get_out_subblock_w(per_core_N, out_subblock_h):
     """Calculate output subblock width for matmul config."""
     # Find the largest value <= 4 that evenly divides per_core_N
@@ -485,18 +472,6 @@ def get_out_subblock_w(per_core_N, out_subblock_h):
         if per_core_N % i == 0:
             return i
     return 1
-
-
-def create_dram_sharded_mem_config(k, n, mesh_device):
-    """Create DRAM-sharded memory config for width-sharded tensors"""
-    dram_grid_size = mesh_device.dram_grid_size()
-    dram_cores = dram_grid_size.x  # WH has 12 dram cores, P150 has 8, P100 has 7
-    assert dram_grid_size.y == 1, "Current dram sharding assumes y dim is 1"
-    padded_size = ttnn.core.roundup(n, ttnn.TILE_SIZE * dram_cores)
-    shard_spec = ttnn.ShardSpec(
-        get_dram_weight_grid(mesh_device), (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR
-    )
-    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
 
 
 def dram_shard_core_grid_for_k(k: int) -> ttnn.CoreGrid:

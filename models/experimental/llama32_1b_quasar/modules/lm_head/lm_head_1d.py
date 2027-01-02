@@ -201,12 +201,6 @@ class LMHead1D(LightweightModule):
                 dim=-1,
             )
 
-        # DRAM grid for weight memory configs
-        dram_size = mesh_device.dram_grid_size()
-        dram_grid = ttnn.CoreRangeSet(
-            {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(dram_size.x - 1, dram_size.y - 1))}
-        )
-
         cache_dir = None if args.dummy_weights else Path(weight_cache_path) / "lm_head"
 
         output_weights = []
@@ -219,12 +213,8 @@ class LMHead1D(LightweightModule):
                 device_splits.append(torch_output_weights[:, start:end])
             combined_split = torch.cat(device_splits, dim=-1)
 
-            mem_cfg = _create_dram_sharded_mem_config(
-                k=dim,
-                n=math.ceil(combined_split.shape[-1] / num_devices),
-                dram_grid=dram_grid,
-                tile_size=TILE_SIZE,
-                dram_cores=dram_size.x,
+            mem_cfg = ttnn.dram_sharded_memory_config(
+                mesh_device, (dim, math.ceil(combined_split.shape[-1] / num_devices))
             )
             weights_memcfgs.append(mem_cfg)
 
@@ -399,11 +389,3 @@ def _compute_kernel_config_hifi2() -> ttnn.WormholeComputeKernelConfig:
         fp32_dest_acc_en=False,
         packer_l1_acc=True,
     )
-
-
-def _create_dram_sharded_mem_config(
-    k: int, n: int, dram_grid: ttnn.CoreRangeSet, tile_size: int = TILE_SIZE, dram_cores: int = 12
-) -> ttnn.MemoryConfig:
-    padded_size = math.ceil(n / (tile_size * dram_cores)) * (tile_size * dram_cores)
-    shard_spec = ttnn.ShardSpec(dram_grid, (k, padded_size // dram_cores), ttnn.ShardOrientation.ROW_MAJOR)
-    return ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.DRAM, shard_spec)
