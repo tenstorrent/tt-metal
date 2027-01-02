@@ -335,7 +335,8 @@ def test_scalar_tensor_arithmetic(input_shapes, device, op_name, dtype, layout):
     scalar = 3.14
     output = ttnn.to_torch(ttnn_fn(scalar, input_tensor))
 
-    assert_with_pcc(torch_fn(scalar, torch_input), output, 0.999)
+    # Measured worst case over every configuration here is 1 ULP, on bf16 add and subtract and on float32 div.
+    assert_with_ulp(expected_result=torch_fn(scalar, torch_input), actual_result=output, ulp_threshold=1)
 
 
 @pytest.mark.parametrize("scalar", (7, -13, 2, 100))
@@ -456,7 +457,8 @@ def test_scalar_tensor_div_float_rounding(device, rounding_mode, ttnn_dtype, tor
 
     scalar = 3.14
     quotient = ttnn.to_torch(ttnn.div(scalar, input_tensor))
-    assert_with_pcc(scalar / torch_input, quotient, 0.999)
+    # torch evaluates scalar / tensor as tensor.reciprocal() * scalar, which rounds twice.
+    assert_with_ulp(expected_result=torch.div(scalar, torch_input), actual_result=quotient, ulp_threshold=1)
 
     rounded = ttnn.to_torch(ttnn.div(scalar, input_tensor, rounding_mode=rounding_mode))
     packed_scalar = torch.full_like(torch_input, scalar).float()
