@@ -675,6 +675,19 @@ inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
 }
 
 /**
+ * @brief Programs the Dest write base to tile index 0 of the current Dest section.
+ *
+ * @note Call once per output block, then run the kt_dim steps back to back with
+ * @ref _llk_math_matmul_block_ <false>. Any other op that writes the Dest base register
+ * (matmul tile, datacopy, eltwise binary, reduce, transpose_dest, SFPU) or a Dest section flip
+ * invalidates it, so call this again before the next block.
+ */
+inline void _llk_math_matmul_set_dest_base_()
+{
+    _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
+}
+
+/**
  * @brief Does matrix multiply operation of Input 0 * Input 1 -> SrcB * SrcA over a block of tiles.
  *
  * Input 0 dim = [rt_dim, 1], Input 1 dim = [1, ct_dim]; output is a matrix block of dimension [rt_dim, ct_dim].
@@ -682,19 +695,29 @@ inline void _llk_math_matmul_tile_(const std::uint32_t dst_index)
  * For DstSync::SyncFull: ct_dim * rt_dim <= 16 tiles in a 16-bit format, ct_dim * rt_dim <= 8 tiles in a 32-bit format.
  *
  * IMPORTANT NOTES:
- * 1. Dest index always assumed to start at 0 for this operation.
+ * 1. Dest index always assumed to start at 0 for this operation (see SET_DEST_BASE).
  * 2. If matrix multiplication includes kt_dim > 1 such that matrix multiplication is:
  *    Input 0 [rt_dim, kt_dim] x Input 1 [kt_dim, ct_dim] = Output [rt_dim, ct_dim],
  *    be aware that this function does not iterate over kt_dim; iterate over kt_dim externally to this function.
  *
+ * @tparam SET_DEST_BASE: If true, programs the Dest write base to tile 0 on every call. If false, the block
+ * uses the Dest base last written.
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this function.
+ * @note With SET_DEST_BASE = false, call @ref _llk_math_matmul_set_dest_base_ once per output block, then run
+ * the kt_dim steps back to back with no other Dest-writing op in between.
  */
+template <bool SET_DEST_BASE = true>
 inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
 {
-    // Tile index zero has the same address for every destination shape.
-    _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
+    // Tile index zero has the same address for every destination shape. A caller that loops over
+    // kt_dim may pass SET_DEST_BASE = false after programming the base once per output block
+    // (call _llk_math_matmul_set_dest_base_), saving a config write per kt step.
+    if constexpr (SET_DEST_BASE)
+    {
+        _set_dst_write_addr_<DstTileShape::Tile32x32>(0);
+    }
 
     const bool reuse_a                    = ct_dim >= rt_dim;
     const std::uint32_t t_dim             = reuse_a ? rt_dim : ct_dim;
@@ -702,35 +725,43 @@ inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
     const bool strided_dest               = !reuse_a && ct_dim >= 2;
     const std::uint32_t dst_rows_per_tile = strided_dest ? 1U << ckernel::trisc::dest_tile_shape_idx : 0;
 
+    // The reused operand is cleared once per reuse row. Peel the last tile of each row so the
+    // steady-state loop is just the MOP launch (no per-tile compare/branch between MOPs).
+    const std::uint32_t rut_body = rut_dim - 1;
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
-        for (std::uint32_t rut = 0; rut < rut_dim; rut++)
+        for (std::uint32_t rut = 0; rut < rut_body; rut++)
         {
             ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-
-            // Clear srcB or srcA at end of reuse (once per u block row)
-            if (rut == (rut_dim - 1))
+        }
+        ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+        if (t + 1 < t_dim)
+        {
+            if (strided_dest)
             {
-                if (reuse_a)
-                {
-                    TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_AB_F);
-                }
-                else
-                {
-                    TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_AB_F);
-                }
+                // Dest tile indices have a ct_dim stride (e.g. rt=4,ct=2 -> 0,2,4,6, 1,3,5,7); each subsequence
+                // starts one tile * (t+1) further, so the Dest counter is offset explicitly after the clear.
+                TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_AB_F);
+                TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_rows_per_tile * (t + 1), p_setrwc::SET_D);
+            }
+            else
+            {
+                // t_dim > 1 without a strided Dest implies reuse_a. Dest keeps advancing contiguously;
+                // only the reused source needs clearing.
+                TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_AB_F);
             }
         }
-
-        //  When rt_dim > ct_dim, the matmul block dest tile indices are not equal to 0,1,2,3..7
-        //  Instead they have a ct_dim stride, for instance:
-        //  If rt_dim = 4, ct_dim = 2, dest tile indices = 0,2,4,6,  1,3,5,7
-        //  If rt_dim = 4, ct_dim = 3, dest tile indices = 0,3,6,9,  1,4,7,10,  2,5,8,11
-        //  Below offsets by 1 tile * (t+1), for every subsequence above to start from the next dest_idx
-        if (strided_dest)
+        else
         {
-            TT_SETRWC(p_setrwc::CLR_NONE, 0, dst_rows_per_tile * (t + 1), p_setrwc::SET_D);
+            // Last row: fold the final A/B/D counter reset into the clearing SETRWC.
+            if (reuse_a)
+            {
+                TTI_SETRWC(p_setrwc::CLR_B, 0, 0, p_setrwc::SET_ABD_F);
+            }
+            else
+            {
+                TTI_SETRWC(p_setrwc::CLR_A, 0, 0, p_setrwc::SET_ABD_F);
+            }
         }
     }
-    _reset_counters_<p_setrwc::SET_ABD_F>();
 }

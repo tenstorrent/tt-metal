@@ -381,20 +381,23 @@ ALWI void matmul_block_k(
     MATH((llk_math_matmul<MATH_FIDELITY, MM_THROTTLE, row_mop>(idst, ct_dim, rt_dim, k_steps)));
 #endif
 #else
-    // Quasar's block matmul has no K steps: the matmul_block loop
-    for (std::uint32_t k = 0; k < k_steps; k++) {
-        matmul_block<row_mop>(
-            in0_cb_id,
-            in1_cb_id,
-            in0_tile_index + k * in0_k_stride,
-            in1_tile_index + k * in1_k_stride,
-            idst,
-            transpose,
-            ct_dim,
-            rt_dim,
-            kt_dim,
-            call_line);
-    }
+    static_assert(!row_mop, "The matmul row MOP is only implemented for Blackhole");
+    LLK_ASSERT(idst == 0, "non-default idst not supported on Quasar");
+    LLK_SAN_FUNCTION();
+    state_configure(in1_cb_id, in0_cb_id, call_line);
+    UNPACK(({
+        for (std::uint32_t k = 0; k < k_steps; k++) {
+            llk_unpack_AB_matmul(
+                in0_cb_id,
+                in1_cb_id,
+                in0_tile_index + k * in0_k_stride,
+                in1_tile_index + k * in1_k_stride,
+                ct_dim,
+                rt_dim,
+                kt_dim);
+        }
+    }));
+    MATH((llk_math_matmul_block_k(ct_dim, rt_dim, k_steps)));
 #endif
 }
 
