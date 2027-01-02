@@ -50,6 +50,9 @@
 #include "ckernel_sfpu_unary_max_min.h"
 #include "ckernel_sfpu_reduce.h"
 #include "ckernel_sfpu_alt_complex_rotate90.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/alt_complex_rotate90.h"
+#endif
 #else
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_silu.h"
@@ -1190,14 +1193,24 @@ ALWI void unary_max_tile_init() { MATH(SFPU_UNARY_INIT_FN(unary_max, sfpu::unary
  */
 // clang-format on
 ALWI void alt_complex_rotate90_tile(uint32_t idst) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::AltComplexRotate90::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, idst)));
+#else
     MATH(
         SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_alt_complex_rotate90, (APPROX), idst, VectorMode::RC));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void alt_complex_rotate90_tile_init() { MATH(SFPU_UNARY_INIT(alt_complex_rotate90)); }
+ALWI void alt_complex_rotate90_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::AltComplexRotate90::init()));
+#else
+    MATH(SFPU_UNARY_INIT(alt_complex_rotate90));
+#endif
+}
 
 // unary_min : if x < value --> x, else value
 // clang-format off
