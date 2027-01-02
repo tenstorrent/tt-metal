@@ -233,7 +233,14 @@ def main():
             sys.exit(1)
 
     if options.processLogsOnly:
-        generate_report(outputFolder, binaryFolder, "", None, options.collect_noc_traces)
+        generate_report(
+            outputFolder,
+            binaryFolder,
+            options.name_append,
+            options.child_functions,
+            options.collect_noc_traces,
+            options.device_analysis_types,
+        )
         sys.exit(0)
 
     if options.port:
