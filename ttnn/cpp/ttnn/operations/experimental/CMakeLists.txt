@@ -51,6 +51,7 @@ add_subdirectory(gemma4)
 
 # metalium-developers-external-experience
 add_subdirectory(isin)
+add_subdirectory(isunique)
 
 # diagnostics/ owners (named individuals: the Blackhole diagnostics group)
 add_subdirectory(diagnostics/tile_hash)
@@ -122,6 +123,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::IndexedPageCache
         TTNN::Ops::Experimental::PagedCache
         TTNN::Ops::Experimental::IsIn
+        TTNN::Ops::Experimental::IsUnique
         TTNN::Ops::Experimental::TileHash
         TTNN::Ops::Experimental::MinimalMatmul
         TTNN::Ops::Experimental::RgbToYuv
@@ -185,6 +187,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexedPageCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PagedCache>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsIn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::IsUnique>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TileHash>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MinimalMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::RgbToYuv>
