@@ -6,6 +6,8 @@ import torch
 import ttnn
 import pytest
 
+from tests.ttnn.utils_for_testing import program_cache_misses_forbidden
+
 from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
@@ -53,8 +55,7 @@ def test_expand(input_shape, output_shape, tensor_layout, dtype, device):
     torch_output_tensor = torch_input_tensor.expand(output_shape)
 
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=tensor_layout, device=device)
-    with device.cache_entries_counter.measure():
-        output_tensor = ttnn.expand(input_tensor, output_shape)
+    output_tensor = ttnn.expand(input_tensor, output_shape)
 
     output_tensor = ttnn.to_torch(output_tensor)
     assert tuple(output_tensor.shape) == tuple(torch_output_tensor.shape)
@@ -136,11 +137,9 @@ def test_expand_invalid(input_shape, output_shape, error_msg, device, expect_err
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.int32])
 def test_expand_callback(tensor_layout, dtype, device):
     test_expand([32, 1], [32, 32], tensor_layout, dtype, device)
-    num_cache_entries = device.cache_entries_counter.total
-    assert num_cache_entries > 0
-
-    test_expand([32, 1], [32, 32], tensor_layout, dtype, device)
-    assert device.cache_entries_counter.total == num_cache_entries
+    # The second run, on new tensors of the same spec, must hit the cached program.
+    with program_cache_misses_forbidden(device):
+        test_expand([32, 1], [32, 32], tensor_layout, dtype, device)
 
 
 _BLOCK_FLOATS = (ttnn.bfloat8_b, ttnn.bfloat4_b)

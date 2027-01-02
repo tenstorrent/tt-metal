@@ -12,6 +12,7 @@ import torch
 
 import ttnn
 from conftest import requires_hybrid_allocator
+from tests.ttnn.utils_for_testing import program_cache_misses_forbidden
 
 PAGE = 1024
 SHARD = 2 * PAGE
@@ -236,10 +237,9 @@ def test_cached_program_follows_a_new_per_core_tensor(per_core_mesh_device):
 
     _run(mesh, [first, out], _probe_program(first, out, LAST_PAGE))
     _assert_probe_matched(_probe_results(out))
-    entries = mesh.num_program_cache_entries()
 
-    _run(mesh, [second, out], _probe_program(second, out, LAST_PAGE))
-    assert mesh.num_program_cache_entries() == entries, "the second run was not a program cache hit"
+    with program_cache_misses_forbidden(mesh):
+        _run(mesh, [second, out], _probe_program(second, out, LAST_PAGE))
     _assert_probe_matched(_probe_results(out))
 
 

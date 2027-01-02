@@ -5,14 +5,21 @@
 #pragma once
 
 #include <algorithm>
+#include <exception>
 #include <functional>
 #include <random>
+#include <string>
+#include <string_view>
 
 #include "gtest/gtest.h"
+
+#include <tt_stl/assert.hpp>
+#include <tt_stl/cleanup.hpp>
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/utils/program_cache.hpp>
 
 #include "tests/tt_metal/test_utils/env_vars.hpp"
 
@@ -169,5 +176,38 @@ protected:
         }
     }
 };
+
+// Forbids program cache misses until the returned object goes out of scope: an op that misses throws and names
+// itself. Use it around a call that must reuse a cached program. Restores the previous setting on exit, so it may
+// nest. A disabled cache never misses, so it would make the check pass vacuously.
+[[nodiscard]] inline auto forbid_program_cache_misses(MeshDevice& device) {
+    TT_FATAL(device.get_program_cache().is_enabled(), "the program cache is disabled, so no call can miss it");
+    const bool previous = device.get_program_cache().cache_misses_allowed();
+    device.set_program_cache_misses_allowed(false);
+    return ttsl::make_cleanup([&device, previous] { device.set_program_cache_misses_allowed(previous); });
+}
+
+// Requires run() to miss the program cache. It runs with misses forbidden, so the op that misses throws before its
+// program is built; ops that run() calls before it still run. Call run() again afterwards to build the program and
+// check its output. With a non-empty op_name (e.g. "UnaryDeviceOperation"), the miss must come from that op, not from
+// a helper op inside run().
+template <typename Run>
+void expect_program_cache_miss(MeshDevice& device, Run&& run, std::string_view op_name = {}) {
+    try {
+        const auto forbid = forbid_program_cache_misses(device);
+        run();
+    } catch (const std::exception& e) {
+        const std::string_view what = e.what();
+        if (what.find("cache misses are forbidden") == std::string_view::npos) {
+            throw;
+        }
+        if (!op_name.empty() &&
+            what.find("Device operation \"" + std::string(op_name) + "\"") == std::string_view::npos) {
+            ADD_FAILURE() << "expected " << op_name << " to miss the program cache, but another op did: " << what;
+        }
+        return;
+    }
+    ADD_FAILURE() << "expected a program cache miss, but every op hit the cache";
+}
 
 }  // namespace ttnn
