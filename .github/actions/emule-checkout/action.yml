@@ -1,0 +1,111 @@
+name: 'Check out tt-emule-blaze at the pin'
+description: >-
+  Checks out tenstorrent/tt-emule-blaze (private) at the commit in .github/emule-pin.txt
+  for emule-l2-nightly.yaml. Gets a read token from the OSPO Vault, checks out, revokes
+  the token and leaves the tailnet before the job runs any other code. The calling job
+  must name `environment: emule-read` and grant `id-token: write`, and must run this
+  before any checkout that turns on cachew: the private repository never goes through
+  the checkout cache. tt-metal is public: never upload or cache the tree, or anything
+  built from it.
+
+inputs:
+  pin-file:
+    description: 'Path of the pin file in the tt-metal checkout'
+    required: false
+    default: .github/emule-pin.txt
+  path:
+    description: 'Where to check out tt-emule-blaze, relative to the workspace'
+    required: false
+    default: tt-emule
+  join-tailnet:
+    description: 'auto, true or false: passed to the Vault action (false where Vault is reachable without the tailnet)'
+    required: false
+    default: auto
+
+outputs:
+  sha:
+    description: 'The tt-emule-blaze commit checked out'
+    value: ${{ steps.pin.outputs.sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Read the pin
+      id: pin
+      shell: bash
+      env:
+        PIN_FILE: ${{ inputs.pin-file }}
+      run: |
+        PIN=$(grep -vE '^\s*(#|$)' "$PIN_FILE" | head -1 | awk '{print $1}')
+        [[ "$PIN" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$PIN_FILE holds no full commit id"; exit 1; }
+        echo "sha=$PIN" >> "$GITHUB_OUTPUT"
+    # A runner that is on the tailnet already keeps it; the action leaves only what it joined.
+    - name: Note the tailnet state
+      id: tailnet
+      shell: bash
+      run: |
+        if command -v tailscale >/dev/null 2>&1 && tailscale status >/dev/null 2>&1; then on=true; else on=false; fi
+        echo "was_on=$on" >> "$GITHUB_OUTPUT"
+    # Self-hosted runners send all HTTP(S) through a restricted egress proxy, which
+    # refuses the Vault host (403). The Vault is reached over the tailnet instead.
+    - name: Reach the Vault without the egress proxy
+      shell: bash
+      run: |
+        host=vault-ospo.eng-svc.aws.tenstorrent.com
+        echo "NO_PROXY=${NO_PROXY:+$NO_PROXY,}$host" >> "$GITHUB_ENV"
+        echo "no_proxy=${no_proxy:+$no_proxy,}$host" >> "$GITHUB_ENV"
+    # Lives at most 15 minutes; revoked right after the checkout.
+    - name: Get the tt-emule-blaze read token from the OSPO Vault
+      id: vault
+      uses: tenstorrent/.github/actions/vault-secrets@8909e7247ace56b203bb0db68cc9dc8fd095c6bc # vault-secrets-v1.1.0
+      with:
+        role: tenstorrent--tt-metal--emule-read
+        github-token: tenstorrent--tt-metal--emule-read
+        join-tailnet: ${{ inputs.join-tailnet }}
+    - name: Checkout tt-emule-blaze at the pin
+      uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+      with:
+        cachew: false
+        repository: tenstorrent/tt-emule-blaze
+        ref: ${{ steps.pin.outputs.sha }}
+        path: ${{ inputs.path }}
+        fetch-depth: 1
+        submodules: false
+        persist-credentials: false
+        token: ${{ steps.vault.outputs.token }}
+    # The shared Vault action does not revoke the token. Always exits 0.
+    - name: Revoke the Vault token
+      if: ${{ always() }}
+      shell: bash
+      env:
+        TOKEN: ${{ steps.vault.outputs.token }}
+      run: |
+        # Token from env, not the command line.
+        if [ -z "${TOKEN:-}" ]; then echo "no token to revoke"; exit 0; fi
+        code=$(printf 'header = "Authorization: Bearer %s"\nheader = "Accept: application/vnd.github+json"\n' "$TOKEN" \
+          | curl -sS --max-time 10 -o /dev/null -w '%{http_code}' -K - -X DELETE \
+              https://api.github.com/installation/token 2>/dev/null) || code=000
+        case "$code" in
+          204) echo "revoked" ;;
+          401) echo "already invalid; nothing to revoke" ;;
+          *)   echo "revoke not confirmed (HTTP ${code}); it expires within 1 hour" ;;
+        esac
+    # The shared Vault action does not leave the tailnet.
+    - name: Leave tailnet
+      if: ${{ always() && steps.tailnet.outputs.was_on != 'true' }}
+      shell: bash
+      run: |
+        if command -v tailscale >/dev/null 2>&1; then
+          SUDO=$(command -v sudo || true)
+          $SUDO tailscale logout || { echo "::warning::tailscale logout failed; taking the interface down"; $SUDO tailscale down || true; }
+        else
+          echo "not on the tailnet"
+        fi
+    - name: Check the checkout holds no credential
+      shell: bash
+      env:
+        DIR: ${{ inputs.path }}
+      run: |
+        if git -C "$DIR" config --local --get-regexp '(extraheader|^includeif\.|^credential)' >/dev/null 2>&1; then
+          echo "::error::the tt-emule-blaze checkout still holds a credential setting"; exit 1
+        fi
