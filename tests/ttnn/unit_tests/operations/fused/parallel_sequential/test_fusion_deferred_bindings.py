@@ -22,9 +22,6 @@ from tests.ttnn.unit_tests.operations.fused.parallel_sequential.test_parallel_se
 )
 
 
-pytestmark = pytest.mark.skipif(not is_blackhole(), reason="not yet run on Wormhole")
-
-
 @pytest.fixture(autouse=True)
 def _clear_cache():
     clear_build_cache()
@@ -95,6 +92,7 @@ def test_binding_before_factory_materialization_is_written(device, construction,
                 _check_constant(tensor, previous_value)
 
 
+@pytest.mark.skipif(not is_blackhole(), reason="not yet run on Wormhole")
 @pytest.mark.parametrize("mesh_device", [(1, 2)], indirect=True)
 def test_partial_mesh_binding_does_not_narrow_other_branch(mesh_device):
     if mesh_device.get_num_devices() != 2:
@@ -157,6 +155,7 @@ def test_unbound_none_cold_error_names_both_causes(device, expect_error):
         Sequential(op).run()
 
 
+@pytest.mark.skipif(not is_blackhole(), reason="not yet run on Wormhole")
 @pytest.mark.parametrize("mesh_device", [(1, 2)], indirect=True)
 def test_partial_mesh_binding_allocates_full_mesh(mesh_device):
     # Allocation-contract check: also usable with Metal's two-device mock cluster.

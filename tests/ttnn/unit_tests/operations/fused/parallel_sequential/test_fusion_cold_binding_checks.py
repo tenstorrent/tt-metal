@@ -9,8 +9,6 @@ import pytest
 import torch
 import ttnn
 
-from tt_py_test_utils_common.utility_functions import is_blackhole
-
 from models.experimental.ops.descriptors.fusion import Parallel, Sequential, clear_build_cache
 from models.experimental.ops.descriptors.op_descriptor import LazyOutputList, OpDescriptor
 from tests.ttnn.unit_tests.operations.fused.parallel_sequential.test_fusion_output_ownership import (
@@ -23,9 +21,6 @@ from tests.ttnn.unit_tests.operations.fused.parallel_sequential.test_fusion_outp
 from tests.ttnn.unit_tests.operations.fused.parallel_sequential.test_parallel_sequential_global_cb import (
     build_identity_op,
 )
-
-
-pytestmark = pytest.mark.skipif(not is_blackhole(), reason="not yet run on Wormhole")
 
 
 @pytest.fixture(autouse=True)
