@@ -49,7 +49,7 @@ class TtUpsample2D(LightweightModule):
             orientation=ttnn.ShardOrientation.ROW_MAJOR,
         )
         hidden_states = ttnn.to_memory_config(hidden_states, memory_config)
-        hidden_states = ttnn.upsample(hidden_states, (self.scale_factor, self.scale_factor))
+        hidden_states = ttnn.upsample(hidden_states, scale_factor=(self.scale_factor, self.scale_factor))
         B, H, W, C = list(hidden_states.shape)
         return hidden_states, [B, C, H, W]
 

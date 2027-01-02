@@ -207,7 +207,7 @@ class TtnnPerceptionForward:
         # 4. concat_cross_bev: drop status token, NHWC, bilinear upsample ×(sh,sw) on device.
         cb = ttnn.slice(_to_rm(keyval), [0, 0, 0], [B, n_tok, D])
         cb = ttnn.reshape(cb, (B, hb, wb, D))
-        cb_up = ttnn.upsample(cb, [sh, sw], mode="bilinear")
+        cb_up = ttnn.upsample(cb, scale_factor=[sh, sw], mode="bilinear")
 
         # 5. cross_bev_feature = bev_proj(cat([concat_cross_bev, bev_upscale], channels)).
         cb_tok = ttnn.reshape(_to_rm(cb_up), (B, Hb * Wb, D))

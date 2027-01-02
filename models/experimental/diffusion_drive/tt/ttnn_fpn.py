@@ -85,7 +85,7 @@ class TtnnFPN:
         B, C, H, W = x.shape
         x_nhwc = x.permute(0, 2, 3, 1).contiguous()
         x_tt = ttnn.from_torch(x_nhwc, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self._device)
-        out_tt = ttnn.upsample(x_tt, [int(scale_h), int(scale_w)], mode="bilinear")
+        out_tt = ttnn.upsample(x_tt, scale_factor=[int(scale_h), int(scale_w)], mode="bilinear")
         out = ttnn.to_torch(out_tt)  # (B, H*scale_h, W*scale_w, C)
         return out.reshape(B, H * scale_h, W * scale_w, C).permute(0, 3, 1, 2).float()
 

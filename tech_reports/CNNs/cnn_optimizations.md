@@ -75,7 +75,7 @@ class UNetUpblock:
             x.shape, core_grid, ttnn.ShardStrategy.HEIGHT, orientation=ttnn.ShardOrientation.ROW_MAJOR
         )
         x = ttnn.reshard(x, shardspec)
-        x = ttnn.upsample(x, (2, 2), memory_config=x.memory_config())
+        x = ttnn.upsample(x, scale_factor=(2, 2), memory_config=x.memory_config())
         x = ttnn.reshape(
             x, (1, 1, self.conv1.batch_size * self.conv1.input_height * self.conv1.input_width, x.shape[-1])
         )

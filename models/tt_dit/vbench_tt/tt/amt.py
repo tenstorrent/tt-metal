@@ -163,7 +163,10 @@ def resize_up(x: Act, factor) -> Act:
         b = min(step, x.b - start)
         part = ttnn.slice(t, [0, 0, start * x.h * x.w, 0], [1, 1, (start + b) * x.h * x.w, x.c]) if step < x.b else t
         part = ttnn.upsample(
-            ttnn.reshape(part, (b, x.h, x.w, x.c)), factor, mode="bilinear", memory_config=ttnn.DRAM_MEMORY_CONFIG
+            ttnn.reshape(part, (b, x.h, x.w, x.c)),
+            scale_factor=factor,
+            mode="bilinear",
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         parts.append(ttnn.reshape(part, (1, 1, b * oh * ow, x.c)))
     t = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=2)

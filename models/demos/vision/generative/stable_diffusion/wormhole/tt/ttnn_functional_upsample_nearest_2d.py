@@ -69,5 +69,5 @@ class upsample_nearest2d:
     def __call__(self, input):
         if input.memory_config() != self.in_sharded_mem_config:
             input = ttnn.to_memory_config(input, memory_config=self.in_sharded_mem_config)
-        up_output = ttnn.upsample(input, self.scale_factor, memory_config=self.out_sharded_mem_config)
+        up_output = ttnn.upsample(input, scale_factor=self.scale_factor, memory_config=self.out_sharded_mem_config)
         return up_output
