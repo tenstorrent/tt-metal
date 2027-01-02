@@ -7,10 +7,13 @@
 #include "../isin_common.hpp"
 
 #include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt_stl/assert.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+
+#include <algorithm>
 
 namespace ttnn::experimental::prim {
 
@@ -34,7 +37,6 @@ ttnn::device_operation::ProgramArtifacts IsInProgramFactory::create_program_arti
     const auto& test_elements_dtype = test_elements_tensor.dtype();
 
     const bool& invert = args.invert;
-    const uint32_t& single_fetch_subchunk_size = args.single_fetch_subchunk_size;
 
     auto* elements_buffer = elements_tensor.buffer();
     auto* test_elements_buffer = test_elements_tensor.buffer();
@@ -52,30 +54,43 @@ ttnn::device_operation::ProgramArtifacts IsInProgramFactory::create_program_arti
     const uint32_t& test_elements_datum_size = test_elements_tensor.element_size();
     const uint32_t& output_datum_size = output_tensor.element_size();
 
-    // input row byte sizes
-    const uint32_t& elements_subchunk_size_bytes = single_fetch_subchunk_size * elements_datum_size;
-    const uint32_t& test_elements_subchunk_size_bytes = single_fetch_subchunk_size * test_elements_datum_size;
-    const uint32_t& output_subchunk_size_bytes = single_fetch_subchunk_size * output_datum_size;
-
     auto* device = elements_tensor.device();
     const auto compute_with_storage_grid_size = device->compute_with_storage_grid_size();
+
+    // elements: equal subchunks over all cores, a multiple of 64 values (NoC-aligned byte offsets for every dtype),
+    // at most args.single_fetch_subchunk_size. test_elements: one piece if it fits in the rest of the same L1 budget,
+    // so that a match ends the search for a value; at least 64 values, as a DFB cannot be empty.
+    constexpr uint32_t subchunk_alignment = 64;
+    const uint32_t elements_size = elements_tensor.logical_volume();
+    const uint32_t test_elements_size = test_elements_tensor.logical_volume();
+    const uint32_t max_cores = compute_with_storage_grid_size.x * compute_with_storage_grid_size.y;
+    const uint32_t rounds = tt::div_up(elements_size, max_cores * args.single_fetch_subchunk_size);
+    const uint32_t single_fetch_subchunk_size =
+        tt::round_up(tt::div_up(elements_size, max_cores * rounds), subchunk_alignment);
+    const uint32_t l1_budget_bytes =
+        args.single_fetch_subchunk_size * (elements_datum_size + test_elements_datum_size + output_datum_size);
+    const uint32_t test_elements_subchunk_size = std::min(
+        std::max(tt::round_up(test_elements_size, subchunk_alignment), subchunk_alignment),
+        (l1_budget_bytes - single_fetch_subchunk_size * (elements_datum_size + output_datum_size)) /
+            test_elements_datum_size / subchunk_alignment * subchunk_alignment);
+
+    // input row byte sizes
+    const uint32_t& elements_subchunk_size_bytes = single_fetch_subchunk_size * elements_datum_size;
+    const uint32_t& test_elements_subchunk_size_bytes = test_elements_subchunk_size * test_elements_datum_size;
+    const uint32_t& output_subchunk_size_bytes = single_fetch_subchunk_size * output_datum_size;
 
     // Both kernels get the full set; the shared decoder in isin_common.hpp reads all of them.
     const KernelSpec::CompileTimeArgs compile_time_args{
         {"elements_size", elements_tensor.logical_volume()},
         {"test_elements_size", test_elements_tensor.logical_volume()},
         {"single_fetch_subchunk_size", single_fetch_subchunk_size},
+        {"test_elements_subchunk_size", test_elements_subchunk_size},
         {"invert", static_cast<uint32_t>(invert)},
         {"elements_tensor_datum_size", elements_tensor.element_size()},
         {"output_tensor_datum_size", output_datum_size},
     };
 
-    // The final tensor to be dealt with by the isin device operation is flattened to 1D and the number of subchunks
-    // (each of elements, test_elements and output) that they have to be split into depends on the L1 available size per
-    // core (to hold elements, test_elements and output subchunks at the same time). The number of cores utilized is at
-    // least the number of subchunks work has been split into.
-    const uint32_t subchunks_num =
-        (elements_tensor.logical_volume() + single_fetch_subchunk_size - 1) / single_fetch_subchunk_size;
+    const uint32_t subchunks_num = tt::div_up(elements_size, single_fetch_subchunk_size);
     const auto
         [num_cores,                       // number of cores utilized
          all_cores,                       // set of all cores used
