@@ -247,61 +247,31 @@ def _build_batched_prefill_group(tokens, prompt_lens, page_table, positions, pad
     return folded, group_pt, group_idxs, last_token_idxs
 
 
-def _build_decode_topk_param_tensors(mesh_device, sampling_params, batch_size, allow_force_argmax=True):
-    """Build replicated (k, p, temp) device tensors for ``Sampling1D``'s top-k path.
+def _decode_topk_values(sampling_params, batch_size):
+    """Return padded k, p and inverse temperature for Sampling1D."""
+    from models.experimental.llama32_1b_quasar.sampling import format_sampling_params, per_slot_sampling_params
 
-    Reuses ``format_sampling_params`` (so temperature inversion, top-p clamping and the
-    ``temp==0 -> k=1`` rewrite match TTTv1 / PERF.md exactly), then mirrors TTSampling's
-    1D layout: ROW_MAJOR, uint32 k / bfloat16 p / bfloat16 temp, replicated across the mesh.
-
-    Returns ``None`` **only when force-argmax is allowed** and the formatted params reduce to
-    greedy (all k==1, p==0, temp==1) — the caller then uses the cheaper full-vocab argmax path.
-    When ``allow_force_argmax`` is False the model has no argmax path, so greedy params must
-    still build real tensors and route through the top-k op (k=1 top-k == argmax-via-topk),
-    exactly as TTTv1 does for the ``temp=0`` PERF.md recipe — never returning ``None``.
-
-    Note: ``format_sampling_params`` rewrites every ``temp==0`` row to ``(temp=1, k=1, p=0)``
-    (generator.py:512-517) — top_p is zeroed too — so the PERF.md ``temp=0, top_k=32, top_p=0.08``
-    recipe reduces to the greedy representation, not ``k=1/p=0.08/temp=1``.
-    """
-    from models.experimental.llama32_1b_quasar.sampling import format_sampling_params
-
-    # format_sampling_params asserts the batch is a multiple of 32; round up for the call (the
-    # greedy params are uniform/broadcast) then slice back to batch_size. This lets the argmax
-    # reduction below return None for batch_size < 32 (argmax works at any batch) instead of
-    # tripping that assert before we ever reach the check.
     fmt_len = ((batch_size + 31) // 32) * 32
-    fmt = format_sampling_params(sampling_params, fmt_len)
-    k = list(fmt.top_k)[:batch_size]
-    p = list(fmt.top_p)[:batch_size]
-    temp = list(fmt.temperature)[:batch_size]
+    fmt = format_sampling_params(per_slot_sampling_params(sampling_params, batch_size), fmt_len)
+    return tuple(tuple(field[:batch_size]) for field in (fmt.top_k, fmt.top_p, fmt.temperature))
 
-    if allow_force_argmax and all(kk == 1 for kk in k) and all(pp == 0 for pp in p) and all(tt == 1 for tt in temp):
-        return None
 
+def _decode_topk_param_tensors(mesh_device, values, *, on_host):
     mapper = ttnn.ReplicateTensorToMesh(mesh_device)
-    k_tt = ttnn.from_torch(
-        torch.tensor(k, dtype=torch.int32),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=mapper,
+    return tuple(
+        ttnn.from_torch(
+            torch.tensor(values_for_lane, dtype=torch_dtype),
+            device=None if on_host else mesh_device,
+            dtype=tt_dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=mapper,
+        )
+        for values_for_lane, torch_dtype, tt_dtype in zip(
+            values,
+            (torch.int32, torch.float32, torch.float32),
+            (ttnn.uint32, ttnn.bfloat16, ttnn.bfloat16),
+        )
     )
-    p_tt = ttnn.from_torch(
-        torch.tensor(p, dtype=torch.float32),
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=mapper,
-    )
-    temp_tt = ttnn.from_torch(
-        torch.tensor(temp, dtype=torch.float32),
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=mapper,
-    )
-    return k_tt, p_tt, temp_tt
 
 
 # =============================================================================
@@ -474,9 +444,8 @@ class EagerLLMExecutor:
             ``ttnn.topk`` (``format_sampling_params`` rewrites ``temp=0`` to the greedy k=1/p=0/temp=1
             representation, so k=1 top-k == argmax-via-topk).
 
-        The k/p/temp tensors are built once and cached so the *same* persistent device
-        tensors are referenced during trace warmup, capture and replay (greedy decode
-        keeps them constant, so no per-step update is needed).
+        The persistent k/p/temp tensors keep the same addresses during warmup, capture and replay.
+        Their values are refreshed before use when the request parameters change.
         """
         kpt = self._get_decode_sampling_kpt(sampling_params)
         if kpt is None:
@@ -485,16 +454,26 @@ class EagerLLMExecutor:
         return self.model.sampling.decode_forward(logits, k=k_tt, p=p_tt, temp=temp_tt, tt_out_tok=tt_out_tok)
 
     def _get_decode_sampling_kpt(self, sampling_params):
-        """Lazily build + cache (k, p, temp) device tensors, or None for force-argmax."""
-        if getattr(self, "_decode_sampling_kpt_built", False):
-            return self._decode_sampling_kpt
-        self._decode_sampling_kpt = _build_decode_topk_param_tensors(
-            self.mesh_device,
-            sampling_params,
-            self.model.sampling.config.max_batch_size,
-            allow_force_argmax=self.model.sampling.config.allow_force_argmax,
-        )
-        self._decode_sampling_kpt_built = True
+        """Refresh persistent tensors in place and choose the current sampling route."""
+        config = self.model.sampling.config
+        values = _decode_topk_values(sampling_params, config.max_batch_size)
+        previous = getattr(self, "_decode_sampling_kpt_values", None)
+        if previous is None:
+            # Even an initial argmax call reserves these addresses before trace capture.
+            self._decode_sampling_kpt = _decode_topk_param_tensors(self.mesh_device, values, on_host=False)
+        elif values != previous:
+            host = _decode_topk_param_tensors(self.mesh_device, values, on_host=True)
+            for src, dst in zip(host, self._decode_sampling_kpt):
+                ttnn.copy_host_to_device_tensor(src, dst)
+        self._decode_sampling_kpt_values = values
+        k, p, temp = values
+        if (
+            config.allow_force_argmax
+            and all(v == 1 for v in k)
+            and all(v == 0 for v in p)
+            and all(v == 1 for v in temp)
+        ):
+            return None
         return self._decode_sampling_kpt
 
     def _assert_kv_cache_identity(self, kv_cache):
@@ -1268,9 +1247,9 @@ class EagerLLMExecutor:
             # TTTv1 SamplingGenerator pushes per-request k/p/temp into persistent device buffers
             # via apply_decode_state + seed_manager. The TTTv2 Sampling1D module holds no mutable
             # state (k/p/temp are per-call args; greedy/argmax needs none), so skip when absent.
-            from models.experimental.llama32_1b_quasar.sampling import broadcast_sampling_params, format_sampling_params
+            from models.experimental.llama32_1b_quasar.sampling import per_slot_sampling_params
 
-            per_request_params = format_sampling_params(broadcast_sampling_params(sampling_params, 0, slot_len=B), B)
+            per_request_params = per_slot_sampling_params(sampling_params, B)
             self.model.sampling.apply_decode_state(
                 [per_request_params],
                 reset_batch=False,
@@ -1406,19 +1385,19 @@ class TracedLLMExecutor:
         self._prefill_cos_sin_shared: dict[int, tuple] = {}
 
         # Decode traces: keyed by sampling_on_device (bool)
-        self.trace_ids_decode: dict[bool, int | None] = defaultdict(lambda: None)
-        self.trace_inputs_decode: dict[bool, tuple | None] = defaultdict(lambda: None)
-        self.trace_output_decode: dict[bool, tuple | None] = defaultdict(lambda: None)
+        self.trace_ids_decode: dict[bool | str, int | None] = defaultdict(lambda: None)
+        self.trace_inputs_decode: dict[bool | str, tuple | None] = defaultdict(lambda: None)
+        self.trace_output_decode: dict[bool | str, tuple | None] = defaultdict(lambda: None)
 
         # Per sampling-mode flag: the next decode step must re-seed the persistent buffers from host
         # (correct first token + start position). Set after every prefill and at init; cleared once
         # the device has been seeded, after which steady-state steps carry state on device.
-        self._decode_needs_reseed: dict[bool, bool] = defaultdict(lambda: True)
+        self._decode_needs_reseed: dict[bool | str, bool] = defaultdict(lambda: True)
         # Keyed per sampling-mode (True=on-device sampling, False=host), matching the per-key
         # decode trace + device page_table buffer in trace_inputs_decode. A single shared tensor
         # would let one mode's page-table update mask a needed copy on the other mode's trace
         # (whose device buffer is separate), leaving it stale.
-        self._prev_decode_page_table: dict[bool, torch.Tensor | None] = defaultdict(lambda: None)
+        self._prev_decode_page_table: dict[bool | str, torch.Tensor | None] = defaultdict(lambda: None)
 
         self.mode = None
         self.already_warmed_up_prefill = False
@@ -1474,9 +1453,14 @@ class TracedLLMExecutor:
         """Prefill trace key = padded seq_len."""
         return get_padded_prefill_len(tokens.shape[-1])
 
-    def _get_decode_trace_key(self, sampling_params) -> bool:
-        """Decode trace key = whether sampling is on device."""
-        return sampling_params is not None
+    def _get_decode_trace_key(self, sampling_params) -> bool | str:
+        """Retain distinct captures for host logits, device top-k and device argmax."""
+        if sampling_params is None:
+            return False
+        if self.model.sampling is not None and hasattr(self.model.sampling, "config"):
+            if self._eager._get_decode_sampling_kpt(sampling_params) is None:
+                return "argmax"
+        return True
 
     def _decode_loop_active(self, sampling_params) -> bool:
         """Whether the on-device decode loop applies for this decode call.
@@ -2175,48 +2159,52 @@ class TracedLLMExecutor:
         ):
             # TTTv1-only: push per-request k/p/temp into persistent device buffers before replay.
             # TTTv2 Sampling1D has no such state (greedy/argmax needs none) — skip when absent.
-            from models.experimental.llama32_1b_quasar.sampling import broadcast_sampling_params, format_sampling_params
+            from models.experimental.llama32_1b_quasar.sampling import per_slot_sampling_params
 
-            per_request_params = format_sampling_params(broadcast_sampling_params(sampling_params, 0, slot_len=B), B)
+            per_request_params = per_slot_sampling_params(sampling_params, B)
             self.model.sampling.apply_decode_state(
                 [per_request_params],
                 reset_batch=False,
             )
             self.model.sampling.seed_manager.get_new_values()
 
-        if not self.trace_ids_decode[sampling_on_device]:
-            self._capture_decode_trace(tokens, start_pos, page_table, kv_cache, sampling_on_device, sampling_params)
+        trace_key = self._get_decode_trace_key(sampling_params)
+        if trace_key != getattr(self, "_last_decode_trace_key", None):
+            self._decode_needs_reseed[trace_key] = True
+            self._last_decode_trace_key = trace_key
+        if self.trace_ids_decode[trace_key] is None:
+            self._capture_decode_trace(tokens, start_pos, page_table, kv_cache, trace_key, sampling_params)
 
         loop_active = self._decode_loop_active(sampling_params)
-        if loop_active and not self._decode_needs_reseed[sampling_on_device]:
+        if loop_active and not self._decode_needs_reseed[trace_key]:
             # Steady-state on-device loop: the captured trace advanced current_pos/rot_mat_idxs
             # (in-place plus_one) and wrote the sampled token back into the persistent token buffer
             # on the previous replay, so tokens/positions need NO host staging. Refresh only the
             # page table, and only when it actually changed (block boundaries crossed).
-            prev_page_table = self._prev_decode_page_table[sampling_on_device]
+            prev_page_table = self._prev_decode_page_table[trace_key]
             if prev_page_table is None or not torch.equal(prev_page_table, page_table):
                 host_inputs = self._eager.prepare_decode_inputs_host(tokens, start_pos, page_table)
-                device_inputs = self.trace_inputs_decode[sampling_on_device]
+                device_inputs = self.trace_inputs_decode[trace_key]
                 ttnn.copy_host_to_device_tensor(host_inputs[3], device_inputs[3])  # page_table only
-                self._prev_decode_page_table[sampling_on_device] = page_table.clone()
+                self._prev_decode_page_table[trace_key] = page_table.clone()
         else:
             # Reseed (first step after prefill, or loop disabled): full host refresh of all inputs.
             host_inputs = self._eager.prepare_decode_inputs_host(tokens, start_pos, page_table)
             copy_host_to_device(
                 host_tensors=host_inputs,
-                device_tensors=self.trace_inputs_decode[sampling_on_device],
+                device_tensors=self.trace_inputs_decode[trace_key],
             )
-            self._prev_decode_page_table[sampling_on_device] = page_table.clone()
+            self._prev_decode_page_table[trace_key] = page_table.clone()
             if loop_active:
-                self._decode_needs_reseed[sampling_on_device] = False
+                self._decode_needs_reseed[trace_key] = False
 
         ttnn.execute_trace(
             self.mesh_device,
-            self.trace_ids_decode[sampling_on_device],
+            self.trace_ids_decode[trace_key],
             cq_id=0,
             blocking=False,
         )
-        tt_output = self.trace_output_decode[sampling_on_device]
+        tt_output = self.trace_output_decode[trace_key]
 
         if read_from_device:
             if sampling_on_device:
@@ -2252,8 +2240,9 @@ class TracedLLMExecutor:
             self.model.sampling.load_device_buffers()
         logger.info("Pre-allocated on-device sampling buffers before trace capture")
 
-    def _capture_decode_trace(self, tokens, start_pos, page_table, kv_cache, sampling_on_device, sampling_params=None):
+    def _capture_decode_trace(self, tokens, start_pos, page_table, kv_cache, trace_key, sampling_params=None):
         """Compile + capture decode trace."""
+        sampling_on_device = sampling_params is not None
         self._eager.decode_forward(
             tokens,
             start_pos,
@@ -2357,9 +2346,9 @@ class TracedLLMExecutor:
         ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=0)
         ttnn.synchronize_device(self.mesh_device)
 
-        self.trace_ids_decode[sampling_on_device] = trace_id
-        self.trace_inputs_decode[sampling_on_device] = device_inputs
-        self.trace_output_decode[sampling_on_device] = output
+        self.trace_ids_decode[trace_key] = trace_id
+        self.trace_inputs_decode[trace_key] = device_inputs
+        self.trace_output_decode[trace_key] = output
 
         logger.info("Captured decode trace")
 
