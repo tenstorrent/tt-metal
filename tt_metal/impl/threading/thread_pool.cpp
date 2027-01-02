@@ -360,12 +360,31 @@ public:
     }
 
     void wait() {
+        wait([] { return false; });
+    }
+
+    // As wait(), but parks before the spin ends once `blocks_a_worker` returns true: the joining thread then holds
+    // the CPU of a worker it waits for, and spinning would keep that worker off it.
+    template <typename BlocksAWorker>
+    void wait(BlocksAWorker blocks_a_worker) {
         // Longer than a fan-out to parked workers takes to drain, so the joining thread rarely parks.
         constexpr auto JOIN_SPIN = std::chrono::microseconds(50);
-        const auto deadline = std::chrono::steady_clock::now() + JOIN_SPIN;
+        // Joins that finish at once never ask; after that, ask at most once per CHECK_EVERY.
+        constexpr auto CHECK_AFTER = std::chrono::microseconds(2);
+        constexpr auto CHECK_EVERY = std::chrono::microseconds(1);
+        const auto start = std::chrono::steady_clock::now();
+        const auto deadline = start + JOIN_SPIN;
+        auto next_check = start + CHECK_AFTER;
         while (pending_.load(std::memory_order_acquire) != 0) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
                 break;
+            }
+            if (now >= next_check) {
+                if (blocks_a_worker()) {
+                    break;
+                }
+                next_check = now + CHECK_EVERY;
             }
             ttsl::pause();
         }
@@ -405,6 +424,9 @@ public:
         // seq_cst pairs with the worker's check before it parks (NumaAwareExecutor::wait_for_work).
         tail_.store(tail + 1, std::memory_order_seq_cst);
     }
+
+    // Tasks pushed so far; any thread may read it, but only the producer is sure to see the latest count.
+    uint64_t pushed() const { return tail_.load(std::memory_order_relaxed); }
 
     // Consumer.
     bool empty() const { return head_.load(std::memory_order_relaxed) == tail_.load(std::memory_order_seq_cst); }
@@ -492,6 +514,11 @@ public:
 
     uint32_t index() const { return index_; }
 
+    // Whether a task pushed to this executor has not finished yet; any thread may ask.
+    bool has_unfinished_tasks() const noexcept {
+        return tasks_.pushed() != finished_tasks_.load(std::memory_order_relaxed);
+    }
+
     // Published word of the job this worker holds, or 0 when it holds none.
     uint64_t held_job() const noexcept { return held_job_.load(std::memory_order_seq_cst); }
 
@@ -544,6 +571,7 @@ private:
     // Written by this worker only, on a line of its own, so that taking part in a job is not an exchange on a line
     // every worker writes.
     alignas(64) std::atomic<uint64_t> held_job_ = 0;
+    std::atomic<uint64_t> finished_tasks_ = 0;  // Also written by this worker only.
     std::exception_ptr stored_exception_;
 };
 
@@ -765,6 +793,7 @@ inline void NumaAwareExecutor::worker_loop() {
                     }
                 }
             }
+            finished_tasks_.store(finished_tasks_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
             completion_.done();
             continue;
         }
@@ -970,7 +999,17 @@ public:
 
     void wait() override {
         thread_idx_.store(0, std::memory_order_relaxed);  // Reset thread_idx for next call without Device ID specified.
-        completion_.wait();
+        // Workers are pinned and the joining thread is not, so it may run on the CPU of a worker whose task it waits
+        // for, keeping that worker off it until the spin ends. Then it parks at once.
+        completion_.wait([this] {
+            const int cpu = sched_getcpu();
+            for (uint32_t i = 0; i < num_workers_; i++) {
+                if (static_cast<int>(cpu_reservation_.cpus[i]) == cpu && workers_[i]->has_unfinished_tasks()) {
+                    return true;
+                }
+            }
+            return false;
+        });
         // Rethrow the first exception in the calling thread. Several threads may wait at once.
         std::exception_ptr exception;
         {
