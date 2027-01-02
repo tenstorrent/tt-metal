@@ -112,8 +112,13 @@ ttsl::hash::hash_t ConcatDeviceOperation::compute_program_hash(
     // factory -- silently pinning the slow fallback, or worse, replaying a native program whose CB
     // addresses were baked in for a free L1 window into a window a live tensor now occupies.
     auto factory = select_program_factory(operation_attributes, tensor_args);
+    // The general factory's Quasar stick batching reads live L1 occupancy as well.
+    const uint32_t sticks_per_batch =
+        std::holds_alternative<ConcatProgramFactory>(factory)
+            ? ConcatProgramFactory::quasar_sticks_per_batch(operation_attributes, tensor_args)
+            : 0;
     return tt::tt_metal::operation::hash_operation<ConcatDeviceOperation>(
-        operation_attributes, tensor_args, factory.index());
+        operation_attributes, tensor_args, factory.index(), sticks_per_batch);
 }
 
 void ConcatDeviceOperation::validate_on_program_cache_miss(
