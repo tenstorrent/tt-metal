@@ -184,9 +184,55 @@ inline void scaled_exp_accurate_first_column() {
         sfpi::dst_reg += 2;
     }
 }
+
+// Clears the low 13 mantissa bits of each fp32 value: the value an FPU op reads when it unpacks an fp32 tile
+// to SrcA/SrcB, which hold Tf32 (10 mantissa bits) and truncate toward zero.
+template <int ITERATIONS>
+inline void sfpi_truncate_to_tf32() {
+    for (int d = 0; d < ITERATIONS; d++) {
+        sfpi::vUInt v = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[0]));
+        v = (v >> 13) << 13;
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(v);
+        sfpi::dst_reg++;
+    }
+}
+
+// x = trunc_tf32(x) * scale - y, with y in the next DST tile: one pass instead of a truncation, a scalar multiply and
+// a subtraction.
+template <uint32_t scaler_bits>
+inline void sfpi_truncate_scale_sub_next_tile() {
+    constexpr float scale = __builtin_bit_cast(float, scaler_bits);
+    constexpr uint32_t dst_tile_size_sfpi = 32;
+    for (int d = 0; d < 8; d++) {
+        sfpi::vUInt v = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::dst_reg[0]));
+        v = (v >> 13) << 13;
+        sfpi::dst_reg[0] = sfpi::as<sfpi::vFloat>(v) * scale - sfpi::dst_reg[dst_tile_size_sfpi];
+        sfpi::dst_reg++;
+    }
+}
 }  // namespace _sdpa_detail
 
 #endif  // TRISC_MATH
+
+// Rounds a full DST tile the way an FPU op would read it back from an fp32 CB (truncation to Tf32), so a value
+// that one pass reads from an fp32 CB through SrcA/SrcB and another keeps in DST is the same in both. Needs no
+// init, and keeps the scaled-exp state (BH: LREG12/13) intact.
+inline void sdpa_truncate_to_tf32_tile(uint32_t idst) {
+#ifdef TRISC_MATH
+    _llk_math_eltwise_unary_sfpu_params_(_sdpa_detail::sfpi_truncate_to_tf32</*ITERATIONS*/ 8>, idst, VectorMode::RC);
+#endif  // TRISC_MATH
+}
+
+// DST[idst] = trunc_tf32(DST[idst]) * scale - DST[idst + 1], over the full tile: raw scores to the exp argument in one
+// SFPU pass. The truncation matches what an FPU op reads from an fp32 CB (see sdpa_truncate_to_tf32_tile).
+template <uint32_t scaler_bits>
+inline void sdpa_truncate_scale_sub_next_tile(uint32_t idst) {
+    binop_with_scalar_tile_init();
+#ifdef TRISC_MATH
+    _llk_math_eltwise_unary_sfpu_params_(
+        _sdpa_detail::sfpi_truncate_scale_sub_next_tile<scaler_bits>, idst, VectorMode::RC);
+#endif  // TRISC_MATH
+}
 
 // Full-tile exp (8 SFPU face groups, VectorMode::RC).
 // WH uses sfpi accurate exp; BH uses the TTI path configured by sdpa_exp_tile_init.
