@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Zero-weights forward test for ``MLP.update`` (dummy weights).
+"""Zero-weights forward test for ``MLP.update``.
 
 Zeroing every projection must make ``MLP.forward`` collapse to all zeros,
 exercising the ``ttnn.copy`` paths in ``MLP._update_w{1,2,3}``.
@@ -20,7 +20,7 @@ SEQ_LEN = 128
 
 @pytest.fixture(scope="module")
 def sampler_and_mlp():
-    with open_sampler(dummy_weights=True) as sampler:
+    with open_sampler(dummy_weights=False) as sampler:
         model = sampler.models[0]
         yield sampler, model.layers[0].feed_forward
 
