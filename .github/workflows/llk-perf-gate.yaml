@@ -55,7 +55,7 @@ env:
   PLACEMENT_CAP: "8000"
 
 concurrency:
-  group: llk-perf-gate-${{ github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'synchronize' || github.event.label.name == 'llk-perf-gate') && 'gate' || github.run_id }}
+  group: llk-perf-gate-${{ github.event.pull_request.number || github.run_id }}-${{ (github.event.action == 'synchronize' || contains(fromJSON('["llk-perf-gate","llk-wormhole-perf-gate"]'), github.event.label.name)) && 'gate' || github.run_id }}
   cancel-in-progress: true
 
 jobs:
@@ -65,9 +65,9 @@ jobs:
       github.event_name == 'pull_request' && (
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
-          (github.event.action == 'labeled' && github.event.label.name == 'llk-perf-gate') ||
+          (github.event.action == 'labeled' && contains(fromJSON('["llk-perf-gate","llk-wormhole-perf-gate"]'), github.event.label.name)) ||
           (github.event.action == 'synchronize'
-           && contains(github.event.pull_request.labels.*.name, 'llk-perf-gate'))
+           && (contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') || contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate')))
         )
       )
     runs-on: ubuntu-slim
@@ -95,7 +95,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [blackhole, wormhole]
+        arch: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') && (contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate') && '["blackhole","wormhole"]' || '["blackhole"]') || '["wormhole"]') }}
     uses: ./.github/workflows/llk-perf-impl.yaml
     with:
       architecture: ${{ matrix.arch }}
@@ -114,15 +114,15 @@ jobs:
       (
         github.event.pull_request.head.repo.full_name == github.repository &&
         (
-          (github.event.action == 'labeled' && github.event.label.name == 'llk-perf-gate') ||
+          (github.event.action == 'labeled' && contains(fromJSON('["llk-perf-gate","llk-wormhole-perf-gate"]'), github.event.label.name)) ||
           (github.event.action == 'synchronize'
-           && contains(github.event.pull_request.labels.*.name, 'llk-perf-gate'))
+           && (contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') || contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate')))
         )
       )
     strategy:
       fail-fast: false
       matrix:
-        arch: [blackhole, wormhole]
+        arch: ${{ fromJSON(contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') && (contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate') && '["blackhole","wormhole"]' || '["blackhole"]') || '["wormhole"]') }}
     uses: ./.github/workflows/llk-perf-impl.yaml
     with:
       architecture: ${{ matrix.arch }}
@@ -138,8 +138,9 @@ jobs:
     name: "Gate policy"
     if: >-
       ${{ !cancelled() && (github.event_name != 'pull_request'
-          || github.event.label.name == 'llk-perf-gate'
-          || contains(github.event.pull_request.labels.*.name, 'llk-perf-gate')) }}
+          || contains(fromJSON('["llk-perf-gate","llk-wormhole-perf-gate"]'), github.event.label.name)
+          || contains(github.event.pull_request.labels.*.name, 'llk-perf-gate')
+          || contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate')) }}
     runs-on: ubuntu-slim
     outputs:
       pr: ${{ steps.policy.outputs.pr }}
@@ -175,16 +176,19 @@ jobs:
         (
           github.event.pull_request.head.repo.full_name == github.repository &&
           (
-            (github.event.action == 'labeled' && github.event.label.name == 'llk-perf-gate') ||
+            (github.event.action == 'labeled' && contains(fromJSON('["llk-perf-gate","llk-wormhole-perf-gate"]'), github.event.label.name)) ||
             (github.event.action == 'synchronize'
-             && contains(github.event.pull_request.labels.*.name, 'llk-perf-gate'))
+             && (contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') || contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate')))
           )
         )
       ) }}
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.arch == 'wormhole' && '["wormhole"]' || inputs.arch == 'blackhole' && '["blackhole"]' || '["blackhole","wormhole"]') }}
+        arch: >-
+          ${{ fromJSON(github.event_name == 'pull_request' && (contains(github.event.pull_request.labels.*.name, 'llk-perf-gate') && (contains(github.event.pull_request.labels.*.name, 'llk-wormhole-perf-gate') && '["blackhole","wormhole"]' || '["blackhole"]') || '["wormhole"]')
+              || inputs.arch == 'wormhole' && '["wormhole"]' || inputs.arch == 'blackhole' && '["blackhole"]'
+              || '["blackhole","wormhole"]') }}
     uses: ./.github/workflows/llk-perf-gate-impl.yaml
     with:
       arch: ${{ matrix.arch }}

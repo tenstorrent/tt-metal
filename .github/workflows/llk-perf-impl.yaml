@@ -173,6 +173,11 @@ jobs:
 
       # Durations do not scale between run types or to speed of light, so the
       # source is the run that measures the same way, not the same pipeline.
+      # The merge gate measures Blackhole only; for Wormhole the same way is the
+      # PR gate's branch-point legs, which measure main. Only PRs with the
+      # llk-wormhole-perf-gate label run them, so without one in the window the
+      # non-SoL nightly is next: its run types differ, but its proportions are
+      # closer than perf_split_costs.json.
       - name: Fetch test durations
         id: durations
         continue-on-error: true
@@ -180,11 +185,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          ARCH: ${{ inputs.architecture }}
           RUN_TYPES: ${{ inputs.perf-run-types }}
           SOL: ${{ inputs.speed-of-light }}
         run: |
           if [ "$SOL" = true ]; then
             set -- llk-perf.yaml main schedule
+          elif [ "$RUN_TYPES" = L1_TO_L1 ] && [ "$ARCH" = wormhole ]; then
+            GITHUB_OUTPUT=/dev/null .github/scripts/llk-fetch-test-durations.sh \
+              llk-perf-gate.yaml "" pull_request split-durations 'test-durations-wormhole-*-base' || true
+            if [ -s split-durations/wormhole.json ]; then
+              echo found=true >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            set -- llk-perf-gate.yaml main schedule
           elif [ "$RUN_TYPES" = L1_TO_L1 ]; then
             set -- merge-gate.yaml "" merge_group
           else
