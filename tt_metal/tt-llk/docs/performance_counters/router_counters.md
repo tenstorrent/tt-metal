@@ -48,6 +48,8 @@ export TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002     # both Blackhole ports, VC 1
 export TT_METAL_PROFILE_ROUTER_COUNTERS=0x1030012   # both ports, VC 1 and VC 4 kept apart
 ```
 
+Under `python -m tracy` pass `--profiler-capture-router-counters=on` instead. It takes the same masks, and tracy ignores the variable with a warning when the option is not given.
+
 The value is `on` or a mask, hex or decimal:
 
 | Bits | Meaning |

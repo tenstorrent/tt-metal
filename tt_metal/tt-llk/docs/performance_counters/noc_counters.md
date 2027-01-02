@@ -64,6 +64,9 @@ emitted in pairs). The host parsers read the headers, so nothing else changes.
 export TT_METAL_PROFILE_NOC_COUNTERS=3     # master and slave counters
 ```
 
+Under `python -m tracy` pass `--profiler-capture-noc-counters=3` instead. It takes the same masks, and tracy ignores
+the variable with a warning when the option is not given.
+
 The value is a group mask, hex or decimal (1 master, 2 slave, 4 atomic), or `on` for master and slave. `0` or unset
 leaves the capture out entirely. Setting it forces the device profiler on. The mask is a compile-time
 constant of the kernel and firmware builds and part of the build key, so changing it rebuilds both; the key is

@@ -52,13 +52,19 @@ instructions (about 0.3-0.4 IPC on BRISC / NCRISC) and no event marks them.
 ## Capture (metal)
 
 ```bash
-export TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000          # mhpmevent3, mhpmevent4
-export TT_METAL_PROFILE_RISCV_PMC_DM=0x201,0x801,0x202,0x402      # Quasar DM counters 3-6
-python -m tracy -r -m "pytest path/to/test.py"                     # or any app
+# mhpmevent3, mhpmevent4
+python -m tracy -r -m --profiler-capture-riscv-pmc=0x10110111,0xA0000000 "pytest path/to/test.py"
+# Quasar: also the DM counters 3-6
+python -m tracy -r -m --profiler-capture-riscv-pmc=0x10110111,0xA0000000 \
+  --profiler-capture-riscv-pmc-dm=0x201,0x801,0x202,0x402 "pytest path/to/test.py"
+# a program that runs without tracy; TT_METAL_PROFILE_RISCV_PMC_DM for the DM counters
+TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000 ./build/<your_app>
 ```
 
 - One or two values, hex or decimal; event 4 defaults to 0.
-  `_DM` is ignored with a warning unless `TT_METAL_PROFILE_RISCV_PMC` is set.
+  tracy refuses the DM option without `--profiler-capture-riscv-pmc`; the
+  runtime ignores `TT_METAL_PROFILE_RISCV_PMC_DM` with a warning unless
+  `TT_METAL_PROFILE_RISCV_PMC` is set.
 - The option turns the device profiler on. Both selects zero, or the same
   select twice, are refused; trace-only and streaming profiling are refused
   (`tt_metal/llrt/rtoptions.cpp`).

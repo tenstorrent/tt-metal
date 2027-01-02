@@ -6,6 +6,7 @@ from pathlib import Path
 from shutil import copyfile
 
 from tracy import *
+from tracy.counter_captures import add_counter_capture_options, apply_counter_captures
 from tracy.perf_counter_multipass import plan_perf_counter_capture, run_perf_counter_passes
 from tracy.serve_wasm import launch_server_subprocess, point_embed_at_trace
 
@@ -196,6 +197,7 @@ def main():
         "BRISC firmware), replay the workload once per scheduled pass and merge results. Without this, "
         "such a request errors with the required pass plan.",
     )
+    add_counter_capture_options(parser)
     parser.add_option(
         "--no-capture-tool", dest="noCapture", action="store_true", help="Do not run Tracy capture tool", default=False
     )
@@ -292,6 +294,11 @@ def main():
             "Ignoring TT_METAL_PROFILE_PERF_COUNTERS from the environment; pass --profiler-capture-perf-counters to capture counters."
         )
         del os.environ["TT_METAL_PROFILE_PERF_COUNTERS"]
+
+    try:
+        apply_counter_captures(options)
+    except ValueError as error:
+        parser.error(str(error))
 
     # Schedule and validate once, in the outer capture process; the inner --no-capture-tool run
     # only honors the TT_METAL_PROFILE_PERF_COUNTERS mask it inherits via env.

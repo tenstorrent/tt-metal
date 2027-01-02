@@ -107,8 +107,8 @@ run_sync_events_test() {
 }
 
 run_perf_counter_analysis_test() {
-    # Offline post-processing tests: they build their own counter frames, so no device.
-    pytest $PROFILER_TEST_SCRIPTS_ROOT/test_perf_counter_analysis.py --noconftest
+    # Offline tests: post-processing of counter frames they build, and the counter options of python -m tracy. No device.
+    pytest $PROFILER_TEST_SCRIPTS_ROOT/test_perf_counter_analysis.py $PROFILER_TEST_SCRIPTS_ROOT/test_counter_captures.py --noconftest
 }
 
 # Umbrella that runs every individual test in sequence. Kept for callers that

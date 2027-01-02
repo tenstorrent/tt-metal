@@ -49,7 +49,9 @@ python -m tracy -r -m "pytest path/to/test.py::test_name"
   name suffix.
 - Tensix counter groups (`--profiler-capture-perf-counters`,
   `--perf-counter-multipass`): [tensix.md](tensix.md). NoC event trace
-  (`--collect-noc-traces`): [noc.md](noc.md).
+  (`--collect-noc-traces`): [noc.md](noc.md). RISC-V PMC, NoC interface and
+  router counters (`--profiler-capture-riscv-pmc`, `-riscv-pmc-dm`,
+  `-noc-counters`, `-router-counters`): tracy ignores their variables below.
 
 Counter options without tracy (`rtoptions.cpp`):
 
