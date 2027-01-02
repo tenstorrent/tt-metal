@@ -100,14 +100,21 @@ def _device_tensors(t):
 
 
 def _pages(view_host):
-    """[P, 32, 32] tiles of a float32 view [P / 8, 1, 64, 128]."""
-    n = view_host.shape[0]
-    return view_host.reshape(n, 2, 32, 4, 32).permute(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+    """[P, 32, 32] tiles of a float32 view in dim-0 slices [S, 1, rows, cols] (GdnBlockLayout.fp32_view_shape: [P / 8,
+    1, 64, 128] on 8 DRAM banks, [P, 1, 32, 32] on 7), each slice rows / 32 x cols / 32 tiles in row-major order."""
+    n, rows, cols = view_host.shape[0], view_host.shape[-2], view_host.shape[-1]
+    return view_host.reshape(n, rows // 32, 32, cols // 32, 32).permute(0, 1, 3, 2, 4).reshape(-1, 32, 32)
 
 
 def _head(pages, first):
     """[Dk, Dv] = [128, 128] from the 16 tiles starting at ``first`` (tile order as in [Dk, Dv])."""
     return pages[first : first + 16].reshape(4, 4, 32, 32).permute(0, 2, 1, 3).reshape(128, 128)
+
+
+def state_heads(view_host, dk, dv):
+    """[H, Dk, Dv] of the H whole value heads in a float32 view in dim-0 slices (tile order as in [Dk, Dv])."""
+    tiles = _pages(view_host)
+    return tiles.reshape(-1, dk // 32, dv // 32, 32, 32).permute(0, 1, 3, 2, 4).reshape(-1, dk, dv)
 
 
 def read_block_state(model, layer, block):
