@@ -118,8 +118,8 @@ def glued_call_ok(model, desc, segs: list) -> str | None:
     if int(getattr(desc, "align", 0)) != model.chunk // (sp * tp):  # (CU.3: chip-aligned lanes only)
         return f"chip-aligned lanes of {getattr(desc, 'align', 0)} rows on a mesh of {model.chunk // (sp * tp)} rows a chip"
     for r in segs:
-        if r.seg.replay and getattr(model, "skip_mode", None) != "decode":
-            return "an encoder replay segment needs DECODER_SKIP=decode"
+        if r.seg.replay and getattr(model, "skip_mode", None) not in ("decode", "fill"):
+            return "an encoder replay segment needs DECODER_SKIP=decode / fill"
         if (r.run_end - r.start) % 32:
             return "a segment's rows are not whole tiles"
     return None

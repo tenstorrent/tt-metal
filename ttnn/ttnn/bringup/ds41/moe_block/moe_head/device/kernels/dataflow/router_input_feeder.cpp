@@ -39,6 +39,15 @@ constexpr uint32_t routing_exchange_router_row_tiles =
 constexpr auto bias_accessor_args = TensorAccessorArgs<0>();
 constexpr auto expert_index_accessor_args = TensorAccessorArgs<bias_accessor_args.next_compile_time_args_offset()>();
 
+// ROUTER_BIAS_PER_TOKEN: the bias tensor holds expert_tiles pages per owned row tile, read each iteration
+#ifdef ROUTER_BIAS_PER_TOKEN
+constexpr bool bias_per_token = true;
+constexpr uint32_t router_row_tiles_per_iteration = get_named_compile_time_arg_val(names::kRouterRowTilesPerIteration);
+#else
+constexpr bool bias_per_token = false;
+constexpr uint32_t router_row_tiles_per_iteration = 0;
+#endif
+
 // Circular buffers (head_router_program.cpp; router_compute.cpp's names)
 constexpr uint32_t cb_arrival_order = 4;  // the arrivals' slots, in arrival order (a uint32 page each)
 constexpr uint32_t cb_bias = 5;           // the score bias^T
@@ -49,7 +58,7 @@ constexpr uint32_t cb_ready = 12;         // the compute's page: the partials ar
 struct InputFeederArgs {
     uint32_t bias_address;          // [0] bias^T (DRAM)
     uint32_t expert_index_address;  // [1] the expert index tiles (DRAM)
-    // ([2] .. [1 + tp_size]: my rows a TP position - not read here)
+    uint32_t router_row_tile;       // [2] my row tile of the chip's owned rows ([3] .. [1 + tp_size]: not read here)
     uint32_t arrivals;               // [2 + tp_size] every other chip's partial of my owner rows (slot = its source)
     uint32_t arrival_words_address;  // [3 + tp_size] the arrivals' words (a word a slot, 16 B apart)
     // [4 + tp_size] ..: the slots in their fixed sum order [tp_size - 1], read in place
@@ -76,6 +85,7 @@ InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, 
     return InputFeederArgs{
         args[0],
         args[1],
+        args[2],
         args[arrivals_at],
         args[arrivals_at + 1],
         args + arrivals_at + 2,
@@ -94,6 +104,16 @@ InputFeederArgs read_input_feeder_args(const volatile tt_l1_ptr uint32_t* args, 
         common_args.engine_done_semaphore_address};
 }
 
+FORCE_INLINE void read_bias_tiles(const InputFeederArgs& args, uint32_t first_page) {
+    const auto bias_accessor = TensorAccessor(bias_accessor_args, args.bias_address, moe_block_tiles::kFp32TileBytes);
+    for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
+        noc_async_read(
+            bias_accessor.get_noc_addr(first_page + tile),
+            get_write_ptr(cb_bias) + tile * moe_block_tiles::kFp32TileBytes,
+            moe_block_tiles::kFp32TileBytes);
+    }
+}
+
 // One row block of this kernel's work: kernel_main below runs it once per block (row_block.hpp).
 void process_row_block(const InputFeederArgs& args, uint32_t block) {
     {  // (the top-K's done words: zero before anyone can write them - they are written after the scores; with the
@@ -108,18 +128,11 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
         }
     }
     if (block == 0) {  // (bias and expert indices: the call's, once - the compute reads them every block, never pops)
-        const auto bias_accessor =
-            TensorAccessor(bias_accessor_args, args.bias_address, moe_block_tiles::kFp32TileBytes);
         const auto expert_index_accessor =
             TensorAccessor(expert_index_accessor_args, args.expert_index_address, moe_block_tiles::kBf16TileBytes);
         cb_reserve_back(cb_bias, expert_tiles);
         cb_reserve_back(cb_expert_index, expert_tiles);
-        for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
-            noc_async_read(
-                bias_accessor.get_noc_addr(tile),
-                get_write_ptr(cb_bias) + tile * moe_block_tiles::kFp32TileBytes,
-                moe_block_tiles::kFp32TileBytes);
-        }
+        read_bias_tiles(args, bias_per_token ? args.router_row_tile * expert_tiles : 0);
         for (uint32_t tile = 0; tile < expert_tiles; ++tile) {
             noc_async_read(
                 expert_index_accessor.get_noc_addr(tile),
@@ -133,6 +146,12 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
     volatile tt_l1_ptr uint32_t* arrival_words =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.arrival_words_address);
     for (uint32_t iteration = 0; iteration < router_iterations; ++iteration) {
+        if (bias_per_token && iteration > 0) {
+            // (in place, never popped: the compute's last read of it is before kNcriscTopKDone, its next after cb_ready)
+            read_bias_tiles(
+                args, (args.router_row_tile + iteration * router_row_tiles_per_iteration) * expert_tiles);
+            noc_async_read_barrier();
+        }
         {  // the engine computed my partial logits (every engine core its expert tiles x its rows, written into my
            // cb_logits with an increment of this counter a tile): all tp_size x expert_tiles in -> the compute
            // (cb_ready)

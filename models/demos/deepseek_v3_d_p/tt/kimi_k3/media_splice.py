@@ -43,7 +43,9 @@ def _image_rows(key: bytes, buf, hidden: int) -> np.ndarray | ValueError:
         return e.with_traceback(None)  # kept past this call: drop the frames
 
 
-def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None = None) -> tuple[list, Callable, dict]:
+def fetch_media(
+    reader, hidden: int, refs, sink=None, failures: Counter | None = None, decode: Callable = _image_rows
+) -> tuple[list, Callable, dict]:
     """The refs to splice, ``rows_of(ref)`` for ``plan_media_splice`` and the failed chunks, decoding the encoder's
     stored values.
 
@@ -55,7 +57,7 @@ def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None =
     token count other than the ref's) fails its request alone: its refs are left out, so its image positions keep
     their token embeddings, and it comes back in the failed chunks, by chunk index with its first error, for
     report_failed. Without a sink the first such error is raised. ``failures`` counts fetches that failed as a whole
-    as batch_failed.
+    as batch_failed. ``decode(key, value, hidden)`` gives a stored value's rows, or the error that says why not.
     """
     failures = Counter() if failures is None else failures
     keys = list(dict.fromkeys(ref.media_key for ref in refs))
@@ -65,7 +67,7 @@ def fetch_media(reader, hidden: int, refs, sink=None, failures: Counter | None =
         failures["batch_failed"] += 1
         got = dict.fromkeys(keys, StoreUnavailable(str(e)))  # kept past this call: a copy without frames
     else:
-        got = {k: b if isinstance(b, Exception) else _image_rows(k, b, hidden) for k, b in zip(keys, bufs, strict=True)}
+        got = {k: b if isinstance(b, Exception) else decode(k, b, hidden) for k, b in zip(keys, bufs, strict=True)}
     failed = {}
     for ref in refs:
         rows = got[ref.media_key]

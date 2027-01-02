@@ -73,8 +73,15 @@ def test_snapshot_cap():
     ]
 
 
+def test_snapshot_cap_at_an_even_stop():
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import snapshot_cap
+
+    assert [snapshot_cap(e, 2) for e in (2, 99, 100, 5120, 5142)] == [2, 98, 100, 5120, 5142]
+
+
+@pytest.mark.parametrize("block", [64, 2])
 @mesh_parametrize
-def test_window_snapshot(mesh_device, monkeypatch):
+def test_window_snapshot(mesh_device, monkeypatch, block):
     if mesh_device is None:
         pytest.skip("device test")
     from models.demos.deepseek_v41_flash_d_p.tt.attention import (
@@ -85,7 +92,7 @@ def test_window_snapshot(mesh_device, monkeypatch):
         snapshot_cap,
     )
 
-    _set(monkeypatch, WINDOW_KV_KEEP="snapshot128", KV_BLOCK_SIZE=64)
+    _set(monkeypatch, WINDOW_KV_KEEP="snapshot128", KV_BLOCK_SIZE=block)
     mesh = mesh_device
     chunk = int(spec().get("target.chunk"))
     tables = WindowTables(mesh, chunk)
@@ -116,7 +123,7 @@ def test_window_snapshot(mesh_device, monkeypatch):
     def check(end, what):
         cache.write_snapshot(end)
         ttnn.synchronize_device(mesh)
-        cap = snapshot_cap(end, 64)
+        cap = snapshot_cap(end, block)
         want = torch.zeros(SNAP, WIDTH, dtype=torch.bfloat16)
         for p in range(max(0, cap - SNAP), cap):
             want[p % SNAP] = full[p]

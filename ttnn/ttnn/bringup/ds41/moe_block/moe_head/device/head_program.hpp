@@ -127,6 +127,8 @@ struct HeadBuffers {
     // a padded forward given as the forward's metadata words (moe_head's metadata=, at SOURCE_START; SOURCE_END absent)
     bool padded_forward_metadata = false;
     uint32_t x_stride = 0, y_stride = 0, row_block_words = 0;
+    // the router bias holds its tiles once per owned row tile (a bias per token), not once a chip
+    bool router_bias_per_token = false;
     tt::tt_metal::Buffer* operator[](HeadSource source) const { return buffers[source]; }
 };
 

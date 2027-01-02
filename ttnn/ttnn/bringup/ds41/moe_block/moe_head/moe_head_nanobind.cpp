@@ -154,6 +154,8 @@ void bind_moe_head(nb::module_& mod) {
                 replicated, read on device every call - in place of actual_start / actual_end; a packed forward
                 (forward_chunks > 1) takes it. Each SP row holds every chunk's rows back to back, each chunk in main's
                 rotated layout; padding rows are not routed.
+            router_bias: this call's router bias per token in place of weights' (one a chip): [owned row tiles, 1, E,
+                32] fp32 TILE, lane t of row tile r the bias of the chip's owned token 32 r + t. One row block only.
 
         The head runs the call's rows as the row blocks its planner picked (plan_moe_head): one program a chip whose
         kernels block over the blocks.
@@ -178,7 +180,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("actual_start") = nb::none(),
         nb::arg("actual_end") = nb::none(),
         nb::arg("split") = 0,
-        nb::arg("metadata") = nb::none());
+        nb::arg("metadata") = nb::none(),
+        nb::arg("router_bias") = nb::none());
 }
 
 }  // namespace ttnn::operations::bringup::ds41::moe_block::moe_head

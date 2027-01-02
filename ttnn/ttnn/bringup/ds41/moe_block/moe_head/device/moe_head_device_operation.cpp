@@ -35,6 +35,11 @@ std::vector<ttnn::MeshCoordinate> coords_of(const ttnn::MeshCoordinateRangeSet& 
     return out;
 }
 
+// Whether the router bias comes per token: [owned row tiles, 1, E, 32] instead of [E, 32].
+bool bias_per_token(const MoEHeadInputs& args) {
+    return args.router_bias.logical_volume() != args.router_index.logical_volume();
+}
+
 // The HeadBuffers of a call: its tensors, the arena and the persistent words.
 HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) {
     HeadBuffers out;
@@ -55,6 +60,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     bind_source(SOURCE_ROUTER_W, &args.w_router);
     bind_source(SOURCE_ROUTER_BIAS, &args.router_bias);
     bind_source(SOURCE_ROUTER_INDEX, &args.router_index);
+    out.router_bias_per_token = bias_per_token(args);
     bind_source(SOURCE_SLOTS, &args.slots);
     bind_source(SOURCE_COUNTS, &args.counts);
     bind_source(SOURCE_REGIONS, &args.regions);
@@ -129,6 +135,7 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.w_router.tensor_spec(),
         args.actual_start.has_value(),
         args.metadata.has_value(),
+        args.router_bias.tensor_spec(),
         attrs.config.shape.row_blocks,
         attrs.split);
 }
@@ -169,6 +176,24 @@ void MoEHeadDeviceOperation::validate_on_program_cache_miss(
           &args.table,
           &args.plan}) {
         check_dram(*tensor, "an argument");
+    }
+    if (bias_per_token(args)) {
+        const auto& shape = attrs.config.shape;
+        TT_FATAL(
+            row_blocks == 1 && attrs.split == 0,
+            "moe_head: a per-token router bias needs the chunk in one row block and one split");
+        TT_FATAL(
+            args.router_bias.logical_volume() == args.router_index.logical_volume() * (shape.rows / 32 / shape.tp_size) &&
+                args.router_bias.logical_shape()[-1] == 32 &&
+                args.router_bias.logical_shape()[-2] == args.router_index.logical_shape()[-2],
+            "moe_head: a per-token router bias is [{}, 1, {}, 32] a chip, got {}",
+            shape.rows / 32 / shape.tp_size,
+            args.router_index.logical_shape()[-2],
+            args.router_bias.logical_shape());
+        TT_FATAL(
+            args.router_bias.layout() == Layout::TILE && args.router_bias.dtype() == DataType::FLOAT32 &&
+                !args.router_bias.is_sharded(),
+            "moe_head: a per-token router bias is fp32 TILE, interleaved");
     }
     TT_FATAL(
         args.actual_start.has_value() == args.actual_end.has_value(),

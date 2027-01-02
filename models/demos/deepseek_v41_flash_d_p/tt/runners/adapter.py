@@ -42,7 +42,7 @@ model runs layers 0-19, layer 20's KV / index head (kv_only) and skips layers 21
 once per chunk (tt-d-gen does not know which layers ran). The chunk's optional ``global_write_start`` (the frontier of
 the long-range caches decode / the prefix cache hold; missing = actual_start: no replay) goes to begin_chunk: no
 history-cache row below it is written, and a chunk starting below it is an encoder replay (windows truncated at
-actual_start). Other DECODER_SKIP values refuse a global_write_start above actual_start (ValueError).
+actual_start), as does DECODER_SKIP=fill, which runs every layer. Other DECODER_SKIP values refuse a global_write_start above actual_start (ValueError).
 
 Model load (FIX.29, OWNER 2026-11-13 "LOAD THE MODEL ONLY ONCE"): ``load_model`` is the model's one load path; the
 runtime and the bring-up hook (bringup/hooks.py device_model: the ladder, determinism, the model's tests) both call it.
@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import json
 import types
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -179,7 +180,7 @@ class DS41PrefillRuntime:
     """Runtime contract of ADDING_A_PREFILL_MODEL.md section 2 and bringup/serving_contract.md (stateless w.r.t. the
     KV cache: each slot's state is bound to its slabs of the engine's caches)."""
 
-    def __init__(self, *, mesh_device, hf_config, params: PrefillRunParams):
+    def __init__(self, *, mesh_device, hf_config, params: PrefillRunParams, media_reader=None):
         import ttnn
         from models.demos.deepseek_v41_flash_d_p.tt.attention import WindowGeometry
 
@@ -206,10 +207,16 @@ class DS41PrefillRuntime:
         self._sink = None
         self._d2h = None
         self._states = {}  # (id of the KvCaches, slot) -> DS41DeviceState bound to the slot's slabs
+        self._media_reader, self._media_failures, self._failure_sink = media_reader, Counter(), None
 
     # ------------------------------------------------------------------ engine hooks
     def set_layer_completion_sink(self, sink) -> None:
         self._sink = sink
+        self._failure_sink = sink
+
+    def set_chunk_failure_sink(self, sink) -> None:
+        """Where a chunk whose image can't be read is reported when the layer acks do not go through a sink."""
+        self._failure_sink = sink
 
     def set_d2h_ack_service(self, service) -> None:
         self._d2h = service
@@ -302,6 +309,7 @@ class DS41PrefillRuntime:
         last: bool | None = None,
         write_start: int | None = None,
         prev_token_ids=None,
+        images=None,
     ):
         ttnn = self._ttnn
         model = self.model
@@ -326,6 +334,7 @@ class DS41PrefillRuntime:
         if run_end <= start:  # nothing below cap in this chunk: only every layer's snapshot at cap, then the acks
             self._acks_only(st, slot, start, end, run_end, sink, d2h, metadata_msg)
             return
+        model.set_images(images, start, run_end)
         if model.skip_mode == "decode":  # P.51: the decoder never runs in prefill (decode runs [P, N) itself)
             last = False
         # The engram tails for this chunk: the engine's ids before it (prefill_token_window, the served path: no id
@@ -424,8 +433,12 @@ class DS41PrefillRuntime:
 
         # CC.1: the index top-k runs on the whole grid outside gather-hide regions and on their 11 x 10 compute grid
         # inside: every top-k of the warm-up builds both programs (whether a site runs in a region is runtime data)
-        with warm_topk_grids(self.mesh_device):
-            self._compile(kv_cache)
+        self.model.warming = True
+        try:
+            with warm_topk_grids(self.mesh_device):
+                self._compile(kv_cache)
+        finally:
+            self.model.warming = False
 
     def _compile(self, kv_cache: DS41KvCaches) -> None:
         from ..page_copy import on as pos_dynamic
@@ -439,7 +452,7 @@ class DS41PrefillRuntime:
                 chunks.append((c, 2 * c, None))
             tail = c * 5 // 16 // 32 * 32  # (a pulled-back last chunk's new rows: 1600 of 5120)
             if 2 * c + tail + 32 <= m and tail >= 64:
-                ws = 2 * c if self.model.skip_mode == "decode" else None
+                ws = 2 * c if self.model.takes_replay() else None
                 chunks.append((c + tail + 32, 2 * c + tail + 20, ws))  # (end 20 past a block: cap < end)
         from ..indexer import force_block_select
 
@@ -468,6 +481,8 @@ class DS41PrefillRuntime:
             with force_snapshot_send(snap_other):
                 self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
             ttnn.deallocate(ids)
+        if self._media_reader is not None:
+            self._warm_images(kv_cache)
         from .. import single_gather
 
         if single_gather.on():
@@ -494,7 +509,7 @@ class DS41PrefillRuntime:
             from ..packed import GLUED_MAX
 
             slots = list(range(min(GLUED_MAX, int(kv_cache.contract.num_users))))
-            descs = list(warm_glued_chunks(c, slots, m, self.mesh_device, replay=self.model.skip_mode == "decode"))
+            descs = list(warm_glued_chunks(c, slots, m, self.mesh_device, replay=self.model.takes_replay()))
             # PB.BM: the first layout twice more, on the block path and on the plain one (both paths' programs)
             for n_, desc in enumerate(descs[:1] * 2 + descs):
                 ids = [torch.zeros(sg.length, dtype=torch.int64) for sg in desc.segments]
@@ -550,6 +565,7 @@ class DS41PrefillRuntime:
         last=None,
         global_write_start=None,
         prev_token_ids=None,
+        media_refs=(),
         **_unused,
     ):
         """``prev_token_ids`` (tt-d-gen's prefill_token_window, the runner's PREFILL_TOKEN_WINDOW=3): the prompt's ids
@@ -566,7 +582,8 @@ class DS41PrefillRuntime:
         WINDOW_KV_KEEP=snapshot128 every layer's snapshot is then written on the last chunk.
         ``global_write_start`` (P.51, chunk header field 4; None = actual_start): under DECODER_SKIP=decode no
         history-cache row below it is written and a chunk starting below it replays the encoder (module docstring);
-        other DECODER_SKIP values refuse a value above actual_start."""
+        other DECODER_SKIP values refuse a value above actual_start.
+        ``media_refs``: the chunk's images (MediaRef). One whose stored rows can't be read fails its request alone."""
         c, m = self.config.chunk_size, self.config.max_seq_len
         start, end = int(actual_start), int(actual_end)
         assert start % 32 == 0, f"actual_start {start} must be tile (32) aligned"
@@ -575,6 +592,7 @@ class DS41PrefillRuntime:
         assert 0 <= int(slot_id) < kv_cache.contract.num_users, (slot_id, kv_cache.contract.num_users)
         assert tuple(input_tensor.shape)[-1] * self.geo.sp == c, input_tensor.shape
         gws = start if global_write_start is None else max(start, int(global_write_start))
+        images = self._fetch_images(media_refs, slot_id, start, end) if media_refs else None
         self._run(
             input_tensor,
             kv_cache,
@@ -587,8 +605,37 @@ class DS41PrefillRuntime:
             last=None if last is None else bool(last),
             write_start=gws,
             prev_token_ids=prev_token_ids,
+            images=images,
         )
         return None  # last / single rank: the populated cache is the output
+
+    def _fetch_images(self, refs, slot: int, start: int, end: int):
+        from models.demos.common.prefill.prefill_chunk import PrefillChunk, validate_media_refs
+        from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import report_failed
+
+        from ..image_tokens import ChunkImages
+
+        if self._media_reader is None:
+            raise ValueError("media refs need PREFILL_MEDIA_MAX_REFS > 0 when the runtime is built")
+        chunks = [PrefillChunk(int(slot), start, end)]
+        validate_media_refs(refs, chunks)
+        images = ChunkImages.fetch(
+            self._media_reader, self.model.cfg.dim, refs, self._failure_sink, self._media_failures
+        )
+        report_failed(chunks, images.failed, self._failure_sink, self._media_failures)
+        return images
+
+    def _warm_images(self, kv_cache) -> None:
+        """One chunk with an image over its first rows: the splice's and the per-token router bias's programs."""
+        from models.demos.common.prefill.prefill_chunk import MediaRef
+
+        from ..image_tokens import ChunkImages
+
+        c = self.config.chunk_size
+        ids = self.make_chunk_input([0] * c, 0)
+        images = ChunkImages.zeros([MediaRef(0, 0, min(c, 64), bytes(32))], self.model.cfg.dim)
+        self._run(ids, kv_cache, 0, 0, c, acks=False, images=images)
+        self._ttnn.deallocate(ids)
 
     # ------------------------------------------------------------------ PACKED=on (PB.3, bringup/PACKED_DESIGN.md)
     def make_packed_input(self, descriptor, ids_per_lane):
@@ -659,6 +706,7 @@ class DS41PrefillRuntime:
                 WINDOW_UNWRITTEN[int(s.slot)] = frozenset(model.decoder) if model.skip_mode == "decode" else frozenset()
         ids = self._host_ids_packed(input_tensor, descriptor)  # (model rows: a glued chunk's segments back to back)
         last = False if model.skip_mode == "decode" else None
+        model.set_images(None, 0, 0)  # (a packed chunk carries no images)
         model.begin_packed(run_desc, ids, states, last=last, inp=input_tensor)
         try:
             from ..model import SKIPPED
@@ -729,6 +777,7 @@ class DS41PrefillAdapter(PrefillModelAdapter):
     default_gate_mode = "DEVICE_FP32"
     l1_small_size = 24576  # the spec's device_params
     hf_repo_id = DS41Config.HF_ID
+    supports_media = True
 
     def load_hf_config(self):
         """The checkpoint's text config as attributes (the runner sets max_seq_len on it)."""
@@ -765,7 +814,35 @@ class DS41PrefillAdapter(PrefillModelAdapter):
         return DS41KvCaches(contract=contract, layer_ids=layer_ids, by_config=dict(contract.by_config))
 
     def build_runtime(self, *, mesh_device, hf_config, params: PrefillRunParams):
-        return DS41PrefillRuntime(mesh_device=mesh_device, hf_config=hf_config, params=params)
+        reader = self._open_media_reader(hf_config, params)  # (before the weights: a bad store config fails at once)
+        try:
+            return DS41PrefillRuntime(mesh_device=mesh_device, hf_config=hf_config, params=params, media_reader=reader)
+        except BaseException:
+            if reader is not None:
+                reader.close()
+            raise
+
+    @staticmethod
+    def _open_media_reader(hf_config, params):
+        """The image store's reader with PREFILL_MEDIA_MAX_REFS > 0: PREFILL_MEDIA_STORE_MASTER's store, else the stub
+        reader (PREFILL_MEDIA_STUB_EMBEDDINGS=1)."""
+        import os
+
+        if not (params.is_first_rank and params.media_max_refs):
+            return None
+        from models.common.multimedia_store.config import MediaEmbeddingStoreConfig
+
+        config = MediaEmbeddingStoreConfig.from_env()
+        if config is not None:
+            from models.common.multimedia_store.mooncake_store import MooncakeEmbeddingReader
+
+            return MooncakeEmbeddingReader.open(config)
+        if os.environ.get("PREFILL_MEDIA_STUB_EMBEDDINGS") == "1":
+            # (the two models' image values share the header layout: kind 0, then a zero grid)
+            from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
+
+            return StubEmbeddingReader(getattr(hf_config, "hidden_size", None) or hf_config.dim)
+        raise ValueError("PREFILL_MEDIA_MAX_REFS > 0 needs PREFILL_MEDIA_STORE_MASTER or PREFILL_MEDIA_STUB_EMBEDDINGS=1")
 
     def read_slot_kv_and_check_pcc(self, table, device_map, slot_id, real_len, trace_dir, num_layers):
         """The producer's read-back (K-73): every served cache through the table vs the bring-up golden,

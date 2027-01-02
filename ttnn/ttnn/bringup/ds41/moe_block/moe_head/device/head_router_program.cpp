@@ -451,6 +451,9 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         planner_args_named(input_feeder, feeder_routing_accessor_offset);
         router_planner_none(input_feeder);
         input_feeder.compile_time_args = feeder_compile_time_args;
+        if (buffers.router_bias_per_token) {
+            define(input_feeder, "ROUTER_BIAS_PER_TOKEN");
+        }
         set_core_runtime_args(input_feeder_runtime_args, input_feeder);
         padded_chunk_args(input_feeder, padded);
         set_common(input_feeder, common_with_padding);

@@ -23,6 +23,8 @@ import numpy as np
 import torch
 
 DEAD = -1
+NO_ROW = -1  # the table row of a dead position (an image token): zeros, so its engram contribution is none
+IMAGE_TOKEN_ID = 129264  # <｜deepseek_image｜>, the inference ModelArgs' default
 
 
 def find_next_prime(start: int, seen: set[int]) -> int:
@@ -115,6 +117,8 @@ class EngramHasher:
         m, h = args["engram_max_ngram_size"], args["engram_n_heads"]
         token_map, vocab = build_compressed_token_map(tokenizer)
         assert vocab == args["engram_compressed_vocab_size"], (vocab, args["engram_compressed_vocab_size"])
+        pad_id = token_map[args.get("engram_pad_id", 2)]
+        token_map[args.get("image_token_id", IMAGE_TOKEN_ID)] = DEAD
         primes = bucket_primes(len(layer_ids), m, h, args["engram_vocab_size"])
         flat = primes.view(len(layer_ids), -1)
         offsets = torch.cat([torch.zeros(len(layer_ids), 1, dtype=torch.int64), flat[:, :-1].cumsum(-1)], dim=-1)
@@ -123,7 +127,7 @@ class EngramHasher:
             max_ngram_size=m,
             n_heads=h,
             token_map=torch.tensor(token_map, dtype=torch.int64),
-            pad_id=token_map[args.get("engram_pad_id", 2)],
+            pad_id=pad_id,
             multipliers=hash_multipliers(layer_ids, m, vocab),
             primes=primes,
             offsets=offsets,
@@ -138,7 +142,7 @@ class EngramHasher:
 
     def hashes(self, tokens: torch.Tensor, layer: int, tail: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """tokens [S] (positions start..start+S-1), tail [max_ngram_size - 1] (compressed ids before start, DEAD where
-        none) -> (table rows [S, (max_ngram_size - 1) * n_heads] int64, the new tail)."""
+        none) -> (table rows [S, (max_ngram_size - 1) * n_heads] int64, NO_ROW at a dead position, the new tail)."""
         li = self.layer_ids.index(layer)
         comp = torch.cat([tail, self.token_map[tokens.long()]])  # [tail_len + S]
         s = tokens.shape[0]
@@ -153,4 +157,6 @@ class EngramHasher:
         for i in range(1, self.max_ngram_size):
             rolling = torch.bitwise_xor(rolling, prods[:, i])
             out.append(rolling.unsqueeze(-1) % self.primes[li, i - 1])
-        return torch.cat(out, dim=-1) + self.offsets[li], comp[-self.tail_len :].clone()
+        rows = torch.cat(out, dim=-1) + self.offsets[li]
+        rows[comp[self.tail_len :] == DEAD] = NO_ROW
+        return rows, comp[-self.tail_len :].clone()

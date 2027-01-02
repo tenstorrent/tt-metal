@@ -37,6 +37,7 @@ import torch
 
 import ttnn
 
+from ..reference.ngram import NO_ROW
 from .cores import from_torch
 from .settings import settings
 
@@ -264,13 +265,16 @@ class TtEngramRows:
         split over self.threads, from self.weight / scale."""
         flat = ids.reshape(-1)
         n = flat.numel()
-        assert int(flat.min()) >= 0 and int(flat.max()) < self.table.num_rows, "engram row out of range"
+        assert int(flat.min()) >= NO_ROW and int(flat.max()) < self.table.num_rows, "engram row out of range"
         order = torch.argsort(flat)  # sorted reads: neighbouring rows share pages
+        order = order[int((flat == NO_ROW).sum()) :]
         sids = flat[order]
-        w = torch.empty(n, self.table.dim, dtype=torch.uint8)
-        s = torch.empty(n, self.scale.shape[1], dtype=torch.uint8)
-        k = max(1, min(self.threads, n))
-        edges = [n * j // k for j in range(k + 1)]
+        real = order.numel()
+        fresh = torch.empty if real == n else torch.zeros
+        w = fresh(n, self.table.dim, dtype=torch.uint8)
+        s = fresh(n, self.scale.shape[1], dtype=torch.uint8)
+        k = max(1, min(self.threads, real))
+        edges = [real * j // k for j in range(k + 1)]
 
         def part(j):
             a, b = edges[j], edges[j + 1]
@@ -416,7 +420,7 @@ class TtEngramRows:
             h, new_tail = self._hashes(ids[:valid], tail, fast, threads)
         else:
             h, new_tail = torch.empty(0, self.width // self.table.dim, dtype=torch.int64), tail.clone()
-        assert valid == 0 or (int(h.min()) >= 0 and int(h.max()) < self.table.num_rows), "engram row out of range"
+        assert valid == 0 or (int(h.min()) >= NO_ROW and int(h.max()) < self.table.num_rows), "engram row out of range"
         t1 = time.perf_counter()
         outs = outs or [None] * rows_ax
         th = threads or self.threads

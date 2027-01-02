@@ -736,6 +736,8 @@ class TtDS41Block:
             pk = ctx.extra.get("packed")
             span = None if pk is None else pk.moe_span
             kw = {} if span is None else {"span": span}
+            if self.model.image_mask is not None:
+                kw["image_mask"] = self.model.image_mask
             if ctx.extra.pop("ffn_fed", False):  # FFN_FEED=on (P.36): attn_residual's pass wrote the head's x
                 return self.moe_block(x, fed=True, **kw)
             return self.moe_block(x, **kw)
@@ -1128,6 +1130,8 @@ class TtDS41Model:
         )
         self._pf_start = None
         self._sg_start = None  # GS.1 (SINGLE_GATHER_ENGINE): the single chunk's start until its first executed layer
+        self.image_spans, self.image_mask, self._splice_now = [], None, False  # (set_images)
+        self._image_splice = self._image_mask_buf = None  # (made at the first chunk with images)
         self._packed = None  # PB.3 (PACKED=on): the running packed chunk (tt/packed_device.PackedChunk), else None
         self._kpf_start = None  # P.76 (INDEX_K_SOURCE=served): the chunk's start until prefetch_index_keys ran
         # embedding: [V, H/TP] bf16 ROW_MAJOR per chip (the chip's hidden columns), replicated over SP
@@ -1185,6 +1189,7 @@ class TtDS41Model:
         # (TtDS41Block.kv_only) and the rest is skipped; every decoder layer's window cache notes the skipped positions
         self.decoder, self.kv_only = [], frozenset()
         self._skip = False  # this chunk skips the decoder (set per chunk by begin_chunk)
+        self.warming = False  # runtime.compile: its junk chunks may start where no carry is kept
         self._snap = True  # WINDOW_KV_KEEP=snapshot128 (P.42): this chunk rewrites the served window snapshots
         self._last = False  # P.43: the caller marked this chunk the request's last (begin_chunk(.., last=True))
         self._req = 0  # P.43: the start of the running request when this chunk is its first (0 or a replay start)
@@ -1350,6 +1355,28 @@ class TtDS41Model:
     ) -> DS41DeviceState:
         return DS41DeviceState(self, max_seq, slabs=slabs, keep_history=keep_history, keep=keep)
 
+    def set_images(self, images, start: int, end: int) -> None:
+        """This chunk's images (tt/image_tokens.ChunkImages; None: none), before embed. Holds until the next call."""
+        from .image_tokens import ImageSplice, clip_spans
+
+        spans = clip_spans(images.refs, start, end) if images is not None else []
+        self.mask_images(spans, start)
+        self._splice_now = bool(spans)
+        if spans:
+            if self._image_splice is None:
+                self._image_splice = ImageSplice(self.mesh, self.cfg.dim, self.chunk)
+            self._image_splice.stage(images.refs, images.rows_of, start, end)
+
+    def mask_images(self, spans, start: int) -> None:
+        """The chunk's image positions for the router (image_mask, None without any)."""
+        from .image_tokens import ImageMask
+
+        self.image_spans, self.image_mask = spans, None
+        if spans:
+            if self._image_mask_buf is None:
+                self._image_mask_buf = ImageMask(self.mesh, self.chunk)
+            self.image_mask = self._image_mask_buf.write(spans, start)
+
     def begin_chunk(
         self,
         tokens: torch.Tensor,
@@ -1409,9 +1436,9 @@ class TtDS41Model:
             self.end_packed()
         g = int(start) if write_start is None else int(write_start)
         if g > start:
-            if self.skip_mode != "decode":
+            if not self.takes_replay():
                 raise ValueError(
-                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode "
+                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode / fill "
                     f"(this model: {self.skip_mode})"
                 )
             assert g % 32 == 0, f"global_write_start {g} must be 32-aligned (a kv block)"
@@ -1478,10 +1505,10 @@ class TtDS41Model:
             if not c.history:
                 c.origin = start
             if start > 0 and i in reads:
-                if replay and (self.replay or self.skip_mode == "decode" or st.keep == "none"):
+                if replay and (self.replay or self.takes_replay() or st.keep == "none"):
                     want = start
                 elif not c.carry_ready(start):
-                    if self.skip_mode == "off" and c.history and not (c.origin is not None and start <= c.origin):
+                    if not self.warming and self.skip_mode in ("off", "fill") and c.history and not (c.origin is not None and start <= c.origin):
                         refused.append(i)
                     want = start
             cut[i] = want
@@ -1489,7 +1516,7 @@ class TtDS41Model:
             c = st.window[refused[0]]
             held = sorted(p for p in c.ring.pos if p is not None)
             raise ValueError(
-                f"WINDOW_KV_KEEP={st.keep}, DECODER_SKIP=off: the chunk at {start} needs the window rows "
+                f"WINDOW_KV_KEEP={st.keep}, DECODER_SKIP={self.skip_mode}: the chunk at {start} needs the window rows "
                 f"[{max(0, start - self.cfg.window)}, {start}) of layers {refused}, which are not kept (layer "
                 f"{refused[0]} keeps positions {held[:1] and [held[0], held[-1] + 32]}, last write ending at "
                 f"{c.ring.end}); refused rather than computed without them: start where the carry is kept, or run "
@@ -1500,6 +1527,10 @@ class TtDS41Model:
         st.cut = start if any(v is not None for v in cut.values()) else None
 
     # ------------------------------------------------------------------ SKIP_TAIL_START (P.43)
+    def takes_replay(self) -> bool:
+        """A chunk may start below the engine's global_write_start (an encoder replay)."""
+        return self.skip_mode in ("decode", "fill")
+
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written
         (begin_chunk's write_start when above ``start``, else ``start``)."""
@@ -1542,7 +1573,7 @@ class TtDS41Model:
         w = self.cfg.window
         dec = -(-(int(end) - w) // 32) * 32
         if self.tail_from_cap():
-            dec = min(dec, snapshot_cap(end) - w)
+            dec = min(dec, (snapshot_cap(end) - w) // 32 * 32)
         return max(int(start), dec)
 
     def _check_last_start(self, start: int, end: int, state: DS41DeviceState) -> None:
@@ -2214,6 +2245,12 @@ class TtDS41Model:
     def _embed_rest(self, e) -> DevH:
         rows, w = self.chunk // self.sp, self.cfg.dim // self.tp
         e4 = ttnn.reshape(e, [1, 1, rows, w], sub_core_grids=sub_cores(e))
+        if self._splice_now:
+            spliced = self._image_splice.apply(e4)
+            dealloc(e4)
+            if e.is_allocated():
+                dealloc(e)
+            e = e4 = spliced
         # OWN_ROWS (P.23): the chip's own rows, whole hidden (one all_to_all over TP a chunk)
         er = cols_to_rows(self.mesh, e4)
         if er is not e4:
@@ -2299,6 +2336,7 @@ class TtDS41Model:
             for c in ts.window.values():
                 c.truncate(dec)
             x = self._to_tail(h, dec - start, end - dec)
+            tail.mask_images([(max(a, dec), b) for a, b in self.image_spans if b > dec], dec)
             out = tail.blocks[i](x, dec, ts, end)
         else:
             assert (

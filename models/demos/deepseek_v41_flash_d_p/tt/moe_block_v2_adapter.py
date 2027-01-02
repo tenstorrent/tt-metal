@@ -287,6 +287,7 @@ class TtMoEBlockV2Layer:
         blk = self.block()
         self.gidx, self.w_gu, self.w_d = self._routed(blk)
         self.head_w = None  # (the head's weights: at the layer's first call)
+        self._bias = None  # (token_biases, at the first chunk with images)
         logger.info(
             f"MOE_BLOCK_V2 layer={layer} experts={cfg.n_experts} ({self.epc} a chip) chunk={chunk} "
             f"experts_impl={settings.get('EXPERTS_IMPL')} own_rows={self.own_rows} down banks {settings.get('MOE_DOWN_BANKS')} "
@@ -496,6 +497,30 @@ class TtMoEBlockV2Layer:
         self.head_w = hit[1]
         return MoEBlockWeights(head=hit[1], expert_ids=self.gidx, gate_up=self.w_gu, down=self.w_d)
 
+    def token_biases(self):
+        """(gate.bias, gate.bias_vl) as [1, 1, E, 32] fp32 a chip: a score row an expert, the same value in every lane."""
+        if self._bias is None:
+            p = f"layers.{self.layer}.ffn.gate."
+            self._bias = tuple(
+                ttnn.from_torch(
+                    self.ck.weight(p + k, torch.float32)[self.perm].reshape(1, 1, -1, 1).repeat(1, 1, 1, 32),
+                    dtype=ttnn.float32,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=self.mesh,
+                    memory_config=DRAM,
+                    mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh),
+                )
+                for k in ("bias", "bias_vl")
+            )
+        return self._bias
+
+    def token_bias(self, blk, image_mask) -> ttnn.Tensor:
+        """moe_head's router_bias for a chunk with images: gate.bias_vl where image_mask (image_tokens.ImageMask) is 1."""
+        if not self.own_rows or not self._one_call(blk):
+            raise RuntimeError("a chunk with images needs OWN_ROWS and the MoE head in one call")
+        bias, bias_vl = self.token_biases()
+        return ttnn.where(image_mask, bias_vl, bias, memory_config=DRAM)
+
     # ------------------------------------------------------------------ the model's interface (TtMoEBlockLayer's)
     def input_buffers(self):
         """NORM_INTO_MOE=on (P.21): (x [1, 1, S/SP, H/TP] bf16, None) - a persistent buffer of the (mesh, chunk), pinned:
@@ -558,24 +583,34 @@ class TtMoEBlockV2Layer:
         return out
 
     def __call__(
-        self, x: ttnn.Tensor, xq_ready: bool = False, fed: bool = False, span: dict | None = None
+        self,
+        x: ttnn.Tensor,
+        xq_ready: bool = False,
+        fed: bool = False,
+        span: dict | None = None,
+        image_mask: ttnn.Tensor | None = None,
     ) -> ttnn.Tensor:
         """x: ffn_norm's output (the column split [1, 1, S/SP, H/TP]; OWN_ROWS: [1, 1, S/(SP TP), H]) -> the MoE
         output, same rows. xq_ready: never (input_buffers gives no xq). fed (FFN_FEED=on, P.36): the attn_residual pass
         wrote the head's input into feed_buffer(). span (PB.4, PACKED_MOE=on: tt/packed_device.MoEPadSpan): a padded
         chunk's {actual_start, actual_end} one-word device tensors (per device: its SP row's real rows a prefix) - the
-        pad rows are not routed, dispatched, computed or combined (their routed part is zero); None: every row real."""
+        pad rows are not routed, dispatched, computed or combined (their routed part is zero); None: every row real.
+        image_mask: the chunk's image tokens (token_bias); None: none."""
         assert x.layout == ttnn.TILE_LAYOUT
         assert not xq_ready, "MOE_BLOCK_SRC=block: the head takes no xq"
         blk = self.block()
         weights = self._head_weights(blk)
         xb = cast(x, ttnn.bfloat16)
-        span = span or {}
+        span = dict(span or {})
+        if image_mask is not None:
+            span["router_bias"] = self.token_bias(blk, image_mask)
         if not self.own_rows:
             assert not fed, "FFN_FEED: the feed is the OWN_ROWS path's"
             y = blk(xb, weights, **span)
         else:
             y = self._own_rows(blk, xb, weights, fed=fed, span=span)
+        if image_mask is not None:
+            dealloc(span["router_bias"])
         if xb is not x:
             dealloc(xb)
         if not self.fold:

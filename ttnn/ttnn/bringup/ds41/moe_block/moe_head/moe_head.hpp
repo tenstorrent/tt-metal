@@ -126,6 +126,7 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_start = std::nullopt,
     const std::optional<Tensor>& actual_end = std::nullopt,
     uint32_t split = 0,
-    const std::optional<Tensor>& metadata = std::nullopt);
+    const std::optional<Tensor>& metadata = std::nullopt,
+    const std::optional<Tensor>& router_bias = std::nullopt);
 
 }  // namespace ttnn::operations::bringup::ds41::moe_block::moe_head
