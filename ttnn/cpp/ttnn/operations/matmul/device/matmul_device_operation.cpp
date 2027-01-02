@@ -261,6 +261,11 @@ void validate_matmul_optional_tensors(
             "tensor {}",
             optional_output_tensor_c->memory_config(),
             attributes.output_mem_config);
+        // untilize_out writes row-major shards; a TILE output tensor would declare them as tiles.
+        TT_FATAL(
+            !attributes.untilize_out || optional_output_tensor_c->layout() == Layout::ROW_MAJOR,
+            "untilize_out writes row-major data, so the optional output tensor must be ROW_MAJOR, got {}",
+            optional_output_tensor_c->layout());
     } else {
         // A BLOCK_SHARDED request on a 1D grid is the same layout as HEIGHT/WIDTH sharded
         // (1-column grid = HEIGHT_SHARDED, 1-row grid = WIDTH_SHARDED). Work it out once here
@@ -550,6 +555,14 @@ void validate_matmul_untilize_out(
         "{}: untilize_out is not supported for this program config, only supported for "
         "MatmulMultiCoreReuseMultiCast1DProgramConfig",
         config_name);
+    // Each core writes its untilized output block row-major, page by page, so the result is row-major only within a
+    // block. A sharded output stores those blocks as row-major shards; an interleaved output would need row-major
+    // pages spanning the whole tensor width, which the writer does not produce.
+    TT_FATAL(
+        attributes.output_mem_config.is_sharded(),
+        "{}: untilize_out requires a sharded output memory config, got {}",
+        config_name,
+        attributes.output_mem_config.memory_layout());
 }
 
 // PrefetcherPipe delivery: only the Mcast1D factory's mcast_in0 and gather_in0 paths read in1 from the

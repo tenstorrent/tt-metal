@@ -1029,6 +1029,11 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
             "tensor {}",
             optional_output_tensor_c->memory_config(),
             attributes.output_mem_config);
+        // untilize_out writes row-major shards; a TILE output tensor would declare them as tiles.
+        TT_FATAL(
+            !attributes.untilize_out || optional_output_tensor_c->layout() == Layout::ROW_MAJOR,
+            "untilize_out writes row-major data, so the optional output tensor must be ROW_MAJOR, got {}",
+            optional_output_tensor_c->layout());
     } else {
         // Allow BLOCK_SHARDED on 1D grids to be converted to HEIGHT_SHARDED or WIDTH_SHARDED
         bool memory_layout_compatible =
@@ -1336,6 +1341,12 @@ void MatmulDeviceOperation::validate_on_program_cache_miss(
                 chosen_program_config),
             "Untilize out is not supported for this program config: {}",
             typeid(chosen_program_config).name());
+        // Each core writes its untilized output block row-major, page by page, so the result is row-major only
+        // within a block. Only a sharded output stores those blocks as a row-major tensor.
+        TT_FATAL(
+            attributes.output_mem_config.is_sharded(),
+            "untilize_out requires a sharded output memory config, got {}",
+            attributes.output_mem_config.memory_layout());
     }
 
     using namespace tt;
