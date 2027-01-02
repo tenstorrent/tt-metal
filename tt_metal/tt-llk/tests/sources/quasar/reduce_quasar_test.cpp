@@ -48,7 +48,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         const auto scaler_format    = static_cast<DataFormat>(formats.unpack_B_dst);
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(data_in_srcb ? scaler_format : data_format, data_in_srcb ? data_format : scaler_format);
         const bool data_2x = data_format == DataFormat::MxFp4_2x_A || data_format == DataFormat::MxFp4_2x_B;
-        _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/);
+        _llk_unpack_reduce_init_<POOL_TYPE, REDUCE_DIM>(bfd_a, bfd_b, tensor_shape_A, INPUT_NUM_TILES_IN_BLOCK, data_2x /*clear_data_src*/, static_cast<DataFormat>(formats.unpack_B_src));
         PROFILER_SYNC();
     }
     {
@@ -58,13 +58,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            const auto data_format_iso = static_cast<DataFormat>(formats.unpack_A_dst);
+            const bool data_2x_iso     = data_format_iso == DataFormat::MxFp4_2x_A || data_format_iso == DataFormat::MxFp4_2x_B;
+            const bool full_tile_2x_iso = (REDUCE_DIM == ReduceDim::REDUCE_COL) && (POOL_TYPE != PoolType::MAX) && data_2x_iso;
+            if (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && (!data_2x_iso || full_tile_2x_iso))
             {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                    _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
-                    _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(tensor_shape_A.total_num_faces());
+                    _perf_unpack_loop_set_valid<true /*set_a*/, true /*set_b*/>(TILE_CNT);
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+                    {
+                        constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
+                        _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
+                        _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(tensor_shape_A.total_num_faces());
+                    }
                 }
             }
         }
@@ -148,13 +161,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            const auto data_format_iso = static_cast<DataFormat>(formats.unpack_A_dst);
+            const bool data_2x_iso     = data_format_iso == DataFormat::MxFp4_2x_A || data_format_iso == DataFormat::MxFp4_2x_B;
+            const bool full_tile_2x_iso = (REDUCE_DIM == ReduceDim::REDUCE_COL) && (POOL_TYPE != PoolType::MAX) && data_2x_iso;
+            if (tensor_shape_A.total_num_faces() == NUM_FACES && tensor_shape_A.face_r_dim == MAX_FACE_R_DIM && (!data_2x_iso || full_tile_2x_iso))
             {
-                for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
                 {
-                    constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                    _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(tensor_shape_A.total_num_faces());
-                    _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
+                    _perf_math_loop_clear_valid<true /*clear_a*/, true /*clear_b*/>(TILE_CNT);
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
+                    {
+                        constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
+                        _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(tensor_shape_A.total_num_faces());
+                        _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
+                    }
                 }
             }
         }
