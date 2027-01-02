@@ -178,3 +178,84 @@ run_version_check_gate() {
     echo ""
     return 0
 }
+
+# Say up front which hosts can issue the QSFP module reset that --qsfp-module-reset asks
+# run_cluster_validation to do inside its retrain loop. Each host needs tt-qsfp at <tool_path>
+# (from the tt-syseng-diag package, 0.2.0 or newer: older builds have no per-cage result codes)
+# and passwordless sudo for ipmitool; when the binary runs in a container it reaches the host
+# over ssh-to-self with the caller's $HOME but no ssh agent, which <via_ssh>=true probes the same
+# way (IdentityAgent=none). Informational only: a host missing something still takes part in the
+# run, its modules are just not reset, and the tool's own error says so in the log.
+#
+# Usage: run_qsfp_reset_preflight <hosts> <mpi_if> <tool_path> <via_ssh:true|false> [mpi_extra_args...]
+QSFP_RESET_MIN_PKG_VERSION="0.2.0"
+run_qsfp_reset_preflight() {
+    local hosts="$1"
+    local mpi_if="$2"
+    local tool_path="$3"
+    local via_ssh="$4"
+    shift 4
+    local mpi_extra_args=("$@")
+
+    echo "Checking every host for tt-qsfp (tt-syseng-diag >= $QSFP_RESET_MIN_PKG_VERSION) and passwordless sudo for ipmitool..."
+    local tool_q ssh_probe="ssh=n/a"
+    tool_q=$(printf '%q' "$tool_path")
+    if [[ "$via_ssh" == true ]]; then
+        ssh_probe="ssh=ok; ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o IdentityAgent=none -o ConnectTimeout=10 \"\$h\" true >/dev/null 2>&1 || ssh=no-self-ssh"
+    fi
+    # pkg: the installed tt-syseng-diag version, "none" when the package is absent. The tool may
+    # also be a loose binary outside the package, so the version only matters when <tool_path>
+    # is the package's own file; a package older than the minimum then skips the host, because
+    # that tt-qsfp lacks the per-cage result codes.
+    local preflight_cmd="h=\$(hostname); tool=ok; ipmi=ok
+test -x $tool_q || tool=missing
+pkg=\$(dpkg-query -W -f='\${Version}' tt-syseng-diag 2>/dev/null | sed 's/-[0-9]*\$//'); [ -n \"\$pkg\" ] || pkg=none
+if [ \"\$tool\" = ok ] && [ \"\$pkg\" != none ] && dpkg -S $tool_q 2>/dev/null | grep -q '^tt-syseng-diag:' \\
+   && [ \"\$(printf '%s\\n' \"$QSFP_RESET_MIN_PKG_VERSION\" \"\$pkg\" | sort -V | head -n1)\" != \"$QSFP_RESET_MIN_PKG_VERSION\" ]; then tool=\"old-pkg-\$pkg\"; fi
+if ! command -v ipmitool >/dev/null 2>&1; then ipmi=no-ipmitool
+elif ! sudo -n ipmitool help >/dev/null 2>&1; then ipmi=no-sudo; fi
+$ssh_probe
+echo \"QSFP_PREFLIGHT|\$h|\$tool|\$ipmi|\$ssh|\$pkg\""
+
+    local out
+    out=$(timeout --signal=TERM --kill-after=15s 120 mpirun --host "$hosts" \
+        --mca btl_tcp_if_include "$mpi_if" \
+        "${mpi_extra_args[@]}" \
+        bash -c "$preflight_cmd" 2>&1) || true
+
+    local ok_hosts=() bad_hosts=() line
+    while IFS= read -r line; do
+        if [[ "$line" =~ QSFP_PREFLIGHT\|([^|]+)\|([^|]+)\|([^|]+)\|([^|]+)\|([^|[:space:]]+) ]]; then
+            if [[ "${BASH_REMATCH[2]}" == ok && "${BASH_REMATCH[3]}" == ok && ( "${BASH_REMATCH[4]}" == ok || "${BASH_REMATCH[4]}" == n/a ) ]]; then
+                ok_hosts+=("${BASH_REMATCH[1]} (tt-syseng-diag ${BASH_REMATCH[5]})")
+            else
+                bad_hosts+=("${BASH_REMATCH[1]} (tool ${BASH_REMATCH[2]}, ipmitool ${BASH_REMATCH[3]}, ssh-to-self ${BASH_REMATCH[4]}, tt-syseng-diag ${BASH_REMATCH[5]})")
+            fi
+        fi
+    done <<< "$out"
+
+    local expected answered
+    expected=$(tr ',' '\n' <<< "$hosts" | grep -c .)
+    answered=$(( ${#ok_hosts[@]} + ${#bad_hosts[@]} ))
+    if [[ $answered -eq 0 ]]; then
+        echo "Warning: QSFP preflight got no answer from any host; module resets will be attempted anyway"
+        printf '%s\n' "$out" | tail -n 5
+    else
+        echo "  QSFP module reset possible on ${#ok_hosts[@]} of $expected hosts"
+        if [[ ${#ok_hosts[@]} -gt 0 ]]; then
+            local o
+            for o in "${ok_hosts[@]}"; do echo "    $o"; done
+        fi
+        if [[ ${#bad_hosts[@]} -gt 0 ]]; then
+            echo "  Module reset will be skipped on:"
+            local b
+            for b in "${bad_hosts[@]}"; do echo "    $b"; done
+            echo "  tt-qsfp must be executable at $tool_path (install tt-syseng-diag >= $QSFP_RESET_MIN_PKG_VERSION); sudo needs a NOPASSWD rule for ipmitool$([[ "$via_ssh" == true ]] && echo "; the host must accept key-based ssh from itself without an agent")."
+        fi
+        if [[ $answered -lt $expected ]]; then
+            echo "  $(( expected - answered )) host(s) did not answer the preflight"
+        fi
+    fi
+    echo ""
+    return 0
+}
