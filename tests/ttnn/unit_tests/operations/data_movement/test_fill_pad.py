@@ -33,6 +33,23 @@ def assert_quality(expected_tensor, actual_tensor):
         assert_equal(expected_tensor, actual_tensor)
 
 
+@pytest.mark.parametrize(
+    "fill_value, expected",
+    [(0.1, 0.10009765625), (0.3, 0.30078125), (1 / 3, 0.333984375)],
+    ids=["0.1", "0.3", "1/3"],
+)
+def test_fill_pad_bfloat16_rounds_value(device, fill_value, expected):
+    # The fill value is rounded to nearest bfloat16, as ttnn.pad on a ROW_MAJOR tensor does, not truncated.
+    torch_input = torch.rand((1, 1, 40, 50), dtype=torch.float32).to(torch.bfloat16)
+    x = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    out = ttnn.fill_implicit_tile_padding(x, fill_value).cpu().to_torch_with_padded_shape()
+
+    expected_tensor = torch.full((1, 1, 64, 64), expected, dtype=torch.bfloat16)
+    expected_tensor[..., :40, :50] = torch_input
+    assert_exact(expected_tensor, out)
+
+
 def create_nd_padded_tiled_tensor(shape, tile_size, fill_value, dtype):
     """
     Creates a tensor with shape `shape` with random values, and another tensor with the same values,
