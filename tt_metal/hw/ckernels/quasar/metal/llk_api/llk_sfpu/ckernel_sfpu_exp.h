@@ -186,7 +186,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
 }
 
 /*
- * The _sfpu_exp_fp32_accurate_ code is derived from code by Norbert Juffa.
+ * The _sfpu_exp_fp32_accurate_ and _sfpu_exp_fp32_split_ code is derived from code by Norbert Juffa.
  *
  * Copyright (c) 2015-2021, Norbert Juffa
  * All rights reserved.
@@ -214,18 +214,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
  * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
  * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
-// Non-finite behaviour of this path:
-//   +-NaN -> NaN    +Inf -> +Inf    -Inf -> 0
-// unsafe = true drops the overflow/underflow guards, as the Blackhole template of the same name does;
-// only for callers that already bound the argument inside exp's finite range.
-//
-// base_two = true computes 2^a instead of e^a. The reduction is then exact: j = round(a) and
-// a - j are both representable, so the only rounding before the polynomial is one multiply by
-// ln 2 on |a - j| <= 1/2. Passing a * ln2 to the base-e form instead rounds the argument,
-// and that relative error grows into the result in proportion to |a| (tens of ULP near 2^-126).
-template <bool unsafe = false, bool base_two = false>
-sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
-    sfpi::vInt i;
+// Splits exp(a) into r * 2^i. It sets i and returns r = exp(f), where f is the argument reduced to [-ln2/2, ln2/2].
+template <bool base_two = false>
+sfpi_inline sfpi::vFloat _sfpu_exp_fp32_split_(sfpi::vFloat a, sfpi::vInt& i) {
     sfpi::vFloat f, r, j;
 
     r = 1.37805939e-3f;
@@ -249,6 +240,22 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
     r = r * f + 1.0f;
     r = r * f + 1.0f;
+    return r;
+}
+
+// Non-finite behaviour of this path:
+//   +-NaN -> NaN    +Inf -> +Inf    -Inf -> 0
+// unsafe = true drops the overflow/underflow guards, as the Blackhole template of the same name does;
+// only for callers that already bound the argument inside exp's finite range.
+//
+// base_two = true computes 2^a instead of e^a. The reduction is then exact: j = round(a) and
+// a - j are both representable, so the only rounding before the polynomial is one multiply by
+// ln 2 on |a - j| <= 1/2. Passing a * ln2 to the base-e form instead rounds the argument,
+// and that relative error grows into the result in proportion to |a| (tens of ULP near 2^-126).
+template <bool unsafe = false, bool base_two = false>
+sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
+    sfpi::vInt i;
+    sfpi::vFloat r = _sfpu_exp_fp32_split_<base_two>(a, i);
 
     // exp(a) = 2^i * exp(f) (2^a = 2^i * exp(f) for base_two), applied via the result's biased
     // exponent e. The legal IEEE-754 range is 1..254, and i pushes e outside it for |a| beyond ~88

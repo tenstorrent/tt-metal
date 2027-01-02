@@ -118,6 +118,8 @@ _FTZ_THRESHOLD = {
     DataFormat.Float16: 2.0**-24,  # smallest fp16 subnormal ~ 5.96e-8
 }
 
+_FP32_TINY = _FTZ_THRESHOLD[DataFormat.Float32]
+
 
 def _apply_ftz(result: torch.Tensor, data_format: DataFormat) -> torch.Tensor:
     """Flush subnormal-magnitude values in *result* to zero, matching hardware FTZ.
@@ -3540,7 +3542,7 @@ class UnarySFPUGolden:
         dest_dtype = format_dict[self.dst_format]
 
         def ftz(value: float) -> float:
-            return math.copysign(0.0, value) if 0.0 < abs(value) < 2.0**-126 else value
+            return math.copysign(0.0, value) if 0.0 < abs(value) < _FP32_TINY else value
 
         def fp32(value: float) -> float:
             if math.isnan(value):
@@ -3699,7 +3701,7 @@ class UnarySFPUGolden:
     def _quick_gelu(self, x):
         # The exact value of the leaf in float64,
         # at the input as the SFPU reads it (a subnormal as 0).
-        x = 0.0 if abs(float(x)) < 2.0**-126 else x
+        x = 0.0 if abs(float(x)) < _FP32_TINY else x
         return self._in_fp64(x, lambda a: (a / (1 + torch.exp(-1.702 * a))))
 
     def _rand(self, x):
@@ -5241,7 +5243,7 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # each at its input as the SFPU reads it (a subnormal as 0).
         a, b = (
             torch.tensor(
-                0.0 if abs(float(t)) < 2.0**-126 else float(t), dtype=torch.float64
+                0.0 if abs(float(t)) < _FP32_TINY else float(t), dtype=torch.float64
             )
             for t in (t1, t2)
         )
@@ -5400,17 +5402,22 @@ class BinarySFPUGolden(EltwiseBinaryGolden):
         # calculate_clamped_silu_glu: silu(min(gate, limit)) * clamp(up, -limit, limit), gate = t1,
         # up = t2, with the SFPU's min / max order (a NaN ranks above every value, so the clamps
         # turn it into the limit).
+        # The exact product in float64, each operand at its input as the SFPU reads it (a subnormal as 0).
         limit = CLAMPED_SILU_GLU_LIMIT
-        gate = torch.tensor(sfpu_min(float(t1), limit), dtype=torch.float32)
+        gate = sfpu_min(float(t1), limit)
+        gate = torch.tensor(
+            0.0 if abs(gate) < _FP32_TINY else gate, dtype=torch.float64
+        )
         up = sfpu_max(sfpu_min(float(t2), limit), -limit)
-        return float(gate * torch.sigmoid(gate) * up)
+        up = 0.0 if abs(up) < _FP32_TINY else up
+        return float((gate / (1 + torch.exp(-gate))) * up)
 
     def _silu_glu(self, t1, t2):
         # The exact product of the leaves in float64,
         # each at its input as the SFPU reads it (a subnormal as 0).
         a, b = (
             torch.tensor(
-                0.0 if abs(float(t)) < 2.0**-126 else float(t), dtype=torch.float64
+                0.0 if abs(float(t)) < _FP32_TINY else float(t), dtype=torch.float64
             )
             for t in (t1, t2)
         )
