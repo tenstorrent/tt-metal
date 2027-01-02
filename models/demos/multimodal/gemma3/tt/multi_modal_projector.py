@@ -78,23 +78,14 @@ class TtGemma3MultiModalProjector(LightweightModule):
         )
 
     def forward(self, vision_outputs: ttnn.Tensor) -> ttnn.Tensor:
-        batch_size, _, seq_length = vision_outputs.shape
-        mode = "decode" if seq_length <= 32 else "prefill"
+        in_n, _, in_c = vision_outputs.shape
+        mode = "decode" if in_c <= 32 else "prefill"
+        in_h = in_w = self.patches_per_image
 
-        # Reshape: [batch, seq, hidden] -> [batch, hidden, seq]
-        reshaped_vision_outputs = ttnn.transpose(vision_outputs, 1, 2)
-
+        reshaped_vision_outputs = ttnn.to_layout(vision_outputs, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.deallocate(vision_outputs)
-
-        reshaped_vision_outputs = ttnn.to_layout(reshaped_vision_outputs, ttnn.ROW_MAJOR_LAYOUT)
-
-        reshaped_vision_outputs = ttnn.reshape(
-            reshaped_vision_outputs, (batch_size, seq_length, self.patches_per_image, self.patches_per_image)
-        )
-
-        in_n, in_c, in_h, in_w = reshaped_vision_outputs.shape
-        reshaped_vision_outputs = ttnn.permute(reshaped_vision_outputs, (0, 2, 3, 1))
         reshaped_vision_outputs = ttnn.reshape(reshaped_vision_outputs, (1, 1, in_n * in_h * in_w, in_c))
+
         pooled_vision_outputs = ttnn.avg_pool2d(
             reshaped_vision_outputs,
             batch_size=in_n,
@@ -108,21 +99,13 @@ class TtGemma3MultiModalProjector(LightweightModule):
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             applied_shard_scheme=ttnn.TensorMemoryLayout.BLOCK_SHARDED,
         )
-        # transpose
+        ttnn.deallocate(reshaped_vision_outputs)
+
         HOUT = ((in_h - self.kernel_size) // self.kernel_size) + 1
         WOUT = ((in_w - self.kernel_size) // self.kernel_size) + 1
-        pooled_vision_outputs = ttnn.reshape(pooled_vision_outputs, (in_n, HOUT, WOUT, in_c))
-
-        pooled_vision_outputs = ttnn.permute(pooled_vision_outputs, (0, 3, 1, 2))
-
-        pooled_vision_outputs = ttnn.reshape(
-            pooled_vision_outputs, (pooled_vision_outputs.shape[0], pooled_vision_outputs.shape[1], -1)
-        )
-
+        pooled_vision_outputs = ttnn.reshape(pooled_vision_outputs, (in_n, HOUT * WOUT, in_c))
         pooled_vision_outputs = ttnn.to_layout(pooled_vision_outputs, ttnn.TILE_LAYOUT)
 
-        # # Flatten(2)
-        pooled_vision_outputs = ttnn.transpose(pooled_vision_outputs, 1, 2)
         normed_vision_outputs = self.mm_soft_emb_norm(pooled_vision_outputs, mode=mode)
         projected_vision_outputs = ttnn.matmul(normed_vision_outputs, self.mm_input_projection_weight)
 
