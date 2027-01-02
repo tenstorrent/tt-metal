@@ -55,5 +55,30 @@ void kernel_main() {
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
 }
 
+TEST_F(ProgramSpecTestGen1, CPU_PerNodeTensorBindingLocalTensorAccessorBoundsCheckedAccessJITSmoke) {
+    // A kernel in LLK debug mode compiles checked access to a per-node binding's local region through
+    // LocalTensorAccessor.
+    auto dm_kernel = MakeMinimalGen1DMKernel("dm_kernel");
+    dm_kernel.advanced_options.llk_debug_mode = LLKDebugMode::ENABLE;
+    dm_kernel.source = KernelSpec::SourceCode{R"(
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> local(tensor::per_node);
+    auto lock = local.scoped_lock(0, 2);
+    local[0] = local[1];
+}
+)"};
+    BindTensorParameterToKernel(dm_kernel, "t", "per_node");
+    const ProgramSpec spec{
+        .name = "per_node_lta_access",
+        .kernels = {dm_kernel},
+        .tensor_parameters = {MakePerNodeTensorParameter("t", /*num_cores=*/1)},
+        .work_units = {MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})},
+    };
+
+    Program program(*mesh_device_, spec);
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::experimental

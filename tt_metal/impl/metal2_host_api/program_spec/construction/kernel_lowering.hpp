@@ -17,12 +17,14 @@ namespace tt::tt_metal {
 
 // Step 3: lower every KernelSpec into a Kernel (source, argument layout, hardware config, binding
 // handles) and add it to the Program, registering its name and runtime-arg schema.
+// `llk_asserts_option` is the LLK asserts runtime option, which a kernel with LLKDebugMode::DEFAULT follows.
 void AddKernels(
     const ProgramSpec& spec,
     const CollectedSpecData& collected,
     const KernelRiscMaskMap& risc_masks,
     const ProgramResources& resources,
     const Hal& hal,
+    bool llk_asserts_option,
     detail::ProgramImpl& program_impl);
 
 }  // namespace tt::tt_metal

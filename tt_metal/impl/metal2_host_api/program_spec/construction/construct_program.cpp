@@ -44,7 +44,7 @@ Program BuildProgram(
         RegisterResources(mesh_device, devices, spec, collected, risc_masks, metal_env, *program_impl);
 
     // Step 3: Construct Kernels and add them to the Program
-    AddKernels(spec, collected, risc_masks, resources, hal, *program_impl);
+    AddKernels(spec, collected, risc_masks, resources, hal, metal_env.get_rtoptions().get_llk_asserts(), *program_impl);
 
     // Step 4: Add the kernels of each fabric mux, which the runtime runs on the mux's node
     AddFabricMuxKernels(spec, resources.fabric_muxes, *program_impl);

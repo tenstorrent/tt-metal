@@ -9,7 +9,37 @@
 #include "internal/llk_metadata.h"
 #include "api/tensor/tensor_accessor_args.h"
 
+// Forward declared from dataflow_api.h / compute/common.h
+template <typename T>
+T get_arg_val(int arg_idx);
+
+// Forward declaration only: the tokens grant LocalTensorAccessor<T> access to their page check word offset.
+// Defined in api/tensor/local_tensor_accessor.h.
+template <typename T>
+class LocalTensorAccessor;
+
 namespace tensor_accessor {
+
+// The bank index of a node that holds no bank of a sharded tensor.
+inline constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
+
+// The page check word read_page_check_word returns when the kernel has no page check word for a binding.
+inline constexpr uint32_t kNoPageCheckWord = 0xFFFFFFFFu;
+
+// The page check word offset a tensor binding token carries when the kernel has no page check word for the binding.
+inline constexpr uint32_t kNoPageCheckRtaOffset = 0xFFFFFFFFu;
+
+template <uint32_t CTA_OFFSET, uint32_t ADDR_CRTA_OFFSET>
+struct TensorBindingToken;
+template <uint32_t CTA_OFFSET, uint32_t ADDR_RTA_OFFSET>
+struct PerNodeTensorBindingToken;
+
+namespace detail {
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_page_check_word(const TensorBindingToken<Cta, Addr>& token);
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_page_check_word(const PerNodeTensorBindingToken<Cta, Addr>& token);
+}  // namespace detail
 
 // TensorBindingToken:
 //
@@ -30,7 +60,7 @@ namespace tensor_accessor {
 // == How does it work? ==
 // For each kernel tensor binding, headergen emits the following into kernel_bindings_generated.h:
 //   - A type alias:  using my_TA_name_t = TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>;
-//   - A token value: constexpr my_TA_name_t my_TA_name{LLKMetadata{.format = ..., .face_r_dim = ...}};
+//   - A token value: constexpr my_TA_name_t my_TA_name{LLKMetadata{...}, page_check_rta_offset};
 //
 // This indirection gives us ultimate future-proofing flexibility over what actually goes into the
 // TensorBindingToken. We can change TensorBindingToken at any time, or add a wrapper-type indirection,
@@ -46,10 +76,12 @@ struct TensorBindingToken {
     static constexpr args_t args{};
     static constexpr uint32_t addr_crta_offset = ADDR_CRTA_OFFSET;  // in bytes
 
-    // Construct a TensorBindingToken with LLK metadata.
+    // Construct a TensorBindingToken with LLK metadata, and the byte offset of the node's page check word in the
+    // per-node runtime args (kNoPageCheckRtaOffset when the kernel has no page check word for the binding).
     // Read these metadata with get_dataformat(token) / get_face_r_dim(token) / ...,
     // or construct an operand with LLKOperandFrom<token>.
-    explicit constexpr TensorBindingToken(binding_details::LLKMetadata llk) noexcept : llk_metadata_(llk) {}
+    explicit constexpr TensorBindingToken(binding_details::LLKMetadata llk, uint32_t page_check_rta_offset) noexcept :
+        llk_metadata_(llk), page_check_rta_offset_(page_check_rta_offset) {}
 
 private:
     template <uint32_t Cta, uint32_t Addr>
@@ -63,7 +95,13 @@ private:
     template <uint32_t Cta, uint32_t Addr>
     friend constexpr uint8_t get_num_faces_c_dim(const TensorBindingToken<Cta, Addr>& token);
 
+    template <typename T>
+    friend class ::LocalTensorAccessor;
+    template <uint32_t Cta, uint32_t Addr>
+    friend uint32_t detail::read_page_check_word(const TensorBindingToken<Cta, Addr>& token);
+
     binding_details::LLKMetadata llk_metadata_;
+    uint32_t page_check_rta_offset_;
 };
 
 /**
@@ -130,7 +168,10 @@ struct PerNodeTensorBindingToken {
     static constexpr args_t args{};
     static constexpr uint32_t addr_rta_offset = ADDR_RTA_OFFSET;  // in bytes
 
-    explicit constexpr PerNodeTensorBindingToken(binding_details::LLKMetadata llk) noexcept : llk_metadata_(llk) {}
+    // Construct a PerNodeTensorBindingToken, as TensorBindingToken above.
+    explicit constexpr PerNodeTensorBindingToken(
+        binding_details::LLKMetadata llk, uint32_t page_check_rta_offset) noexcept :
+        llk_metadata_(llk), page_check_rta_offset_(page_check_rta_offset) {}
 
 private:
     template <uint32_t Cta, uint32_t Addr>
@@ -144,7 +185,13 @@ private:
     template <uint32_t Cta, uint32_t Addr>
     friend constexpr uint8_t get_num_faces_c_dim(const PerNodeTensorBindingToken<Cta, Addr>& token);
 
+    template <typename T>
+    friend class ::LocalTensorAccessor;
+    template <uint32_t Cta, uint32_t Addr>
+    friend uint32_t detail::read_page_check_word(const PerNodeTensorBindingToken<Cta, Addr>& token);
+
     binding_details::LLKMetadata llk_metadata_;
+    uint32_t page_check_rta_offset_;
 };
 
 // LLK metadata getters for PerNodeTensorBindingToken, as for TensorBindingToken above.
@@ -197,5 +244,29 @@ struct NullTensorBindingToken {
     NullTensorBindingToken& operator=(const NullTensorBindingToken&) = delete;
     NullTensorBindingToken& operator=(NullTensorBindingToken&&) = delete;
 };
+
+namespace detail {
+
+// Returns the runtime arg word at byte offset `rta_offset`, or kNoPageCheckWord when the offset is
+// kNoPageCheckRtaOffset.
+inline uint32_t read_page_check_word_at(uint32_t rta_offset) {
+    return rta_offset == kNoPageCheckRtaOffset ? kNoPageCheckWord
+                                               : get_arg_val<uint32_t>(rta_offset / sizeof(uint32_t));
+}
+
+// Returns this node's page check word for the tensor bound to `token`, or kNoPageCheckWord when the kernel has none:
+// the node's bank index for a sharded tensor, and the number of the node's local pages that hold data for an
+// interleaved tensor.
+// A kernel compiled in LLK debug mode has a page check word for each of its L1 tensor bindings.
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_page_check_word(const TensorBindingToken<Cta, Addr>& token) {
+    return read_page_check_word_at(token.page_check_rta_offset_);
+}
+template <uint32_t Cta, uint32_t Addr>
+uint32_t read_page_check_word(const PerNodeTensorBindingToken<Cta, Addr>& token) {
+    return read_page_check_word_at(token.page_check_rta_offset_);
+}
+
+}  // namespace detail
 
 }  // namespace tensor_accessor

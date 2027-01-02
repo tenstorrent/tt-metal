@@ -7,6 +7,8 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/buf_rw_note.h"
 #include "api/dataflow/dfb_access.h"
+#include "api/access_validity.h"
+#include "api/offset.h"
 #include "internal/debug/noc_zero_guard.h"
 #include "noc_address_backend.h"
 template <typename DSpecT>
@@ -42,9 +44,10 @@ using noc_dst_args_mcast_t = typename noc_traits_t<T>::dst_args_mcast_type;
 template <typename T>
 inline constexpr bool noc_zero_l1_endpoint_v = false;
 
-// Is T a Scratchpad?
+// Does a NoC transfer check the bytes it moves at an endpoint of type T? When true, check_memory_access(endpoint,
+// ByteOffset, extent) is found by argument-dependent lookup.
 template <typename T>
-inline constexpr bool is_scratchpad_v = false;
+inline constexpr bool noc_checks_transfer_bytes_v = false;
 
 // NOC_TRANSFER_INLINE: on a Quasar DM with the address-generator path (the same condition as TT_TA_ADDRGEN_ACTIVE,
 // internal/tensor/generated_noc_addr.h), the transfer calls below are forced inline, so the sequencer's hit path ends
@@ -153,11 +156,24 @@ private:
     friend struct noc_traits_t<UnicastEndpoint>;
     friend struct noc_traits_t<MulticastEndpoint>;
 
+    // Asserts that the `size_bytes` bytes at `args.offset_bytes` that a transfer moves at `endpoint` pass its bounds
+    // check, for an endpoint type that checks them (noc_checks_transfer_bytes_v).
+    template <typename T, typename Args>
+    static void check_transfer_bytes(
+        [[maybe_unused]] const T& endpoint, [[maybe_unused]] const Args& args, [[maybe_unused]] uint32_t size_bytes) {
+        if constexpr (noc_checks_transfer_bytes_v<T>) {
+            ASSERT(check_memory_access(endpoint, ByteOffset{args.offset_bytes}, size_bytes) != AccessValidity::Invalid);
+        }
+    }
+
     // Every NoC transfer path takes its endpoint addresses from the helpers below, so this is where R/W inference notes
-    // are emitted. A source is read, a destination written (api/dataflow/buf_rw_note.h).
+    // and transfer byte checks are made. A source is read, a destination written (api/dataflow/buf_rw_note.h).
+    // `size_bytes` is the number of bytes the transfer moves at the endpoint (0 for a call that moves none, such as a
+    // set-state call).
     template <AddressType address_type, typename Src>
-    auto get_src_ptr(const Src& src, const src_args_t<Src>& src_args) const {
+    auto get_src_ptr(const Src& src, const src_args_t<Src>& src_args, uint32_t size_bytes) const {
         tt_buf_rw::note_if_bound<tt_buf_rw::kRead, Src>();
+        check_transfer_bytes(src, src_args, size_bytes);
         auto addr = noc_traits_t<Src>::template src_addr<address_type>(src, *this, src_args);
         if constexpr (address_type == AddressType::LOCAL_L1) {
             return addr_underlying_t<address_type>{l1_cached_view(static_cast<uint32_t>(addr))};
@@ -182,8 +198,9 @@ private:
     }
 
     template <AddressType address_type, typename Dst>
-    auto get_dst_ptr(const Dst& dst, const dst_args_t<Dst>& dst_args) const {
+    auto get_dst_ptr(const Dst& dst, const dst_args_t<Dst>& dst_args, uint32_t size_bytes) const {
         tt_buf_rw::note_if_bound<tt_buf_rw::kWrite, Dst>();
+        check_transfer_bytes(dst, dst_args, size_bytes);
         auto addr = noc_traits_t<Dst>::template dst_addr<address_type>(dst, *this, dst_args);
         if constexpr (address_type == AddressType::LOCAL_L1) {
             return addr_underlying_t<address_type>{l1_cached_view(static_cast<uint32_t>(addr))};
@@ -267,14 +284,14 @@ public:
         const uint32_t req_vc = has_flag(opts, NocOptions::CUSTOM_VC)
                                     ? static_cast<uint32_t>(noc_opts.vc)
                                     : NOC_UNICAST_WRITE_VC;
-        const uint32_t dst_addr = get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args);
+        const uint32_t dst_addr = get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args, size_bytes);
         auto issue = [&](uint64_t src_noc_addr) {
             noc_async_read_impl<max_page_size, enable_noc_tracing>(src_noc_addr, dst_addr, size_bytes, noc_id_, req_vc);
         };
         if constexpr (noc_addrgen_push_v<Src>) {
             issue_read_maybe_pushed<enable_noc_tracing>(src, src_args, dst_addr, size_bytes, req_vc, issue);
         } else {
-            issue(get_src_ptr<AddressType::NOC>(src, src_args));
+            issue(get_src_ptr<AddressType::NOC>(src, src_args, size_bytes));
         }
     }
 
@@ -305,7 +322,8 @@ public:
     void set_async_read_state(
         const Src& src, uint32_t size_bytes, const src_args_t<Src>& src_args,
         const NocOptVals& noc_opts = {}) const {
-        auto src_noc_addr = get_src_ptr<AddressType::NOC>(src, src_args);
+        // Setting the state moves no bytes.
+        auto src_noc_addr = get_src_ptr<AddressType::NOC>(src, src_args, 0);
         DEBUG_SANITIZE_NO_LINKED_TRANSACTION(noc_id_, DEBUG_SANITIZE_NOC_UNICAST);
         RECORD_NOC_EVENT_WITH_ADDR(
             NocEventType::READ_SET_STATE,
@@ -369,20 +387,20 @@ public:
             DEBUG_SANITIZE_NOC_TXN_ID(noc_id_, noc_opts.trid);
             noc_async_read_one_packet_with_state_with_trid(
                 0,
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
-                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
+                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args, size_bytes),
+                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args, size_bytes),
                 noc_opts.trid,
                 noc_id_);
         } else if constexpr (max_page_size <= NOC_MAX_BURST_SIZE) {
             noc_async_read_one_packet_with_state<true, has_flag(opts, NocOptions::CUSTOM_VC)>(
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
-                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
+                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args, size_bytes),
+                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args, size_bytes),
                 noc_opts.vc,
                 noc_id_);
         } else {
             noc_async_read_with_state(
-                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args),
-                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args),
+                (uint32_t)get_src_ptr<AddressType::NOC>(src, src_args, size_bytes),
+                get_dst_ptr<AddressType::LOCAL_L1>(dst, dst_args, size_bytes),
                 size_bytes,
                 noc_id_);
         }
@@ -426,7 +444,7 @@ public:
             WAYPOINT("NAWW");
             const uint32_t vc =
                 has_flag(opts, NocOptions::CUSTOM_VC) ? static_cast<uint32_t>(noc_opts.vc) : NOC_UNICAST_WRITE_VC;
-            const uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args);
+            const uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args, size_bytes);
             auto issue = [&](uint64_t dst_noc_addr) {
                 if constexpr (enable_noc_tracing) {
                     RECORD_NOC_EVENT_WITH_ADDR(
@@ -452,14 +470,14 @@ public:
                 issue_write_maybe_pushed<posted, /*use_trid=*/true, enable_noc_tracing>(
                     dst, dst_args, src_addr, size_bytes, vc, noc_opts.trid, issue);
             } else {
-                issue(get_dst_ptr<AddressType::NOC>(dst, dst_args));
+                issue(get_dst_ptr<AddressType::NOC>(dst, dst_args, size_bytes));
             }
             WAYPOINT("NWPD");
         } else {
             const uint32_t vc = has_flag(opts, NocOptions::CUSTOM_VC)
                                     ? static_cast<uint32_t>(noc_opts.vc)
                                     : NOC_UNICAST_WRITE_VC;
-            const uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args);
+            const uint32_t src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args, size_bytes);
             auto issue = [&](uint64_t dst_noc_addr) {
                 noc_async_write_impl<max_page_size, enable_noc_tracing, posted>(
                     src_addr, dst_noc_addr, size_bytes, noc_id_, vc);
@@ -468,7 +486,7 @@ public:
                 issue_write_maybe_pushed<posted, /*use_trid=*/false, enable_noc_tracing>(
                     dst, dst_args, src_addr, size_bytes, vc, 0, issue);
             } else {
-                issue(get_dst_ptr<AddressType::NOC>(dst, dst_args));
+                issue(get_dst_ptr<AddressType::NOC>(dst, dst_args, size_bytes));
             }
         }
     }
@@ -514,7 +532,7 @@ public:
             "Mcasts with posted transactions are not supported");  // TODO: Make this an arch specific assertion
 
         NOC_ASSERT_NOT_ZERO_MODE();  // no NoC write between async_write_zeros and write_zeros_l1_barrier
-        auto src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args);
+        auto src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args, size_bytes);
         auto dst_noc_addr = get_dst_ptr_mcast<AddressType::NOC>(dst, dst_args);
         if constexpr (noc_multicast_node_set_v<Dst>) {
             DEBUG_SANITIZE_NOC_MULTICAST_RECT_IN_NODE_SET(
@@ -570,7 +588,8 @@ public:
         constexpr bool posted = has_flag(opts, NocOptions::POSTED);
         NOC_ASSERT_NOT_ZERO_MODE();  // no cmd-buffer-0 op between async_write_zeros and write_zeros_l1_barrier
         DEBUG_SANITIZE_NO_LINKED_TRANSACTION(noc_id_, DEBUG_SANITIZE_NOC_UNICAST);
-        auto dst_noc_addr = get_dst_ptr<AddressType::NOC>(dst, dst_args);
+        // Setting the state moves no bytes.
+        auto dst_noc_addr = get_dst_ptr<AddressType::NOC>(dst, dst_args, 0);
         RECORD_NOC_EVENT_WITH_ADDR(
             NocEventType::WRITE_SET_STATE, 0, dst_noc_addr, size_bytes, noc_opts.vc, posted, noc_id_);
 
@@ -624,16 +643,16 @@ public:
 
         if constexpr (max_page_size <= NOC_MAX_BURST_SIZE) {
             noc_async_write_one_packet_with_state<posted>(
-                get_src_ptr<AddressType::LOCAL_L1>(src, src_args),
-                (uint32_t)get_dst_ptr<AddressType::NOC>(dst, dst_args),
+                get_src_ptr<AddressType::LOCAL_L1>(src, src_args, size_bytes),
+                (uint32_t)get_dst_ptr<AddressType::NOC>(dst, dst_args, size_bytes),
                 noc_id_);
         } else {
             // Any-len set_state does not program AT_LEN (size is supplied here). Sanitize with
             // size_bytes — reading AT_LEN from the cmd buf would falsely report zero-length
             // (common on Quasar RoCC where set_state only sticky-programs coordinates).
-            auto src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args);
-            auto dst_addr =
-                get_dst_ptr<AddressType::NOC>(dst, dst_args);  // NoC target was programmed in set_async_write_state
+            auto src_addr = get_src_ptr<AddressType::LOCAL_L1>(src, src_args, size_bytes);
+            auto dst_addr = get_dst_ptr<AddressType::NOC>(
+                dst, dst_args, size_bytes);  // NoC target was programmed in set_async_write_state
             RECORD_NOC_EVENT_WITH_ADDR(
                 NocEventType::WRITE_WITH_STATE, src_addr, dst_addr, size_bytes, -1, posted, noc_id_);
             DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_id_, dst_addr, src_addr, size_bytes);
@@ -680,7 +699,7 @@ public:
             "INLINE_L1 and INLINE_REG are mutually exclusive in inline_dw_write");
         static_assert(!std::is_same_v<Dst, MulticastEndpoint>);  // Can be removed when #30023 is resolved
         WAYPOINT("NWIW");
-        auto dst_addr = get_dst_ptr<AddressType::NOC>(dst, dst_args);
+        auto dst_addr = get_dst_ptr<AddressType::NOC>(dst, dst_args, sizeof(uint32_t));
         const uint32_t vc =
             has_flag(opts, NocOptions::CUSTOM_VC) ? static_cast<uint32_t>(noc_opts.vc) : NOC_UNICAST_WRITE_VC;
         // Inline dword write: 4-byte immediate value, no L1 source buffer.
