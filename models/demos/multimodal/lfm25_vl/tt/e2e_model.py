@@ -4,11 +4,11 @@
 """End-to-end LFM2.5-VL model: hybrid (ShortConv/attention) text backbone + SigLIP2 vision
 tower + multi-modal projector, with early-fusion image embedding (à la Gemma3).
 
-``TtLfm25VlModel`` subclasses ``models.tt_transformers.tt.model.Transformer`` and reuses
+``TtLfm25VlModel`` subclasses ``models.ttt_compat.tt.model.Transformer`` and reuses
 its embedding / RoPE / KV-cache / sampling machinery unchanged. The only thing that
 differs from a plain text model is which class builds each decoder layer: for the
 duration of ``Transformer.__init__`` (and only then) the module-level ``TransformerBlock``
-symbol inside ``models.tt_transformers.tt.model`` is monkeypatched to
+symbol inside ``models.ttt_compat.tt.model`` is monkeypatched to
 ``LfmDecoderLayer``, which internally decides -- per layer, from ``args.layer_types`` --
 whether to build a real ``TransformerBlock`` (full attention layers) or the custom
 ``ShortConv`` path (conv layers). This lets ``Transformer.__init__``'s existing
@@ -20,12 +20,12 @@ from __future__ import annotations
 
 import torch
 
-import models.tt_transformers.tt.model as tt_model_module
+import models.ttt_compat.tt.model as tt_model_module
 import ttnn
 from models.demos.multimodal.lfm25_vl.tt.decoder import LfmDecoderLayer
 from models.demos.multimodal.lfm25_vl.tt.vision_model import TtLfm25VlVisionModel
-from models.tt_transformers.tt.generator import Generator
-from models.tt_transformers.tt.model import Transformer
+from models.ttt_compat.tt.generator import Generator
+from models.ttt_compat.tt.model import Transformer
 
 
 class TtLfm25VlModel(Transformer):
@@ -119,11 +119,46 @@ class TtLfm25VlModel(Transformer):
             )
         raise TypeError(f"vision_embeddings must be Tensor or sequence of Tensors, got {type(vision_embeddings)}")
 
-    def _fuse_vision_into_text_embeddings(self, pt_tokens, tokens_embd, image_features: torch.Tensor):
+    def _fuse_vision_into_text_embeddings(
+        self, pt_tokens, tokens_embd, image_features: torch.Tensor, check_counts: bool = True
+    ):
         special_image_mask = (pt_tokens == self.args.image_token_index).unsqueeze(-1)
+        if check_counts:
+            # Only valid when pt_tokens is the whole prompt: a cached-prefix or later chunk holds a subset
+            # of the placeholders while the vision features cover the whole prompt.
+            n_tokens = int(special_image_mask.sum())
+            n_features = image_features.numel() // image_features.shape[-1]
+            if n_tokens != n_features:
+                raise ValueError(
+                    f"Image features and image tokens do not match: tokens: {n_tokens}, features {n_features}"
+                )
         special_image_mask = special_image_mask.expand_as(tokens_embd)
         image_features = image_features.to(tokens_embd.device, tokens_embd.dtype)
         return tokens_embd.masked_scatter(special_image_mask, image_features)
+
+    def prepare_prefill_vision_embeddings(self, batch_rows, **kwargs):
+        """Resolve packed host vision rows once for a prompt or a vision-only warmup."""
+        vision_embeddings = kwargs.get("vision_embeddings", None)
+        pixel_values = kwargs.get("pixel_values", None)
+        spatial_shapes = kwargs.get("spatial_shapes", None)
+        pixel_attention_mask = kwargs.get("pixel_attention_mask", None)
+
+        if vision_embeddings is None and pixel_values is not None:
+            pvs = pixel_values if isinstance(pixel_values, (list, tuple)) else [pixel_values]
+            shapes = spatial_shapes if isinstance(spatial_shapes, (list, tuple)) else [spatial_shapes] * len(pvs)
+            masks = (
+                pixel_attention_mask
+                if isinstance(pixel_attention_mask, (list, tuple))
+                else [pixel_attention_mask] * len(pvs)
+            )
+            vision_embeddings = [
+                self.encode_vision_embeddings_from_pixels(pv, sh, mk) if pv is not None else None
+                for pv, sh, mk in zip(pvs, shapes, masks)
+            ]
+
+        if vision_embeddings is None:
+            return None
+        return self._vision_embeddings_to_tensor(vision_embeddings, batch_rows)
 
     def prepare_inputs_prefill(self, pt_tokens, start_pos=0, page_table=None, chunk_page_table=None, **kwargs):
         """
@@ -144,30 +179,11 @@ class TtLfm25VlModel(Transformer):
         tokens_embd = self.embd(tokens)
         tokens_embd = ttnn.to_torch(tokens_embd, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=-1))
 
-        vision_embeddings = kwargs.pop("vision_embeddings", None)
-        pixel_values = kwargs.pop("pixel_values", None)
-        spatial_shapes = kwargs.pop("spatial_shapes", None)
-        pixel_attention_mask = kwargs.pop("pixel_attention_mask", None)
-        kwargs.pop("image_grid_thw", None)
-        kwargs.pop("image_sizes", None)
-
-        if vision_embeddings is None and pixel_values is not None:
-            pvs = pixel_values if isinstance(pixel_values, (list, tuple)) else [pixel_values]
-            shapes = spatial_shapes if isinstance(spatial_shapes, (list, tuple)) else [spatial_shapes] * len(pvs)
-            masks = (
-                pixel_attention_mask
-                if isinstance(pixel_attention_mask, (list, tuple))
-                else [pixel_attention_mask] * len(pvs)
-            )
-            vision_embeddings = [
-                self.encode_vision_embeddings_from_pixels(pv, sh, mk) if pv is not None else None
-                for pv, sh, mk in zip(pvs, shapes, masks)
-            ]
-
+        vision_embeddings = self.prepare_prefill_vision_embeddings(batch_rows, **kwargs)
         if vision_embeddings is not None:
-            vision_embeddings = self._vision_embeddings_to_tensor(vision_embeddings, batch_rows)
-            if vision_embeddings is not None:
-                tokens_embd = self._fuse_vision_into_text_embeddings(pt_tokens, tokens_embd, vision_embeddings)
+            tokens_embd = self._fuse_vision_into_text_embeddings(
+                pt_tokens, tokens_embd, vision_embeddings, check_counts=(start_pos == 0)
+            )
 
         tokens_embd = self.args.prepare_residual_tensor_prefill(tokens_embd)
         tokens_embd = ttnn.unsqueeze_to_4D(tokens_embd)
