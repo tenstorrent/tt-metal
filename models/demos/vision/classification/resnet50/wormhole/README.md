@@ -47,7 +47,7 @@ pytest models/demos/vision/classification/resnet50/wormhole/tests/test_perf_e2e_
 + **Expected end-to-end perf**: For batch = 16, it is about `4,700 fps` currently. This may vary machine to machine.
 
 ## Details
-+ The entry point to the Metal ResNet model is `ResNet` in `ttnn_functional_resnet50.py`.
++ The entry point to the Metal ResNet model is `resnet50` in `models/demos/vision/classification/resnet50/ttnn_resnet/tt/ttnn_functional_resnet50.py`.
 + The model picks up certain configs and weights from TorchVision pretrained model. We have used `torchvision.models.ResNet50_Weights.IMAGENET1K_V1` version from TorchVision as our reference.
 + Our ImageProcessor on the other hand is based on `microsoft/resnet-50` from huggingface.
 
