@@ -370,7 +370,12 @@ def patch_runner(
     """
     import re
 
+    def changed(name, before):
+        if body == before:
+            raise RuntimeError(f"runner: no anchor for the {name} patch")
+
     if stable_groups is not None:
+        before = body
         # Set on the consumer invocation alone. Exported for the whole script it
         # would also group the producer, which builds ELFs on the CPU and never
         # touches a Tensix -- pure cost, no benefit.
@@ -379,6 +384,7 @@ def patch_runner(
             f"PERF_STABLE_GROUPS={stable_groups} pytest $PYTEST_RUN_EXTRA",
             1,
         )
+        changed("stable-groups", before)
     if dist is not None:
         # LoadScheduling hands the next chunk to whoever is free, so the partition
         # moves with worker timing. A scope-based mode assigns whole files, and
@@ -402,14 +408,19 @@ def patch_runner(
                 f"runner: expected one --dist after patching, got:\n{body}"
             )
     if run_count is not None:
+        before = body
         body = body.replace(
             "mkdir -p perf_data",
             f"export PERF_RUN_COUNT={run_count}\nmkdir -p perf_data",
             1,
         )
+        changed("run-count", before)
     if workers is not None:
+        before = body
         body = re.sub(r"-n \d+", f"-n {workers}", body)
+        changed("workers", before)
     if test_filter is not None:
+        before = body
         body = body.replace(
             '-m "perf and not accuracy"',
             f'-m "perf and not accuracy" -k "{test_filter}"',
@@ -418,7 +429,9 @@ def patch_runner(
             '-m "$PYTEST_MARK_EXPR"',
             f'-m "$PYTEST_MARK_EXPR" -k "{test_filter}"',
         )
+        changed("test-filter", before)
     if split_into is not None:
+        before = body
         body = body.replace(
             '--splits "$N_GROUPS" --group "$GROUP"',
             f"--splits {split_into} --group {slice_group}",
@@ -427,6 +440,7 @@ def patch_runner(
             '--perf-splits "$N_GROUPS" --perf-group "$GROUP"',
             f"--perf-splits {split_into} --perf-group {slice_group}",
         )
+        changed("split-into", before)
         marker = "mkdir -p perf_data"
         guard = (
             'if [ "${GROUP}" != "1" ]; then\n'
