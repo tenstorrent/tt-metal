@@ -25,16 +25,16 @@ namespace hal_lib
 {
 
 // The MVMUL releasing SrcA when reuse_a, else SrcB, chosen at runtime
-template <hal::AddressModifier AddrMode>
+template <hal::AddressModifier AddrMode, std::uint16_t DestRow = 0>
 inline __attribute__((always_inline)) void no_mop_mvmul_release(const bool reuse_a)
 {
     if (reuse_a)
     {
-        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcA>();
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcA, DestRow>();
     }
     else
     {
-        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcB>();
+        matmul_mvmul<AddrMode, hal::fpu::SourceRelease::SrcB, DestRow>();
     }
 }
 
@@ -233,88 +233,11 @@ inline void matmul_configure_mop_custom(
     // MOP template programming removed - will use direct replay calls
 }
 
+// The same sequence as the throttled MOP records: the no-MOP reinit restores only the address mods.
 template <int Level>
-void run_throttled_sequence_no_mop();
-
-template <>
-void run_throttled_sequence_no_mop<1>()
+inline void run_throttled_sequence_no_mop()
 {
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-}
-
-template <>
-void run_throttled_sequence_no_mop<2>()
-{
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-}
-
-template <>
-void run_throttled_sequence_no_mop<3>()
-{
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-}
-
-template <>
-void run_throttled_sequence_no_mop<4>()
-{
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal::nop::thread();
-}
-
-template <>
-void run_throttled_sequence_no_mop<5>()
-{
-    hal::nop::thread();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod1>();
-    hal::nop::thread();
-    hal::nop::thread();
-    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod0>();
-    hal::nop::thread();
-    hal::nop::thread();
+    run_throttled_sequence<Level>();
 }
 
 /*
@@ -411,6 +334,9 @@ inline void _llk_math_matmul_no_mop_(
     const std::uint32_t rut_dim       = reuse_a ? ct_dim : rt_dim; // reuse-dim
     constexpr int num_fidelity_phases = get_math_num_fidelity_phases(math_fidelity);
     constexpr bool high_fidelity      = math_fidelity != MathFidelity::LoFi;
+    // Throttled: the MVMULs that are not replayed, as in matmul_configure_mop_throttled
+    [[maybe_unused]] constexpr std::uint16_t last_row = MATMUL_THROTTLED_LAST_DEST_ROW<THROTTLE_LEVEL>;
+    [[maybe_unused]] constexpr auto keep              = hal::fpu::SourceRelease::None;
 
     // Compute replay buffer length based on tile dimensions (same logic as in matmul_configure_mop_custom).
     // For 16x32 tiny tiles this is the shorter face-row-confined length (must match what was recorded at init).
@@ -447,15 +373,15 @@ inline void _llk_math_matmul_no_mop_(
                                 hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>(); // inner loop continuation
+                                    hal_lib::matmul_mvmul<MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>, keep, last_row>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<MATMUL_THROTTLED_HALF_MOD, keep, last_row>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, keep, last_row>(); // last inner, last outer
                                 }
                             }
                         }
@@ -477,11 +403,11 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+                                hal_lib::matmul_mvmul<MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>, keep, last_row>();
                             }
                             else
                             {
-                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
+                                hal_lib::matmul_mvmul<MATMUL_THROTTLED_HALF_MOD, keep, last_row>();
                             }
                         }
                         for (std::uint32_t inner = 0; inner < 2; inner++)
@@ -489,11 +415,11 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod2>();
+                                hal_lib::matmul_mvmul<MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>, keep, last_row>();
                             }
                             else
                             {
-                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5>(reuse_a);
+                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5, last_row>(reuse_a);
                             }
                         }
                     }
@@ -511,15 +437,15 @@ inline void _llk_math_matmul_no_mop_(
                                 hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                                 if (inner < 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>(); // inner loop continuation
+                                    hal_lib::matmul_mvmul<MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>, keep, last_row>(); // inner loop continuation
                                 }
                                 else if (phase < num_fidelity_phases - 1)
                                 {
-                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5>(); // last inner, not last outer
+                                    hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod5, keep, last_row>(); // last inner, not last outer
                                 }
                                 else
                                 {
-                                    hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod6>(reuse_a); // last inner, last outer
+                                    hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod6, last_row>(reuse_a); // last inner, last outer
                                 }
                             }
                         }
@@ -532,11 +458,11 @@ inline void _llk_math_matmul_no_mop_(
                             hal::replay::run(hal::replay::BufferRange {ckernel::math::replay_buf_offset, replay_buf_len});
                             if (inner < 1)
                             {
-                                hal_lib::matmul_mvmul<hal::AddressModifier::AddrMod4>();
+                                hal_lib::matmul_mvmul<MATMUL_THROTTLED_LOOP_MOD<THROTTLE_LEVEL>, keep, last_row>();
                             }
                             else
                             {
-                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5>(reuse_a);
+                                hal_lib::no_mop_mvmul_release<hal::AddressModifier::AddrMod5, last_row>(reuse_a);
                             }
                         }
                     }
