@@ -469,11 +469,10 @@ def import_tracy_op_logs(
                             assert "device_id" in opData
                             deviceID = int(opData["device_id"])
                             opHash = int(opData["op_hash"])
-                            if deviceID in cached_ops:
-                                cached_ops[deviceID][opHash] = opData.copy()
-                            else:
-                                cached_ops[deviceID] = {opHash: opData.copy()}
-                            del cached_ops[deviceID][opHash]["global_call_count"]
+                            # Old captures have no metadata hash and use one entry per program.
+                            cache_key = (deviceID, opHash, opData.get("op_metadata_hash"))
+                            cached_ops[cache_key] = opData.copy()
+                            del cached_ops[cache_key]["global_call_count"]
                             if deviceID in traceIDs:
                                 opData["metal_trace_id"] = traceIDs[deviceID]
                     else:  # cached device op
@@ -484,13 +483,15 @@ def import_tracy_op_logs(
                         programCacheHitStr = opDataList[3].strip()
                         programCacheHit = programCacheHitStr in ("1", "true", "True")
                         opID = int(opDataList[4])
-                        if deviceID not in cached_ops or opHash not in cached_ops[deviceID]:
+                        metadata_hash = int(opDataList[5]) if len(opDataList) > 5 else None
+                        cache_key = (deviceID, opHash, metadata_hash)
+                        if cache_key not in cached_ops:
                             logger.warning(
                                 f"Skipping cached op reference with no prior data "
-                                f"(device_id={deviceID}, op_hash={opHash})"
+                                f"(device_id={deviceID}, op_hash={opHash}, op_metadata_hash={metadata_hash})"
                             )
                             continue
-                        opData = cached_ops[deviceID][opHash].copy()
+                        opData = cached_ops[cache_key].copy()
                         opData["global_call_count"] = opID
                         opData["program_cache_hit"] = programCacheHit
                         opData["metal_trace_id"] = None
