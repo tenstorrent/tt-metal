@@ -363,6 +363,23 @@ void bind_disaggregation_api(nb::module_& mod) {
             nb::arg("node_id"),
             "Check if a FabricNodeId has a registered host mapping.")
 
+        .def(
+            "add_restore_replica",
+            &KvChunkAddressTable::add_restore_replica,
+            nb::arg("config_id"),
+            nb::arg("first_layer"),
+            nb::arg("locations"),
+            "Attach prefill-only KV restore destinations.")
+        .def(
+            "restore_replicas",
+            [](const KvChunkAddressTable& table) {
+                nb::list out;
+                for (const auto& replica : table.restore_replicas()) {
+                    out.append(nb::make_tuple(replica.config_id, replica.first_layer, *replica.locations));
+                }
+                return out;
+            })
+
         // Properties
         .def(
             "config",

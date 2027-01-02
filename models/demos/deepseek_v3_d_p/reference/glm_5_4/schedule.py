@@ -51,6 +51,28 @@ def pass_schedule(config):
     )
 
 
+@dataclass(frozen=True)
+class MigrationLayers:
+    """Dense physical rows in each cache, in storage order, mapped to schedule positions."""
+
+    mla: tuple[int, ...]
+    index: tuple[int, ...]
+    window: tuple[int, ...]
+
+
+def migration_layers(config, *, mtp_levels: int = 0) -> MigrationLayers:
+    if loop_count(config) != 2:
+        raise ValueError("GLM-5.4 window migration requires exactly two passes")
+    steps = pass_schedule(config).passes
+    # The shared predictor adds one physical MLA and index row after all trunk passes.
+    mtp = tuple(range(len(steps), len(steps) + mtp_levels))
+    return MigrationLayers(
+        mla=tuple(p for p, (_, k) in enumerate(steps) if k != 2) + mtp,
+        index=tuple(p for p, (layer, k) in enumerate(steps) if k != 2 and config.indexer_types[layer] == "full") + mtp,
+        window=tuple(p for p, (_, k) in enumerate(steps) if k == 2),
+    )
+
+
 def runs_later_loop_pass(loop_passes) -> bool:
     """A stage running a later loop pass uses the shared workspace. None selects every pass."""
     return loop_passes is None or any(p >= 2 for p in loop_passes)

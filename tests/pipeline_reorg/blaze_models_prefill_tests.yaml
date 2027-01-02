@@ -79,7 +79,7 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B) KV cache table accuracy"
+- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B, GLM-5.4-744B) KV cache table accuracy"
   fabric_profile: torus_xy
   cmd: |
     mpirun --bind-to none --pernode --tag-output bash -lc '
@@ -92,9 +92,11 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_glm53_tp_sharded_kv_cache_mock -k "8x4 and line and seq5k" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_dflash_kv_cache_mock -k "seq5k and 1user and 2layers" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_kimi_k3_kv_cache_table -vvv --tb=short
+      # GLM tables of every pipeline stage, on a mock Galaxy.
+      TT_METAL_MOCK_CLUSTER_DESC_PATH=tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py -k test_glm5 -vvv --tb=short
     '
   test_type: kv_cache_table
-  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, kv_cache]
+  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, glm_5_4, kv_cache]
   test_group: module
   skus:
     bh_sc1:
@@ -148,7 +150,7 @@
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kv_cache_allocation.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_kda_migration_stages.py \
           models/demos/deepseek_v3_d_p/tests/kimi_k3/test_transformer_depth.py::test_topk_recall_counts_each_trace_key_once \
-          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py \
+          models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py --deselect models/demos/deepseek_v3_d_p/tests/test_kv_chunk_table.py::test_glm5 \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_index_key_basis_follows_the_model_config \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_chunked_reference_cache \
           models/demos/deepseek_v3_d_p/tests/sparse_mla/test_sparse_mla_cache.py::test_indexer_precision_rejects_bf16_compute_with_bfp_keys \

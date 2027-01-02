@@ -26,6 +26,7 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN, MediaRef, PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers, pass_schedule
 from models.demos.deepseek_v3_d_p.tt.glm54.mrope import ChunkRotaryTables, MediaGrid, MediaPositions
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
@@ -78,6 +79,95 @@ class TtGlm54Runtime(TtPrefillRuntime):
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
         return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
+
+    def kv_migration_stages(self, kv_caches: MlaKvCaches, first_layer_idx=None, num_my_layers=None):
+        from models.demos.common.prefill.runners.kv_bank_alignment import check_kv_bank_aligned
+        from models.demos.common.prefill.runners.migration import KvCacheStage, get_num_dram_banks
+        from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+        c = self.config
+        schedule = pass_schedule(self.hf_config)
+        first = 0 if first_layer_idx is None else first_layer_idx
+        count = len(schedule) if num_my_layers is None else num_my_layers
+        part = schedule.rank_slice(first, count)
+        if (
+            c.mtp_levels not in (0, 1)
+            or c.dflash_enabled
+            or count != self.model.num_layer_passes
+            or (part.first_layer, part.num_layers) != (c.first_layer_idx, c.num_layers)
+        ):
+            raise ValueError(
+                "GLM-5.4 migration requires the complete trunk, at most one computed MTP level and no DFlash"
+            )
+
+        storage = kv_caches.kvpe.storage
+        window = self.model.sliding_window_cache
+        if kv_caches.kvpe.format != MlaKvCacheFormat.SCALED_FP8:
+            raise ValueError("GLM-5.4 migration requires scaled FP8")
+        check_kv_bank_aligned(c.max_seq_len, storage.shape[-2], get_num_dram_banks(self.mesh_device))
+        if part.loop_passes == (2,):
+            # G2's Bank A is a copy. Its empty ranges start just past G1 in each dense cache.
+            end = part.first_layer + part.num_layers
+            if storage.shape[0] != c.cache_num_users * part.num_layers:
+                raise ValueError("Bank A allocation must contain all loop layers for every cache slot")
+            stages = [
+                KvCacheStage(storage.buffer_address(), end, 0),
+                KvCacheStage(0, full_indexer_rank(self.hf_config, end), 0),
+            ]
+        else:
+            if kv_caches.index is None:
+                raise ValueError("GLM-5.4 migration requires the index cache on every MLA owner")
+            stages = super().kv_migration_stages(kv_caches)
+        stages.append(
+            KvCacheStage(window.saved_kv.buffer_address(), 0, window.layout.layers)
+            if window is not None
+            else KvCacheStage(0, 0, 0)
+        )
+        return stages
+
+    def _window_layout(self):
+        from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+
+        c = self.config
+        return SlidingWindowLayout.from_config(
+            self.hf_config, c.num_users, c.chunk_size, c.mesh_shape[0] * c.mesh_shape[1]
+        )
+
+    def build_kv_chunk_table(
+        self, kv_caches: MlaKvCaches, path: str, *, first_layer_idx=0, num_my_layers=None, stage_layouts=None
+    ) -> str:
+        from models.demos.common.prefill.runners.migration import allgather_kv_stage_layouts
+        from models.demos.deepseek_v3_d_p.tt.runners.kv_chunk_table import build_and_serialize_kv_chunk_table
+        from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import mtp_alias_rows
+
+        if stage_layouts is None:
+            stages = self.kv_migration_stages(kv_caches, first_layer_idx, num_my_layers)
+            stage_layouts = allgather_kv_stage_layouts(self.mesh_device, stages, self.config.mesh_shape)
+        mla, index, windows = stage_layouts
+        layers = migration_layers(self.hf_config, mtp_levels=self.config.mtp_levels)
+        owners = [s for s in windows if s["count"]]
+        if len(owners) != 1 or owners[0]["first_layer"] != 0 or owners[0]["count"] != len(layers.window):
+            raise ValueError("Expected exactly one owner of all GLM-5.4 window snapshots")
+        replica = None
+        if len(mla) > 1:
+            # The same host owns the pass-2 snapshots and a private copy of pass-1 MLA.
+            bank_a = [stage for stage in mla if stage["rank"] == owners[0]["rank"]]
+            if len(bank_a) != 1 or bank_a[0]["count"] or not bank_a[0]["base_addr"]:
+                raise ValueError("Missing private Bank A location for the pass-2 owner")
+            replica = dict(bank_a[0], first_layer=self.hf_config.loop_first_layer, count=len(layers.window))
+        # Decode's MTP levels past level 1 read level 1's rows, published after the last trunk pass.
+        level1 = len(layers.mla) + len(layers.window) - self.config.mtp_levels
+        aliases = mtp_alias_rows(level1, self.config.mtp_levels, self.config.mtp_ack_levels)
+        return build_and_serialize_kv_chunk_table(
+            **self._kv_table_args(kv_caches, path),
+            stage_layouts=[mla, index],
+            layer_rows=layers.mla,
+            index_layer_ids=layers.index,
+            kvpe_alias_rows=aliases or None,
+            window_snapshot=(self._window_layout(), layers.window, owners[0]),
+            kvpe_restore_stage=replica,
+        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""

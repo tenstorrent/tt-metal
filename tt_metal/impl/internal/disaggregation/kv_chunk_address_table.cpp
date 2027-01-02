@@ -20,6 +20,44 @@
 
 namespace tt::tt_metal::internal::disaggregation {
 
+void KvChunkAddressTable::add_restore_replica(uint32_t config_id, uint32_t first_layer, KvChunkAddressTable locations) {
+    const auto& primary = config(config_id);
+    TT_FATAL(
+        locations.num_configs() == 1 && locations.restore_replicas().empty(),
+        "A restore replica needs one config and no replicas of its own, got {} configs and {} replicas",
+        locations.num_configs(),
+        locations.restore_replicas().size());
+    const auto& replica = locations.config();
+    TT_FATAL(
+        primary.tensor_type == KvChunkTensorType::Kv && replica.tensor_type == KvChunkTensorType::Kv,
+        "Restore replicas hold only KV, config {} or its replica does not",
+        config_id);
+    TT_FATAL(
+        replica.num_layers > 0 && first_layer < primary.num_layers &&
+            replica.num_layers <= primary.num_layers - first_layer,
+        "Restore replica of {} layers from layer {} does not fit config {} with {} layers",
+        replica.num_layers,
+        first_layer,
+        config_id,
+        primary.num_layers);
+    TT_FATAL(
+        replica.num_slots == primary.num_slots && replica.chunk_n_tokens == primary.chunk_n_tokens &&
+            replica.chunk_size_bytes == primary.chunk_size_bytes &&
+            replica.max_sequence_length == primary.max_sequence_length,
+        "Restore replica and config {} differ (replica vs config): slots {} vs {}, chunk tokens {} vs {}, chunk bytes "
+        "{} vs {}, sequence length {} vs {}",
+        config_id,
+        replica.num_slots,
+        primary.num_slots,
+        replica.chunk_n_tokens,
+        primary.chunk_n_tokens,
+        replica.chunk_size_bytes,
+        primary.chunk_size_bytes,
+        replica.max_sequence_length,
+        primary.max_sequence_length);
+    restore_replicas_.push_back({config_id, first_layer, std::make_shared<KvChunkAddressTable>(std::move(locations))});
+}
+
 namespace {
 
 tt::tt_metal::IDevice* resolve_device(const tt::tt_fabric::FabricNodeId& node_id) {

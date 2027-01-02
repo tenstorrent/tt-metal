@@ -185,7 +185,7 @@ class MigrationDriver:
         # DFlash context caches occupy semantic rows after the target's layers.
         # The published table, shared with decode, is authoritative for that extent;
         # NUM_LAYERS alone omits every draft cache even when its configs are exported.
-        num_layers = self.num_layers
+        num_layers = self.num_layers + producer.MTP_DECODE_LEVELS
         if kv_table is not None:
             for config_id in range(kv_table.num_configs()):
                 if kv_table.config_name(config_id).startswith("dflash_"):
@@ -341,6 +341,13 @@ def _cache_plan(table, migrated_layers) -> list:
                 f"a prefix cache looks like a compacted one from here"
             )
 
+        # The adapter maps the trunk. All decode levels read MLA, only computed levels own index rows.
+        if rows is not None and producer.MTP_LEVELS and (cfg_id == 0 or is_index):
+            levels = producer.MTP_LEVELS if is_index else producer.MTP_DECODE_LEVELS
+            if n_rows < num_layers + levels:
+                raise ValueError(f"Config {cfg_id} lacks the requested MTP rows")
+            rows.update({layer: layer for layer in range(num_layers, num_layers + levels)})
+
         head_dim = head_dim_hook(cfg_id) if head_dim_hook is not None else None
         if head_dim is None and cfg_id == 0 and hasattr(mc, "KV_LORA_RANK") and hasattr(mc, "QK_ROPE_HEAD_DIM"):
             head_dim = mc.KV_LORA_RANK + mc.QK_ROPE_HEAD_DIM
@@ -398,7 +405,8 @@ def _dump_src_kv(dump_dir: str, table, stats, slot_traces: dict, layers) -> None
         return
 
     tokens_per_block = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
-    wanted = set(layers) if layers else set(range(producer.NUM_LAYERS))
+    num_layers = producer.NUM_LAYERS + producer.MTP_DECODE_LEVELS
+    wanted = set(layers) if layers else set(range(num_layers))
     base_dir = os.path.abspath(os.path.expanduser(dump_dir))
     os.makedirs(base_dir, exist_ok=True)
 
@@ -442,23 +450,34 @@ def _dump_src_kv(dump_dir: str, table, stats, slot_traces: dict, layers) -> None
             continue
         read_len = ((real_len + tokens_per_block - 1) // tokens_per_block) * tokens_per_block
 
-        refs = {}
+        refs, remote = {}, set()
         for cfg_id, selected, head_dim in dumpable:
-            per_layer = [None] * producer.NUM_LAYERS
+            per_layer = [None] * num_layers
             for layer, row in sorted(selected.items()):
                 if table.lookup(row, 0, slot_id, cfg_id).size_bytes == 0:
                     continue
+                locs = [table.lookup(row, pos, slot_id, cfg_id) for pos in range(0, read_len, tokens_per_block)]
+                try:
+                    unique_ids = [
+                        producer._resolve_unique_id(
+                            table.get_device_group(loc.device_group_index).fabric_node_ids, device_map
+                        )
+                        for loc in locs
+                    ]
+                except KeyError:
+                    remote.add(layer)
+                    continue
                 decoded_rows = []
-                for pos in range(0, read_len, tokens_per_block):
-                    loc = table.lookup(row, pos, slot_id, cfg_id)
-                    unique_id = producer._resolve_unique_id(
-                        table.get_device_group(loc.device_group_index).fabric_node_ids, device_map
-                    )
+                for unique_id, loc in zip(unique_ids, locs):
                     raw = ttnn.experimental.disaggregation.read_dram_umd(unique_id, loc.noc_addr, loc.size_bytes)
                     decoded_rows.append(producer._decode_kv_chunk(raw, head_dim))
                 device_kv = torch.cat(decoded_rows, dim=0)[:real_len]
                 per_layer[layer] = device_kv.unsqueeze(0).unsqueeze(0)
             refs[cfg_id] = per_layer
+        if remote:
+            logger.warning(
+                f"[migration_driver] src-KV dump: slot {slot_id} layer(s) {sorted(remote)} are on another host; left None."
+            )
 
         out = os.path.abspath(os.path.join(base_dir, f"src_slot{int(slot_id)}.pt"))
         if not out.startswith(base_dir + os.sep):
@@ -488,7 +507,14 @@ def _verify_dst_vs_src_bytes(
             continue
         picked = sorted((l, r) for l, r in rows.items() if not layers or l in set(layers))
         if picked:
-            checkable.append((entry["config_id"], picked))
+            checkable.append((table, entry["config_id"], picked, f"config {entry['config_id']}"))
+    # The private copies prefill continues from: a slot copy must fill the destination's too.
+    for cfg_id, first, copies in table.restore_replicas():
+        held = range(first, first + int(copies.config().num_layers))
+        for _, primary_id, picked, _ in list(checkable):
+            private = [(layer, row - first) for layer, row in picked if row in held]
+            if primary_id == cfg_id and private:
+                checkable.append((copies, 0, private, f"config {cfg_id} private copy"))
     if not checkable:
         logger.error(
             "[migration_driver] verify bytes: no cache has an addressable axis (see the plan above), so "
@@ -498,8 +524,8 @@ def _verify_dst_vs_src_bytes(
 
     failures, checked, skipped, unpublished, tail_tokens = [], 0, 0, 0, 0
     for src, dst, real_len in triples:
-        for cfg_id, picked in checkable:
-            tcfg = table.config() if cfg_id == 0 else table.config(cfg_id)
+        for view, cfg_id, picked, label in checkable:
+            tcfg = view.config() if cfg_id == 0 else view.config(cfg_id)
             stride = int(tcfg.chunk_n_tokens)
             # Compare the positions _issue requested for each layer: [0, real_len) on a token cache, the
             # whole synthetic window on Kimi-K3's KDA configs (a Snapshot, moved whole).
@@ -512,25 +538,25 @@ def _verify_dst_vs_src_bytes(
                 spans[layer] = (int(pos_start), n_full)
             reads = sum((end - start) // stride for start, end in spans.values())
             logger.info(
-                f"[migration_driver] verify bytes: slot {src} -> {dst} config {cfg_id}: "
+                f"[migration_driver] verify bytes: slot {src} -> {dst} {label}: "
                 f"{len(picked)} layer(s), {reads} chunk(s) of {stride} position(s) = {2 * reads} UMD read(s)"
             )
             for layer, row in picked:
                 pos_start, n_full = spans[layer]
                 mismatches_in_layer = 0
                 for pos in range(pos_start, n_full, stride):
-                    src_loc = table.lookup(row, pos, src, cfg_id)
-                    dst_loc = table.lookup(row, pos, dst, cfg_id)
+                    src_loc = view.lookup(row, pos, src, cfg_id)
+                    dst_loc = view.lookup(row, pos, dst, cfg_id)
                     if src_loc.size_bytes == 0 and dst_loc.size_bytes == 0:
                         # Unpublished row (e.g. M3 index_k on a dense layer): nothing migrates there.
                         unpublished += 1
                         continue
                     try:
                         src_uid = producer._resolve_unique_id(
-                            table.get_device_group(src_loc.device_group_index).fabric_node_ids, device_map
+                            view.get_device_group(src_loc.device_group_index).fabric_node_ids, device_map
                         )
                         dst_uid = producer._resolve_unique_id(
-                            table.get_device_group(dst_loc.device_group_index).fabric_node_ids, device_map
+                            view.get_device_group(dst_loc.device_group_index).fabric_node_ids, device_map
                         )
                     except KeyError:
                         skipped += 1
@@ -542,12 +568,12 @@ def _verify_dst_vs_src_bytes(
                     if bytes(src_raw) != bytes(dst_raw):
                         mismatches_in_layer += 1
                         if len(failures) < max_report:
-                            failures.append((src, dst, cfg_id, layer, pos))
+                            failures.append((src, dst, label, layer, pos))
                         elif len(failures) == max_report:
                             failures.append(None)
                 if mismatches_in_layer:
                     logger.error(
-                        f"[migration_driver] verify bytes: slot {src} -> {dst} config {cfg_id} layer {layer}: "
+                        f"[migration_driver] verify bytes: slot {src} -> {dst} {label} layer {layer}: "
                         f"{mismatches_in_layer} chunk(s) differ"
                     )
 
@@ -569,7 +595,7 @@ def _verify_dst_vs_src_bytes(
     if failures:
         shown = [f for f in failures if f is not None]
         more = " (and more)" if any(f is None for f in failures) else ""
-        detail = "; ".join(f"slot{s}->slot{d} cfg{c} layer{l} pos{p}" for s, d, c, l, p in shown)
+        detail = "; ".join(f"slot{s}->slot{d} {c} layer{l} pos{p}" for s, d, c, l, p in shown)
         logger.error(f"[migration_driver] verify bytes FAILED: dst != src at {detail}{more}")
         return False
     if not checked:

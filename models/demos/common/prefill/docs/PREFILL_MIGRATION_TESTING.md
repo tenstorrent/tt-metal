@@ -305,6 +305,21 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
+**GLM-5.4** exports its table only with migration on or `PREFILL_MIGRATION_EXPORT_TO_FILE=1`, from one or four 8×4
+stages. Use `PREFILL_PRODUCER_CHECK_PCC=0` and `--verify-migration=dst-bytes`: GLM-5.3's golden does not cover the second
+pass over the looped layers 26–53. Decode must use the same row numbers:
+
+| Rows | Contents | Config |
+|---|---|---|
+| 0–53, 82–105 | MLA and index of layers 0–53 (first pass) and 54–77 | `00`, `01` |
+| 54–81 | Saved windows of layers 26–53 (second pass), 128 tokens each | `02` |
+| 106 up to 112 | MTP, one row per decode level, all pointing at row 106's KV | `00`, and `01` for row 106 |
+
+On four stages, continuing prefill on a restored or copied slot also needs the third stage's private copy of the
+first-pass KV, listed in `restore_replicas`. A KV Manager without support for it (tenstorrent/tt-d-gen#3745) ignores it
+silently, and the logits are wrong. Set `KV_MANAGER_REQUIRED_RESTORE=0,26,28,2,54` on all four prefill KV Managers, so
+that one with support refuses a table without the copies.
+
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
 skipped as described below.

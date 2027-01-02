@@ -13,8 +13,10 @@
 * Media (``supports_media``, traced ``supports_traced_media``): the first rank splices image rows from the media
   embedding store over the token embeddings (``TtGlm54Transformer.forward``). The rows are GLM-5.4's vision tower's
   (``glm53_flash/multimodal/media.py``).
-* Not supported yet: a packed forward (the loop runs per chunk) and KV migration (the decode handoff of a looped model
-  is deferred, Q2.3; ``prefill_runner`` builds no chunk table for a looped model).
+* The SC1 and SC4 shared-window trunks can export MLA, index and window caches in pass order.
+  Keep the runtime with its cache. Rebuilding it loses window history unless a snapshot
+  is restored. A rewind past overwritten rows also requires a snapshot at the new start.
+  Packed forwards remain unsupported.
 """
 
 from __future__ import annotations
@@ -131,6 +133,38 @@ class GLM54Adapter(GLM53Adapter):
 
         return pass_schedule(self.config_builder())
 
+    def validate_migration_placement(self, split: list[tuple[int, int]], layout, mesh_shape: tuple) -> None:
+        """Check the whole split on every rank before opening devices or gathering cache addresses."""
+        schedule = self.pipeline_schedule()
+        # SC4 places the prelude, each whole loop pass and the coda on separate stages.
+        cuts = sorted({0, len(schedule), *(edge for pass_range in schedule.pass_ranges() for edge in pass_range)})
+        sc4 = [(start, end - start) for start, end in zip(cuts, cuts[1:])]
+        if not layout.is_single_host or tuple(mesh_shape) != (8, 4) or split not in ([(0, len(schedule))], sc4):
+            raise ValueError("GLM-5.4 migration requires the complete SC1 or SC4 trunk on single-host 8x4 stages")
+
+    def cache_kind(self, config_id: int) -> str:
+        return "window" if config_id == 2 else super().cache_kind(config_id)
+
+    @cached_property
+    def _migration_geometry(self) -> tuple:
+        """The pass positions each cache holds, and the length of a saved window."""
+        from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import migration_layers
+
+        config = self.load_hf_config()
+        return migration_layers(config), config.loop_window_size
+
+    def cache_layer_rows(self, config_id: int, num_layers: int) -> dict[int, int]:
+        if config_id not in (0, 1, 2):
+            return {}
+        layers, _ = self._migration_geometry
+        if num_layers != len(layers.mla) + len(layers.window):
+            raise ValueError("GLM-5.4 migration requires the entire trunk")
+        return {p: p for p in (layers.mla, layers.index, layers.window)[config_id]}
+
+    def layer_position_range(self, layer_idx: int, real_len: int) -> tuple[int, int]:
+        layers, window = self._migration_geometry
+        return 0, window if layer_idx in layers.window else real_len
+
     def layer_split_boundaries(self, num_layers: int) -> set:
         """Rank starts in pass positions: any but inside a loop pass."""
         schedule = self.pipeline_schedule()
@@ -179,7 +213,8 @@ class GLM54Adapter(GLM53Adapter):
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params) -> MlaKvCaches:
         """GLM-5.3's caches, sized for the stage: a stage running the loop only in passes >= 2 (G2) has no indexer,
-        so no index cache; its KVPE cache holds the loop layers' pass-1 KV copy (bank A), never migrated."""
+        so no index cache; its KVPE cache holds the loop layers' pass-1 KV copy (bank A), exported only as a
+        prefill restore destination, never to decode."""
         from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import runs_only_later_loop_passes, stage_config
 
         if runs_only_later_loop_passes(params.loop_passes):
@@ -192,7 +227,7 @@ class GLM54Adapter(GLM53Adapter):
 
     def kv_cache_slot_rows(self, hf_config, params) -> tuple[int, bool]:
         """SC1 shares one Bank A across both passes. Check its alignment at export.
-        A pass-2-only stage never publishes its local Bank A copy.
+        A pass-2-only stage exports its Bank A copy only as a restore replica.
         """
         from models.demos.deepseek_v3_d_p.tt.glm54.transformer import stage_pass2_layers
 
