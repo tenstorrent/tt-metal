@@ -7,11 +7,12 @@
 #include "tt-metalium/vocabulary/core_coord.hpp"
 #include "tt-metalium/vocabulary/shape.hpp"
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
-#include <map>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace ttnn::operations::experimental::matmul_decode {
@@ -20,7 +21,7 @@ using namespace tt;
 using namespace tt::tt_metal;
 
 // Batched width-sharded: weights folded along batch and N; block-diagonal, no cross-core reduction.
-ProgramDescriptor MatmulDecodeDeviceOperation::BatchedWidthSharded::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MatmulDecodeDeviceOperation::BatchedWidthSharded::create_program_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value) {
@@ -38,10 +39,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::BatchedWidthSharded::create_descr
     const uint32_t in0_tile_size = inputA_tile.get_tile_size(in0_data_format);
     const uint32_t in1_tile_size = inputB_tile.get_tile_size(in1_data_format);
     const uint32_t out_tile_size = output_tile.get_tile_size(out_data_format);
-
-    const TileDescriptor in0_tile_desc{inputA_tile};
-    const TileDescriptor in1_tile_desc{inputB_tile};
-    const TileDescriptor out_tile_desc{output_tile};
 
     const uint32_t inputA_tile_height = inputA_tile.get_height();
     const uint32_t inputA_tile_width = inputA_tile.get_width();
@@ -113,9 +110,6 @@ ProgramDescriptor MatmulDecodeDeviceOperation::BatchedWidthSharded::create_descr
         b_blocks * n_blocks,
         num_B_cores);
 
-    const auto all_compute_cores = inputA_core_range_set.merge(inputB_core_range_set);
-    const auto all_compute_cores_with_bbox = tt::tt_metal::CoreRangeSet(all_compute_cores.bounding_box());
-
     log_debug(
         tt::LogOp,
         "MatmulDecode(batched): batch={}, b_blocks={}, n_blocks={}, Bc={}, Nc={}, M_tiles={}, K_tiles={}, "
@@ -130,157 +124,130 @@ ProgramDescriptor MatmulDecodeDeviceOperation::BatchedWidthSharded::create_descr
         Nc_tiles,
         num_B_cores);
 
-    MeshDevice* device = input_tensor_a.device();
     const uint32_t N_tiles = div_up(operation_attributes.N, tt::constants::TILE_WIDTH);
-
-    ProgramDescriptor desc;
-
-    constexpr uint32_t in0_cb_index = CBIndex::c_0;       // this core's A slice (gather source)
-    constexpr uint32_t in1_cb_index = CBIndex::c_1;       // this core's weight block (resident)
-    constexpr uint32_t out_cb_index = CBIndex::c_2;       // this core's output block (compute -> writer)
-    constexpr uint32_t full_in0_cb_index = CBIndex::c_3;  // gathered full A
 
     const uint32_t out_block_num_tiles = Bc * M_tiles * Nc_tiles;
     const uint32_t full_in0_num_tiles = Bc * M_tiles * K_tiles;
-    const uint32_t a_shard_tiles = batch * M_tiles * inA_K_tiles_per_core;
     const uint32_t block_slice_tiles = Bc * M_tiles * inA_K_tiles_per_core;
     const uint32_t in1_num_tiles = b_shard_K_tiles * Nc_tiles;
-
-    const std::vector<CoreCoord> b_cores = corerange_to_cores(inputB_core_range_set, std::nullopt, true);
-    std::vector<CoreRange> b_core_ranges;
-    b_core_ranges.reserve(b_cores.size());
-    for (const auto& core : b_cores) {
-        b_core_ranges.emplace_back(core, core);
-    }
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = a_shard_tiles * in0_tile_size,
-        .core_ranges = all_compute_cores_with_bbox,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-        .buffer = input_tensor_a.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = in1_num_tiles * in1_tile_size,
-        .core_ranges = inputB_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = in1_cb_index,
-            .data_format = in1_data_format,
-            .page_size = in1_tile_size,
-            .tile = in1_tile_desc,
-        }}},
-        .buffer = input_tensor_b.buffer(),
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = out_block_num_tiles * out_tile_size,
-        .core_ranges = inputB_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = out_cb_index,
-            .data_format = out_data_format,
-            .page_size = out_tile_size,
-            .tile = out_tile_desc,
-        }}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = full_in0_num_tiles * in0_tile_size,
-        .core_ranges = inputB_core_range_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = full_in0_cb_index,
-            .data_format = in0_data_format,
-            .page_size = in0_tile_size,
-            .tile = in0_tile_desc,
-        }}},
-    });
-
     const uint32_t num_senders = inputA_core_range_set.num_cores();
-    const std::vector<CoreCoord> sender_cores = corerange_to_cores(inputA_core_range_set, std::nullopt, true);
-    std::vector<uint32_t> sender_phys_coords;
-    sender_phys_coords.reserve(2 * num_senders);
-    for (const auto& sender : sender_cores) {
-        const CoreCoord phys = device->worker_core_from_logical_core(sender);
-        sender_phys_coords.push_back(static_cast<uint32_t>(phys.x));
-        sender_phys_coords.push_back(static_cast<uint32_t>(phys.y));
-    }
 
-    KernelDescriptor reader_kernel_desc;
-    reader_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/dataflow/"
-        "reader_batched_width_sharded.cpp";
-    reader_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_kernel_desc.core_ranges = CoreRangeSet(b_core_ranges);
-    reader_kernel_desc.compile_time_args = {
-        in0_cb_index,
-        full_in0_cb_index,
-        block_slice_tiles,
-        in0_tile_size,
-        num_senders,
-        in1_cb_index,
-        in1_num_tiles,
-    };
-    reader_kernel_desc.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_1,
-        .noc = NOC::NOC_1,
-    };
-    reader_kernel_desc.runtime_args.reserve(b_cores.size());
-    for (uint32_t idx = 0; idx < b_cores.size(); idx++) {
-        const uint32_t b_idx = idx / n_blocks;
-        KernelDescriptor::CoreRuntimeArgs args;
-        args.reserve(1 + sender_phys_coords.size());
-        args.push_back(b_idx);
-        args.insert(args.end(), sender_phys_coords.begin(), sender_phys_coords.end());
-        reader_kernel_desc.runtime_args.emplace_back(b_cores[idx], std::move(args));
-    }
-    desc.kernels.push_back(std::move(reader_kernel_desc));
+    const TensorParamName INPUT_A{"input_a"};
+    const TensorParamName INPUT_B{"input_b"};
+    const TensorParamName OUTPUT{"output"};
+    const DFBSpecName IN1{"in1"};            // this core's weight block (resident)
+    const DFBSpecName OUT{"out"};            // this core's output block (compute -> writer)
+    const DFBSpecName FULL_IN0{"full_in0"};  // gathered full A
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName WRITER{"writer"};
+    const KernelSpecName COMPUTE{"compute"};
+    const std::string kernel_dir = "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/";
 
-    KernelDescriptor writer_kernel_desc;
-    writer_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/dataflow/"
-        "writer_batched_width_sharded.cpp";
-    writer_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_kernel_desc.core_ranges = CoreRangeSet(b_core_ranges);
-    writer_kernel_desc.compile_time_args = {
-        out_cb_index,
-        Bc,
-        M_tiles,
-        Nc_tiles,
-        N_tiles,
+    ProgramSpec spec;
+    spec.name = "matmul_decode_batched_width_sharded";
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = INPUT_A, .spec = input_tensor_a.tensor_spec()},
+        TensorParameter{.unique_id = INPUT_B, .spec = input_tensor_b.tensor_spec()},
+        TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()},
     };
-    TensorAccessorArgs(output_tensor.buffer()).append_to(writer_kernel_desc.compile_time_args);
-    writer_kernel_desc.config = DataMovementConfigDescriptor{
-        .processor = DataMovementProcessor::RISCV_0,
-        .noc = NOC::NOC_0,
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = IN1,
+            .entry_size = in1_tile_size,
+            .num_entries = in1_num_tiles,
+            .data_format_metadata = in1_data_format,
+            .tile_format_metadata = inputB_tile,
+            .borrowed_from = INPUT_B,
+        },
+        DataflowBufferSpec{
+            .unique_id = OUT,
+            .entry_size = out_tile_size,
+            .num_entries = out_block_num_tiles,
+            .data_format_metadata = out_data_format,
+            .tile_format_metadata = output_tile,
+        },
+        DataflowBufferSpec{
+            .unique_id = FULL_IN0,
+            .entry_size = in0_tile_size,
+            .num_entries = full_in0_num_tiles,
+            .data_format_metadata = in0_data_format,
+            .tile_format_metadata = inputA_tile,
+        },
     };
+
+    // The reader gathers its batch block's rows of every A shard by shard id: the senders in K order.
+    KernelSpec reader{
+        .unique_id = READER,
+        .source = kernel_dir + "dataflow/reader_batched_width_sharded.cpp",
+        .dfb_bindings = {ProducerOf(IN1, "in1"), ProducerOf(FULL_IN0, "full_in0")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_A, .accessor_name = "in0"}},
+        .compile_time_args =
+            {{"block_slice_tiles", block_slice_tiles},
+             {"tile_size_bytes", in0_tile_size},
+             {"num_senders", num_senders},
+             {"in1_num_tiles", in1_num_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"b_idx"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1}},
+    };
+
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source = kernel_dir + "dataflow/writer_batched_width_sharded.cpp",
+        .dfb_bindings = {ConsumerOf(OUT, "out")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "out"}},
+        .compile_time_args = {{"Bc", Bc}, {"M_tiles", M_tiles}, {"Nc_tiles", Nc_tiles}, {"N_tiles", N_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"b_idx", "n_idx"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+    };
+
+    // Legacy compute kernels compile at -O3.
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source = kernel_dir + "compute/compute_batched_width_sharded.cpp",
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = {ConsumerOf(FULL_IN0, "full_in0"), ConsumerOf(IN1, "in1"), ProducerOf(OUT, "out")},
+        .compile_time_args =
+            {{"M_tiles", M_tiles},
+             {"K_tiles", K_tiles},
+             {"Nc_tiles", Nc_tiles},
+             {"Bc", Bc},
+             {"inA_K_tiles_per_core", inA_K_tiles_per_core}},
+        .hw_config = ComputeHardwareConfig{},
+    };
+
+    ProgramRunArgs run_args;
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+    const std::vector<CoreCoord> b_cores = corerange_to_cores(inputB_core_range_set, std::nullopt, true);
     for (uint32_t idx = 0; idx < b_cores.size(); idx++) {
         const uint32_t b_idx = idx / n_blocks;
         const uint32_t n_idx = idx % n_blocks;
-        writer_kernel_desc.emplace_runtime_args(
-            b_cores[idx], {output_tensor.buffer(), static_cast<uint32_t>(b_idx), static_cast<uint32_t>(n_idx)});
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, b_cores[idx], {{"b_idx", b_idx}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, b_cores[idx], {{"b_idx", b_idx}, {"n_idx", n_idx}});
     }
-    desc.kernels.push_back(std::move(writer_kernel_desc));
+    run_args.kernel_run_args.push_back(std::move(reader_run_args));
+    run_args.kernel_run_args.push_back(std::move(writer_run_args));
 
-    KernelDescriptor compute_kernel_desc;
-    compute_kernel_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/matmul_decode/device/kernels/compute/compute_batched_width_sharded.cpp";
-    compute_kernel_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_kernel_desc.core_ranges = CoreRangeSet(b_core_ranges);
-    compute_kernel_desc.compile_time_args = {
-        M_tiles,
-        K_tiles,
-        Nc_tiles,
-        Bc,
-        inA_K_tiles_per_core,
-    };
-    compute_kernel_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = MathFidelity::HiFi4,
-        .math_approx_mode = false,
-    };
-    desc.kernels.push_back(std::move(compute_kernel_desc));
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(writer));
+    spec.kernels.push_back(std::move(compute));
+    spec.work_units = {WorkUnitSpec{
+        .name = "matmul_decode_batched", .kernels = {READER, WRITER, COMPUTE}, .target_nodes = inputB_core_range_set}};
 
-    return desc;
+    run_args.tensor_args = {
+        {INPUT_A, input_tensor_a.mesh_tensor()},
+        {INPUT_B, input_tensor_b.mesh_tensor()},
+        {OUTPUT, output_tensor.mesh_tensor()},
+    };
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::matmul_decode
