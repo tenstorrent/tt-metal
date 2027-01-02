@@ -112,9 +112,8 @@ ProgramArtifacts ProdNcDeviceOperation::ProdNcProgramFactory::create_program_art
     ////////////////////////////////////////////////////////////////////////////
     //                      Compute hardware config (Style B)
     ////////////////////////////////////////////////////////////////////////////
-    // Enabling fp32 DEST accumulation for bf16 output forces the Wormhole HiFi3
-    // workaround below, which adversely affects the accuracy of the reduction.
-    const bool fp32_dest_acc_en = output.dtype() != DataType::BFLOAT16;
+    // The running product is kept in fp32 DEST for every dtype and rounded once at pack.
+    constexpr bool fp32_dest_acc_en = true;
     // On Wormhole B0, HiFi4 must not be combined with fp32_dest_acc_en due to a hardware bug
     // (see tenstorrent/tt-metal#38306); drop to HiFi3 only on that arch. Other architectures keep HiFi4.
     const bool needs_wh_fp32_workaround = fp32_dest_acc_en && arch == tt::ARCH::WORMHOLE_B0;
@@ -126,10 +125,9 @@ ProgramArtifacts ProdNcDeviceOperation::ProdNcProgramFactory::create_program_art
         .enable_32_bit_dest = fp32_dest_acc_en,
         .double_buffer_dest = true,  // legacy dst_full_sync_en = false -> !false
     };
-    // Compute consumes INPUT_DFB; with enable_32_bit_dest an explicit unpack mode is required for a
-    // Float32-formatted consumed DFB. Legacy set no unpack_to_dest_mode (default -> UnpackToSrc).
+    // Float32 input is unpacked straight to DEST; through SrcA it would lose 13 mantissa bits.
     if (in_cb_data_format == DataFormat::Float32) {
-        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToSrc});
+        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
     }
 
     ////////////////////////////////////////////////////////////////////////////
