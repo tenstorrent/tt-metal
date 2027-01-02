@@ -52,12 +52,13 @@ def _golden_function(input_tensor: ttnn.Tensor, scale=None, mask=None, *_, **__)
     import torch
 
     # The public API names these scale and mask and makes both optional.
+    output_dtype = input_tensor.dtype
     input_tensor = input_tensor.float()
     if scale is not None:
         input_tensor = input_tensor * scale
     if mask is not None:
         input_tensor = input_tensor + mask
-    return torch.softmax(input_tensor, dim=-1)
+    return torch.softmax(input_tensor, dim=-1).to(output_dtype)
 
 
 ttnn.attach_golden_function(
@@ -88,6 +89,7 @@ def _golden_function(
     residual_input_tensor=None,
     weight=None,
     bias=None,
+    dtype=None,
     **_,
 ):
     import torch
@@ -95,17 +97,24 @@ def _golden_function(
     if residual_input_tensor is not None:
         input_tensor += residual_input_tensor
 
+    output_torch_dtype = input_tensor.dtype
+    if dtype is not None and dtype not in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        output_torch_dtype = ttnn.ttnn_dtype_to_torch_dtype(dtype)
+    compute_dtype = torch.promote_types(input_tensor.dtype, output_torch_dtype)
+    input_tensor = input_tensor.to(compute_dtype)
+
     if weight is not None:
         if len(weight.shape) >= 2:
             weight = weight.squeeze()
-        weight = weight.to(input_tensor.dtype)
+        weight = weight.to(compute_dtype)
 
     if bias is not None:
         if len(bias.shape) >= 2:
             bias = bias.squeeze()
-        bias = bias.to(input_tensor.dtype)
+        bias = bias.to(compute_dtype)
 
-    return torch.nn.functional.layer_norm(input_tensor, (input_tensor.shape[-1],), weight, bias, eps=epsilon)
+    output = torch.nn.functional.layer_norm(input_tensor, (input_tensor.shape[-1],), weight, bias, eps=epsilon)
+    return golden_to_output_dtype(output, dtype)
 
 
 ttnn.attach_golden_function(ttnn.layer_norm, golden_function=_golden_function)
@@ -122,16 +131,15 @@ def _golden_function(
 ):
     import torch
 
+    output_dtype = input_tensor.dtype
     if residual_input_tensor is not None:
         input_tensor = input_tensor + residual_input_tensor
 
-    variance = input_tensor.to(torch.float32).pow(2).mean(-1, keepdim=True)
-    input_tensor = input_tensor * torch.rsqrt(variance + epsilon)
+    input_tensor = input_tensor.to(torch.float32)
+    variance = input_tensor.pow(2).mean(-1, keepdim=True)
+    normalized = input_tensor * torch.rsqrt(variance + epsilon)
 
-    if weight is not None and weight.dtype in [torch.float16, torch.bfloat16]:
-        input_tensor = input_tensor.to(weight.dtype)
-
-    return _apply_affine(input_tensor, weight, bias)
+    return _apply_affine(normalized, weight, bias).to(output_dtype)
 
 
 ttnn.attach_golden_function(ttnn.rms_norm, golden_function=_golden_function)
