@@ -224,7 +224,39 @@ HostTensor pad_impl(
         input_padded_shape = input_padded_shape.to_rank(2);
     }
 
-    auto pad = [&input_padded_shape, &output_padded_shape, &input_tensor_start, &pad_value_](
+    // The copy below has no bounds checks, so align the shapes on their trailing dimensions and check them first.
+    // An empty input copies nothing.
+    Shape aligned_output_shape;
+    Shape aligned_start;
+    if (input_padded_shape.volume() != 0) {
+        const auto rank = input_padded_shape.rank();
+        aligned_output_shape = output_padded_shape.to_rank(rank);
+        const auto start_rank = input_tensor_start.rank();
+        for (size_t i = rank; i < start_rank; i++) {
+            TT_FATAL(
+                input_tensor_start[i - rank] == 0,
+                "pad: input_tensor_start must be 0 on leading dims that the input does not have, got {} at dim {}",
+                input_tensor_start[i - rank],
+                i - rank);
+        }
+        ttsl::SmallVector<uint32_t> start(rank, 0);
+        for (size_t i = 0; i < rank; i++) {
+            // A dim that input_tensor_start does not have starts at 0.
+            if (i + start_rank >= rank) {
+                start[i] = input_tensor_start[i + start_rank - rank];
+            }
+            TT_FATAL(
+                static_cast<uint64_t>(start[i]) + input_padded_shape[i] <= aligned_output_shape[i],
+                "pad: dim {}: input_tensor_start {} + input shape {} exceeds output shape {}",
+                i,
+                start[i],
+                input_padded_shape[i],
+                aligned_output_shape[i]);
+        }
+        aligned_start = Shape(std::move(start));
+    }
+
+    auto pad = [&input_padded_shape, &output_padded_shape, &aligned_output_shape, &aligned_start, &pad_value_](
                    const HostBuffer& input_host_buffer) {
         const auto input_buffer = input_host_buffer.view_as<T>();
         const auto rank = input_padded_shape.rank();
@@ -238,7 +270,7 @@ HostTensor pad_impl(
 
         if (rank == 1) {
             std::memcpy(
-                output_buffer.data() + input_tensor_start[0],
+                output_buffer.data() + aligned_start[0],
                 input_buffer.data(),
                 static_cast<size_t>(input_padded_shape[0]) * sizeof(T));
             return output_buffer;
@@ -246,7 +278,7 @@ HostTensor pad_impl(
 
         // Calculate strides
         auto input_strides = compute_strides(input_padded_shape);
-        auto output_strides = compute_strides(output_padded_shape);
+        auto output_strides = compute_strides(aligned_output_shape);
 
         // Process all coordinates except for the last dimension (it's copied with mempcy)
         ttsl::SmallVector<size_t> coords(rank - 1, 0);
@@ -259,11 +291,11 @@ HostTensor pad_impl(
 
             for (int i = 0; i < rank - 1; ++i) {
                 input_idx += coords[i] * input_strides[i];
-                output_idx += (coords[i] + static_cast<size_t>(input_tensor_start[i])) * output_strides[i];
+                output_idx += (coords[i] + static_cast<size_t>(aligned_start[i])) * output_strides[i];
             }
 
             // Add offset (left padding) for the innermost dimension
-            output_idx += static_cast<size_t>(input_tensor_start[rank - 1]) * output_strides[rank - 1];
+            output_idx += static_cast<size_t>(aligned_start[rank - 1]) * output_strides[rank - 1];
 
             // Copy entire input row with memcpy
             std::memcpy(

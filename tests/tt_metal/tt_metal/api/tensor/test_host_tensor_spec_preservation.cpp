@@ -37,6 +37,29 @@ std::vector<T> make_ramp(size_t count) {
     return data;
 }
 
+HostTensor make_ramp_tensor(const Shape& shape) {
+    auto spec = TensorSpec(shape, TensorLayout(DataType::FLOAT32, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    return HostTensor::from_vector<float>(make_ramp<float>(shape.volume()), spec);
+}
+
+// Expects `padded` to hold an `input_height` x `input_width` ramp at (top, left) of its last two dims and -1
+// everywhere else. All dims before those two have size 1.
+void expect_padded_ramp(const HostTensor& padded, size_t input_height, size_t input_width, size_t top, size_t left) {
+    // The host buffer holds the padded shape.
+    const auto buffer = host_buffer::get_as<const float>(padded);
+    const std::vector<float> values(buffer.begin(), buffer.end());
+    const size_t width = padded.padded_shape()[-1];
+    ASSERT_EQ(values.size(), padded.padded_shape().volume());
+    const auto ramp = make_ramp<float>(input_height * input_width);
+    std::vector<float> expected(values.size(), -1.0f);
+    for (size_t row = 0; row < input_height; ++row) {
+        for (size_t col = 0; col < input_width; ++col) {
+            expected[(top + row) * width + left + col] = ramp[row * input_width + col];
+        }
+    }
+    EXPECT_EQ(values, expected);
+}
+
 bool exact_spec_match(const TensorSpec& a, const TensorSpec& b) {
     return a == b && experimental::per_core_allocation::is_per_core_allocation(a.memory_config()) ==
                          experimental::per_core_allocation::is_per_core_allocation(b.memory_config());
@@ -229,6 +252,46 @@ TEST(HostTensorSpecPreservation, UnpadOutOfRangeThrows) {
     EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{0, 0}, Shape{4, 7}));
     EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{5, 0}, Shape{4, 6}));
     EXPECT_ANY_THROW(std::ignore = unpad(source, Shape{3, 0}, Shape{2, 6}));
+}
+
+TEST(HostTensorSpecPreservation, PadOutOfRangeThrows) {
+    const auto source = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{32, 40});
+
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{16, 16}, Shape{0, 0}, 0.0f));
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{64, 64}, Shape{33, 0}, 0.0f));
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{32, 64}, Shape{0, 25}, 0.0f));
+    // Output of higher rank than the input.
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{1, 1, 16, 64}, Shape{0, 0, 0, 0}, 0.0f));
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{2, 1, 64, 64}, Shape{0, 0, 0, 0}, 0.0f));
+    EXPECT_ANY_THROW(std::ignore = pad(source, Shape{1, 1, 64, 64}, Shape{1, 0, 0, 0}, 0.0f));
+
+    // Output of lower rank than the input.
+    const auto large = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{1, 1, 512, 512});
+    EXPECT_ANY_THROW(std::ignore = pad(large, Shape{16, 16}, Shape{0, 0}, 0.0f));
+    EXPECT_ANY_THROW(std::ignore = pad(large, Shape{16, 16}, Shape{0, 0, 0, 0}, 0.0f));
+}
+
+TEST(HostTensorSpecPreservation, PadAlignsRanksOnTrailingDims) {
+    const auto source = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{32, 40});
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(source, Shape{64, 64}, Shape{32, 24}, -1.0f), 32, 40, 32, 24);
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(
+        pad(source, Shape{1, 1, 64, 64}, Shape{0, 0, 16, 8}, -1.0f), 32, 40, 16, 8);
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(source, Shape{1, 1, 64, 64}, Shape{16, 8}, -1.0f), 32, 40, 16, 8);
+
+    const auto row = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{1, 40});
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(row, Shape{1, 1, 32, 64}, Shape{0, 0, 1, 2}, -1.0f), 1, 40, 1, 2);
+
+    const auto vector = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{40});
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(vector, Shape{64}, Shape{3}, -1.0f), 1, 40, 0, 3);
+
+    // Output of lower rank than the input.
+    const auto batched = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{1, 1, 8, 8});
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(batched, Shape{16, 16}, Shape{4, 3}, -1.0f), 8, 8, 4, 3);
+    CMAKE_UNIQUE_NAMESPACE::expect_padded_ramp(pad(batched, Shape{16, 16}, Shape{0, 0, 4, 3}, -1.0f), 8, 8, 4, 3);
+
+    // An empty input copies nothing, so any start is accepted.
+    const auto empty = CMAKE_UNIQUE_NAMESPACE::make_ramp_tensor(Shape{0, 40});
+    EXPECT_EQ(pad(empty, Shape{0, 64}, Shape{5, 0}, 0.0f).padded_shape(), Shape({0, 64}));
 }
 
 TEST(HostTensorSpecPreservation, PadShardedLegacyResetsToInterleaved) {
