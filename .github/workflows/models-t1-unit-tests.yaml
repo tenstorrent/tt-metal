@@ -23,6 +23,7 @@ on:
           - kimi-k3.1
           - multimedia-store
           - deepseek-v3
+          - deepseek-v4.1-flash
           - whisper
           - gemma-4-12b
           - gemma-4-26b-a4b
