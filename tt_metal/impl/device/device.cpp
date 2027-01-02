@@ -697,10 +697,13 @@ bool Device::close() {
     this->disable_and_clear_program_cache();
     this->set_program_cache_misses_allowed(true);
 
+    // Free the dispatch programs while the allocator still exists: a program's destructor releases its program-scope
+    // L1 and reports it to the graph capture, which reads this device's allocator while the device is initialized.
+    this->command_queue_programs_.clear();
+
     default_allocator_.reset();
 
     this->ethernet_cores_.clear();
-    this->command_queue_programs_.clear();
     this->command_queues_.clear();
     destroy_host_cqs();
     {
