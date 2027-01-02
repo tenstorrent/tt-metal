@@ -37,9 +37,6 @@ void bitwise_xor_init();
 void celu_init();
 void clamp_init();
 void elu_init();
-void equal_zero_init();
-void greater_than_equal_zero_init();
-void greater_than_zero_init();
 void hardmish_init();
 void hardshrink_init();
 void hardtanh_init();
@@ -51,11 +48,8 @@ void isnan_init();
 void isneginf_init();
 void isposinf_init();
 void left_shift_init();
-void less_than_equal_zero_init();
-void less_than_zero_init();
 void logical_not_unary_init();
 void mask_init();
-void not_equal_zero_init();
 void power_init();
 void relu_max_init();
 void reshuffle_rows_init();
@@ -135,8 +129,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::clamp_init();
     } else if constexpr (sfpu_op == SfpuType::elu) {
         sfpu::elu_init();
-    } else if constexpr (sfpu_op == SfpuType::equal_zero) {
-        sfpu::equal_zero_init();
     } else if constexpr (sfpu_op == SfpuType::fill) {
         sfpu::fill_init();
     } else if constexpr (sfpu_op == SfpuType::floor) {
@@ -147,10 +139,6 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::round_init();
     } else if constexpr (sfpu_op == SfpuType::trunc) {
         sfpu::trunc_init();
-    } else if constexpr (sfpu_op == SfpuType::greater_than_equal_zero) {
-        sfpu::greater_than_equal_zero_init();
-    } else if constexpr (sfpu_op == SfpuType::greater_than_zero) {
-        sfpu::greater_than_zero_init();
     } else if constexpr (sfpu_op == SfpuType::hardmish) {
         sfpu::hardmish_init();
     } else if constexpr (sfpu_op == SfpuType::hardshrink) {
@@ -173,18 +161,12 @@ inline void llk_math_eltwise_unary_sfpu_init() {
         sfpu::isposinf_init();
     } else if constexpr (sfpu_op == SfpuType::left_shift) {
         sfpu::left_shift_init();
-    } else if constexpr (sfpu_op == SfpuType::less_than_equal_zero) {
-        sfpu::less_than_equal_zero_init();
-    } else if constexpr (sfpu_op == SfpuType::less_than_zero) {
-        sfpu::less_than_zero_init();
     } else if constexpr (sfpu_op == SfpuType::logical_not_unary) {
         sfpu::logical_not_unary_init();
     } else if constexpr (sfpu_op == SfpuType::mask) {
         sfpu::mask_init();
     } else if constexpr (sfpu_op == SfpuType::negative) {
         sfpu::negative_init();
-    } else if constexpr (sfpu_op == SfpuType::not_equal_zero) {
-        sfpu::not_equal_zero_init();
     } else if constexpr (sfpu_op == SfpuType::power) {
         sfpu::power_init();
     } else if constexpr (sfpu_op == SfpuType::relu_max) {

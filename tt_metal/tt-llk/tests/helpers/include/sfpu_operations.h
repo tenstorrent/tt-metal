@@ -139,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/compare_zero.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -870,12 +871,7 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
         OPERATION == SfpuType::equal_zero || OPERATION == SfpuType::not_equal_zero || OPERATION == SfpuType::less_than_zero ||
         OPERATION == SfpuType::greater_than_zero || OPERATION == SfpuType::less_than_equal_zero || OPERATION == SfpuType::greater_than_equal_zero)
     {
-        // Comparison-to-zero ops pair the generic per-op init with the matching metal
-        // *_init from llk_sfpu/ckernel_sfpu_comp.h, mirroring production SFPU_UNARY_INIT
-        // (eqz_tile_init -> equal_zero_init, etc.). All six of those *_init are byte-identical
-        // (reset the dest RWC counter), so one representative init covers
-        // the whole group; OPERATION is still forwarded so the per-op init tag stays correct.
-        llk_math_eltwise_unary_sfpu_init<OPERATION>(sfpu::equal_zero_init);
+        llk::sfpu::CompareZero::init();
     }
     else if constexpr (
         OPERATION == SfpuType::topk_local_sort || OPERATION == SfpuType::topk_merge || OPERATION == SfpuType::topk_rebuild ||
@@ -1543,41 +1539,51 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
         OPERATION == SfpuType::equal_zero || OPERATION == SfpuType::not_equal_zero || OPERATION == SfpuType::less_than_zero ||
         OPERATION == SfpuType::greater_than_zero || OPERATION == SfpuType::less_than_equal_zero || OPERATION == SfpuType::greater_than_equal_zero)
     {
-        // Comparison-to-zero. The production comp.h API selects a format-specific
-        // metal kernel by the input data type (eqz_tile / eqz_tile_int32 /
-        // eqz_tile_uint16 / eqz_tile_uint32 ...); mirror that dispatch here so the
-        // tt-llk harness exercises the same metal functions in
-        // llk_sfpu/ckernel_sfpu_comp.h. The input format arrives as the runtime
-        // math_format (see the fill/add_int branches for the same pattern).
-        if (math_format == ckernel::to_underlying(DataFormat::Int32))
-        {
-            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_int, (APPROX_MODE, OPERATION, ITERATIONS), dst_index, vector_mode);
-        }
-        else if (math_format == ckernel::to_underlying(DataFormat::UInt16))
-        {
-            // uint16 comparison is only defined for eqz/nez (metal static_asserts this).
-            if constexpr (OPERATION == SfpuType::equal_zero || OPERATION == SfpuType::not_equal_zero)
+        // Comparison-to-zero on llk::sfpu::CompareZero, in the format the runtime input format selects, as
+        // eqz_tile / eqz_tile_int32 / eqz_tile_uint16 / eqz_tile_uint32 do. UInt16 and UInt32 have Eq and Ne only.
+        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        using llk::sfpu::CompareZero;
+        using llk::sfpu::CompareZeroMode;
+        constexpr CompareZeroMode MODE    = OPERATION == SfpuType::equal_zero             ? CompareZeroMode::Eq
+                                            : OPERATION == SfpuType::not_equal_zero       ? CompareZeroMode::Ne
+                                            : OPERATION == SfpuType::less_than_zero       ? CompareZeroMode::Lt
+                                            : OPERATION == SfpuType::greater_than_zero    ? CompareZeroMode::Gt
+                                            : OPERATION == SfpuType::less_than_equal_zero ? CompareZeroMode::Le
+                                                                                          : CompareZeroMode::Ge;
+        constexpr bool UNSIGNED_MODE      = MODE == CompareZeroMode::Eq || MODE == CompareZeroMode::Ne;
+        constexpr DataFormat FLOAT_FORMAT = is_fp32_dest_acc_en ? DataFormat::Float32 : DataFormat::Float16_b;
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        constexpr int PER_FACE_ITERATIONS   = 8;
+        constexpr bool WHOLE_TILE           = ITERATIONS == WHOLE_TILE_ITERATIONS;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? PER_FACE_ITERATIONS : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
             {
-                SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_uint16, (APPROX_MODE, OPERATION, ITERATIONS), dst_index, vector_mode);
-            }
-        }
-        else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
-        {
-            // uint32 comparison is only defined for eqz/nez (dedicated metal kernels).
-            if constexpr (OPERATION == SfpuType::equal_zero)
-            {
-                SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_eqz_uint32, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-            }
-            else if constexpr (OPERATION == SfpuType::not_equal_zero)
-            {
-                SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_nez_uint32, (APPROX_MODE, ITERATIONS), dst_index, vector_mode);
-            }
-        }
-        else
-        {
-            // Float (bf16 / fp32 / bfp8) comparison-to-zero: NaN-aware metal calculate_comp.
-            SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX_MODE, OPERATION, ITERATIONS), dst_index, vector_mode);
-        }
+                constexpr TensorShape SHAPE = decltype(shape)::value;
+                const std::uint32_t input   = dst_index + SFPU_INPUT_OFFSET;
+                if (math_format == ckernel::to_underlying(DataFormat::Int32))
+                {
+                    CompareZero::execute<MODE, DataFormat::Int32, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+                {
+                    if constexpr (UNSIGNED_MODE)
+                    {
+                        CompareZero::execute<MODE, DataFormat::UInt16, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                    }
+                }
+                else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
+                {
+                    if constexpr (UNSIGNED_MODE)
+                    {
+                        CompareZero::execute<MODE, DataFormat::UInt32, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                    }
+                }
+                else
+                {
+                    CompareZero::execute<MODE, FLOAT_FORMAT, DST_SYNC_MODE, SHAPE>(dst_index, input);
+                }
+            });
     }
     else if constexpr (
         OPERATION == SfpuType::isinf || OPERATION == SfpuType::isposinf || OPERATION == SfpuType::isneginf || OPERATION == SfpuType::isnan ||

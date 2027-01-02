@@ -10,6 +10,14 @@
 #include "ckernel_sfpu_unary_comp.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
 #endif
+#ifndef ARCH_QUASAR
+// Every TRISC: the out-of-place *z_tile signatures name PaddingAgnostic and TensorShape.
+#include "sfpu/padding.h"
+#include "tensor_shape.h"
+#ifdef TRISC_MATH
+#include "sfpu/macro/compare_zero.h"
+#endif
+#endif
 
 namespace ckernel {
 
@@ -331,6 +339,13 @@ ALWI void unary_le_tile_int32(uint32_t idst, uint32_t param0) {
  */
 ALWI void unary_le_tile_init() { MATH(SFPU_UNARY_INIT(unary_le)); }
 
+#ifndef ARCH_QUASAR
+namespace detail {
+// The float format Dest holds for the *z_tile entries that take no format.
+constexpr DataFormat zero_comp_float_format = DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b;
+}  // namespace detail
+#endif
+
 // clang-format off
 /**
  * Will store in the output of the compute core True if each element is greater than zero.
@@ -347,8 +362,11 @@ ALWI void unary_le_tile_init() { MATH(SFPU_UNARY_INIT(unary_le)); }
 // clang-format on
 ALWI void gtz_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX, SfpuType::greater_than_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Gt,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -360,12 +378,38 @@ ALWI void gtz_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input > 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b or Int32                    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void gtz_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Gt, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void gtz_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(greater_than_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(greater_than_zero, sfpu::init_zero_comp));
 #endif
@@ -387,8 +431,11 @@ ALWI void gtz_tile_init() {
 // clang-format on
 ALWI void nez_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX, SfpuType::not_equal_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Ne,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -400,12 +447,38 @@ ALWI void nez_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input != 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b, Int32, UInt32 or UInt16    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void nez_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Ne, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void nez_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(not_equal_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(not_equal_zero, sfpu::init_zero_comp));
 #endif
@@ -427,13 +500,11 @@ ALWI void nez_tile_init() {
 // clang-format on
 ALWI void gez_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_comp,
-        (APPROX, SfpuType::greater_than_equal_zero),
-        idst,
-        VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Ge,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -445,12 +516,38 @@ ALWI void gez_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input >= 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b or Int32                    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void gez_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Ge, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void gez_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(greater_than_equal_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(greater_than_equal_zero, sfpu::init_zero_comp));
 #endif
@@ -472,8 +569,11 @@ ALWI void gez_tile_init() {
 // clang-format on
 ALWI void ltz_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX, SfpuType::less_than_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Lt,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -485,12 +585,38 @@ ALWI void ltz_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input < 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b or Int32                    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void ltz_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Lt, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void ltz_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(less_than_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(less_than_zero, sfpu::init_zero_comp));
 #endif
@@ -512,8 +638,11 @@ ALWI void ltz_tile_init() {
 // clang-format on
 ALWI void eqz_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX, SfpuType::equal_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Eq,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -525,12 +654,38 @@ ALWI void eqz_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input == 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b, Int32, UInt32 or UInt16    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void eqz_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Eq, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void eqz_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(equal_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(equal_zero, sfpu::init_zero_comp));
 #endif
@@ -552,8 +707,11 @@ ALWI void eqz_tile_init() {
 // clang-format on
 ALWI void lez_tile(uint32_t idst) {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp, (APPROX, SfpuType::less_than_equal_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::execute<
+          llk::sfpu::CompareZeroMode::Le,
+          detail::zero_comp_float_format,
+          DST_SYNC_MODE,
+          DEFAULT_TENSOR_SHAPE>(idst, idst)));
 #else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -565,12 +723,38 @@ ALWI void lez_tile(uint32_t idst) {
 #endif
 }
 
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of output = input <= 0 ? 1 : 0 on the region *shape* of the tiles in DST register.
+ * Out of place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                                         | Type            | Valid Range                                                    | Required |
+ * |------------|---------|---------------------------------------------------------------------|-----------------|----------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                                      | TensorShape     | At most 2x2 faces of at most 16x16                             | True     |
+ * | Template   | format  | Data format of the tiles; float formats are read from DST as floats | DataFormat      | Float32, Float16_b, Bfp8_b, Bfp4_b or Int32                    | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*               | PaddingAgnostic | Yes (default) or No                                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to           | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read                       | uint32_t        | Must be less than the acquired size of DST REG                 | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void lez_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::CompareZero::execute<llk::sfpu::CompareZeroMode::Le, format, DST_SYNC_MODE, shape, padding>(
+        output, input)));
+}
+#endif
+
 /**
  * Please refer to documentation for any_init.
  */
 ALWI void lez_tile_init() {
 #ifndef ARCH_QUASAR
-    MATH(SFPU_UNARY_INIT(less_than_equal_zero));
+    MATH((llk::sfpu::CompareZero::init()));
 #else
     MATH(SFPU_UNARY_INIT(less_than_equal_zero, sfpu::init_zero_comp));
 #endif
@@ -749,6 +933,7 @@ ALWI void unary_le_tile_uint32(uint32_t idst, uint32_t param0) {
  */
 // clang-format on
 ALWI void gtz_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -756,6 +941,11 @@ ALWI void gtz_tile_int32(uint32_t idst) {
         (APPROX, SfpuType::greater_than_zero),
         idst,
         VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Gt, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 // clang-format off
@@ -773,8 +963,14 @@ ALWI void gtz_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void nez_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_int, (APPROX, SfpuType::not_equal_zero), idst, VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Ne, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 // clang-format off
@@ -792,6 +988,7 @@ ALWI void nez_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void gez_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -799,6 +996,11 @@ ALWI void gez_tile_int32(uint32_t idst) {
         (APPROX, SfpuType::greater_than_equal_zero),
         idst,
         VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Ge, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 // clang-format off
@@ -816,8 +1018,14 @@ ALWI void gez_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void ltz_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_int, (APPROX, SfpuType::less_than_zero), idst, VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Lt, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 // clang-format off
@@ -835,8 +1043,14 @@ ALWI void ltz_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void eqz_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_int, (APPROX, SfpuType::equal_zero), idst, VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Eq, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 #ifndef ARCH_QUASAR
@@ -855,8 +1069,9 @@ ALWI void eqz_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void eqz_tile_uint16(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_comp_uint16, (APPROX, SfpuType::equal_zero), idst, VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Eq, DataFormat::UInt16, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
 }
 
 // clang-format off
@@ -874,8 +1089,9 @@ ALWI void eqz_tile_uint16(uint32_t idst) {
  */
 // clang-format on
 ALWI void eqz_tile_uint32(uint32_t idst) {
-    MATH((SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_eqz_uint32, (APPROX, 8 /*ITERATIONS*/), idst, VectorMode::RC)));
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Eq, DataFormat::UInt32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
 }
 #endif  // !ARCH_QUASAR
 
@@ -894,6 +1110,7 @@ ALWI void eqz_tile_uint32(uint32_t idst) {
  */
 // clang-format on
 ALWI void lez_tile_int32(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -901,6 +1118,11 @@ ALWI void lez_tile_int32(uint32_t idst) {
         (APPROX, SfpuType::less_than_equal_zero),
         idst,
         VectorMode::RC));
+#else
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Le, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
+#endif
 }
 
 #ifndef ARCH_QUASAR
@@ -919,13 +1141,9 @@ ALWI void lez_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void nez_tile_uint16(uint32_t idst) {
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE,
-        DST_ACCUM_MODE,
-        calculate_comp_uint16,
-        (APPROX, SfpuType::not_equal_zero),
-        idst,
-        VectorMode::RC));
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Ne, DataFormat::UInt16, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
 }
 
 // clang-format off
@@ -943,8 +1161,9 @@ ALWI void nez_tile_uint16(uint32_t idst) {
  */
 // clang-format on
 ALWI void nez_tile_uint32(uint32_t idst) {
-    MATH((SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_nez_uint32, (APPROX, 8 /*ITERATIONS*/), idst, VectorMode::RC)));
+    MATH((llk::sfpu::CompareZero::
+              execute<llk::sfpu::CompareZeroMode::Ne, DataFormat::UInt32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst, idst)));
 }
 #endif  // !ARCH_QUASAR
 

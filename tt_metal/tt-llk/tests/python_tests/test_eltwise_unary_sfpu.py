@@ -1922,8 +1922,8 @@ def test_eltwise_unary_sfpu_isinf_isnan(
     )
 
 
-# calculate_comp answers these with integer interval tests on the raw bits, so the
-# patterns at each interval end (+-0, denormals, +-inf, NaN payloads) are fed exactly.
+# CompareZero answers these with interval tests on the raw bits, so the patterns at
+# each interval end (+-0, denormals, +-inf, NaN payloads) are fed exactly.
 _COMPARE_ZERO_OPS = [
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
@@ -1963,6 +1963,18 @@ _COMPARE_ZERO_BF16_BITS = (
 # fmt: on
 
 
+def _compare_zero_stimuli_spec():
+    # -2..2 with every third lane on 0: a uniform draw almost never lands on zero, which would leave
+    # eqz and nez constant. Drawn from the seeded generator the harness carries from face to face,
+    # so no two tiles hold the same values and an out-of-place read of the wrong tile shows.
+    def dist(size, dtype, generator):
+        x = torch.randint(-2, 3, (size,), generator=generator).to(torch.float32)
+        x[0::3] = 0.0
+        return x.to(dtype)
+
+    return StimuliSpec(distribution=dist, seed=0)
+
+
 def _compare_zero_bit_stimulus(input_format, num_elements):
     """The pattern list for *input_format*, repeated over every lane."""
     if input_format == DataFormat.Float32:
@@ -1974,6 +1986,15 @@ def _compare_zero_bit_stimulus(input_format, num_elements):
     return values.repeat(num_elements // values.numel() + 1)[:num_elements]
 
 
+# One 32-iteration call over the tile, and VectorMode::RC at 8 iterations per face, as eqz_tile
+# and the rest run; the harness maps both to RC at 8 per face. Shared with
+# perf_eltwise_unary_sfpu.py.
+COMPARE_ZERO_DISPATCH = dict(
+    vector_mode=[VectorMode.None_, VectorMode.RC],
+    iterations=lambda vector_mode: [8] if vector_mode == VectorMode.RC else [32],
+)
+
+
 @parametrize(
     formats=[
         InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
@@ -1981,11 +2002,14 @@ def _compare_zero_bit_stimulus(input_format, num_elements):
     ],
     mathop=_COMPARE_ZERO_OPS,
     dest_acc=lambda formats: [dest_acc_for(formats.input_format)],
+    **COMPARE_ZERO_DISPATCH,
 )
 def test_eltwise_unary_sfpu_compare_zero_bit_patterns(
     formats: InputOutputFormat,
     mathop: MathOperation,
     dest_acc: DestAccumulation,
+    vector_mode: VectorMode,
+    iterations: int,
 ):
     """Each comparison-to-zero op against IEEE, exactly, on a 32-bit Dest (Float32)
     and a 16-bit Dest (Float16_b via SrcA: denormals flush, in the golden too)."""
@@ -2019,6 +2043,8 @@ def test_eltwise_unary_sfpu_compare_zero_bit_patterns(
         # raw words: the bf16 host packer would rewrite every NaN payload to 0x7FC0/0xFFC0
         src_A=input_bits.numpy().tobytes(),
         src_B=torch.zeros_like(src_A),
+        iterations=iterations,
+        vector_mode=vector_mode,
         check_golden=False,
     )
 
@@ -2148,9 +2174,9 @@ _COMPARE_ZERO_INT32_GOLDEN = {
 }
 
 
-# Wormhole's calculate_comp_int is a different kernel. At INT32_MIN its sign-magnitude load
-# reads the word as 0, so eqz / nez / ltz / gez are wrong there; gtz / lez are right, because
-# that and a compare overflow cancel.
+# Wormhole's Int32 load is sign-magnitude and reads INT32_MIN as 0 (tt-metal #60989), so
+# eqz / nez / ltz / gez are wrong there; gtz / lez are right, because that and a compare
+# overflow cancel.
 _COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
     MathOperation.EqualZero,
     MathOperation.NotEqualZero,
@@ -2158,15 +2184,13 @@ _COMPARE_ZERO_INT32_WORMHOLE_WRONG = {
     MathOperation.GreaterThanEqualZero,
 }
 _COMPARE_ZERO_INT32_WORMHOLE_REASON = (
-    "Wormhole calculate_comp_int reads INT32_MIN as 0; fix tracked in tt-metal #60989"
+    "Wormhole CompareZero reads Int32 INT32_MIN as 0; fix tracked in tt-metal #60989"
 )
 
 
-@pytest.mark.parametrize(
-    "mathop", _COMPARE_ZERO_OPS, ids=lambda op: f"mathop:{op.name}"
-)
+@parametrize(mathop=_COMPARE_ZERO_OPS, **COMPARE_ZERO_DISPATCH)
 def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
-    request, mathop: MathOperation
+    request, mathop: MathOperation, vector_mode: VectorMode, iterations: int
 ):
     """Each Int32 comparison-to-zero op, exactly, on two's-complement words that include
     both ends of the range. The values repeat over every lane, so neighbouring rows differ.
@@ -2197,6 +2221,8 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
         src_B=src_A.clone(),
         twos_complement=True,
         unpack_to_dest=True,
+        iterations=iterations,
+        vector_mode=vector_mode,
         check_golden=False,
     )
 
@@ -2207,6 +2233,65 @@ def test_eltwise_unary_sfpu_compare_zero_int32_range_ends(
         mismatch.numel() == 0
     ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
         f"[{i}] in {int(src_A[i])} got {int(res_tensor[i]) & UINT32_MASK:#x} want {int(golden[i])}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
+
+
+# eqz_tile_uint32 / nez_tile_uint32 (32-bit Dest) and eqz_tile_uint16 / nez_tile_uint16 (16-bit
+# Dest), on both ends of each range. A word with bit 31 or bit 15 set must still read as non-zero.
+_COMPARE_ZERO_UNSIGNED_VALUES = {
+    DataFormat.UInt32: [0, 1, 5, 2**31 - 1, 2**31, 2**31 + 1, 2**32 - 2, 2**32 - 1],
+    DataFormat.UInt16: [0, 1, 5, 2**15 - 1, 2**15, 2**15 + 1, 2**16 - 2, 2**16 - 1],
+}
+
+_COMPARE_ZERO_UNSIGNED_GOLDEN = {
+    MathOperation.EqualZero: lambda x: x == 0,
+    MathOperation.NotEqualZero: lambda x: x != 0,
+}
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=list(_COMPARE_ZERO_UNSIGNED_VALUES),
+    mathop=list(_COMPARE_ZERO_UNSIGNED_GOLDEN),
+    **COMPARE_ZERO_DISPATCH,
+)
+def test_eltwise_unary_sfpu_compare_zero_unsigned(
+    data_format: DataFormat,
+    mathop: MathOperation,
+    vector_mode: VectorMode,
+    iterations: int,
+):
+    """eqz / nez on UInt32 and UInt16, exactly. The values repeat over every lane, so
+    neighbouring rows differ."""
+    formats = InputOutputFormat(data_format, data_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    values = torch.tensor(_COMPARE_ZERO_UNSIGNED_VALUES[data_format], dtype=torch.int64)
+    src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+    golden = _COMPARE_ZERO_UNSIGNED_GOLDEN[mathop](src_A).to(torch.int64)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc_for(data_format),
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        src_A=src_A,
+        src_B=src_A.clone(),
+        iterations=iterations,
+        vector_mode=vector_mode,
+        check_golden=False,
+    )
+
+    res_tensor = torch.tensor(res_from_L1, dtype=torch.int64)
+    assert res_tensor.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(res_tensor != golden).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} words differ; first: " + ", ".join(
+        f"[{i}] in {int(src_A[i]):#x} got {int(res_tensor[i]):#x} want {int(golden[i])}"
         for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
     )
 
@@ -2290,11 +2375,17 @@ def test_eltwise_unary_sfpu_threshold(
 # reach the per-face walk or the 8-iteration functor bodies. Each op lists the modes its
 # production callers pass.
 _UNARY_VECTOR_MODES = {
+    MathOperation.EqualZero: [VectorMode.RC],
     MathOperation.Exp: [VectorMode.RC, VectorMode.C, VectorMode.R],
     MathOperation.Gelu: [VectorMode.RC],
+    MathOperation.GreaterThanEqualZero: [VectorMode.RC],
+    MathOperation.GreaterThanZero: [VectorMode.RC],
     MathOperation.GeluTanh: [VectorMode.RC],
+    MathOperation.LessThanEqualZero: [VectorMode.RC],
+    MathOperation.LessThanZero: [VectorMode.RC],
     MathOperation.Log: [VectorMode.RC],
     MathOperation.Lrelu: [VectorMode.RC],
+    MathOperation.NotEqualZero: [VectorMode.RC],
     MathOperation.Prelu: [VectorMode.RC],
     MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
     MathOperation.Rsqrt: [VectorMode.RC],
@@ -2360,8 +2451,18 @@ def test_eltwise_unary_sfpu_vector_mode(
     )
 
 
+# The ops llk::sfpu::CompareZero runs, one per CompareZeroMode.
+_COMPARE_ZERO_MODES = [
+    MathOperation.EqualZero,
+    MathOperation.NotEqualZero,
+    MathOperation.LessThanZero,
+    MathOperation.GreaterThanZero,
+    MathOperation.LessThanEqualZero,
+    MathOperation.GreaterThanEqualZero,
+]
+
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu, *_COMPARE_ZERO_MODES]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
@@ -2393,6 +2494,9 @@ def test_eltwise_unary_sfpu_out_of_place(
         ApproximationMode.No,
         mathop,
         input_dimensions=[64, 64],
+        spec_A=(
+            _compare_zero_stimuli_spec() if mathop in _COMPARE_ZERO_MODES else None
+        ),
         iterations=iterations,
         vector_mode=vector_mode,
         input_offset=input_offset,
@@ -2401,6 +2505,122 @@ def test_eltwise_unary_sfpu_out_of_place(
     # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
     # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
     assert passed_test(golden, result, formats.output_format, max_ulp=1)
+
+
+_COMPARE_ZERO_FLOAT_FORMATS = [DataFormat.Float32, DataFormat.Float16_b]
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=[
+        *_COMPARE_ZERO_FLOAT_FORMATS,
+        DataFormat.Int32,
+        *_COMPARE_ZERO_UNSIGNED_VALUES,
+    ],
+    mathop=lambda data_format: (
+        list(_COMPARE_ZERO_UNSIGNED_GOLDEN)
+        if data_format in _COMPARE_ZERO_UNSIGNED_VALUES
+        else _COMPARE_ZERO_MODES
+    ),
+    input_offset=[1, -1],
+)
+def test_eltwise_unary_sfpu_compare_zero_out_of_place(
+    data_format: DataFormat, mathop: MathOperation, input_offset: int
+):
+    """Each comparison against zero out of place on its format's edge words, exactly: tile
+    _OUT_OF_PLACE_TILE gets the result for the tile input_offset away, the others keep their input.
+    """
+    formats = InputOutputFormat(data_format, data_format)
+    dest_acc = dest_acc_for(data_format)
+    input_dimensions = [64, 64]
+    num_elements = input_dimensions[0] * input_dimensions[1]
+    written = torch.arange(num_elements) // MAX_TILE_ELEMENTS == _OUT_OF_PLACE_TILE
+    shift = -input_offset * MAX_TILE_ELEMENTS
+    is_float = data_format in _COMPARE_ZERO_FLOAT_FORMATS
+
+    if is_float:
+        # The tiles the op does not write come back as they went in, and Blackhole reads an
+        # all-ones result word as a readback timeout. The in-place tests cover that word.
+        bits = [b for b in _COMPARE_ZERO_FP32_BITS if b != UINT32_MASK]
+        src_A = _compare_zero_bit_stimulus(data_format, num_elements)
+        if data_format == DataFormat.Float32:
+            values = (
+                torch.tensor(bits, dtype=torch.int64)
+                .to(torch.int32)
+                .view(torch.float32)
+            )
+            src_A = values.repeat(num_elements // values.numel() + 1)[:num_elements]
+        input_bits = src_A.view(
+            torch.int16 if src_A.dtype == torch.bfloat16 else torch.int32
+        )
+        read = src_A.to(torch.float64)
+        if not unpacks_to_dest(data_format, dest_acc):
+            read = torch.where(read.abs() < torch.finfo(src_A.dtype).tiny, 0.0, read)
+        src_kwargs = dict(
+            src_A=input_bits.numpy().tobytes(), src_B=torch.zeros_like(src_A)
+        )
+        golden_op = _COMPARE_ZERO_INT32_GOLDEN[mathop]
+    else:
+        values = (
+            _COMPARE_ZERO_INT32_VALUES
+            if data_format == DataFormat.Int32
+            else _COMPARE_ZERO_UNSIGNED_VALUES[data_format]
+        )
+        values = torch.tensor(
+            [v for v in values if v & UINT32_MASK != UINT32_MASK], dtype=torch.int64
+        )
+        lane = torch.arange(num_elements)
+        # One lane further along per tile, so no two tiles hold the same words and a read of
+        # the wrong tile shows.
+        src_A = values[(lane + lane // MAX_TILE_ELEMENTS) % values.numel()]
+        read = src_A.clone()
+        if (
+            data_format == DataFormat.Int32
+            and TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE
+        ):
+            # As in place: Wormhole's Int32 load reads INT32_MIN as 0 (tt-metal #60989).
+            read = torch.where(read == -(2**31), 0, read)
+        src_kwargs = dict(src_A=src_A, src_B=src_A.clone(), twos_complement=True)
+        golden_op = {
+            **_COMPARE_ZERO_INT32_GOLDEN,
+            **_COMPARE_ZERO_UNSIGNED_GOLDEN,
+        }[mathop]
+
+    result_of_input = golden_op(read.roll(shift)).to(read.dtype)
+
+    res_from_L1 = eltwise_unary_sfpu(
+        formats=formats,
+        dest_acc=dest_acc,
+        approx_mode=ApproximationMode.No,
+        mathop=mathop,
+        fast_mode=FastMode.No,
+        input_dimensions=input_dimensions,
+        iterations=8,
+        vector_mode=VectorMode.RC,
+        input_offset=input_offset,
+        check_golden=False,
+        **src_kwargs,
+    )
+
+    if is_float:
+        res = torch.tensor(res_from_L1, dtype=torch.float64)
+        golden = torch.where(written, result_of_input, read)
+        # A NaN in a tile the op does not write is up to the copy through Dest, which a 16-bit Dest
+        # does not keep as NaN.
+        same = (res == golden) | (~written & read.isnan())
+    else:
+        mask = (1 << (8 * (4 if data_format.is_32_bit() else 2))) - 1
+        res = torch.tensor(res_from_L1, dtype=torch.int64) & mask
+        golden = torch.where(written, result_of_input, src_A) & mask
+        same = res == golden
+    assert res.shape == golden.shape, "Result and golden differ in length"
+    mismatch = torch.nonzero(~same).flatten()
+    assert (
+        mismatch.numel() == 0
+    ), f"{mismatch.numel()} of {golden.numel()} lanes differ; first: " + ", ".join(
+        f"[{i}] got {res[i].item()} want {golden[i].item()}"
+        for i in mismatch[:MAX_REPORTED_MISMATCHES].tolist()
+    )
 
 
 def eltwise_unary_sfpu(
