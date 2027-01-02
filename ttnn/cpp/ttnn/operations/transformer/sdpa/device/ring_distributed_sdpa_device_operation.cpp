@@ -150,6 +150,12 @@ void RingDistributedSdpaDeviceOperation::validate_on_program_cache_miss(
             block_size > 0,
             "block_size (K's sequence dimension in paged mode) must be positive. Got block_size: {}",
             block_size);
+        // The reader steps through a block as block_size / TILE_HEIGHT whole tile rows.
+        TT_FATAL(
+            block_size % tt::constants::TILE_HEIGHT == 0,
+            "paged ring-distributed SDPA needs cache blocks of whole tiles: block_size ({}) must be a multiple of {}",
+            block_size,
+            tt::constants::TILE_HEIGHT);
         // Note: Full KV cache length validation is done via page_table, not K/V tensor shapes directly
 
         TT_FATAL(

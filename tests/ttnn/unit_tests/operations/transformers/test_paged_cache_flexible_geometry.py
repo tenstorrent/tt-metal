@@ -927,3 +927,42 @@ def test_paged_fill_cache_program_cache_scalar_batch_idx(device):
     got = _read_paged_cache(cache_tt)
     eq, msg = comp_equal(ref, got)
     assert eq, f"program-cache fill mismatch (frozen batch_idx?): {msg}"
+
+
+# ── Blocks that are not whole tiles ────────────────────────────────────────
+
+
+@pytest.mark.parametrize("block_size", [48, 80])
+def test_paged_update_cache_rejects_partial_tile_blocks(block_size, device, expect_error):
+    """A 48-row block is stored as two tiles; the op would address it as a 64-row block."""
+    num_users, num_kv_heads, head_dim, blocks_per_user = 2, 1, 128, 4
+
+    cache_tt, _ = _make_paged_cache(num_users * blocks_per_user, num_kv_heads, block_size, head_dim, device)
+    page_table = torch.arange(num_users * blocks_per_user, dtype=torch.int32).reshape(num_users, blocks_per_user)
+    page_table_tt = ttnn.Tensor(page_table, ttnn.int32).to(device)
+    cache_idxs_tt = ttnn.Tensor(torch.tensor([block_size + 4, 2 * block_size + 1], dtype=torch.int32), ttnn.int32).to(
+        device
+    )
+
+    x = torch.randn([1, num_users, num_kv_heads, head_dim]).bfloat16().float()
+    x_padded = torch.nn.functional.pad(x, (0, 0, 0, 32 - num_kv_heads), "constant", 0)
+    xt = _sharded_input(device, x_padded)
+
+    with expect_error(RuntimeError, "blocks of whole tiles"):
+        ttnn.experimental.paged_update_cache(cache_tt, xt, update_idxs_tensor=cache_idxs_tt, page_table=page_table_tt)
+
+
+@pytest.mark.parametrize("block_size", [48, 80])
+def test_paged_fill_cache_rejects_partial_tile_blocks(block_size, device, expect_error):
+    """Same as ``paged_update_cache``."""
+    num_users, num_kv_heads, head_dim, blocks_per_user = 2, 1, 128, 8
+
+    cache_tt, _ = _make_paged_cache(num_users * blocks_per_user, num_kv_heads, block_size, head_dim, device)
+    page_table = torch.arange(num_users * blocks_per_user, dtype=torch.int32).reshape(num_users, blocks_per_user)
+    page_table_tt = ttnn.Tensor(page_table, ttnn.int32).to(device)
+
+    x = torch.randn([1, num_kv_heads, 128, head_dim]).bfloat16().float()
+    xt = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
+
+    with expect_error(RuntimeError, "blocks of whole tiles"):
+        ttnn.experimental.paged_fill_cache(cache_tt, xt, page_table_tt, batch_idx=0)

@@ -223,6 +223,29 @@ def test_paged_fused_update_cache_preserves_fp32_neighbors(input_dtype, use_inde
     assert device.num_program_cache_entries() - entries_before == 1
 
 
+@pytest.mark.parametrize("block_size", [48, 80])
+def test_paged_fused_update_cache_rejects_partial_tile_blocks(block_size, device, expect_error):
+    """A 48-row block is stored as two tiles; the op would address it as a 64-row block."""
+    num_blocks, head_dim = 4, 64
+    cache = torch.zeros((num_blocks, 1, block_size, head_dim), dtype=torch.float32)
+    caches = [ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device) for _ in range(2)]
+    update = torch.ones((1, 1, 32, head_dim), dtype=torch.float32)
+    inputs = []
+    for core in range(2):
+        update_tt = ttnn.Tensor(update, ttnn.bfloat16).to(ttnn.TILE_LAYOUT)
+        grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(core, 0), ttnn.CoreCoord(core, 0))})
+        shard_spec = ttnn.ShardSpec(grid, [32, head_dim], ttnn.ShardOrientation.ROW_MAJOR)
+        memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+        inputs.append(update_tt.to(device, memory_config))
+    page_table = ttnn.Tensor(torch.arange(num_blocks, dtype=torch.int32).reshape(1, num_blocks), ttnn.int32).to(device)
+    update_idxs = ttnn.Tensor(torch.tensor([block_size + 4], dtype=torch.int32), ttnn.int32).to(device)
+
+    with expect_error(RuntimeError, "blocks of whole tiles"):
+        ttnn.experimental.paged_fused_update_cache(
+            caches[0], inputs[0], caches[1], inputs[1], update_idxs_tensor=update_idxs, page_table=page_table
+        )
+
+
 @pytest.mark.parametrize(
     "cache_dtypes,input_dtypes,error",
     [

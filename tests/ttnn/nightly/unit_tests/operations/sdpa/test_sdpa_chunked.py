@@ -589,6 +589,34 @@ def test_chunked_sdpa_geometry_override_rejects_elems_per_block_mismatch(device,
         )
 
 
+@pytest.mark.parametrize("block_size", [16, 48])
+@pytest.mark.parametrize("mla", [False, True], ids=["sdpa", "mla"])
+def test_chunked_sdpa_rejects_partial_tile_blocks(device, expect_error, block_size, mla):
+    """The reader walks a block as block_size / 32 tile rows: 16-row blocks give 0 rows, 48-row blocks 1 of 2."""
+    nh, d, num_pages = 4, 64, 8
+    program_config = ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+        q_chunk_size=64,
+        k_chunk_size=64,
+        exp_approx_mode=False,
+    )
+    tt_q = ttnn.from_torch(torch.randn(1, nh, 128, d), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_k = ttnn.from_torch(
+        torch.randn(num_pages, 1, block_size, d), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    page_table = ttnn.Tensor(torch.arange(num_pages, dtype=torch.int32).reshape(1, num_pages), ttnn.int32).to(device)
+
+    with expect_error(RuntimeError, "blocks of whole tiles"):
+        if mla:
+            ttnn.transformer.chunked_flash_mla_prefill(
+                tt_q, tt_k, d, page_table, chunk_start_idx=0, program_config=program_config
+            )
+        else:
+            ttnn.transformer.chunked_scaled_dot_product_attention(
+                tt_q, tt_k, tt_k, page_table, 0, program_config=program_config
+            )
+
+
 @pytest.mark.skipif(is_watcher_enabled(), reason="Kernel OOM with watcher enabled")
 @pytest.mark.parametrize(
     "q_chunk_size,k_chunk_size,sliding_window,use_sink",
