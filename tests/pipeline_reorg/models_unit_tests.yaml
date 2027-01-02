@@ -2685,7 +2685,7 @@
     # packed decode inputs, the KDA chronology, the dispatch budget, the allocation policy and the routed-expert
     # kernels' hand-off models. One pytest session per file (--noconftest): every suite asserts that ttnn was never
     # imported. The Galaxy device coverage is in the bh_galaxy and bh_sc1 entries of the e2e, device-perf, sweep and vLLM
-    # model test files.
+    # model test files. The last line is the host suite of GLM-5.4 (config, checkpoint layout, DRAM plan).
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_alloc_policy_host.py
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_decode_packed_inputs_host.py
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_dispatch_pass_budget_host.py
@@ -2708,6 +2708,7 @@
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_spec_decode_host.py
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_shard_plan_8x4.py
     pytest --timeout 300 --noconftest models/demos/glm53_flash/tests/test_stack_adapter_host.py
+    pytest --timeout 300 --noconftest models/demos/glm54/tests/test_host.py
   model: glm53-flash
   model_family: GLM
   skus:
