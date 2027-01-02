@@ -127,7 +127,8 @@ def max_dest_tiles(
 def quasar_dest_sync_modes(*, is_perf: bool = False) -> List[DestSync]:
     """Dest sync modes a Quasar test sweeps: Half only for perf runs, else Half and Full.
 
-    Non-MX ``perf_matmul_quasar`` is the exception and also sweeps Full.
+    Non-MX ``perf_matmul_quasar`` is the exception: it also sweeps Full, but only for cases that
+    also run at Half (shapes that need a Full section are functional-only).
     """
     return [DestSync.Half] if is_perf else [DestSync.Half, DestSync.Full]
 
@@ -406,7 +407,12 @@ def build_param_id(parameters, value_tuple):
     parts = []
     for param, value in zip(parameters, value_tuple):
         if isinstance(value, InputOutputFormat):
-            param_value = f"{value.input_format.name}->{value.output_format.name}"
+            # Name operand B only when it differs from A, so A == B ids keep their spelling
+            # and an A != B row cannot collide with the A == B row of the same A.
+            inputs = value.input_format.name
+            if value.input_format_B != value.input_format:
+                inputs += f"+{value.input_format_B.name}"
+            param_value = f"{inputs}->{value.output_format.name}"
         elif hasattr(value, "name"):
             param_value = value.name
         elif hasattr(value, "value"):
@@ -532,6 +538,12 @@ def quasar_mx_smoke(
     register formats that change the math format and the per-tile MVMUL sequence, so
     they are swept wherever they apply (matmul, reduce GAPOOL).
 
+    MxFp8P is the other exception, in the matmul, eltwise binary and reduce families
+    only (@ref quasar_bfp8_analog). It is the Quasar porting analog of Bfp8_b, the
+    operand format production models run these ops on, so those sweeps carry it as a
+    regular row covering the same workload as the WH/BH Bfp8_b rows. The formats differ,
+    so compare_test_and_perf.py does not pair the rows.
+
     Parameters:
     input_format (DataFormat): MX format to feed from L1, or the L1 input paired with
         an MX output when the test's MX coverage is on the pack side.
@@ -541,6 +553,21 @@ def quasar_mx_smoke(
         input_output_formats() product.
     """
     return [InputOutputFormat(input_format, output_format)]
+
+
+def quasar_bfp8_analog() -> List[InputOutputFormat]:
+    """
+    The MxFp8P -> Float16_b row of a Quasar matmul, eltwise binary or reduce sweep.
+
+    Quasar has no Bfp8_b. MxFp8P is its porting analog, so this row stands in for the
+    production Bfp8_b math rows and covers the same workload as the WH/BH Bfp8_b rows of
+    the same op.
+    It sits beside the @ref quasar_mx_smoke pair, not in place of it.
+
+    Returns:
+    List[InputOutputFormat]: a one-element list, ready to concatenate onto a format list.
+    """
+    return [InputOutputFormat(DataFormat.MxFp8P, DataFormat.Float16_b)]
 
 
 def generate_combination(formats: List[Tuple[DataFormat]]) -> List[FormatConfig]:
@@ -940,6 +967,69 @@ def quasar_sfpu_dest_acc_modes(
     return dest_acc_modes
 
 
+QUASAR_SFPU_VARIANT_AXES = ("formats", "dest_acc", "unpack_to_dest")
+
+
+def quasar_sfpu_variant_fields(variant: QuasarSfpuVariant) -> Tuple:
+    """The values of QUASAR_SFPU_VARIANT_AXES that name *variant* in a test ID."""
+    return (variant.formats, variant.dest_acc, variant.unpack_to_dest)
+
+
+def select_quasar_sfpu_variant(
+    variants: List[QuasarSfpuVariant],
+    formats: InputOutputFormat,
+    dest_acc: DestAccumulation,
+    unpack_to_dest: bool,
+) -> QuasarSfpuVariant:
+    """The one variant of *variants* that the formats / dest_acc / unpack_to_dest axes name."""
+    fields = (formats, dest_acc, unpack_to_dest)
+    matches = []
+    for variant in variants:
+        if quasar_sfpu_variant_fields(variant) == fields and variant not in matches:
+            matches.append(variant)
+    assert len(matches) == 1, f"{len(matches)} Quasar SFPU variants match {fields}"
+    return matches[0]
+
+
+def quasar_sfpu_variant_axes(variants) -> dict:
+    """Split QuasarSfpuVariant values into flat formats / dest_acc / unpack_to_dest axes.
+
+    Splat the result into ``parametrize`` so each field gets its own harness name and test ID
+    part, as on Wormhole/Blackhole, and map the three values back with
+    select_quasar_sfpu_variant. *variants* is a list, or a callable over earlier axes (by
+    parameter name) that returns one. The cases are the same as one axis over the variants;
+    a variant the three fields do not tell apart fails collection.
+    """
+    source = variants if callable(variants) else (lambda: variants)
+    dependencies = tuple(inspect.signature(source).parameters)
+    last = len(QUASAR_SFPU_VARIANT_AXES) - 1
+
+    def make_axis(index: int):
+        def axis(*args):
+            dependency_values = args[: len(dependencies)]
+            prefix = tuple(args[len(dependencies) :])
+            candidates = source(*dependency_values)
+            values = []
+            for variant in candidates:
+                fields = quasar_sfpu_variant_fields(variant)
+                if fields[:index] == prefix and fields[index] not in values:
+                    values.append(fields[index])
+            if index == last:
+                for value in values:
+                    select_quasar_sfpu_variant(candidates, *prefix, value)
+            return values
+
+        axis.__signature__ = inspect.Signature(
+            [
+                inspect.Parameter(name, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                for name in dependencies + QUASAR_SFPU_VARIANT_AXES[:index]
+            ]
+        )
+        return axis
+
+    return {name: make_axis(i) for i, name in enumerate(QUASAR_SFPU_VARIANT_AXES)}
+
+
 def generate_quasar_srcs_format_dest_acc_combinations(
     formats_list: List[InputOutputFormat],
 ) -> List[Tuple[InputOutputFormat, DestAccumulation]]:
@@ -1165,13 +1255,15 @@ PERF_INPUT_DIMENSIONS = (
     [32, 512],
 )
 
-# One representative per HW tile MOP class. Intersect with each test's functional
+# One representative per HW tile MOP class, plus (2, 32) because production Quasar
+# models run 2 x 32 tiles. Intersect with each test's functional
 # tile-size set via ``select_perf_tile_sizes`` instead of pinning a single shape.
 PERF_TILE_SIZES = (
     (32, 32),  # 4-face standard
     (16, 16),  # 1-face
     (32, 16),  # 2-face narrow
-    (1, 32),  # tiny-tile MOP (shared with 2/4/8 x 32)
+    (1, 32),  # tiny-tile MOP (shared with 4/8 x 32)
+    (2, 32),  # tiny-tile MOP, model shape
 )
 
 

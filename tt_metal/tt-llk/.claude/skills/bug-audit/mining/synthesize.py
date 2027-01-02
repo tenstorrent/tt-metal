@@ -11,7 +11,7 @@ Writes <prefix>-stats.json (every count) and <prefix>-draft.md, which has these 
   unfixed siblings candidate open bugs from the deep reads (verify before filing!)
   seeds           audit checks and seed patterns from deep reads, grouped by class
   reviewer checks what reviewers caught, grouped by class, with the reusable check
-The draft is raw material. The pack is written from it by hand, public-safe, with no issue numbers.
+The draft is raw material, for reading. distill.py builds the pack from the stats and the deep reads.
 Class ids are canonicalised against the class files (hyphen and case insensitive); ids the files do not define are
 counted under their own name and listed as "new classes": candidates to add to a class file.
 --path-filter keeps only cases whose fix touches a matching path (for example, the tt-llk subtree of tt-metal).

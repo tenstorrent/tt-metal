@@ -138,8 +138,8 @@ candidates. On noisier input it refutes a lot:
 | Round 3 benchmark | 1-3 files, a known bug in each | 1 of 261 |
 
 ## How to re-measure
-After any change to the prompts, classes or packs: `bench.py prepare` into fresh run directories, then
-`score --cases <holdout>`. Measure rules derived from a holdout's misses on a FRESH holdout (`select.py holdout --seed
+After any change to the prompts, classes or packs: `bench.py prepare` into fresh run directories, run the
+waves, then score semantically (*How the benchmark works*); `bench.py score` is only a line-proximity proxy. Measure rules derived from a holdout's misses on a FRESH holdout (`select.py holdout --seed
 <new>` plus the screen, excluding the old ones), never on the cases they came from. Do not edit a knowledge file while
 a run is in flight: hunters read them at start time. For long runs, launch each arm with `engine/run_headless.py --run
 <arm> --bench-cases <holdout>` in tmux (a plain `claude -p` exits after about 10 minutes and kills its workflow).

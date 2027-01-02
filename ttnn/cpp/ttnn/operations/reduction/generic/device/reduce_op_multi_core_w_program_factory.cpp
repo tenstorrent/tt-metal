@@ -129,6 +129,11 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     uint32_t scaler_single_tile_size = tt::tile_size(scaler_cb_data_format);
     tt::DataFormat dst_cb_data_format = tt_metal::datatype_to_dataformat_converter(output.dtype());
     uint32_t dst_single_tile_size = tt::tile_size(dst_cb_data_format);
+    // The dense RM path keeps its partial sums across W chunks in dfb::acc. With fp32 accumulation they stay
+    // Float32 and are unpacked straight to Dest: in the output format, a bf16 partial stops growing once a chunk's
+    // sum is below half its ulp (#62662). MAX and MIN partials are input values, which the output format holds.
+    const bool rm_fp32_partials = fp32_dest_acc_en && operation_attributes.math_op == tt::tt_metal::ReduceOpMath::SUM;
+    const tt::DataFormat rm_acc_data_format = rm_fp32_partials ? tt::DataFormat::Float32 : dst_cb_data_format;
 
     const tt_metal::distributed::MeshDevice& device = a.device();
 
@@ -228,9 +233,9 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
         // reduce_rm.cpp accumulates partial reductions across W chunks into the accumulator.
         spec.dataflow_buffers.push_back(DataflowBufferSpec{
             .unique_id = ACC_DFB,
-            .entry_size = dst_single_tile_size,
+            .entry_size = tt::tile_size(rm_acc_data_format),
             .num_entries = plan.ht_tiles_per_chunk,
-            .data_format_metadata = dst_cb_data_format,
+            .data_format_metadata = rm_acc_data_format,
         });
     }
 
@@ -320,7 +325,8 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     }
     // Accurate fp32: route Float32 through the SFPU (needs 32-bit DEST)
     const bool fp32_sfpu_reduce = is_sfpu_reduce && a.dtype() == DataType::FLOAT32 && fp32_dest_acc_en;
-    if (rm_path && dst_cb_data_format != src0_cb_data_format) {
+    // The packer alternates between dfb::acc and dfb::out, so it is reconfigured whenever their formats differ too.
+    if (rm_path && (dst_cb_data_format != src0_cb_data_format || rm_acc_data_format != dst_cb_data_format)) {
         reduce_defines["REDUCE_RM_MIXED_FORMAT"] = "1";
     }
 
@@ -499,7 +505,12 @@ ReduceDeviceOperation::ReduceMultiCoreWProgramFactory::create_program_artifacts(
     require_explicit_unpack_mode(SCALER_DFB, scaler_cb_data_format);
     if (rm_path) {
         require_explicit_unpack_mode(RM_DFB, src0_cb_data_format);
-        require_explicit_unpack_mode(ACC_DFB, dst_cb_data_format);
+        // On Quasar one unpack-to-Dest buffer sends the kernel's tilize of dfb::rm to Dest as well, which its math side
+        // does not follow for bf16. There the partials reload through SrcA, which still holds more of them than bf16.
+        if (rm_fp32_partials && device.arch() != tt::ARCH::QUASAR) {
+            compute_hw.unpack_modes.emplace(ACC_DFB, UnpackMode::UnpackToDest);
+        }
+        require_explicit_unpack_mode(ACC_DFB, rm_acc_data_format);
     } else if (use_fpu_negate) {
         require_explicit_unpack_mode(ACC_DFB, dst_cb_data_format);
         require_explicit_unpack_mode(INEG_DFB, dst_cb_data_format);

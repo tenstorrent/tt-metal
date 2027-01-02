@@ -47,8 +47,8 @@ ttnn::Tensor create_flat_routed_expert_done_words(
 
 // Flat spatially pipelined routed experts. Token counts and regions are read on device, so one cached program serves
 // every routing. Weights come in the plan's per-core bank layout (flat_routed_expert_weights.py); done_words from
-// create_flat_routed_expert_done_words. Returns y [rows, H] (bfp8 TILE; bf16 ROW_MAJOR with y_row_major), written at
-// the active experts' rows only.
+// create_flat_routed_expert_done_words. Returns y [rows, H] (bf16 ROW_MAJOR; bfp8 TILE without y_row_major), written
+// at the active experts' rows only.
 ttnn::Tensor flat_routed_expert(
     const ttnn::Tensor& dispatched_buffer,
     const ttnn::Tensor& expert_token_counts,
@@ -63,21 +63,17 @@ ttnn::Tensor flat_routed_expert(
     uint32_t pin = 1,
     const std::optional<ttnn::Tensor>& token_index = std::nullopt,
     uint32_t x_pages_per_row = 1,
-    bool y_row_major = false,
-    bool down_fp32 = false,
+    bool y_row_major = true,
+    bool down_fp32 = true,
     uint32_t math_fidelity = 0,
     const FlatLayoutOptions& layout = {},
     const std::optional<ttnn::Tensor>& output = std::nullopt);
 
-// What a caller composing the flat expert into its own program (flat_program.hpp) takes from the MoE block's
-// resources: the plan and the persistent done words and relay words (holding the x-ready word).
+// Shared plan and persistent down coordinator counters for the fused program.
 struct FlatRoutedExpertResources {
     std::shared_ptr<const FlatRoutedExpertPlan> plan;
     ttnn::Tensor done_words;
-    ttnn::Tensor relay_words;
 };
-// Get-or-create the flat expert's slots in `resources` ("flat_routed_expert/done", "flat_routed_expert/relay_words")
-// for `config`.
 FlatRoutedExpertResources ensure_flat_routed_expert_resources(
     MoEBlockResources& resources, const FlatRoutedExpertConfig& config);
 

@@ -9,7 +9,8 @@
 // writes them again on every program-cache hit, with the arena's CBs (common/args_table.hpp write_program_addresses).
 //
 // Contract (what the caller provides and may rely on):
-//  * Cores: the flat expert occupies FlatRoutedExpertPlan::arena_cores() (gate/up, down, relays, idle gate/up cores).
+//  * Cores: the flat expert occupies FlatRoutedExpertPlan::arena_cores() (gate/up, down, X feeders, idle gate/up
+//  cores).
 //    The caller's kernels go on other cores. The flat expert creates 16 semaphores (ids 0..15) on its cores only, and
 //    its CBs on its cores only (ids 0, 1, 2, 3, 6, 7, 16).
 //  * L1: every arena-backed CB lies inside `tensors.arena` (>= plan.arena_tiles x 32 rows a core, sharded over at
@@ -51,7 +52,7 @@ class MeshDevice;
 namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Buffers whose addresses the flat expert's runtime args carry (re-applied on every program-cache hit).
-enum class FlatAddr : uint8_t { X, Y, Counts, Regions, Ids, GateUp, Down, Done, Arena, Words, TokenIndex, Count };
+enum class FlatAddr : uint8_t { X, Y, Counts, Regions, Ids, GateUp, Down, Done, Arena, TokenIndex, Count };
 
 struct FlatAddrPatch {
     tt::tt_metal::KernelHandle kernel;
@@ -71,6 +72,7 @@ struct FlatProgramHandles {
     std::vector<std::pair<tt::tt_metal::KernelHandle, tt::tt_metal::CoreCoord>> y_writers;
     uint32_t y_widx_arg = 0;    // the writers' own arg holding the writer index
     uint32_t y_report_arg = 0;  // the writers' report block's first arg (y_widx_arg + 1; kFlatReportArgs + L1 args)
+    uint32_t y_team_args = 0;   // args after the report block (a down projection K split's team)
 };
 
 // Every FlatAddr source's address of `tensors`, by FlatAddr (0 for an absent one).
@@ -93,9 +95,9 @@ FlatProgramHandles add_flat_routed_expert_program(
     const FlatRoutedExpertInputs& t,
     ttsl::optional_reference<const tt::tt_metal::MeshTensor> y_table = std::nullopt);
 
-// `cfg` for a combine overlap: row-major bf16 y, the report args after the writers' own (cmb_rt), cumulative
-// counts in slot order without a go handshake; `y_l1`: the writers hand rows to the combine's L1 instead of DRAM.
-FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan, bool y_l1);
+// Set up row-major Y and the cumulative counts after the writer arguments (cmb_rt).
+// The caller selects the L1 handoff in cfg.y_l1 before building the plan.
+FlatRoutedExpertConfig with_combine_overlap(FlatRoutedExpertConfig cfg, const FlatRoutedExpertPlan& plan);
 
 // Where the y writers report (the combine overlap): the collector core's NoC coordinates (virtual), the counts
 // array's L1 address there, and with cfg.y_l1 the L1 hand-off args (at most kFlatYL1Args; arg 4, the trailer writer

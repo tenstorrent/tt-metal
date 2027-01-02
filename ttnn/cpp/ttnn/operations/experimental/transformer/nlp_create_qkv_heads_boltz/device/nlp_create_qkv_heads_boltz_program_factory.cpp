@@ -189,8 +189,9 @@ ttnn::device_operation::ProgramArtifacts NlpCreateHeadsBoltzDeviceOperation::Int
         const bool fp32_dest_acc_en = input_tensor.dtype() == DataType::FLOAT32;
         ComputeHardwareConfig compute_hw{.enable_32_bit_dest = fp32_dest_acc_en};
         if (fp32_dest_acc_en) {
-            // A Float32 DFB consumed with 32-bit Dest needs an explicit mode; UnpackToSrc is the legacy default.
-            compute_hw.unpack_modes.emplace(K_IN, UnpackMode::UnpackToSrc);
+            // Unpack K straight to a 32-bit Dest (as ttnn.transpose does): through SrcA the values would
+            // lose their low 13 mantissa bits.
+            compute_hw.unpack_modes.emplace(K_IN, UnpackMode::UnpackToDest);
         }
         KernelSpec::CompileTimeArgs compute_args_core_group_1 = {
             {"NHtWt", split.num_blocks_per_core_group_1 * kv_num_tiles}};

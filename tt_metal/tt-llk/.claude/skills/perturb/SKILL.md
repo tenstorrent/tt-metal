@@ -17,29 +17,26 @@ Two failure modes are detected and reported separately: **data mismatch** (wrong
 For a failure reproducible by one **tt-llk Python test case**, use the committed `tests/python_tests/ttnop/scripts/focus.sh` before editing kernels or writing a custom sweep. It compiles the case, finds safe detour sites in the thread ELFs, runs a clean baseline, injects delays directly into L1, restores each instruction, and writes `reports/focus/{report.md,failures.jsonl}`.
 
 1. Identify and quote one complete pytest node ID, including parameters.
-2. Set only `CHIP_ARCH` and slow dispatch. Do not narrow sites, fillers, delays, repeats, or device jobs on the initial run:
+2. Set only `CHIP_ARCH`. Do not narrow sites, fillers, delays, repeats, or device jobs on the initial run:
    ```bash
    cd tt_metal/tt-llk/tests/python_tests/ttnop
-   CHIP_ARCH=<wormhole|blackhole> TT_METAL_SLOW_DISPATCH_MODE=1 \
-     ./scripts/focus.sh '<file.py::test_name[parameters]>'
+   CHIP_ARCH=<wormhole|blackhole> ./scripts/focus.sh '<file.py::test_name[parameters]>'
    ```
 3. Keep the initial defaults: `sync` sites; `unpack,math` threads; automatic fillers; delays `1-100`; 10 repeats; drift checking; 8 device workers.
 4. If the report or bug evidence specifically places the issue in pack, make the initial run pack-only:
    ```bash
-   CHIP_ARCH=<wormhole|blackhole> TT_METAL_SLOW_DISPATCH_MODE=1 \
-     ./scripts/focus.sh --threads pack '<node-id>'
+   CHIP_ARCH=<wormhole|blackhole> ./scripts/focus.sh --threads pack '<node-id>'
    ```
-5. Read the terminal result, `report.md`, and `failures.jsonl`. Record the strongest finding's thread, site, filler, delay band, failure rate, failure type, and resolved source chain. Use the exact reproduction
-command emitted by the report before changing code.
+5. Read the terminal result, `report.md`, and `failures.jsonl`. Record the strongest finding's thread, site, filler, delay band, failure rate, failure type, and resolved source chain. Use the exact reproduction command emitted by the report before changing code.
 
 The clean baseline must pass. If it fails, report that the run did not isolate a timing perturbation and diagnose the ordinary test failure first. After a wedge, reset the card before another device run. Do not reset for a compile failure.
 
-If the default run is clean, escalate in this order: replay the known failing case; select a promising sync site and delay band from other evidence; try `--site all`; then use `--enable-unpacr-nop` only for an explicit unpacker hardware audit. Read `tests/python_tests/ttnop/FOCUS.md` before overriding defaults. Use the manual instrumentation workflow below only when focus cannot cover the test,
+If the default run is clean, escalate in this order: replay the known failing case; select a promising sync site and delay band from other evidence; try `--site all`; then use `--enable-unpacr-nop` only for an explicit unpacker hardware audit. Read `tests/python_tests/ttnop/FOCUS.md` before overriding defaults. Use the manual instrumentation workflow below only when focus cannot cover the test.
 
 ## The actors
 A Tensix op pipeline has up to five perturbable actors **per core**:
 - **Compute (Tensix coprocessor threads):** `unpack` (TRISC0), `math` (TRISC1), `pack` (TRISC2).
-- **Dataflow (baby-RISC kernels):** `reader` (BRISC), `writer` (NCRISC).
+- **Dataflow (baby-RISC kernels):** `reader` (NCRISC), `writer` (BRISC).
 
 The compute threads and the dataflow kernels need **different NOP primitives** (below).
 
@@ -63,7 +60,7 @@ Anchors = the actor's start + immediately AFTER each synchronization point it pa
 
 - **Cross-thread, within a core** — `SEMWAIT`/`SEMPOST` on the SyncUnit; `STALLWAIT` at the Wait Gate; `SETDVALID`/`CLEARDVALID` (the SrcA/SrcB bank + `AllowedClient` handshake); and **config/reconfig writes** — a reconfig (`reconfig_data_format`, `llk_*_reconfig`, `*_uninit`) or a shared-CFG-word RMW is an ordering point between the thread that writes it and the thread/unit that consumes the old value, so anchor right after it (this is where the cfg-word-overlap and reconfig-stall hazards live).
 - **RISC↔Tensix** — a baby-RISC **MMIO write** to a Tensix config/GPR register vs the Tensix instruction/MOP that consumes it: anchor after the store on the RISC side and at the consumer on the Tensix side, and around the `mop_sync()`/`tensix_sync()` drains that order them.
-- **RISC↔RISC** — **mailbox** push/pop / `fence` handshakes between `reader` (BRISC) and `writer` (NCRISC) — and RISC↔TRISC where the op broadcasts a tile address/value through one.
+- **RISC↔RISC** — **mailbox** push/pop / `fence` handshakes between `reader` (NCRISC) and `writer` (BRISC) — and RISC↔TRISC where the op broadcasts a tile address/value through one.
 - **Cross-core (NoC)** — CB credits `cb_reserve_back`/`cb_push_back` (producer side) and `cb_wait_front`/`cb_pop_front` (consumer side); raw `noc_semaphore_wait`/`noc_semaphore_inc`; multicast fan-out; and the **data-before-credit barrier** (`noc_async_write_barrier`/`writes_flushed` before a remote credit). For a multi-core op these anchor on the actors of *both* cores.
 
 Progression: **start → after 1st sync point → … → after last sync point** for one actor; then move to the next actor. Actor order: `unpack → math → pack → reader → writer` (repeated per core for a multi-core op).
@@ -78,15 +75,15 @@ Example anchor set (untilize wide, single-core reference run — yours will diff
 That example is single-core with no MMIO/mailbox/mcast traffic, so those anchors don't appear; an op that reconfigures formats, coordinates the two RISCs through a mailbox, or fans out over a multicast/remote-CB handshake adds the corresponding config, mailbox, and NoC-semaphore anchors from the list above.
 
 ## Manual fallback: injection mechanics (JIT, no host rebuild)
-Control everything with compile-time `#define`s so the JIT kernel hash changes per value → the kernel **recompiles per count with no host rebuild**. Verify a recompile actually happened via the `BuildKernels` "JIT cache stats" line showing MISSES on a fresh count.
+Control everything with compile-time `#define`s in the kernel source: the JIT build re-hashes each kernel's source and headers, so the kernel **recompiles per count with no host rebuild**. Verify a recompile actually happened via the `BuildKernels` "JIT cache stats" line showing fewer hits than the total on a fresh count.
 
 - **Compute kernel:** put `NOP_COUNT` / `NOP_THREAD` (0/1/2) / `NOP_POS` `#define`s at the **TOP of the compute .cpp, BEFORE the includes**, so the LLK headers and the compute-API orchestration header see them. `EMIT_NOPS` uses `TTI_NOP` (defined deeper in the include chain) — fine, macro bodies expand lazily at the use site.
 - **Orchestration hub:** the compute-API block function that drives the op (e.g. `pack_untilize_block` in `pack_untilize.h`) is where all three compute threads' sync points are visible at the `UNPACK()/MATH()/PACK()` level — inject math/pack "after sync point" anchors there rather than deep in the LLK. Anchors that live only inside an LLK function (e.g. unpack's `UNPACK_SYNC`) go in that LLK header (e.g. `llk_unpack_A.h`).
 - **Reader/Writer:** each is its own translation unit that does NOT include the compute kernel — give each its **own self-contained** `#define`s (e.g. `R_NOP_COUNT`/`R_NOP_POS`, `W_NOP_COUNT`/`W_NOP_POS`) + its own `EMIT_RISC_NOPS`.
-- **Guard every site** so other kernels/TUs are unaffected: `#if (NOP_THREAD==X) && (NOP_POS==Y)` (undefined macros evaluate to 0 in `#if` → inactive). At count 0 everything is behaviorally identical to the original.
+- **Guard every site** so other kernels/TUs are unaffected: `#if (NOP_THREAD==X) && (NOP_POS==Y)` (undefined macros evaluate to 0 in `#if`, so number `NOP_POS` from 1; position 0 with `NOP_THREAD==0` would be active in every other TU). At count 0 everything is behaviorally identical to the original.
 
-## Run every test in slow dispatch mode
-**All test invocations in this skill — every count, every actor, and the `NOP_COUNT=0` baseline — MUST run with fast dispatch disabled:**
+## Run every tt-metal test in slow dispatch mode
+**All tt-metal test invocations in this skill — every count, every actor, and the `NOP_COUNT=0` baseline — MUST run with fast dispatch disabled:**
 ```bash
 export TT_METAL_SLOW_DISPATCH_MODE=1   # or prefix each run: TT_METAL_SLOW_DISPATCH_MODE=1 pytest ...
 ```
@@ -97,7 +94,7 @@ Set it once for the whole sweep so every data point is comparable, and confirm i
 ## The manual sweep
 For each (actor, position):
 1. Set that actor+position active.
-2. Sweep `NOP_COUNT = 0 .. MAXN` (default 100). For each count: `sed` the `#define` in the target source (forces JIT recompile), run the test **10×** in one process **with `TT_METAL_SLOW_DISPATCH_MODE=1`** (see above), record `fails/10` (data-mismatch or NaN) and any hang/wedge.
+2. Sweep `NOP_COUNT = 0 .. MAXN` (default 100). For each count: `sed` the `#define` in the target source (forces JIT recompile), run the test **10×** in one process, record `fails/10` (data-mismatch or NaN) and any hang/wedge.
 3. If a count **hangs/wedges** the device (timeout), stop that sweep and reset (`tt-smi -r`) before continuing — a wedge blocks all further runs.
 Per-count wall time ≈ device-open + JIT recompile + 10 runs. Note: `NOP_COUNT=0` is the baseline (should match the test's normal pass/fail rate).
 
@@ -127,9 +124,9 @@ For the chosen `(actor, position, NOP_COUNT)`:
 
 ## Applicability: tt-metal AND tt-llk
 The METHOD is identical for both (same Tensix 3-thread + dataflow model); only the MECHANICS differ:
-- **tt-metal (ttnn op tests):** kernels live under `ttnn/cpp/ttnn/operations/.../device/kernels/{compute,dataflow}/`; JIT-compiled when the op runs; test = pytest ttnn test; failure = output/PCC check. Perturb the op's compute kernel + its reader/writer. Run with `TT_METAL_SLOW_DISPATCH_MODE=1` (see "Run every test in slow dispatch mode").
-- **tt-llk (kernel tests):** kernels/harness under `tt_metal/tt-llk/tests/` (`tests/sources/`, `tests/python_tests/`); two-phase compile-producer/consumer flow (`CHIP_ARCH` selects arch); failure = the harness's golden comparison. Perturb the test's unpack/math/pack kernels (and its data-movement) the same way. The LLK harness drives kernels directly rather than through the fast-dispatch command queue, but still set `TT_METAL_SLOW_DISPATCH_MODE=1` so any metal-dispatch path it touches stays synchronous. See this repo's `run-test`/`debug-kernel` skills for driving LLK tests.
-In both, the compute-thread injection uses `UNPACK/MATH/PACK`+`TTI_NOP`; dataflow injection uses `asm("nop")`, and every run is in slow dispatch mode.
+- **tt-metal (ttnn op tests):** kernels live under `ttnn/cpp/ttnn/operations/.../device/kernels/{compute,dataflow}/`; JIT-compiled when the op runs; test = pytest ttnn test; failure = output/PCC check. Perturb the op's compute kernel + its reader/writer.
+- **tt-llk (kernel tests):** kernels/harness under `tt_metal/tt-llk/tests/` (`tests/sources/`, `tests/python_tests/`); two-phase compile-producer/consumer flow (`CHIP_ARCH` selects arch); failure = the harness's golden comparison. Perturb the test's unpack/math/pack kernels the same way; there are no reader/writer kernels, because the host writes stimuli and reads results directly in L1. The LLK harness does not use metal dispatch, so `TT_METAL_SLOW_DISPATCH_MODE` has no effect there. See this repo's `run-test`/`debug-kernel` skills for driving LLK tests.
+In both, the compute-thread injection uses `UNPACK/MATH/PACK`+`TTI_NOP`; dataflow injection (tt-metal only) uses `asm volatile("nop")`.
 
 ## Gotchas
 - **NOP injection can MASK an intra-thread pipeline-latency hazard, not only expose a race.** A missing result-latency pad (the instruction-latency class — a dependent instruction consuming a multi-cycle result before it's ready) is *fixed* by adding a NOP. So if a failure vanishes the moment you add a few NOPs at one thread's start, with no relative-timing / cross-actor story, suspect a scheduling/latency hazard in that thread and hand it to `instruction-latency-audit` rather than reading the sweep as "timing race reproduced." A clean perturb sweep does not clear that class.

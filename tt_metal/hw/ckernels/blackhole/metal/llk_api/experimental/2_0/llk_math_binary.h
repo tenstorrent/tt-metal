@@ -24,7 +24,8 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type = BroadcastType::NONE,
     MathFidelity math_fidelity = MathFidelity::LoFi,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    ckernel::experimental::LLKMemDescriptor DESC_B = DESC_A>  // Quasar: B's Src format; unused on Blackhole
 inline void llk_math_eltwise_binary_init(const std::uint32_t acc_to_dest = 0) {
     SAN_HOOK(unsupported());
     llk_math_eltwise_binary_init_impl<eltwise_binary_type, src_b_bcast_type, math_fidelity, binary_reuse_dest>(

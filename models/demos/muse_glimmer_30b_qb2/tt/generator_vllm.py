@@ -4,12 +4,23 @@
 
 import json
 import os
+from dataclasses import dataclass
 
 import torch
 
 import ttnn
+from models.common.sampling import SamplingParams
 from models.demos.muse_glimmer_30b_qb2.tt.generator import MuseGlimmerGenerator
 from models.demos.muse_glimmer_30b_qb2.tt.model import REVISION, MuseGlimmerModel
+
+
+@dataclass(frozen=True)
+class _DeferredDecode:
+    """One submitted forward and its pending sampler-state commands."""
+
+    reset_positions: torch.Tensor | None
+    reload_sampling_params: bool
+    slot_remap: torch.Tensor | None
 
 
 class MuseGlimmerForConditionalGeneration:
@@ -18,6 +29,7 @@ class MuseGlimmerForConditionalGeneration:
     model_capabilities = {
         "supports_prefix_caching": False,
         "supports_sample_on_device": True,
+        "supports_device_grammar": True,
         "supports_chunked_prefill": True,
         "supports_async_decode": True,
         "supports_device_penalties": False,
@@ -30,7 +42,7 @@ class MuseGlimmerForConditionalGeneration:
         self.generator = None
         self.page_table_groups = None
         # Requests the device sampler cannot serve (top_k above 32, penalties,
-        # logprobs, structured outputs) and prefill steps that carry an
+        # logprobs) and prefill steps that carry an
         # intermediate chunk arrive without device sampling params and sample on
         # the host. MUSE_VLLM_ALLOW_HOST_SAMPLING=0 refuses them instead.
         self.allow_host_sampling = os.environ.get("MUSE_VLLM_ALLOW_HOST_SAMPLING", "1") == "1"
@@ -45,6 +57,21 @@ class MuseGlimmerForConditionalGeneration:
             seeds=list(range(batch_size)),
         )
         self._seed_bases = list(range(batch_size))
+        self.device_grammar_enabled = False
+        self._pending_decode: _DeferredDecode | None = None
+        self._deferred_decode_failed = False
+
+    def enable_device_grammar(self) -> None:
+        """Select the QB2 packed-mask trace before constructing the generator."""
+        self.device_grammar_enabled = (
+            self.model is not None
+            and tuple(self.model.mesh.shape) == (1, 4)
+            and self.model.padded_vocab_size % 128 == 0
+        )
+        self.model_capabilities = {
+            **type(self).model_capabilities,
+            "supports_device_grammar": self.device_grammar_enabled,
+        }
 
     # Registry inspection requires the upstream interface, while execution is
     # exclusively through TTModelLoader and its prefill/decode contract.
@@ -160,6 +187,7 @@ class MuseGlimmerForConditionalGeneration:
             per_layer_page_tables=True,
             page_table_groups=self.page_table_groups,
             event_sink=self._event if self.events is not None else None,
+            device_grammar=self.device_grammar_enabled,
         )
         self._event(
             dict(
@@ -264,6 +292,32 @@ class MuseGlimmerForConditionalGeneration:
             self.audit["device_sampling_calls"] += 1
         return params is not None
 
+    def _check_decode_available(self) -> None:
+        """Prevent a pending or failed deferred forward from being overwritten."""
+        if self._deferred_decode_failed:
+            raise RuntimeError("Muse deferred decode sampling failed")
+        if self._pending_decode is not None:
+            raise RuntimeError("Muse has a pending deferred decode")
+
+    def _apply_decode_sampling_commands(
+        self,
+        sampling_params: SamplingParams | None,
+        reset_positions: torch.Tensor | None,
+        reload_sampling_params: bool,
+        slot_remap: torch.Tensor | None,
+    ) -> None:
+        """Apply slot remapping, parameter reloads and seed resets in decode order."""
+        if slot_remap is not None:
+            self._remap_slots(slot_remap)
+        if sampling_params is None:
+            return
+        if reload_sampling_params:
+            self._sampling_params(sampling_params, positions=reset_positions)
+        elif reset_positions is not None:
+            self._sampling["seeds"] = [base + max(0, int(pos)) for base, pos in zip(self._seed_bases, reset_positions)]
+        if reload_sampling_params or reset_positions is not None:
+            self.generator.set_sampling_params(**self._sampling)
+
     def prefill_forward(
         self,
         tokens,
@@ -277,6 +331,7 @@ class MuseGlimmerForConditionalGeneration:
         page_tables_per_layer=None,
         **kwargs,
     ):
+        self._check_decode_available()
         if kwargs:
             raise TypeError(f"Unsupported prefill options: {sorted(kwargs)}")
         slots = list(range(len(prompt_lens))) if empty_slots is None else list(empty_slots)
@@ -331,25 +386,36 @@ class MuseGlimmerForConditionalGeneration:
         slot_remap=None,
         prompt_tokens=None,
         output_tokens=None,
+        defer_device_sampling: bool = False,
         **kwargs,
     ):
+        """Submit decode and optionally leave sampling pending on device."""
+        self._check_decode_available()
         if kwargs:
             raise TypeError(f"Unsupported decode options: {sorted(kwargs)}")
         if not enable_trace:
             raise ValueError("Serving decode requires tracing")
         if reload_inputs and reload_page_table or reset_sampling_state and not reload_inputs:
             raise ValueError("Invalid v1 decode reload commands")
-        sample = self._check_sampling(sampling_params)
         if slot_remap is not None and not reload_inputs:
             raise ValueError("A slot remap requires authoritative input reconstruction")
-        if slot_remap is not None:
-            self._remap_slots(slot_remap)
-        if sample and reload_sampling_params:
-            self._sampling_params(sampling_params, positions=start_pos if reset_sampling_state else None)
-        elif sample and reset_sampling_state:
-            self._sampling["seeds"] = [base + max(0, int(pos)) for base, pos in zip(self._seed_bases, start_pos)]
-        if sample and (reload_sampling_params or reset_sampling_state):
-            self.generator.set_sampling_params(**self._sampling)
+        reset_positions = start_pos if reset_sampling_state else None
+        if defer_device_sampling:
+            if not self.device_grammar_enabled or sampling_params is not None or read_from_device:
+                raise ValueError(
+                    "Invalid Muse deferred decode: "
+                    f"device_grammar_enabled={self.device_grammar_enabled}, "
+                    f"sampling_params={sampling_params!r}, read_from_device={read_from_device}"
+                )
+            sample = True
+            pending = _DeferredDecode(
+                torch.as_tensor(reset_positions).clone() if reset_positions is not None else None,
+                reload_sampling_params,
+                torch.as_tensor(slot_remap).clone() if slot_remap is not None else None,
+            )
+        else:
+            sample = self._check_sampling(sampling_params)
+            self._apply_decode_sampling_commands(sampling_params, reset_positions, reload_sampling_params, slot_remap)
         tables = self._tables(page_table, page_tables_per_layer) if reload_inputs or reload_page_table else None
         out = self.generator.decode_forward(
             tokens,
@@ -361,16 +427,57 @@ class MuseGlimmerForConditionalGeneration:
             reload_inputs=reload_inputs,
             reload_page_table=reload_page_table,
             read_from_device=False,
+            defer_sampling=defer_device_sampling,
         )
         self.generator._event(
             "decode_submit", reload_inputs=reload_inputs, reload_page_table=reload_page_table, sample=sample
         )
+        if defer_device_sampling:
+            self._pending_decode = pending
+            return pending
         if sample:
             self._sampling["seeds"] = [seed + 1 for seed in self._sampling["seeds"]]
         result = (out, sample)
         if read_from_device:
             return self.process_decode_output_host(self.read_decode_output(result), is_tokens=sample)
         return result
+
+    def sample_deferred_decode(
+        self,
+        payload: _DeferredDecode,
+        sampling_params: SamplingParams,
+        *,
+        grammar_bitmask: torch.Tensor | None,
+    ) -> tuple[ttnn.Tensor, bool]:
+        """Sample the pending logits into the normal device token buffer.
+
+        ``grammar_bitmask`` contains packed host int32 rows in decode order.
+        A missing mask selects ordinary sampling after all grammar rows finish.
+        """
+        if self._deferred_decode_failed:
+            raise RuntimeError("Muse deferred decode sampling failed")
+        if self._pending_decode is None or payload is not self._pending_decode:
+            raise RuntimeError("Muse deferred decode payload is stale or already consumed")
+        try:
+            logprobs = sampling_params.enable_log_probs
+            if logprobs is not None and torch.as_tensor(logprobs).any():
+                raise ValueError(f"Muse deferred sampling cannot return logprobs: {logprobs!r}")
+            mask = self.generator.validate_grammar_mask(grammar_bitmask) if grammar_bitmask is not None else None
+            self._apply_decode_sampling_commands(
+                sampling_params,
+                payload.reset_positions,
+                payload.reload_sampling_params,
+                payload.slot_remap,
+            )
+            tokens = self.generator.sample_decode(mask)
+            self._sampling["seeds"] = [seed + 1 for seed in self._sampling["seeds"]]
+            self.audit["device_sampling_calls"] += 1
+        except Exception:
+            self._deferred_decode_failed = True
+            raise
+        finally:
+            self._pending_decode = None
+        return tokens, True
 
     def read_decode_output(self, tt_out, async_read=False):
         tensor, is_tokens = tt_out

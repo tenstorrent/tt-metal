@@ -24,7 +24,7 @@ without re-measuring anything.
 
 Requires `gh`, authenticated, with push access. Measuring a commit pushes a
 `perf-bisect/<short-sha>` branch, because workflow_dispatch needs a ref. Use
-`--cleanup` to delete those when you are done.
+the `cleanup` action to delete those when you are done.
 """
 
 import argparse
@@ -41,8 +41,8 @@ REPO = "tenstorrent/tt-metal"
 WORKFLOW = "llk-perf.yaml"
 BRANCH_PREFIX = "perf-bisect/"
 
-# The gate's rule. Kept here so the bisect's verdict and the gate's verdict are
-# the same verdict.
+# The default rule of perf/regression_compare.py. The CI gates' own thresholds are
+# in perf/gate_policy.json.
 THRESHOLD = 0.02
 MIN_CYCLES = 30.0
 
@@ -1121,7 +1121,8 @@ def main(argv=None):
         default="core",
         help="which run types drive the search: 'core' (L1_TO_L1 plus the three "
         "isolate modes, all clean at the good endpoint), 'total' (adds "
-        "L1_CONGESTION, which fires everywhere), or a comma-separated list",
+        "L1_CONGESTION, which fires everywhere, on commits before #60571 "
+        "removed it), or a comma-separated list",
     )
     ap.add_argument(
         "--workers",
@@ -1158,7 +1159,8 @@ def main(argv=None):
     ap.add_argument(
         "--dist",
         choices=("load", "loadscope", "loadfile", "loadgroup", "worksteal"),
-        help="xdist distribution mode. The default `load` hands the next chunk to "
+        help="xdist distribution mode. Unset keeps the runner's own (`loadgroup` "
+        "since #57015). `load` hands the next chunk to "
         "whichever worker is free, so which tests precede a measurement on a core "
         "shifts with timing; `loadfile` assigns whole files instead, which makes "
         "that sequence the same in every run",

@@ -4,10 +4,13 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "ckernel.h"
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
+#include "ckernel_sfpu_clamp.h"
 #include "ckernel_sfpu_converter.h"
 
 namespace ckernel::sfpu {

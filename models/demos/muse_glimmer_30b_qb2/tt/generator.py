@@ -23,6 +23,7 @@ from transformers import TokenizersBackend
 from tt_transformers.modules.sampling.sampling_1d import Sampling1D
 
 import ttnn
+from models.common.sampling.tt_sampling import format_grammar_bitmask
 from models.demos.muse_glimmer_30b_qb2.tt.model import SNAPSHOT, MuseGlimmerModel
 from models.demos.muse_glimmer_30b_qb2.tt.prepared_prefill import PreparedPrefill
 
@@ -46,6 +47,7 @@ class MuseGlimmerGenerator(Generator):
         per_layer_page_tables=False,
         page_table_groups=None,
         event_sink=None,
+        device_grammar: bool = False,
     ):
         if not 1 <= batch_size <= 32 or num_pages < 4096:
             raise ValueError("Require batch 1..32 and at least 4096 physical cache pages")
@@ -76,7 +78,7 @@ class MuseGlimmerGenerator(Generator):
         self.counters = Counter()
         self.trace_reset = trace_reset
         self.clear_cache_on_generate = clear_cache_on_generate
-        self.TRACE_COUNT = type(self).TRACE_COUNT + int(trace_reset)
+        self.TRACE_COUNT = type(self).TRACE_COUNT + int(trace_reset) + int(device_grammar)
         self.traces = {}
         self.prepared = False
         self._page_host = None
@@ -116,6 +118,20 @@ class MuseGlimmerGenerator(Generator):
             ag_topology=ttnn.Topology.Ring,
         )
         self.sampler.load_device_buffers()
+        self._grammar_mask = None
+        if device_grammar:
+            self._grammar_mapper = ttnn.ShardTensor2dMesh(self.mesh, dims=(None, 1), mesh_shape=(1, 4))
+            initial_mask = self.validate_grammar_mask(
+                torch.full((batch_size, (model.vocab_size + 31) // 32), -1, dtype=torch.int32)
+            )
+            self._grammar_mask = ttnn.from_torch(
+                initial_mask,
+                dtype=ttnn.int32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=self.mesh,
+                mesh_mapper=self._grammar_mapper,
+            )
+            self._grammar_shifts = self._upload(torch.arange(32, dtype=torch.int32), ttnn.int32)
         # Admission snapshots are persistent and bit-exact, including uint32
         # RNG seeds. They are used only at a mixed-request prefill boundary.
         self.admission_mask = model.upload(torch.zeros((1, 1, 1, batch_size), dtype=torch.int32), dtype=ttnn.uint32)
@@ -264,14 +280,53 @@ class MuseGlimmerGenerator(Generator):
         ttnn.plus_one(self.positions, skip_negative_entries=True)
         ttnn.plus_one(self.rope_indices)
 
-    def _sample_graph(self, force_argmax=False):
+    def validate_grammar_mask(self, mask: torch.Tensor) -> torch.Tensor:
+        """Validate the host mask and pad it to the fixed QB2 sampling layout."""
+        return format_grammar_bitmask(
+            mask,
+            vocab_size=self.model.vocab_size,
+            padded_vocab_size=self.model.padded_vocab_size,
+            max_batch_size=self.batch_size,
+        )
+
+    def _upload_grammar_mask(self, formatted_mask: torch.Tensor) -> None:
+        """Replace the persistent packed mask before replaying its trace."""
+        host = ttnn.from_torch(
+            formatted_mask,
+            dtype=ttnn.int32,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=self._grammar_mapper,
+        )
+        ttnn.copy_host_to_device_tensor(host, self._grammar_mask)
+
+    def _masked_decode_logits(self) -> ttnn.Tensor:
+        """Apply the local vocabulary shard's mask to the persistent decode logits."""
+        words = self._grammar_mask.shape[-1]
+        packed = ttnn.reshape(self._grammar_mask, (self.batch_size, words, 1))
+        shifted = ttnn.bitwise_right_shift(packed, self._grammar_shifts)
+        bits = ttnn.bitwise_and(shifted, 1)
+        rows = ttnn.reshape(bits, (1, 1, self.batch_size, words * 32))
+        allowed = ttnn.typecast(ttnn.to_layout(rows, ttnn.TILE_LAYOUT), ttnn.bfloat16)
+        return ttnn.where(allowed, self.logits, float("-inf"))
+
+    def _sample_graph(self, force_argmax: bool = False, *, grammar: bool = False) -> None:
+        """Sample once into the resident token buffer and advance device seeds."""
         self.sampler.decode_forward(
-            self.logits,
+            self._masked_decode_logits() if grammar else self.logits,
             tt_out_tok=self.tokens,
             **({} if force_argmax else dict(k=self.k, p=self.p, temp=self.temperature)),
         )
         if not force_argmax:
             ttnn.plus_one(self.sampler._seeds)
+
+    def sample_decode(self, formatted_mask: torch.Tensor | None = None) -> ttnn.Tensor:
+        """Replay the sampling tail for submitted logits and return device tokens."""
+        if formatted_mask is None:
+            self._execute("sample")
+        else:
+            self._upload_grammar_mask(formatted_mask)
+            self._execute("sample_grammar")
+        return self.tokens
 
     def _save_admission_graph(self):
         ttnn.copy(self.logits, self.prefill_logits_buffer)
@@ -327,6 +382,8 @@ class MuseGlimmerGenerator(Generator):
             self._prefill_graph(32, alignment)
         print("PREPARE_SAMPLING", flush=True)
         self._sample_graph()
+        if self._grammar_mask is not None:
+            self._sample_graph(grammar=True)
         print("PREPARE_ARGMAX", flush=True)
         self._sample_graph(force_argmax=True)
         print("PREPARE_COPY", flush=True)
@@ -358,6 +415,8 @@ class MuseGlimmerGenerator(Generator):
             self._capture(("prefill", 32, alignment), lambda alignment=alignment: self._prefill_graph(32, alignment))
         self._capture("decode", self._decode_graph)
         self._capture("sample", self._sample_graph)
+        if self._grammar_mask is not None:
+            self._capture("sample_grammar", lambda: self._sample_graph(grammar=True))
         self._capture("argmax", lambda: self._sample_graph(force_argmax=True))
         self.prepared = True
 
@@ -633,8 +692,10 @@ class MuseGlimmerGenerator(Generator):
         reload_inputs=True,
         reload_page_table=True,
         read_from_device=True,
+        defer_sampling: bool = False,
         **kwargs,
     ):
+        """Replay decode with optional deferred sampling of the resident logits."""
         if kwargs:
             raise TypeError(f"Unsupported decode options: {sorted(kwargs)}")
         self._check_cache(kv_cache)
@@ -643,6 +704,9 @@ class MuseGlimmerGenerator(Generator):
         if not reload_inputs:
             if not sample:
                 raise ValueError("Resident token feedback requires device sampling")
+            if defer_sampling:
+                self._replay_decode_steps(1, None)
+                return self.logits
             output = self.decode_steps(1)
             return torch.tensor(self._read_tokens()) if read_from_device else output
         self._write(
@@ -657,6 +721,8 @@ class MuseGlimmerGenerator(Generator):
         self._write(positions, self.positions, "position_refreshes")
         self._write(positions.clamp_min(0)[None], self.rope_indices, "rope_refreshes")
         self._execute("decode")
+        if defer_sampling:
+            return self.logits
         if sample:
             self._execute("sample")
             return torch.tensor(self._read_tokens()) if read_from_device else self.tokens
@@ -676,21 +742,26 @@ class MuseGlimmerGenerator(Generator):
         consume the output before scheduling another step. EOS-aware callers
         use the output-returning generation API instead.
         """
-        if not self.prepared:
-            raise RuntimeError("Prepare the generator before decode_steps")
         if num_steps < 0 or sampler_mode not in ("sample", "argmax"):
             raise ValueError("Require nonnegative steps and sample/argmax mode")
+        self._replay_decode_steps(num_steps, sampler_mode)
+        return self.tokens
+
+    def _replay_decode_steps(self, num_steps: int, sampler_mode: str | None) -> None:
+        """Replay resident forwards and optionally sample after each forward."""
+        if not self.prepared:
+            raise RuntimeError("Prepare the generator before decode_steps")
         if any(
             pos >= 0 and pos + num_steps > self.model.config.max_position_embeddings for pos in self._host_positions
         ):
             raise ValueError("Queued decode exceeds the context contract")
         for _ in range(num_steps):
             self._execute("decode")
-            self._execute(sampler_mode)
+            if sampler_mode is not None:
+                self._execute(sampler_mode)
         # Keep scheduler metadata current without uploading or reading device
         # positions. A later prefill in another slot must retain these positions.
         self._host_positions = [pos + num_steps if pos >= 0 else -1 for pos in self._host_positions]
-        return self.tokens
 
     def prefill_logits(self, prompt_token_ids):
         self.reset()

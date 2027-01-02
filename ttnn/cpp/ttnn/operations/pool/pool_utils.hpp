@@ -46,6 +46,8 @@ struct AvgPoolConfig {
 struct FactoryParameters {
     uint32_t multi_buffering_factor{};
     bool split_reader{};
+    // Quasar pool copy (not MPWI): compute packs each output stick into a full-tile scratch CB.
+    bool has_scratch_cb{};
     // SPMD compute threads (Tensix engines) per cluster. Consumed only by the Gen2/Quasar pool
     // factory (scratch CB slot count + compute KernelSpec num_threads); Gen1 (WH/BH) kernel
     // specs must keep num_threads = 1.
@@ -90,6 +92,10 @@ struct PoolCBSizes {
     uint32_t pre_tilize_cb_pagesize{};
     uint32_t pre_tilize_cb_npages{};
     bool has_pre_tilize{};
+
+    // Scratch CB (FactoryParameters::has_scratch_cb)
+    uint32_t scratch_cb_pagesize{};
+    uint32_t scratch_cb_npages{};
 
     // Output CB (globally allocated - backed by output tensor buffer)
     uint32_t out_cb_pagesize{};

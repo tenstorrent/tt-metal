@@ -9,6 +9,7 @@
 #include <variant>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/tensor/layout/tensor_layout.hpp>
 #include <ttnn/tensor/tensor_spec.hpp>
@@ -27,7 +28,6 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
-#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/memory/tensor/tensor_apis.hpp>
 
@@ -768,6 +768,48 @@ std::optional<reshape_codegen::LaunchPlan> routed_codegen_plan(
     return planned;
 }
 
+// Row-major copy of the logical values of a TILE tensor whose padded shape has whole padding tiles. The untilize
+// rank adapter reshapes its input to 4D, which on this tensor would re-enter reshape's padding normalization, so a
+// higher-rank input is collapsed to 4D here with a view that keeps its padding.
+ttnn::Tensor untilize_whole_padding_tiles(
+    const ttnn::Tensor& tensor, const std::optional<CoreRangeSet>& sub_core_grid) {
+    const auto& logical = tensor.logical_shape();
+    const auto& padded = tensor.padded_shape();
+    const size_t rank = logical.rank();
+    ttnn::Shape last_index = logical;
+    for (size_t i = 0; i < rank; ++i) {
+        last_index[i] -= 1;
+    }
+    if (rank <= 4) {
+        return ttnn::untilize_with_unpadding(
+            tensor, last_index, tensor.memory_config(), /*use_multicore=*/true, sub_core_grid);
+    }
+    for (size_t i = 1; i < rank - 3; ++i) {
+        TT_FATAL(
+            logical[i] == padded[i],
+            "reshape: padding in dim {} of logical shape {} padded shape {} is not supported",
+            i,
+            logical,
+            padded);
+    }
+    uint32_t outer_logical = 1;
+    uint32_t outer_padded = 1;
+    for (size_t i = 0; i < rank - 3; ++i) {
+        outer_logical *= logical[i];
+        outer_padded *= padded[i];
+    }
+    const ttnn::Shape logical_4d({outer_logical, logical[-3], logical[-2], logical[-1]});
+    const ttnn::Shape padded_4d({outer_padded, padded[-3], padded[-2], padded[-1]});
+    const ttnn::Shape last_index_4d({outer_logical - 1, last_index[-3], last_index[-2], last_index[-1]});
+    const Tensor row_major = ttnn::untilize_with_unpadding(
+        ttnn::experimental::view(tensor, logical_4d, padded_4d),
+        last_index_4d,
+        tensor.memory_config(),
+        /*use_multicore=*/true,
+        sub_core_grid);
+    return ttnn::experimental::view(row_major, logical, logical);
+}
+
 ttnn::Tensor reshape_dispatch(
     const ttnn::Tensor& tensor,
     const ttnn::Shape& logical_input_shape,
@@ -852,6 +894,95 @@ ttnn::Tensor reshape_dispatch(
         // Host tensors can't be device-sharded, so this is a pure view and a requested ND/sharded
         // output config is not applied here.
         return ttnn::experimental::view(tensor, logical_shape, padded_shape);
+    }
+
+    // Views and the tiled reshape kernels address the input's tiles on the default tile grid of its logical
+    // shape. Whole padding tiles past it (e.g. from tilize_with_val_padding) shift every later tile off that
+    // grid, so such an input is first rebuilt on it. The rebuild costs an untilize and a tilize (plus a typecast
+    // for bfloat4_b) where a view would have read the wrong tiles, and its intermediates take the input's memory
+    // config, so an L1 input briefly needs about twice its size in L1. A caller asking for a non-default output
+    // padding manages the padding itself, so its request is left as it was.
+    // The rebuild's untilize and tilize take 32x32 tiles only, so a tensor of smaller tiles keeps the view.
+    const auto& input_tile = tensor.tensor_spec().tile();
+    const bool default_tile =
+        input_tile.get_height() == tt::constants::TILE_HEIGHT && input_tile.get_width() == tt::constants::TILE_WIDTH;
+    if (layout == ttnn::TILE_LAYOUT && default_tile && !tensor.is_sharded() && !same_logical_and_padded) {
+        // The padded shape a tensor of this layout gets by default. TensorLayout lays out ranks 0 and 1 as one
+        // 2D tile row, which compute_padded_shape does not model.
+        const auto default_tile_padded_shape = [&](const ttnn::Shape& shape) {
+            return tt::tt_metal::TensorSpec(
+                       shape,
+                       tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
+                .padded_shape();
+        };
+        const auto& tile = tensor.tensor_spec().tile();
+        const bool default_output_padding = padded_shape == logical_shape ||
+                                            padded_shape == operations::data_movement::compute_padded_shape(
+                                                                logical_shape, tile.get_height(), tile.get_width()) ||
+                                            padded_shape == default_tile_padded_shape(logical_shape);
+        const auto default_padded_shape = default_tile_padded_shape(tensor_shape);
+        // Two reshapes keep their view: one that only regroups unpadded leading dims and keeps the last two dims,
+        // whose pages are already in order, and one that changes the volume, which asks for the padding pages. The
+        // first needs the output where the input is, as this_is_view does below; otherwise the reshape kernels run.
+        // A reshape to the same shape still rebuilds: it is how with_default_tile_padding normalizes a tensor.
+        bool regroups_leading_dims = !mem_config.is_sharded() && mem_config.is_l1() == tensor.memory_config().is_l1() &&
+                                     logical_shape != tensor_shape && logical_shape.rank() >= 2 &&
+                                     tensor_shape.rank() >= 2 && shape_last_dim == tensor_shape_last_dim &&
+                                     shape_second_last_dim == tensor_shape_second_last_dim;
+        for (int i = 0; regroups_leading_dims && i < static_cast<int>(tensor_shape.rank()) - 2; ++i) {
+            regroups_leading_dims = tensor.padded_shape()[i] == tensor_shape[i];
+        }
+        const bool changes_volume = logical_shape.volume() != tensor_shape.volume();
+        if (default_output_padding && tensor.padded_shape() != default_padded_shape && !regroups_leading_dims &&
+            !changes_volume) {
+            // tilize_with_val_padding takes neither bfloat4_b nor an 8-bit integer: bfloat4_b goes through bfloat16,
+            // and an 8-bit integer through INT32, which holds every value exactly (Quasar's typecast has no UINT32
+            // output, so UINT8 does not go through UINT32). A bfloat16 tensor is read as UINT16 (#31406: packing
+            // bfloat16 turns a NaN into an infinity), which moves its bits unchanged.
+            const bool int8 = tensor.dtype() == DataType::UINT8 || tensor.dtype() == DataType::INT8;
+            const bool bf16_bits = tensor.dtype() == DataType::BFLOAT16;
+            const DataType rebuild_dtype = tensor.dtype() == DataType::BFLOAT4_B ? DataType::BFLOAT16
+                                           : int8                                ? DataType::INT32
+                                           : bf16_bits                           ? DataType::UINT16
+                                                                                 : tensor.dtype();
+            const Tensor widened =
+                bf16_bits ? ttnn::unchecked_reinterpret_dtype(tensor, DataType::UINT16)
+                : rebuild_dtype != tensor.dtype()
+                    ? ttnn::typecast(tensor, rebuild_dtype, std::nullopt, std::nullopt, sub_core_grid)
+                    : tensor;
+            const PadValue rebuild_pad_value = [&]() -> PadValue {
+                const PadValue value = pad_value.value_or(default_pad_value);
+                if (!bf16_bits) {
+                    return value;
+                }
+                const float as_float = std::visit([](auto v) { return static_cast<float>(v); }, value);
+                return static_cast<uint32_t>(fp32_to_bf16_bits_round_to_nearest_even(as_float));
+            }();
+            const Tensor row_major = untilize_whole_padding_tiles(widened, sub_core_grid);
+            Tensor retiled = ttnn::tilize_with_val_padding(
+                row_major,
+                default_padded_shape,
+                rebuild_pad_value,
+                tensor.memory_config(),
+                (int8 || bf16_bits) ? rebuild_dtype : tensor.dtype(),
+                /*use_multicore=*/true,
+                sub_core_grid);
+            if (int8) {
+                retiled = ttnn::typecast(retiled, tensor.dtype(), std::nullopt, std::nullopt, sub_core_grid);
+            } else if (bf16_bits) {
+                retiled = ttnn::unchecked_reinterpret_dtype(retiled, DataType::BFLOAT16);
+            }
+            return reshape_dispatch(
+                retiled,
+                logical_input_shape,
+                padded_input_shape,
+                memory_config,
+                pad_value,
+                reshape_map_mode,
+                sub_core_grid,
+                skip_padding_fill,
+                impl);
+        }
     }
 
     // Same-shape config change: a pure memory-config conversion (ND, 2D-sharded, or DRAM<->L1), so

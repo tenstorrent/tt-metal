@@ -24,7 +24,7 @@ provides an init.
 
 import torch
 from conftest import skip_for_wormhole
-from helpers.constraints import get_valid_dest_accumulation_modes
+from helpers.constraints import get_valid_dest_accumulation_modes_unpack_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generators import TILE_DIM, round_to_dest_width
 from helpers.llk_params import format_dict
@@ -32,7 +32,12 @@ from helpers.param_config import input_output_formats, parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_variant_parameters import CLAMPED_SILU_PARAMS, LOOP_FACTOR, TILE_COUNT
+from helpers.test_variant_parameters import (
+    CLAMPED_SILU_PARAMS,
+    CLAMPED_SILU_RUNTIME_SCALARS,
+    LOOP_FACTOR,
+    TILE_COUNT,
+)
 from helpers.utils import passed_test, result_tensor
 
 # Same format in and out, as these are activations applied in place on Pack.
@@ -117,6 +122,7 @@ def _run(
     scalars,
     input_range,
     *,
+    runtime_scalars=False,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -150,7 +156,8 @@ def _run(
                     clamped_silu_scalar0=scalar0,
                     clamped_silu_scalar1=scalar1,
                 ),
-            ],
+            ]
+            + ([CLAMPED_SILU_RUNTIME_SCALARS()] if runtime_scalars else []),
             runtimes=[
                 TILE_COUNT(1),
             ],
@@ -179,7 +186,7 @@ def _run(
 @skip_for_wormhole
 @parametrize(
     formats=FORMATS,
-    dest_acc=get_valid_dest_accumulation_modes,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
     op=ALL_OPS,
     scalars=lambda op: _op_scalars(op),
     input_range=lambda op: _op_ranges(op),
@@ -231,3 +238,45 @@ def test_sfpu_clamped_silu(formats, dest_acc, op, scalars, input_range):
                 f"must stay on x * sigmoid(alpha * x), got "
                 f"{res[below][:4].tolist()} against {expected[:4].tolist()}"
             )
+
+
+# (op, (limit, alpha), input range) cells the sweep above leaves out. 7.3 has more mantissa
+# bits than bf16 holds, so its limit takes two loads. The last three keep |alpha * x| small
+# on a large negative x, where the result is x times an ordinary sigmoid value.
+SCALAR_CASES = [
+    (GATE, (7.3, 1.702), (-10.0, 10.0)),
+    (GATE, (7.0, -1.702), (-10.0, 10.0)),
+    (GATE, (7.3, -1.702), (-10.0, 10.0)),
+    (GATE, (7.0, 0.0), (-1e30, -1e29)),
+    (GATE, (7.0, 1e-30), (-1e30, -1e29)),
+    (GATE, (7.0, -1e-30), (-1e30, -1e29)),
+    (UP, (7.3, 1.0), (-10.0, 10.0)),
+    (CLAMP_ONLY, (7.3, 1.0), (-10.0, 10.0)),
+]
+
+
+# Measured on a p150b: at most 2.9e-7 for Float32 and 7.8e-3, one bf16 step, for Float16_b.
+SCALAR_RTOL = {DataFormat.Float32: 1e-6, DataFormat.Float16_b: 1e-2}
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes_unpack_to_dest,
+    case=SCALAR_CASES,
+    runtime_scalars=[False, True],
+)
+def test_sfpu_clamped_silu_scalars(formats, dest_acc, case, runtime_scalars):
+    op, scalars, input_range = case
+    res, golden, _ = _run(
+        formats, dest_acc, op, scalars, input_range, runtime_scalars=runtime_scalars
+    )
+
+    rtol = SCALAR_RTOL[formats.output_format]
+    zero = golden == 0
+    assert bool((res[zero] == 0).all()), f"{op} {scalars}: x = 0 must give 0"
+    rel = ((res - golden)[~zero] / golden[~zero]).abs().max().item()
+    assert rel <= rtol, (
+        f"{op} {scalars}: max relative error {rel} over x in {input_range} "
+        f"exceeds {rtol}"
+    )

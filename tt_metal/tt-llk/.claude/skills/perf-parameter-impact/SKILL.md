@@ -1,6 +1,6 @@
 ---
 name: perf-parameter-impact
-description: Analyze LLK performance-report CSV files and create evidence-backed parameter-impact reports in a Cursor Canvas. Use when asked how formats, fidelity, dimensions, accumulation, indexing, loop factors, or other parameters affect TILE_LOOP or another marker in a .post.csv report.
+description: Analyze LLK performance-report CSV files and create evidence-backed parameter-impact reports as a Cursor Canvas or a self-contained HTML page. Use when asked how formats, fidelity, dimensions, accumulation, indexing, loop factors, or other parameters affect TILE_LOOP or another marker in a .post.csv report.
 user_invocable: true
 ---
 
@@ -115,12 +115,14 @@ cases:
   Dropping it manufactures pairs across unlike configurations and charges their
   combined difference to `P`.
 
-Quasar matmul is the standing example: `matmul_tile_dimensions()` sizes the
-grid from a destination tile budget that halves when `dest_acc=Yes`. Perf keeps dest-full tall and
-wide (`(1, max_tiles)` and `(max_tiles, 1)` × `kt={1, 4}`), so dest_acc=No
-is an 8-tile grid and dest_acc=Yes is a 4-tile grid. Geometry is not free to
-match across `dest_acc`. Pairing while ignoring geometry compares different
-shapes and calls the difference a `dest_acc` effect.
+Quasar matmul is the standing example: the output grid is sized from a
+destination tile budget (`max_dest_tiles`) that halves when `dest_acc=Yes`. The
+MX rows keep only dest-full tall and wide (`(1, max_tiles)` and
+`(max_tiles, 1)` × `kt={1, 4}`), so `dest_acc=No` is an 8-tile grid,
+`dest_acc=Yes` is a 4-tile grid, and no geometry matches across `dest_acc`. The
+other formats also sweep smaller grids, so grids of up to 4 tiles exist in both
+arms and larger ones only with `dest_acc=No`. Pairing while ignoring geometry
+compares different shapes and calls the difference a `dest_acc` effect.
 
 For a linked axis, do one of the following, in order of preference:
 
@@ -220,8 +222,10 @@ from the current CSV.
 
 ## Canvas report
 
-Read and follow the available `canvas` skill before creating or editing a
-`.canvas.tsx` file. Embed analyzed data in one self-contained canvas.
+In Cursor, read and follow the available `canvas` skill before creating or
+editing a `.canvas.tsx` file. Where no `canvas` skill exists (Claude Code),
+write one self-contained HTML file with the same content instead. Embed the
+analyzed data in it either way.
 
 Order the report:
 

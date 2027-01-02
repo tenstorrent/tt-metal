@@ -41,7 +41,7 @@ Not handed to hunters by default:
 **The history pays off in three other ways, and those are measured.** The held-out bugs are the recall benchmark.
 The post-mortem of what the audit missed on them produced the classes and the contract-trace rule behind the one
 significant gain. And the deep reads of past fixes name their **unfixed siblings** in the current tree, which the
-sibling sweep verifies (*Sweeping siblings from history*): on tt-metal that confirmed 536 of 776 leads. A universal class with no recorded history is still hunted, because history only contains the bugs
+sibling sweep verifies (*Sweeping siblings from history*): the first sweep confirmed 536 of 776 leads. A universal class with no recorded history is still hunted, because history only contains the bugs
 somebody noticed. Knowledge is a floor, not a ceiling: hunters report any grounded defect, whether or not a class
 names it.
 
@@ -64,10 +64,10 @@ multi-agent orchestration. Get it, and state the cost first, from the batch coun
 scope. Measured at the 300-line default: 25 batches of ttnn op code took 6.0M tokens (the Workflow tool's total) and
 74 agents. That pilot capped itself at 75 agents, so 29 candidates were left for the recheck; at about 3 verifiers
 each and the pilot's average of about 80k tokens per agent, they add about 7M tokens and 87 agents, so about 0.5M
-tokens and 6.4 agents per batch in all. A full tt-metal run (18,500 files and 4.4M lines with the default extensions)
-is about 11,200 batches, or 250 waves of 45: roughly 6B tokens and 70,000 agents. Code dense with real bugs costs
+tokens and 6.4 agents per batch in all. A full tt-metal run (26,000 files and 6.5M lines with the default extensions, at the
+end of 2026) is about 16,200 batches, or 360 waves of 45: roughly 8.5B tokens and 104,000 agents. Code dense with real bugs costs
 more: a wave of 1-3 file benchmark batches, each known to hold a bug, took 37M tokens and 881 agents for 50 batches,
-which would put the same run near 8B tokens and 200,000 agents. Verification is most of the agent count.
+which would put the same run near 12B tokens and 290,000 agents. Verification is most of the agent count.
 
 ## Start of every audit: ask the user
 Ask in two AskUserQuestion calls, because the later questions depend on the earlier answers. Record the answers in
@@ -99,8 +99,7 @@ the run's state.
    the new leads.
 5. **Sibling sweep** (only when deep reads were found; recommend yes). Should the audit also verify the unfixed
    copies of past fixes, from every repository used, that fall inside its scope? This is the part of the mined
-   history with a measured payoff
-   (536 of 776 leads confirmed on tt-metal), and it finds bugs the hunt does not. Cost: three verifiers per in-scope
+   history with a measured payoff, and it finds bugs the hunt does not. Cost: three verifiers per in-scope
    lead. With the question, give the rough size: count the `unfixed` sibling locations under the chosen scope's
    paths in the deep reads. After init, `--in-scope` prints the exact count.
 
@@ -199,7 +198,8 @@ Engine scripts take `--run DIR` (or `BUG_AUDIT_RUN`); paths below are relative t
    dedupes them by `file:line`.
 8. **Measure recall** on the repo's held-out bugs (`packs/<repo>-holdout.jsonl`). Run
    `bench.py prepare --knowledge ...` and a second prepare without knowledge, run a wave loop on each, then
-   `bench.py score`. Report both numbers. A run without a recall number has no measured miss rate. Say so.
+   `bench.py score`. That is a quick line-proximity proxy; for numbers you will act on, score semantically with
+   `bench.py judge-inputs`, `engine/judge-wave.js` and `bench.py judged`. Report both numbers. A run without a recall number has no measured miss rate. Say so.
 
 ### Contracts that make the result trustworthy
 - **The contract trace is recorded and audited.** Each hunter returns a ledger of every boundary it traced (its
@@ -211,11 +211,8 @@ Engine scripts take `--run DIR` (or `BUG_AUDIT_RUN`); paths below are relative t
   audit overturned. A high rate means the hunters are skimming.
 - **Little code per hunter.** Batches default to 300 lines (`--max-lines`; `--batch-lines` sets a budget per
   priority). Depth follows lines per agent: on the same full-size code, hunters found 4 of 4 verified bugs at 300
-  lines, 1 at 800 and 0 at the old 1,500-3,500 (*references/measurement-history.md*). The same code costs more: on
-  those files the hunters cost about 5x what they did at the old size, and the trace audits, which scale with the
-  number of batches, added about half as much again (6.3M and 3.3M against 1.28M, in price-weighted tokens: cache
-  reads count 0.1, output 5, so these are not comparable with the Workflow totals above). The post-fix miss analysis
-  found the same cause: hunters read 27 of 29 missed bugs but skimmed them.
+  lines, 1 at 800 and 0 at the old size, for about 5x the hunter cost (*references/measurement-history.md*, "Lines
+  per hunter").
 - **Coverage is proven, not claimed.** Each hunter reports every file's line count and last non-blank line.
   `persist_wave.py` checks both against the tree, and a mismatch sends the batch back. `ledger.tsv` has one row per
   in-scope file (pending, reread or audited, plus its confirmed-finding count) and is updated on every persist. The run is not done while
@@ -266,8 +263,9 @@ questions find each one's files by these names, beside its `<repo>.mined.json`.
    then `mining/make_review_chunks.py` (a
    loose keyword filter that drops nits before any agent sees them), then `mining/review-wave.js`. This
    gives the defects reviewers caught before merge, and the lessons in PRs closed without merging.
-7. **Synthesise:** `mining/synthesize.py` computes the class weights and hot spots. Then write the pack by hand:
-   a weighted class table, hot spots, seeds, incomplete fixes, and reviewer checks. The unfixed siblings from step 5
+7. **Synthesise:** `mining/synthesize.py` computes the class weights and hot spots. Then build the pack:
+   `mining/distill.py inputs`, the `mining/distill-wave.js` workflow, then `distill.py assemble`. It holds a weighted
+   class table, hot areas, seeds, incomplete fixes, and reviewer checks. The unfixed siblings from step 5
    are candidate bugs: sweep them (*Sweeping siblings from history*); never file them straight from mining.
 8. **Mark how far the mining reached:** `mining/marker.py write <mine>/<repo>.mined.json --repo owner/name --dumps
    '<mine>/raw/<repo>/issue/*.jsonl,<mine>/raw/<repo>/pr/*.jsonl' --deep <mine>/<repo>_deep.jsonl --holdout

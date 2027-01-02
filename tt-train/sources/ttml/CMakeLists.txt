@@ -34,6 +34,7 @@ set(SOURCES
     ${CMAKE_CURRENT_SOURCE_DIR}/modules/rms_norm_module.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/binary_ops.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_composite.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/ops/chunk_gated_delta_rule_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/concat_slice_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/conv3d_op.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/ops/distributed/comm_ops.cpp
@@ -180,6 +181,10 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/swiglu_packed_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swiglu_packed_bw/device/swiglu_packed_bw_program_factory.cpp
+    # swigluoai Elemwise Forward
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/swigluoai_elemwise_fw/device/swigluoai_elemwise_fw_program_factory.cpp
     # SDPA Forward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/sdpa_fw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_fw/device/sdpa_fw_config.cpp
@@ -195,6 +200,11 @@ set(METAL_OPS_FILES
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_q_program_factory.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_device_operation.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/ring_sdpa_bw/device/ring_sdpa_bw_kv_program_factory.cpp
+    # Chunked gated delta rule backward (Gated DeltaNet)
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_common/chunk_gated_delta_rule_shapes.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_device_operation.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/chunk_gated_delta_rule_bw/device/chunk_gated_delta_rule_bw_program_factory.cpp
     # SDPA Backward
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/sdpa_bw.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.cpp

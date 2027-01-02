@@ -28,19 +28,18 @@ struct MoETailParams {
     // MoEBlockResources::plan_key(): the config, dims, mesh shape and fabric the plans were built from.
     ttsl::hash::hash_t plan_key = 0;
     tt::tt_metal::MathFidelity math_fidelity = tt::tt_metal::MathFidelity::HiFi2;  // the engine's up projection
-    // The engine's ring slots: chosen from the free L1 when its plan was built, so hashed on its own.
+    // Projection ring slots or all-to-all output slots, chosen from free L1 when planning.
     uint32_t ring_slots = 0;
     // The head's row blocks (MoEHeadOutputs.row_blocks): the call runs that many blocks' rows, block after block in
     // y_own, shared_expert and the output (the owner rows in the head's block layout); the kernels loop over them.
     uint32_t row_blocks = 1;
+    uint32_t active_blocks = 1;
     // A padded forward (the all-to-all): the call's first row loop over the chunk (split x row_blocks), the forward's
     // chunks (MoEBlockConfig.forward_chunks) and the SP row's tokens - its padding row tiles are skipped.
     uint32_t first_block = 0;
     uint32_t forward_chunks = 1;
     uint32_t row_tokens = 0;
-    MemoryConfig output_memory_config;
-    // The plans (owned by the resources, built once). Hash-excluded: plan_key, ring_slots and the tensor specs
-    // determine them.
+    // The plans (owned by the resources, built once). The hash includes L1-dependent schedule choices.
     std::shared_ptr<const TailEnginePlan> engine_plan;
     std::shared_ptr<const TailAllToAllPlan> all_to_all_plan;
 
@@ -50,10 +49,10 @@ struct MoETailParams {
         "math_fidelity",
         "ring_slots",
         "row_blocks",
+        "active_blocks",
         "first_block",
         "forward_chunks",
-        "row_tokens",
-        "output_memory_config");
+        "row_tokens");
     auto attribute_values() const {
         return std::forward_as_tuple(
             kind,
@@ -61,10 +60,10 @@ struct MoETailParams {
             math_fidelity,
             ring_slots,
             row_blocks,
+            active_blocks,
             first_block,
             forward_chunks,
-            row_tokens,
-            output_memory_config);
+            row_tokens);
     }
 };
 
@@ -76,7 +75,6 @@ struct MoETailInputs {
     Tensor ready{};  // NOLINT(readability-redundant-member-init): an explicit default constructor; the fence's ready
                      // word on every port core (the per-row-tile words are per-call CBs)
     std::optional<Tensor> arrival;  // all-to-all: the ports' arrival counters
-    std::optional<Tensor> staging;  // all-to-all: z [1, 1, S/N, H] TILE, DRAM (the blocks for other chips)
     std::optional<Tensor> output;   // preallocated output
     // A padded forward (moe_head's): one chunk's actual_start / actual_end, or the forward's metadata words
     std::optional<Tensor> actual_start;

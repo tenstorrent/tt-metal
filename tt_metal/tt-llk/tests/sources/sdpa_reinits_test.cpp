@@ -37,7 +37,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
     UNUSED const std::uint32_t unpack_a_dst_format0 = ckernel::to_underlying(DataFormat::Float16_b);
     UNUSED const std::uint32_t unpack_b_src_format0 = ckernel::to_underlying(DataFormat::Float16_b);
     UNUSED const std::uint32_t unpack_b_dst_format0 = ckernel::to_underlying(DataFormat::Float16_b);
-    _llk_unpack_hw_configure_<false>(unpack_a_src_format0, unpack_b_src_format0, unpack_a_dst_format0, unpack_b_dst_format0, 16, 16, 4, 4, 128, 128);
+    _llk_unpack_hw_configure_<false>(
+        unpack_a_src_format0,
+        unpack_b_src_format0,
+        unpack_a_dst_format0,
+        unpack_b_dst_format0,
+        ckernel::DEFAULT_TENSOR_SHAPE,
+        ckernel::DEFAULT_TENSOR_SHAPE,
+        128,
+        128);
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
         _llk_unpack_AB_matmul_init_<>(false, 1, 1, 1);
@@ -240,14 +248,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t pack_dst_format0 = ckernel::to_underlying(DataFormat::Float16_b);
     _llk_pack_hw_configure_wrapper_<false /* is_fp32_dest_acc_en */, PackMode::Default>(pack_src_format0, pack_dst_format0, 128 /* tile_size */);
     _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-        pack_src_format0,
-        pack_dst_format0,
-        16 /* face_r_dim */,
-        TILE_C_DIM,
-        4 /* num_faces */,
-        false /* partial_face */,
-        false /* narrow_tile */,
-        1 /* num_tiles */);
+        pack_src_format0, pack_dst_format0, ckernel::DEFAULT_TENSOR_SHAPE, false /* partial_face */, 1 /* num_tiles */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false /* is_fp32_dest_acc_en */, PackMode::Default>();
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
@@ -268,14 +269,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_reconfig_data_format_wrapper_<false /* is_fp32_dest_acc_en */, false /* is_tile_dim_reconfig_en */>(
         pack_src_format1, pack_dst_format1, 128 /* tile_size */);
     _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-        pack_src_format1,
-        pack_dst_format1,
-        16 /* face_r_dim */,
-        TILE_C_DIM,
-        4 /* num_faces */,
-        false /* partial_face */,
-        false /* narrow_tile */,
-        1 /* num_tiles */);
+        pack_src_format1, pack_dst_format1, ckernel::DEFAULT_TENSOR_SHAPE, false /* partial_face */, 1 /* num_tiles */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false /* is_fp32_dest_acc_en */, PackMode::Default>();
     _llk_pack_reduce_mask_config_<ckernel::ReduceDim::REDUCE_ROW>();
     for (std::uint32_t batch = 0; batch < 1; ++batch)
@@ -298,14 +292,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_reconfig_data_format_wrapper_<false /* is_fp32_dest_acc_en */, false /* is_tile_dim_reconfig_en */>(
         pack_src_format2, pack_dst_format2, 128 /* tile_size */);
     _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-        pack_src_format2,
-        pack_dst_format2,
-        16 /* face_r_dim */,
-        TILE_C_DIM,
-        4 /* num_faces */,
-        false /* partial_face */,
-        false /* narrow_tile */,
-        1 /* num_tiles */);
+        pack_src_format2, pack_dst_format2, ckernel::DEFAULT_TENSOR_SHAPE, false /* partial_face */, 1 /* num_tiles */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false /* is_fp32_dest_acc_en */, PackMode::Default>();
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {
@@ -326,14 +313,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_reconfig_data_format_wrapper_<false /* is_fp32_dest_acc_en */, false /* is_tile_dim_reconfig_en */>(
         pack_src_format3, pack_dst_format3, 128 /* tile_size */);
     _llk_pack_init_with_src_wrapper_<PackMode::Default, false /* zero_output */>(
-        pack_src_format3,
-        pack_dst_format3,
-        16 /* face_r_dim */,
-        TILE_C_DIM,
-        4 /* num_faces */,
-        false /* partial_face */,
-        false /* narrow_tile */,
-        1 /* num_tiles */);
+        pack_src_format3, pack_dst_format3, ckernel::DEFAULT_TENSOR_SHAPE, false /* partial_face */, 1 /* num_tiles */);
     _llk_pack_dest_init_wrapper_<DstSync::SyncHalf, false /* is_fp32_dest_acc_en */, PackMode::Default>();
     for (std::uint32_t batch = 0; batch < 1; ++batch)
     {

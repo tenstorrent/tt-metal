@@ -36,7 +36,8 @@ automated real-tree count assertion. A real recall regression (an extractor edit
 change, or a tt-llk header refactor dropping e.g. mmio 91→60) passes all unit tests and leaves no
 artifact to diff.
 - **Risk:** CAP-REDUCTION — a silent recall drop.
-- **Live today:** N/A — structural (the guard is simply absent), not a per-site latent case.
+- **Live today:** yes — the port of the Blackhole LLKs to the HAL (#68266 … #68271) dropped most BH
+  recall (e.g. `srcreg-bank` BH: 5 findings left, 4 of them in `ckernel_debug.h`) and no check failed.
 - **Fix:** commit a `ground_truth.json` (per-arch, per-checker counts + sub-buckets) and add a
   CI/test step asserting `run.sh` output equals it; treat any intended change as a manifest edit.
 
@@ -49,15 +50,13 @@ with no Finding: mmio-race (`if kind:`), reconfig-stall (`kind in CFG_WRITE_KIND
 skill/LLM worklist it is a SILENT miss. (Distinct from a RECOGNIZED cfg write with an unresolvable
 INDEX, e.g. `cfg[runtime_var]=`, which DOES emit a `hint=UNRESOLVED` Finding.)
 - **Risk:** CAP-REDUCTION (silent — no Finding emitted).
-- **Live today:** none — every `unresolved` pointer_write over tt-llk is (a) a local staging-struct
-  write (`config.val[i]=` / `tile_descriptor.val[i]=`; QSR `alu_config.val[i]=`), (b) a RISC↔RISC
-  mailbox-FIFO write (`mailbox_base[thread][i]=`), or (c) a QSR buffer-descriptor-table /
-  TRISC-sync-enable write (`bd_table[…].words[i]=` / `t6dbg->TENSIX_TRISC_SYNC[i]=`, the
-  `set_ttsync_enables` store) — NONE a direct unit-sampled cfg-pointer write, so the `(None,None)` is
-  not a real cfg write being dropped (a real cfg write is separately routed through a recognized
-  `TTI_WRCFG`/`REG2FLOP`/`cfg[]=`). Reproduced counts: WH 19 (13 `config.val` + 5 `tile_descriptor.val`
-  + 1 mailbox), BH 17 (11 + 5 + 1), QSR 6 (2 `alu_config.val` + 2 `t6dbg`-TRISC_SYNC + 1 `bd_table`
-  + 1 mailbox).
+- **Live today:** yes, on BH — the HAL's own stores: `StateBank::write`
+  (`tt_llk_blackhole/llk_lib/hal/cfg/access.h`, `words_[cfg_word_addr] = …`, every RISC cfg write of the
+  BH LLKs) and `hal::scalar::set<Access::MMIO>` (`hal/scalar.h`, `ckernel::regfile[destination.index] = …`).
+  None on WH/QSR: there every `unresolved` pointer_write is a local staging-struct write
+  (`config.val[i]=`, `tile_descriptor.val[i]=`, QSR `alu_cfg.words.val[i]=`), a RISC↔RISC mailbox-FIFO
+  write (`mailbox_base[thread][i]=`), or a QSR buffer-descriptor-table / TRISC-sync-enable write
+  (`bd_table[…].words[i]=` / `t6dbg->TENSIX_TRISC_SYNC[i]=`).
 - **Fix:** extractor template-instantiation visiting to resolve the base word; deferred as risky.
 
 ### L5 — diff-scope and the degrade-guard match changed files by BASENAME
@@ -68,14 +67,15 @@ parse while a *different* `dirB/foo.h` yields facts, the shared basename `foo.h`
 degraded-note suppressed AND can let a `dirB/foo.h` finding surface in a scope meant for
 `dirA/foo.h` — a not-analyzed changed file reads as analyzed.
 - **Risk:** CAP-REDUCTION — a false-all-clear-adjacent path: a not-analyzed changed file reads clean.
-- **Live today:** none — 0 duplicate `.h` basenames within either arch's audited set (`llk_lib` +
-  `common/inc`, incl. `common/inc/sfpu/`) on WH/BH/QSR, and `run.sh` restricts `--changed` to the
-  *current* arch tree, so a cross-arch basename collision cannot occur in one run.
+- **Live today:** yes, on BH — the HAL added duplicate `.h` basenames inside `llk_lib`: `move.h`
+  (`hal/`, `hal_lib/`), `pack.h` and `unpack.h` (`hal/`, `hal/cfg/`), `operation.h` (`hal/utils/`, `sfpu/`).
+  None on WH/QSR. `run.sh` restricts `--changed` to the *current* arch tree, so a cross-arch basename
+  collision cannot occur in one run.
 - **Fix:** key scoping on the full repo-relative path — which requires re-encoding every checker's
   evidence line from `basename:line` to `path:line` (scope_to_changed anchors on that prefix).
-  Deferred: broad churn across all checkers + their tests for a dormant case.
+  Deferred: broad churn across all checkers + their tests.
 - **Fix hazard:** none of substance — a path-keyed rewrite is behavior-preserving wherever basenames
-  are unique (today, everywhere), so there is no live divergence to regression-test it against.
+  are unique.
 
 ### L6 — extractor emits no `pointer_write`/`pointer_read` for MEMBER-ACCESS writes (`ptr->field=`)
 `extractor/llk_extract.cpp` matches an assignment LHS only as `ArraySubscriptExpr` (`ptr[i]=`) or
@@ -92,12 +92,12 @@ raw `facts.<arch>.jsonl` inspection (L4's writes ARE emitted, just unrouted).
   2 further `mop_cfg->` lines are commented-out dead code) —
   all dropped. (`ckernel_unpack_template::program` uses the array form `mop_cfg[i]=` but is `#if 0`
   on QSR, so it contributes nothing either way.) WH/BH use the `mop_cfg[i]=` array form and ARE
-  captured (17 mmio-race NO_LOCAL_ORDERING each; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
+  captured (17 mmio-race writes in WH `ckernel_template.h`, the same in BH plus 18 in `hal/mop.h`; 0 on QSR). Those QSR writes are ordered by the **MOP-config-bank HW
   backpressure / `mop_sync()`** (Confluence "MOP CFG double buffering" 113017192; LLK `program()`
   comment "in use should block, so no mop_sync() needed"), **not** TTSync (Confluence 1340276980
   EXCEPTS `MOP_CFG` from the RQ) — so a captured candidate would be LLM-adjudicated safe exactly like
   the WH/BH ones. The only other member-access cfg write in tt-llk (QSR `ckernel_riscv_debug.h`
-  `RISCV_DEBUG_REGS->…`) is in an uncompiled header, never in the fact base.
+  `RISCV_DEBUG_REGS->…`) is in a header nothing includes.
 - **Fix:** add a `MemberExpr` LHS branch to both visitors, capturing the member name (member writes
   carry no numeric `index_text`, which an index-keyed checker path would need). Low-hazard (`mop_cfg`
   provenance resolves to the base cast → `mmio_ptr`; `program` is not a `RECONFIG_FN`, so no
@@ -107,8 +107,8 @@ raw `facts.<arch>.jsonl` inspection (L4's writes ARE emitted, just unrouted).
 
 ### L7 — QSR `AUTOTTSYNC_ORDERED` blanket tag ignores TTSync's RQ *consumer* exceptions
 `mmio_race.py` converts every unguarded QSR write `NO_LOCAL_ORDERING → AUTOTTSYNC_ORDERED` (pre-cleared,
-"not a race candidate"). QSR genuinely enables Auto TTSync (`set_ttsync_enables<TRACK_ALL>`,
-`llk_math_common.h:32`), so this is CORRECT for a tracked CFG/GPR write with an RQ-tracked consumer. But
+"not a race candidate"). QSR genuinely enables Auto TTSync (on at HW reset; firmware sets
+`set_ttsync_enables<TRACK_ALL>` on each TRISC before every kernel and LLK never disables it), so this is CORRECT for a tracked CFG/GPR write with an RQ-tracked consumer. But
 per Confluence "Every Conceivable TTSync Detail" 1340276980, the RQ EXCEPTS `RESOURCEDECL`, `MOP_CFG`,
 `REPLAY(load=1)`, and post-load-replay instructions — a write CONSUMED by one of those is NOT
 auto-ordered, yet the blanket tag pre-clears it anyway.
@@ -121,7 +121,7 @@ auto-ordered, yet the blanket tag pre-clears it anyway.
 - **Risk:** CAP-REDUCTION — pre-clears (marks non-candidate) a CFG/GPR write whose RQ-EXCEPTED consumer
   TTSync does not actually order.
 - **Live today:** none mechanically identifiable — the former `replay_mmap` example is now excluded (see
-  above), and whether one of the 126 QSR `AUTOTTSYNC_ORDERED` CFG/GPR writes is consumed by an
+  above), and whether one of the 188 QSR `AUTOTTSYNC_ORDERED` CFG/GPR writes is consumed by an
   RQ-excepted instruction (MOP_CFG/REPLAY/RESOURCEDECL) is the skill's interprocedural verdict, not a
   fact the tool decides. Disclosed in mmio-race `blind_spots`.
 - **Fix:** tag by consumer — auto-clear only a CFG/GPR write whose consumer is RQ-tracked; SURFACE (not
@@ -156,7 +156,8 @@ are NOT recalled: `RISCV_TDMA_REG_XMOV_SRC_ADDR` / `_DST_ADDR` / `_XMOV_SIZE` / 
 The `/mmio-race-audit` skill's `grep` floor requires `cfg[...] =` and the `=` to be followed by a
 non-`=` char ON THE SAME LINE (`\]\s*=[^=]`). A write whose RHS wraps to the next line (`cfg[FIELD_ADDR32]
 =` then the value on the following line) is missed on the write-LINE. Live: `tt_llk_wormhole_b0/common/
-inc/cunpack_common.h:801/805`, `tt_llk_blackhole/common/inc/cunpack_common.h:818/822`.
+inc/cunpack_common.h:801/805`, `tt_llk_blackhole/common/inc/cunpack_common.h:811/815`,
+`tt_llk_quasar/common/inc/ckernel.h:805`.
 - **Risk:** CAP-REDUCTION on the LLM enumeration floor (the TOOL still recalls these; this is the skill
   grep only). Marginal — the enclosing functions ARE reached via the grep's `get_cfg_pointer` alternative
   (`cfg = get_cfg_pointer()` on the decl line), so the LLM lands in the function anyway; only the specific
@@ -179,8 +180,7 @@ object-method branch matches only the exact name `async_read` — so the object 
 `noc.async_read_with_state<...>(...)` is not recalled. `noc-read-barrier` gates on `noc_is_read`, so a
 consumed-before-barrier hazard expressed via the object API produces no finding.
 - **Risk:** CAP-REDUCTION — a kernel-tier `noc-read-barrier` false-negative over the object-API reader
-  surface: **20 files under `ttnn/cpp`** (robust count) plus a handful of test kernels (grep-sensitive
-  total ≈25–27) spanning matmul, concat, transpose, untilize, sdpa, pool, topk — only ~6 are matmul.
+  surface: **26 files under `ttnn/cpp`**, spanning matmul, concat, transpose, untilize, sdpa, pool, topk.
 - **Live today:** none — every live site is batched-safe (`set_state → read → barrier → push`).
 - **Fix:** broaden the object branch to `startswith("async_read")` minus barrier/flush forms, gated
   on the `Noc` receiver type (mirrors the free-fn branch). No object `async_read_set_state` exists to
@@ -210,16 +210,10 @@ object-API pure-reader Blackhole kernel whose poll pointer is not `get_semaphore
 config register, so it would draw a spurious `NO_UNIT_DRAIN`.
 - **Risk:** FALSE-FLAG.
 - **Live today:** none — no `mmio_ptr` (`mop_cfg`/cast) write sits in a reconfig-named function.
-  (The `mop_cfg` sites are `ckernel_template::program` and `ckernel_unpack_template::program` — both
-  compile to `function="program"` in the facts — on **WH+BH only** (17 `mmio_ptr` writes each, via
-  `mop_cfg = reinterpret_cast<…>(TENSIX_MOP_CFG_BASE); mop_cfg[i] = …`, i.e. ARRAY-SUBSCRIPT writes).
-  QSR's `program` ALSO base-casts (`reinterpret_cast<mop_config_regs_t*>(MOP_CFG_BASE)`, its
-  `instrn_buffer` param is `[[maybe_unused]]`) but writes via `mop_cfg->FIELD =` (a typed-struct MEMBER
-  access), which the extractor does NOT emit as a `pointer_write` (see **L6**) — so QSR emits **0**
-  `program` `mmio_ptr` writes. ("0 on QSR" = 0 *program-fn* `mmio_ptr`, not 0 overall — QSR has 28
-  `mmio_ptr` writes elsewhere, after F5's region classification excluded the INSTRN_BUF/PC_BUF casts.) Plus the experimental BH pack helpers `_llk_pack_block_contiguous_` /
-  `_llk_pack_fast_untilize_mop_patch_last_`. None are `RECONFIG_FN_SUBSTR` names, so `is_reconfig_fn`
-  skips them.)
+  The `mop_cfg` sites are `ckernel_template::program` / `ckernel_unpack_template::program` on WH+BH and
+  `program` / `update` in BH `hal/mop.h`; QSR's `program` writes via `mop_cfg->FIELD =`, which the
+  extractor does not emit (see **L6**). None of these is a `RECONFIG_FN_SUBSTR` name, so
+  `is_reconfig_fn` skips them.
 - **Fix:** give reconfig-stall its own kind set excluding `mmio_ptr` (distinguishing mop- from
   cfg-provenance — see Fix hazard).
 - **Fix hazard:** **CAP-REDUCTION TRAP** — a genuine `reinterpret_cast<volatile …>`-to-cfg write in a
@@ -229,15 +223,16 @@ config register, so it would draw a spurious `NO_UNIT_DRAIN`.
 ### X4 — `noc_op_of` does not recall `DataflowBuffer::write_barrier(const Noc&)` (Metal 2.0 per-buffer flush)
 `noc_op_of` recognizes a NoC write-flush only as a free function (`noc_async_write_barrier`/…) or a
 `Noc`-method (gated on `_NOC_RECV_TYPES = ("Noc",)`). The Metal 2.0 `DataflowBuffer` object exposes a
-per-buffer flush `write_barrier(const Noc&)` (`tt_metal/hw/inc/api/dataflow/dataflow_buffer.h:226`) whose
+per-buffer flush `write_barrier(const Noc&)` (`tt_metal/hw/inc/api/dataflow/dataflow_buffer.h:418`) whose
 callee name (`write_barrier`) is NOT in `NOC_METHOD_FLUSH` and whose `recv_type` (`DataflowBuffer`) is NOT
 in `_NOC_RECV_TYPES` — so empirically `noc_op_of(...) == None`. noc-sync / noc-atomic-exit therefore do
 not see `dfb.write_barrier(noc)` as a flush. (Sibling of the F3 cb-sync gap on the SAME object, different
 gate — the credit quartet is now recalled via `_CB_RECV_TYPES`; this is the NoC-flush twin.)
 - **Risk:** FALSE-FLAG — a credit/atomic preceded only by `dfb.write_barrier(noc)` would over-report
   `NOC_SIGNAL_NO_FLUSH` / atomic-in-flight (opposite direction to the cap-reductions).
-- **Live today:** none — 0 `dfb.write_barrier(` call sites in ttnn/tt_metal (grep); the header itself
-  (dataflow_buffer.h:225) redirects callers to `noc.async_write_barrier<…>(…)`, which IS recalled.
+- **Live today:** none — 0 `dfb.write_barrier(` call sites in ttnn/tt_metal (grep); for
+  transaction-ID writes the header itself (dataflow_buffer.h:417) redirects callers to
+  `noc.async_write_barrier<…>(…)`, which IS recalled.
   Kernel-tier only; empty over tt-llk.
 - **Fix:** recognize `write_barrier` as a flush in `noc_op_of` when `recv_type ∈ {DataflowBuffer,
   DFBInterface}` (mirror the `Noc`-method flush branch, gated on the receiver type); widen the noc-sync
@@ -275,19 +270,18 @@ expression reads as neither set nor clear.
 
 ### L13 — a replay record/expand `Count` is never captured, so the ISA's buffer-occupancy checks cannot run
 `VisitCallExpr` records only `arg0` (`f.arg0 = srcText(CE->getArg(0)...)`), so a
-`lltt::record(Index, Count)` / `lltt::replay(Index, Count)` reaches the fact base with its
-start INDEX but no COUNT. Two buffer-occupancy checks are therefore NOT performed by
+`load_replay_buf(Index, Count, …)` / `lltt::record(Index, Count)` reaches the fact base with its
+start INDEX but no COUNT. (The LLKs no longer use `lltt::` (#67131, #67910): WH issues raw
+`TTI_REPLAY(…)`, which `mop-replay` does not recall at all, and BH uses `hal::replay::…`.) Two buffer-occupancy checks are therefore NOT performed by
 `mop-replay`: a `Count` field of **0 issues a full-length replay, not nothing** — 64 on BH, 32 on
-WH (the WH `REPLAY.md` model's `range(Instruction.Count or 64)` does not match the WH hardware,
-which also does not honour a `Count` above 32) — and the expander indexes `(Index + i) % 32`, so
+WH, which also does not honour a `Count` above 32 (ISA `REPLAY.md`) — and the expander indexes `(Index + i) % 32`, so
 an `Index + Count` past `REPLAY_BUF_SIZE` silently wraps over another user's slots. The same one-argument limit hides `set_end_ops(a, b)`'s
 SECOND word, so a Src flip installed as `END_OP1` draws no `MOP_SLOTTED_SRC_FLIP`.
 - **Risk:** CAP-REDUCTION — a zero/oversized replay length and an END_OP1 flip are invisible.
 - **Live today:** unclear whether any is a live defect, but the shape is present and the LLK
-  authors already guard it by hand in one place: `llk_pack.h` computes `replay_buf_len =
+  authors already guard it by hand in one place: BH `llk_pack.h` computes `replay_buf_len =
   face_r_dim - 1` and comments that `= 0` "is an invalid replay length", asserting `face_r_dim`
-  instead. Reproduced counts (WH+BH+QSR, tests excluded): 191 `lltt::replay` sites, 109 record
-  sites, 15 computed (non-literal) `replay_buf_len` expressions, 33 `set_end_ops(` sites.
+  instead.
   Indices are a CONVENTION, not an enforced allocation — `replay_buf_offset = 16` splits
   FPU/SFPU usage by agreement, and only `ckernel_code_sequence.h` static_asserts the bound.
 - **Fix:** capture `arg1` (and ideally all args) for a call, then bound-check literal
@@ -307,13 +301,12 @@ call fact and the word carries no slot.
 - **Risk:** CAP-REDUCTION — the word surfaces only as `MOP_WORD_SLOT_UNATTRIBUTED`, without a
   slot, and only if it is a Src flip or a sync op; an arithmetic loop op draws nothing here
   (instruction-latency widens its own `TT_OP_*` enumeration instead).
-- **Live today:** 246 `ckernel_(unpack_)template` constructions across WH+BH+QSR versus 16
+- **Live today:** about 170 `ckernel_(unpack_)template` constructions across WH+BH+QSR versus 4
   `set_loop_op0/1` calls, so nearly every loop op is constructor-passed. Not a wrong answer —
   the checker never claims a slot it did not resolve — but it means the slot inventory is
   deliberately partial, which is why the skills tell the LLM to resolve at the `run()` site.
-  The unattributed hint does now carry these: `MOP_WORD_SLOT_UNATTRIBUTED` fires 53 (BH) /
-  22 (WH) / 17 (QSR), e.g. the two `TT_OP_MVMUL(p_setrwc::CLR_A|CLR_AB, …)` flips bound to
-  named constants in `experimental/llk_math_custom_mm.h` and fed to a MOP program.
+  The unattributed hint carries some of these: `MOP_WORD_SLOT_UNATTRIBUTED` fires 32 (WH) /
+  15 (BH) / 20 (QSR).
 - **Fix:** add a `VisitCXXConstructExpr` branch emitting a `call`-shaped fact for these types
   (name = the type, args = the ctor args), then map positional args 3/4 to `LOOP_OP0`/`LOOP_OP1`.
 - **Fix hazard:** the positional→slot mapping differs between the two template types and
@@ -321,7 +314,7 @@ call fact and the word carries no slot.
   MIS-attribute a slot — worse than not attributing one. Needs the overload resolved (`argc`).
 
 ### L15 — record↔replay pairing and MOP program-vs-run staleness are not tracked
-Neither expander is modeled across functions. A `lltt::replay(i, n)` whose matching record ran
+Neither expander is modeled across functions. A replay of `(i, n)` whose matching record ran
 on a different path — or never ran — issues whatever words the 32-entry buffer last held; and
 because `ckernel_template::program()` (the `MopCfg` write) and `ckernel_template::run()` are
 separated in time, a `run()` executes whichever program was written last. `mmio-race` owns the

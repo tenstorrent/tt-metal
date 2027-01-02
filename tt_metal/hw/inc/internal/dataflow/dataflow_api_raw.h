@@ -35,7 +35,8 @@ FORCE_INLINE void noc_async_read_one_packet_impl(
     }
 
     WAYPOINT("RP2W");
-    while (!noc_cmd_buf_ready(noc, read_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, read_cmd_buf)) {
+    }
     WAYPOINT("RP2D");
 
     WAYPOINT("NAOW");
@@ -127,7 +128,8 @@ FORCE_INLINE void noc_async_write_one_packet_impl(
 
     WAYPOINT("NWPW");
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc, dst_noc_addr, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     WAYPOINT("NWPD");
 
     ncrisc_noc_fast_write<noc_mode>(
@@ -192,7 +194,8 @@ FORCE_INLINE void noc_async_write_multicast_one_packet_impl(
             noc);
     }
     DEBUG_SANITIZE_NOC_MULTI_WRITE_TRANSACTION(noc, dst_noc_addr_multicast, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, write_cmd_buf));
+    while (!noc_cmd_buf_ready(noc, write_cmd_buf)) {
+    }
     WAYPOINT("NWPD");
 
     ncrisc_noc_fast_write<noc_mode>(
@@ -316,7 +319,8 @@ FORCE_INLINE void noc_async_write_one_packet_with_trid_impl(
     WAYPOINT("NAWW");
     RECORD_NOC_EVENT_WITH_ADDR(NocEventType::WRITE_WITH_TRID, src_local_l1_addr, dst_noc_addr, size, -1, posted, noc);
     DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc, dst_noc_addr, src_local_l1_addr, size);
-    while (!noc_cmd_buf_ready(noc, cmd_buf));
+    while (!noc_cmd_buf_ready(noc, cmd_buf)) {
+    }
 
 #ifdef ARCH_BLACKHOLE
     // Issue https://github.com/tenstorrent/tt-metal/issues/28758: always update counter for blackhole as a temporary
