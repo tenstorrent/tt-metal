@@ -24,9 +24,15 @@ constexpr Spec kSubBw{.compute_kernel_path = BW_COMPUTE("eltwise_bw_sub.cpp"), .
 constexpr Spec kRsubBw{.compute_kernel_path = BW_COMPUTE("eltwise_bw_rsub.cpp"), .num_input_tensors = 1};
 
 // 3-input ops: ∂y/∂? uses operand values; kernel reads grad + input + other.
-constexpr Spec kMulBw{.compute_kernel_path = BW_COMPUTE("eltwise_bw_mul.cpp")};
+constexpr Spec kMulBw{
+    .compute_kernel_path = BW_COMPUTE("eltwise_bw_mul.cpp"),
+    .chain_reads = {.input_chain_reads_other = true, .other_chain_reads_input = true}};
 // div_bw: Recip + two chained multiplies accumulate in DEST; fp32 holds 1/other precision.
-constexpr Spec kDivBw{.compute_kernel_path = BW_COMPUTE("eltwise_bw_div.cpp"), .force_fp32_dest_acc = true};
+constexpr Spec kDivBw{
+    .compute_kernel_path = BW_COMPUTE("eltwise_bw_div.cpp"),
+    .force_fp32_dest_acc = true,
+    .chain_reads =
+        {.input_chain_reads_other = true, .other_chain_reads_input = true, .other_chain_reads_other = true}};
 
 #undef BW_COMPUTE
 

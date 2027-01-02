@@ -27,6 +27,15 @@ struct BinaryBackwardKernelSpec {
     std::string_view broadcast_reduce_kernel_path;
     // 1 = reader streams only grad (c_0); 3 = also input (c_1) + other (c_2). Mismatch deadlocks reader.
     uint8_t num_input_tensors = 3;
+    // Per-chain operand reads; drives partial-mask reader skip + CB elision.
+    // Grad-only ops (add/sub/rsub) leave all false; mul reads crossed operands; div reads other on both chains.
+    struct ChainReads {
+        bool input_chain_reads_input = false;
+        bool input_chain_reads_other = false;
+        bool other_chain_reads_input = false;
+        bool other_chain_reads_other = false;
+    };
+    ChainReads chain_reads;
 };
 
 const BinaryBackwardKernelSpec& kernel_spec(BinaryBackwardOpType op_type);
