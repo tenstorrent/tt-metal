@@ -14,6 +14,7 @@ import run_checker_tests as runner  # noqa: E402
 CONFIG = os.path.join(runner.REPO_ROOT, ".pre-commit-config.yaml")
 BOOL_TEST = "scripts/test_check_bool_from_arithmetic.py"
 HELPERS_TEST = "scripts/test_check_redefined_helpers.py"
+LEGACY_TEST = "scripts/test_detect_legacy_device_op.py"
 DEST_TEST = "tt_metal/tt-llk/infra/tests/test_check_dest_to_src_wait.py"
 
 
@@ -22,8 +23,8 @@ def test_one_checker_runs_only_its_suite():
     assert runner.tests_for(["tt_metal/tt-llk/infra/check_mutex_balance.py"]) == [DEST_TEST]
 
 
-def test_shared_helper_runs_both_suites_that_import_it():
-    assert runner.tests_for(["scripts/precommit_common.py"]) == [BOOL_TEST, HELPERS_TEST]
+def test_shared_helper_runs_each_suite_that_imports_it():
+    assert runner.tests_for(["scripts/precommit_common.py"]) == [BOOL_TEST, HELPERS_TEST, LEGACY_TEST]
 
 
 def test_python_import_loader_runs_each_suite_that_uses_it():
@@ -119,6 +120,7 @@ def test_main_invokes_pytest_on_the_selected_modules(monkeypatch):
         "--noconftest",
         BOOL_TEST,
         HELPERS_TEST,
+        LEGACY_TEST,
     ]
 
 
