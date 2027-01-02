@@ -84,6 +84,10 @@ struct SocketMemoryConfig {
     // (device, core). Needs L1 storage and TT_METAL_ALLOCATOR_MODE_HYBRID=1 set before the device is opened, and the
     // rank that builds a per-core endpoint must drive that endpoint's device.
     bool per_core_allocation = false;
+    // Per-core sockets only. When true (default), a per-core buffer takes L1 on its endpoint device alone.
+    // When false, it takes L1 on the endpoint core of every device of the mesh that this rank drives, so that core
+    // has the same free L1 on all of them. Use false when other devices write to one L1 address on that core.
+    bool per_core_per_device = true;
 
     // User-provided constructor to make this non-aggregate (prevents ambiguity with Reflectable concept)
     SocketMemoryConfig() = default;
@@ -92,18 +96,30 @@ struct SocketMemoryConfig {
         uint32_t fifo_size,
         std::optional<SubDeviceId> sender_sub_device = std::nullopt,
         std::optional<SubDeviceId> receiver_sub_device = std::nullopt,
-        bool per_core_allocation = false) :
+        bool per_core_allocation = false,
+        bool per_core_per_device = true) :
         socket_storage_type(socket_storage_type),
         fifo_size(fifo_size),
         sender_sub_device(sender_sub_device),
         receiver_sub_device(receiver_sub_device),
-        per_core_allocation(per_core_allocation) {}
+        per_core_allocation(per_core_allocation),
+        per_core_per_device(per_core_per_device) {}
 
     static constexpr auto attribute_names = std::forward_as_tuple(
-        "socket_storage_type", "fifo_size", "sender_sub_device", "receiver_sub_device", "per_core_allocation");
+        "socket_storage_type",
+        "fifo_size",
+        "sender_sub_device",
+        "receiver_sub_device",
+        "per_core_allocation",
+        "per_core_per_device");
     auto attribute_values() const {
         return std::forward_as_tuple(
-            socket_storage_type, fifo_size, sender_sub_device, receiver_sub_device, per_core_allocation);
+            socket_storage_type,
+            fifo_size,
+            sender_sub_device,
+            receiver_sub_device,
+            per_core_allocation,
+            per_core_per_device);
     }
 };
 

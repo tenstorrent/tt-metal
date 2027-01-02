@@ -2340,6 +2340,33 @@ TEST(SocketSerializationTest, PeerDescPerCoreAllocation) {
     }
 }
 
+// Verify that the per_core_per_device flag survives the serialization round trip, so the handshake can compare it.
+TEST(SocketSerializationTest, PeerDescPerCorePerDevice) {
+    SocketConnection socket_connection(
+        MeshCoreCoord(MeshCoordinate(0, 0), CoreCoord(0, 0)), MeshCoreCoord(MeshCoordinate(1, 0), CoreCoord(0, 1)));
+    EXPECT_TRUE(SocketMemoryConfig(BufferType::L1, 2048).per_core_per_device);
+
+    for (bool per_device : {false, true}) {
+        SocketMemoryConfig socket_mem_config(
+            BufferType::L1,
+            2048,
+            /*sender_sub_device=*/std::nullopt,
+            /*receiver_sub_device=*/std::nullopt,
+            /*per_core_allocation=*/true,
+            /*per_core_per_device=*/per_device);
+        SocketConfig socket_config({socket_connection}, socket_mem_config, tt_fabric::MeshId{0}, tt_fabric::MeshId{1});
+        SocketPeerDescriptor recv_desc = SocketPeerDescriptor{
+            .config = socket_config,
+            .config_buffer_address = 1 << 21,
+            .data_buffer_address = 1 << 22,
+        };
+
+        SocketPeerDescriptor deserialized = deserialize_from_bytes(serialize_to_bytes(recv_desc));
+        EXPECT_EQ(deserialized.config.socket_mem_config.per_core_per_device, per_device);
+        EXPECT_TRUE(deserialized.config.socket_mem_config.per_core_allocation);
+    }
+}
+
 // ================== Per-Core Allocation Guardrail (Negative) Tests ==================
 // These run on the default LOCKSTEP fixture. The config-only guardrails (storage type + single receiver core)
 // are checked before the HYBRID-mode requirement, so they fire regardless of allocator mode; the HYBRID-mode
@@ -2519,6 +2546,128 @@ TEST_F(MeshSocketTest, PerCoreH2DSocketAllocatesOnlyOnReceiverDevice) {
         const DeviceAddr lockstep = expect_per_core_l1_only_on(before, after, *endpoint_device, {recv_core.core_coord});
         const auto& recv = recv_core.core_coord;
         EXPECT_GE(after.at(*endpoint_device).at(recv) - before.at(*endpoint_device).at(recv) - lockstep, fifo_size);
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// Checks that a socket created between `before` and `after` took the same L1 on every device: more than the
+// lockstep part on each of `per_core_cores`, and only the lockstep part on every other core. Returns the bytes one
+// of `per_core_cores` gained on top of the lockstep part.
+static DeviceAddr expect_same_per_core_l1_on_every_device(
+    const L1Bytes& before, const L1Bytes& after, const std::vector<CoreCoord>& per_core_cores) {
+    const MeshCoordinate reference_device(0, 0);
+    // Read the lockstep part off a core that holds no per-core buffer of the socket.
+    DeviceAddr lockstep = 0;
+    for (const auto& [core, bytes] : after.at(reference_device)) {
+        if (std::find(per_core_cores.begin(), per_core_cores.end(), core) == per_core_cores.end()) {
+            lockstep = bytes - before.at(reference_device).at(core);
+            break;
+        }
+    }
+    for (const auto& [coord, cores] : after) {
+        for (const auto& [core, bytes] : cores) {
+            const DeviceAddr gained = bytes - before.at(coord).at(core);
+            const DeviceAddr reference_gained =
+                after.at(reference_device).at(core) - before.at(reference_device).at(core);
+            EXPECT_EQ(gained, reference_gained) << "device " << coord << " core " << core.str();
+            if (std::find(per_core_cores.begin(), per_core_cores.end(), core) != per_core_cores.end()) {
+                EXPECT_GT(gained, lockstep) << "device " << coord << " core " << core.str();
+            } else {
+                EXPECT_EQ(gained, lockstep) << "device " << coord << " core " << core.str();
+            }
+        }
+    }
+    const CoreCoord& first = per_core_cores.front();
+    return after.at(reference_device).at(first) - before.at(reference_device).at(first) - lockstep;
+}
+
+// With per_core_per_device off, a per-core socket takes the same L1 on its endpoint cores on every device, so those
+// cores keep one free L1 layout across the mesh. Every other core is untouched, and closing the socket frees it.
+TEST_F(MeshSocketTest, PerCoreSocketPerDeviceOffAllocatesOnEveryDevice) {
+    if (!MetalContext::instance().rtoptions().get_allocator_mode_hybrid()) {
+        GTEST_SKIP() << "Per-core socket allocation requires TT_METAL_ALLOCATOR_MODE_HYBRID=1.";
+    }
+    const MeshCoordinate endpoint_device(0, 1);
+    const CoreCoord sender_core(0, 0);
+    const CoreCoord receiver_core(0, 1);
+    constexpr uint32_t fifo_size = 4096;
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        SocketConnection connection(
+            MeshCoreCoord(endpoint_device, sender_core), MeshCoreCoord(endpoint_device, receiver_core));
+        SocketMemoryConfig mem_config(
+            BufferType::L1,
+            fifo_size,
+            std::nullopt,
+            std::nullopt,
+            /*per_core_allocation=*/true,
+            /*per_core_per_device=*/false);
+        auto [send_socket, recv_socket] =
+            MeshSocket::create_socket_pair(mesh_device_, mesh_device_, SocketConfig({connection}, mem_config));
+
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        expect_same_per_core_l1_on_every_device(before, after, {sender_core, receiver_core});
+        EXPECT_GE(
+            after.at(endpoint_device).at(receiver_core) - before.at(endpoint_device).at(receiver_core), fifo_size);
+
+        // The FIFO and both config buffers sit at one address on every device.
+        const DeviceAddr fifo_addr = experimental::per_core_allocation::get_per_core_address(
+            *recv_socket.get_data_buffer(), endpoint_device, receiver_core);
+        for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+            EXPECT_EQ(
+                experimental::per_core_allocation::get_per_core_address(
+                    *recv_socket.get_data_buffer(), coord, receiver_core),
+                fifo_addr)
+                << "device " << coord;
+            EXPECT_EQ(
+                experimental::per_core_allocation::get_per_core_address(
+                    *recv_socket.get_config_buffer(), coord, receiver_core),
+                recv_socket.get_config_buffer_address())
+                << "device " << coord;
+            EXPECT_EQ(
+                experimental::per_core_allocation::get_per_core_address(
+                    *send_socket.get_config_buffer(), coord, sender_core),
+                send_socket.get_config_buffer_address())
+                << "device " << coord;
+        }
+
+        // Both configs on the endpoint device point at the FIFO.
+        std::vector<receiver_socket_md> recv_config;
+        ReadShard(mesh_device_->mesh_command_queue(), recv_config, recv_socket.get_config_buffer(), endpoint_device);
+        ASSERT_EQ(recv_config.size(), 1u);
+        EXPECT_EQ(recv_config[0].fifo_addr, fifo_addr);
+
+        std::vector<uint8_t> sender_config;
+        ReadShard(mesh_device_->mesh_command_queue(), sender_config, send_socket.get_config_buffer(), endpoint_device);
+        ASSERT_GE(sender_config.size(), sizeof(sender_socket_md));
+        sender_socket_md sender_md{};
+        std::memcpy(&sender_md, sender_config.data(), sizeof(sender_socket_md));
+        EXPECT_EQ(sender_md.downstream_fifo_addr, fifo_addr);
+        EXPECT_EQ(sender_md.downstream_bytes_sent_addr, recv_socket.get_config_buffer_address());
+    }
+    EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
+}
+
+// With per_core_per_device off, an H2D socket's per-core FIFO takes the same L1 on the receiver core of every
+// device. Its config buffer is lockstep, so it takes the same bytes on every core.
+TEST_F(MeshSocketTest, PerCoreH2DSocketPerDeviceOffAllocatesOnEveryDevice) {
+    if (auto reason = host_socket_skip_reason(*mesh_device_)) {
+        GTEST_SKIP() << *reason;
+    }
+    const auto endpoint_device = mmio_device_other_than_first(*mesh_device_);
+    if (!endpoint_device) {
+        GTEST_SKIP() << "No MMIO-mapped device other than (0, 0) in the mesh";
+    }
+    const MeshCoreCoord recv_core(*endpoint_device, CoreCoord(0, 1));
+    const uint32_t fifo_size = 4 * MetalContext::instance().hal().get_alignment(HalMemType::HOST);
+
+    const auto before = occupied_l1_bytes(*mesh_device_);
+    {
+        H2DSocket socket(
+            mesh_device_, recv_core, BufferType::L1, fifo_size, H2DMode::HOST_PUSH, /*per_core_per_device=*/false);
+        const auto after = occupied_l1_bytes(*mesh_device_);
+        EXPECT_GE(expect_same_per_core_l1_on_every_device(before, after, {recv_core.core_coord}), fifo_size);
     }
     EXPECT_EQ(occupied_l1_bytes(*mesh_device_), before);
 }
