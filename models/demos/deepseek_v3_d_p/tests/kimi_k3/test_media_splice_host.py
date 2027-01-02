@@ -1441,10 +1441,19 @@ def test_k31_dflash_media_keeps_refs_on_the_first_rank(monkeypatch):
         assert forwarded.nbytes == config["D2D_METADATA_SIZE_BYTES"] == config["CHUNK_METADATA_SIZE_BYTES"]
 
 
+def test_k31_dflash_media_packs_chunks_under_trace(monkeypatch):
+    """Kimi K3.1 supports packed traced DFlash forwards (#70379), so a two-chunk budget with media is accepted."""
+    from models.demos.common.prefill.runners import prefill_runner as runner
+
+    _dflash_media_env(monkeypatch)
+    monkeypatch.setenv("PREFILL_FORWARD_TOKENS_BUDGET", "5120")
+    config = runpy.run_path(runner.__file__)
+    assert config["DFLASH_ENABLED"] and config["USE_TRACE"] and config["FORWARD_CHUNKS"] == 2
+
+
 @pytest.mark.parametrize(
     "key, value, error, message",
     [
-        ("PREFILL_FORWARD_TOKENS_BUDGET", "5120", ValueError, "PREFILL_DFLASH=1"),
         ("PREFILL_USE_TRACE", "0", AssertionError, "PREFILL_DFLASH=1 requires PREFILL_USE_TRACE=1"),
         ("PREFILL_LAYER_ACK_D2H", "0", AssertionError, "PREFILL_LAYER_ACK_D2H=1"),
         ("PREFILL_MODEL", "kimi_k3", AssertionError, "splices under trace"),
