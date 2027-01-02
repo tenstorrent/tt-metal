@@ -74,6 +74,14 @@ void bind_reshape(nb::module_& mod) {
             Memory Support:
                 - Interleaved: DRAM and L1
                 - Sharded output: HEIGHT_SHARDED, WIDTH_SHARDED and BLOCK_SHARDED in L1; HEIGHT_SHARDED and WIDTH_SHARDED in DRAM
+
+             Example:
+                 >>> tensor = ttnn.from_torch(
+                 ...     torch.rand((1, 1, 4, 2), dtype=torch.bfloat16),
+                 ...     layout=ttnn.ROW_MAJOR_LAYOUT,
+                 ...     device=device,
+                 ... )
+                 >>> output = ttnn.reshape_on_device(tensor, 1, 2, 2, 2)
         )doc";
 
     ttnn::bind_function<"reshape_on_device">(
