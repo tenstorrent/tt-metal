@@ -417,7 +417,7 @@ models:
     bh_p150b_civ2: 5  # GLM-5.3-Flash host suites (PR #64931)
     bh_quietbox_2: 502
     bh_galaxy: 85
-    bh_sc1: 410
+    bh_sc1: 430  # +20 TT-DiT OpenVDN component unit tests
     bh_sc4: 50
     bh_qb2: 20
   unit_tier2:
