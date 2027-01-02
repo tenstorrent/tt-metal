@@ -63,6 +63,12 @@ FORCE_INLINE void store_last_bytes(volatile tt_l1_ptr std::uint8_t* out, std::ui
     }
 }
 
+// Where in the packet's map of `map_bytes` (at least 2) bytes the last store that writes it starts, for
+// copy_2d_map_to_l1 and L1WordWriter alike: the last whole word, or the last store of store_last_bytes. Always even.
+constexpr std::uint32_t last_map_store_offset(std::uint32_t map_bytes) {
+    return map_bytes % sizeof(std::uint32_t) == 0 ? map_bytes - sizeof(std::uint32_t) : (map_bytes - 1) & ~1u;
+}
+
 // Copies the contiguous [Y | X] action map to the packet after encoding is complete. Full words use
 // the naturally aligned route_buffer base; exact halfword/byte tails avoid touching following fields.
 FORCE_INLINE void copy_2d_map_to_l1(

@@ -48,6 +48,13 @@ set_target_properties(
             ${PROJECT_BINARY_DIR}/test/tt_metal/tt_fabric
 )
 
+# Compiles the router's landing with the sfpi toolchain and checks its memory ordering on a model of the cores.
+add_test(
+    NAME fabric_landing_route_order
+    COMMAND
+        python3 ${CMAKE_CURRENT_SOURCE_DIR}/fabric_router/landing_route_order/test_landing_route_order.py
+)
+
 # The fabric visualizer's common code's tests. The code they test is its own libraries, so they link no tt_metal and
 # skip the shared test PCH.
 add_executable(fabric_visualizer_common_unit_tests ${FABRIC_VISUALIZER_COMMON_UNIT_TESTS_SRC})

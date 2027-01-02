@@ -23,6 +23,7 @@
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp"
 #if defined(FABRIC_2D)
+#include "ckernel.h"
 #include "tt_metal/fabric/hw/inc/tt_fabric_api.h"
 #endif
 
@@ -80,7 +81,7 @@ struct Routing2D {
                     (uint32_t{routing_table.my_mesh_id} << 16) |
                     routing_table.exit_node_table[base + volatile_header->dst_start_chip_id];
                 fabric_set_2d_intermesh_landing_route(header, routing_table, VC2_DOMAIN_Y_SIZE, VC2_DOMAIN_X_SIZE);
-                volatile_header->dst_start_node_id = workload;
+                volatile_header->dst_start_node_id = workload;  // the last store: last_landing_store()
             } else {
                 fabric_set_2d_intermesh_landing_route(header, routing_table, VC2_DOMAIN_Y_SIZE, VC2_DOMAIN_X_SIZE);
             }
@@ -94,12 +95,23 @@ struct Routing2D {
                 volatile_header->dst_start_node_id = (uint32_t{exit.mesh_id} << 16) | exit.chip_id;
             }
             fabric_set_2d_intermesh_landing_route(header, routing_table, MESH_Y_SIZE, MESH_X_SIZE);
-            volatile_header->dst_start_node_id = destination;
             if (exit.action != 0 && exit.mesh_id == routing_table.my_mesh_id) {
-                header->route_buffer[MESH_Y_SIZE + exit.chip_id % MESH_X_SIZE] = exit.action;
+                volatile_header->route_buffer[MESH_Y_SIZE + exit.chip_id % MESH_X_SIZE] = exit.action;
             }
+            volatile_header->dst_start_node_id = destination;  // the last store: last_landing_store()
         } else {
             fabric_set_2d_intermesh_landing_route(header, routing_table, MESH_Y_SIZE, MESH_X_SIZE);
+        }
+    }
+    // Where set_landing_route's last store to `header` starts, on every path through it.
+    static FORCE_INLINE volatile tt_l1_ptr uint16_t* last_landing_store(tt_l1_ptr PACKET_HEADER_TYPE* header) {
+        if constexpr (over_domain ? VC2_DOMAIN_TRANSLATES : vc2_domain) {
+            return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(&header->dst_start_node_id);
+        } else {
+            constexpr size_t map_bytes =
+                over_domain ? VC2_DOMAIN_Y_SIZE + VC2_DOMAIN_X_SIZE : MESH_Y_SIZE + MESH_X_SIZE;
+            return reinterpret_cast<volatile tt_l1_ptr uint16_t*>(
+                header->route_buffer + route_2d_detail::last_map_store_offset(map_bytes));
         }
     }
     // A packet into another domain: the exit its sender chose (action 0: not such a packet).
@@ -138,6 +150,10 @@ struct Routing2D {
     static FORCE_INLINE uint32_t read(tt_l1_ptr PACKET_HEADER_TYPE* header, const ChipCoordinates& my_chip) {
         if constexpr (INTERMESH_INGRESS) {
             set_landing_route(header);
+            // The forward's NoC read of the slot, and on Wormhole the decode's byte loads, can overtake the landing's
+            // stores. L1 takes those in order, so reading back the last covers all; on Wormhole a load waits for a
+            // store only if both start at the same address.
+            (void)ckernel::load_blocking(last_landing_store(header));
         }
         if constexpr (intermesh_exits) {
             const volatile PACKET_HEADER_TYPE* const volatile_header = header;
