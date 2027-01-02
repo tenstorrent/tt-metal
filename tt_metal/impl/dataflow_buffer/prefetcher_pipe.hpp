@@ -195,6 +195,9 @@ private:
     std::unordered_set<PrefetcherPipeImpl*> live_pipes_;
     std::unordered_set<CoreCoord> claimed_dram_senders_;
     std::unordered_map<CoreCoord, std::shared_ptr<DriscL1Allocation>> dram_sender_allocations_;
+    // Under DramSenderPlacement::ReceiverTile, each reserved sender's page on its receiver tiles; the
+    // dram_sender_allocations_ entry is then its directory on the dispatch engine.
+    std::unordered_map<CoreCoord, std::shared_ptr<DriscL1Allocation>> receiver_tile_allocations_;
 };
 
 // Implementation of the PrefetcherPipe host object declared in
@@ -268,6 +271,8 @@ public:
     // The DRISC L1 range that sender_state_drisc_l1_base() lies in. Shared with the space, which keeps
     // it for the sender core after the pipe is gone. Null for a worker-sender pipe.
     const std::shared_ptr<DriscL1Allocation>& sender_state_drisc_l1_allocation() const { return drisc_config_page_; }
+    // Under DramSenderPlacement::ReceiverTile, the address of the sender page each receiver tile holds; 0 otherwise.
+    DeviceAddr receiver_tile_sender_page() const;
 
 private:
     friend class PrefetcherPipeSpaceImpl;
@@ -292,6 +297,7 @@ private:
     uint64_t tensor_prefetcher_factory_id_ = 0;
     uint32_t tensor_prefetcher_factory_num_pipes_ = 0;
     std::shared_ptr<DriscL1Allocation> drisc_config_page_;
+    std::shared_ptr<DriscL1Allocation> receiver_tile_page_;
 };
 
 }  // namespace experimental

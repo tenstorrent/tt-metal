@@ -123,10 +123,10 @@ void ValidateNumThreads(const KernelSpec& kernel, tt::ARCH arch) {
     if (kernel.is_data_movement_kernel()) {
         if (is_gen2_arch(arch)) {
             TT_FATAL(
-                kernel.num_threads <= QUASAR_USER_DM_CORES_PER_NODE,
+                kernel.num_threads <= quasar_user_dm_cores_per_node(),
                 "KernelSpec '{}' has too many data movement threads. The maximum is {}.",
                 kernel.unique_id,
-                QUASAR_USER_DM_CORES_PER_NODE);
+                quasar_user_dm_cores_per_node());
         } else {
             TT_FATAL(
                 kernel.num_threads == 1,

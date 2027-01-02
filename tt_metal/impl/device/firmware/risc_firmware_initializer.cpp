@@ -768,7 +768,7 @@ void RiscFirmwareInitializer::generate_tensor_prefetcher_signal_table(
     if (!placement.has_value()) {
         return;
     }
-    if (*placement == DramSenderPlacement::DispatchEngine) {
+    if (*placement != DramSenderPlacement::DramCore) {
         // The engine keeps one table of counters for every bank, so every bank names it.
         const CoreCoord xy = cluster_.get_virtual_coordinate_from_logical_coordinates(
             device_id, tensor_prefetcher_dispatch_engine(dispatch_core_manager_, device_id), CoreType::DISPATCH);

@@ -214,10 +214,19 @@
 #error "Semaphore regions must be whole, aligned 64B cache lines"
 #endif
 
+// Command ring, control block and pipe sender pages of the Tensor prefetcher DM that firmware keeps on every worker
+// when TT_METAL_TENSOR_PREFETCHER_WORKER_DM is set (hostdev/tensor_prefetcher_worker.h, which checks the size). Whole
+// cache lines: the DM reads it through the uncached alias while the host and the NoC write it.
+#define MEM_TENSOR_PREFETCHER_WORKER_BASE (MEM_DM_CACHED_SEM_LOCK_BASE + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_TENSOR_PREFETCHER_WORKER_SIZE 2816
+#if (MEM_TENSOR_PREFETCHER_WORKER_BASE % 64 != 0) || (MEM_TENSOR_PREFETCHER_WORKER_SIZE % 64 != 0)
+#error "The Tensor prefetcher worker region must be whole, aligned 64B cache lines"
+#endif
+
 // Read-only reserved memory boundary for watcher checks
 #define MEM_MAP_READ_ONLY_END (MEM_TENSIX_FABRIC_CONNECTIONS_BASE + MEM_TENSIX_FABRIC_OFFSET_OF_ALIGNED_INFO)
 // Read-write reserved memory boundary for watcher checks
-#define MEM_MAP_END (MEM_DM_CACHED_SEM_LOCK_BASE + MEM_DM_CACHED_SEM_LOCK_SIZE)
+#define MEM_MAP_END (MEM_TENSOR_PREFETCHER_WORKER_BASE + MEM_TENSOR_PREFETCHER_WORKER_SIZE)
 
 // Kernel config region size after MEM_MAP_END (see create_tensix_mem_map()).
 #define MEM_KERNEL_CONFIG_SIZE (100 * 1024)

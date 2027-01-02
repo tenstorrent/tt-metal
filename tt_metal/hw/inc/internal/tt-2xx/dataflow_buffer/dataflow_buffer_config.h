@@ -9,14 +9,18 @@
 
 #include "api/dataflow/dfb_access.h"
 
-// Transaction-id space is [0, HW_TXN_ID_MAX]. Id 0 is NOC_OVERLAY_TRID_STATIC (untagged).
+// Transaction-id space is [0, HW_TXN_ID_MAX]. Id 0 is NOC_OVERLAY_TRID_STATIC (untagged). A tile's DMs share one
+// outstanding-transaction count per id, so the ids are split between their owners on every tile.
 // Quasar-only pool split:
 //   user / kernel : [0, USER_TXN_ID_MAX]
+//   firmware      : [FIRMWARE_TXN_ID_BASE, DFB_TXN_ID_BASE) (the Tensor prefetcher DM that worker firmware keeps)
 //   DFB / runtime : [DFB_TXN_ID_BASE, HW_TXN_ID_MAX]  (allocated top-down)
 constexpr uint8_t HW_TXN_ID_MAX = 31;
-constexpr uint8_t USER_TXN_ID_MAX = 7;
-constexpr uint8_t DFB_TXN_ID_BASE = USER_TXN_ID_MAX + 1;                       // 8
-constexpr uint8_t NUM_DFB_POOL_TXN_IDS = HW_TXN_ID_MAX - DFB_TXN_ID_BASE + 1;  // 24
+constexpr uint8_t USER_TXN_ID_MAX = 5;
+constexpr uint8_t FIRMWARE_TXN_ID_BASE = USER_TXN_ID_MAX + 1;  // 6
+constexpr uint8_t NUM_FIRMWARE_TXN_IDS = 2;
+constexpr uint8_t DFB_TXN_ID_BASE = FIRMWARE_TXN_ID_BASE + NUM_FIRMWARE_TXN_IDS;  // 8
+constexpr uint8_t NUM_DFB_POOL_TXN_IDS = HW_TXN_ID_MAX - DFB_TXN_ID_BASE + 1;     // 24
 static_assert(USER_TXN_ID_MAX >= 1);
 static_assert(DFB_TXN_ID_BASE > USER_TXN_ID_MAX);
 

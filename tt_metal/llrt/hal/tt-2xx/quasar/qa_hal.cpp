@@ -21,6 +21,7 @@
 #include "noc/noc_overlay_parameters.h"
 #include "noc/noc_parameters.h"
 #include "rtoptions.hpp"
+#include "tensor_prefetcher_worker_dm.hpp"
 #include "hal_2xx_common.hpp"
 #include "internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"  // dfb::NUM_DFBS
 #include "internal/tt-2xx/quasar/overlay/remapper_common.hpp"
@@ -364,6 +365,12 @@ public:
     std::vector<std::string> defines(const Params& params) const override {
         auto defines = HalJitBuildQueryBase::defines(params);
         defines.push_back("ARCH_QUASAR");
+        // The worker DM firmware keeps a DM for the Tensor prefetcher (tensor_prefetcher_worker_dm.h). Firmware only:
+        // the host never places a user kernel on that DM.
+        if (params.is_fw && params.core_type == HalProgrammableCoreType::TENSIX &&
+            params.processor_class == HalProcessorClassType::DM && tt::llrt::tensor_prefetcher_worker_dm_enabled()) {
+            defines.push_back("TENSOR_PREFETCHER_WORKER_DM=7");
+        }
         // Emit a per-variant define so kernel headers can gate on the specific Quasar IP.
         // The variant is set by Cluster::get_quasar_ip_variant(), which reads ip_variant
         // from the SoC descriptor (shipped beside the simulator binary).

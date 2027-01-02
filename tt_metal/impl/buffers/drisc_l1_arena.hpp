@@ -91,6 +91,11 @@ public:
     // DRAM-sender endpoint (DramSenderPlacement::DispatchEngine).
     static std::shared_ptr<DriscL1Arena> for_dispatch_engine(DeviceAddr zone_base, uint32_t zone_size);
 
+    // Sender-page zone [zone_base, zone_base + zone_size) of every worker tile
+    // (DramSenderPlacement::ReceiverTile). An endpoint's page sits at one address on each of its receiver
+    // tiles, and endpoints share the zone so that a tile receiving from several holds all their pages.
+    static std::shared_ptr<DriscL1Arena> for_receiver_tiles(DeviceAddr zone_base, uint32_t zone_size);
+
     DriscL1Arena(const DriscL1Arena&) = delete;
     DriscL1Arena& operator=(const DriscL1Arena&) = delete;
 
@@ -115,7 +120,7 @@ private:
     // Whether every endpoint's ranges live in one shared L1.
     enum class EndpointL1 : uint8_t { PerEndpoint, Shared };
 
-    // A zone every endpoint shares (for_dispatch_engine).
+    // A zone every endpoint shares (for_dispatch_engine, for_receiver_tiles).
     DriscL1Arena(DeviceAddr zone_base, uint32_t zone_size);
 
     friend class DriscL1Allocation;

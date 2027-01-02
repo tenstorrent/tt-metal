@@ -474,7 +474,8 @@ When HW hits a threshold it sets the corresponding bit in the IP (interrupt pend
 | Range     | Use                                                                   |
 | --------- | --------------------------------------------------------------------- |
 | **0**     | Reserved (`NOC_V2_TRID_STATIC`) for NOC ops that supply **no** txn id |
-| `[0, 7]`  | User / kernel constexpr trids                                         |
+| `[0, 5]`  | User / kernel constexpr trids                                         |
+| `[6, 7]`  | Worker firmware (Tensor prefetcher DM)                                |
 | `[8, 31]` | DFB pool, allocated **top-down**                                      |
 
 

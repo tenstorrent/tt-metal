@@ -42,6 +42,7 @@
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include "distributed/mesh_device_impl.hpp"
+#include "tt_metal/hw/inc/internal/tt-2xx/dataflow_buffer/dataflow_buffer_config.h"
 
 //////////////////////////////////////////////////////////////////////////////////////////
 // A test for checking watcher NOC sanitization.
@@ -365,9 +366,8 @@ void RunTestOnCore(
     uint32_t use_write_with_state = 0;
     bool use_inline_dw_write_from_state = false;
     bool use_inline_dw_write_with_state = false;
-    // WH/BH expose trids [0,15]. Quasar reserves [8,31] for DFB implicit sync,
-    // leaving user kernels [0,7].
-    const uint32_t k_max_user_txn_id = is_quasar ? 7 : 15;
+    // WH/BH expose trids [0,15]. Quasar keeps the ids above USER_TXN_ID_MAX for firmware and DFB implicit sync.
+    const uint32_t k_max_user_txn_id = is_quasar ? USER_TXN_ID_MAX : 15;
     const uint32_t k_invalid_txn_id = k_max_user_txn_id + 1;
     uint32_t invalid_txn_id = 0;
     bool use_dram_bank_dst = false;

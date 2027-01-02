@@ -94,11 +94,11 @@ void ValidateWorkUnitCapacity(const WorkUnitSpec& work_unit, const CollectedSpec
             compute_engines_needed,
             QUASAR_TENSIX_ENGINES_PER_NODE);
         TT_FATAL(
-            dm_cores_needed <= QUASAR_USER_DM_CORES_PER_NODE,
+            dm_cores_needed <= quasar_user_dm_cores_per_node(),
             "WorkUnitSpec '{}' requests {} data movement cores. This exceeds the permitted maximum of {}.",
             work_unit.name,
             dm_cores_needed,
-            QUASAR_USER_DM_CORES_PER_NODE);
+            quasar_user_dm_cores_per_node());
     }
     if (is_gen1_arch(arch)) {
         TT_FATAL(
