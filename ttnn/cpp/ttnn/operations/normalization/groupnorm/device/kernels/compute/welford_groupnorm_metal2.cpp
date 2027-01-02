@@ -607,7 +607,7 @@ void kernel_main() {
                             dfb_x.pop_front(1);
                         }
                         tile_regs_commit();
-                        const bool row_done = last_ch >= ((nt + 1) * tile_width) - 1;
+                        const bool row_done = (g + 1 == num_groups) || last_ch >= ((nt + 1) * tile_width) - 1;
                         auto& dfb_pack = row_done ? dfb_row_stats : dfb_x;
                         dfb_pack.reserve_back(1);
                         tile_regs_wait();

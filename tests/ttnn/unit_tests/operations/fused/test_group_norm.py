@@ -2039,6 +2039,49 @@ def test_group_norm_tile_non_aligned_channels_dram_params(device, N, C, num_grou
     assert (out - expected.float()).abs().max().item() < 0.15
 
 
+@pytest.mark.parametrize("use_mask", [False, True], ids=["no_mask", "mask"])
+@pytest.mark.parametrize("use_welford", [False, True], ids=["tile_reduction", "welford"])
+@pytest.mark.parametrize(
+    "C, num_groups, grid_x",
+    [
+        (72, 9, 1),  # the last group ends inside the third tile
+        (40, 5, 1),
+        (48, 6, 1),
+        (72, 9, 2),  # padded 96 does not split into whole tiles over 2 cores, so the op keeps one column
+    ],
+)
+def test_group_norm_tile_non_aligned_channels_dram_small_grid(device, C, num_groups, grid_x, use_welford, use_mask):
+    # A caller-given 1x1 or 1x2 grid keeps all channels on one column, so the last group ends inside a tile (#70962).
+    torch.manual_seed(0)
+    HW = 1024
+    core_grid = ttnn.CoreGrid(y=1, x=grid_x)
+    x = torch.randn(1, 1, HW, C)
+    gamma = torch.rand(C) + 0.5
+    beta = torch.randn(C)
+    expected = torch.nn.functional.group_norm(x.permute(0, 3, 1, 2), num_groups, weight=gamma, bias=beta)
+    expected = expected.permute(0, 2, 3, 1)
+
+    [gamma_t, beta_t], mask_t = ttnn.dram_group_norm_params_from_torch(
+        [gamma, beta], C, num_groups, device, core_grid=core_grid
+    )
+    tt_x = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+    )
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=num_groups,
+        weight=gamma_t,
+        bias=beta_t,
+        input_mask=mask_t if use_mask else None,
+        core_grid=core_grid,
+        inplace=False,
+        use_welford=use_welford,
+    )
+    out = ttnn.to_torch(ttnn.from_device(out)).float()
+    assert out.shape == expected.shape
+    assert (out - expected).abs().max().item() < 0.15
+
+
 @pytest.mark.parametrize(
     "C, num_groups",
     [
