@@ -22,6 +22,8 @@ public:
     RpcServer& get_rpc_server();
 
 private:
+    friend struct RpcServerControllerTestAccess;
+
     std::thread server_thread;
     RpcServer rpc_server_implementation;
     std::mutex start_stop_mutex;
