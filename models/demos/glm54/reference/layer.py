@@ -43,9 +43,9 @@ class ReferenceLayer:
         # of cycle 0, for cycle 1 and (the top-k) for the layers that share it
         self.topk, self.kvpe = None, None
         self.carry = None
-        # per token of the last call: how far the last chosen expert is above the best one that was not chosen. At a margin
-        # near 0, a small numeric difference swaps the two. None in a dense layer.
-        self.expert_margin = None
+        # of a call with one token: how far the last chosen expert is above the best one that was not chosen, and the
+        # output with these two swapped. At a small margin, a small numeric difference makes the chip choose the other one.
+        self.expert_margin, self.swapped = None, None
 
     def forward(self, x: torch.Tensor, start: int, cycle: int = 0, topk: torch.Tensor | None = None) -> torch.Tensor:
         """x [1, S, hidden] at positions ``start``... -> [1, S, hidden]. Cycle 1 of a chunk comes after its cycle 0.
@@ -65,12 +65,15 @@ class ReferenceLayer:
                 window_carry=self.carry,
             )
         h = x + attention
-        if "moe_weights" in self.ffn:
-            self.expert_margin = self._expert_margin(rms_norm(h, self.norms[1], self.config.rms_norm_eps))
-        return glm_ffn_half_reference(self.config, h, self.norms[1], **self.ffn)
-
-    def _expert_margin(self, normed: torch.Tensor) -> torch.Tensor:
-        gate = self.ffn["moe_weights"]["gate_weights"]
-        scores = torch.sigmoid(normed[0].float() @ gate["weight"].float().t()) + gate["e_score_correction_bias"]
-        best = scores.topk(self.experts_per_token + 1, dim=-1).values
-        return best[:, -2] - best[:, -1]
+        ffn = lambda weights: glm_ffn_half_reference(self.config, h, self.norms[1], **weights)
+        if "moe_weights" in self.ffn and x.shape[1] == 1:
+            moe = self.ffn["moe_weights"]
+            weight, bias = (moe["gate_weights"][k] for k in ("weight", "e_score_correction_bias"))
+            normed = rms_norm(h, self.norms[1], self.config.rms_norm_eps)[0, 0].float()
+            best = (torch.sigmoid(normed @ weight.float().t()) + bias).topk(self.experts_per_token + 1)
+            self.expert_margin = (best.values[-2] - best.values[-1]).item()
+            bias = bias.clone()
+            bias[best.indices[-2]] = -1e9  # without the last chosen expert, the next one takes its place
+            gate = {"weight": weight, "e_score_correction_bias": bias}
+            self.swapped = ffn({"moe_weights": {**moe, "gate_weights": gate}})
+        return ffn(self.ffn)

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.4 on a mesh from ``FunctionalLayer``: 78 layers, 106 passes, prefill and decode of one user.
 
-The correctness path, see ``functional_decoder.py``: every chip holds a copy of the caches, so it is for short contexts.
+The correctness path, see ``functional_decoder.py``.
 """
 
 from __future__ import annotations
@@ -17,12 +17,20 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.glm54.reference.checkpoint_layout import PREFIX
 from models.demos.glm54.reference.weights import Checkpoint
-from models.demos.glm54.tt.functional_decoder import TILE, DampGate, FunctionalLayer, Ops, StepInputs
+from models.demos.glm54.tt.functional_decoder import (
+    TILE,
+    CacheLayout,
+    DampGate,
+    FunctionalLayer,
+    Ops,
+    StepInputs,
+    copied,
+)
 
 
 class FunctionalModel(LightweightModule):
     """``cache``: a folder for the converted weights (about 0.8 TB for the full model with bfp8 experts). ``layers``: a part of
-    the layers, see ``GLM54Config.layer_passes``."""
+    the layers, see ``GLM54Config.layer_passes``. ``max_seq`` is rounded up to whole prefill chunks."""
 
     def __init__(
         self,
@@ -35,7 +43,8 @@ class FunctionalModel(LightweightModule):
         **dtypes,
     ):
         cfg = self.cfg = checkpoint.cfg
-        self.device, self.max_seq = device, max_seq
+        self.device, chips = device, device.shape[0] * device.shape[1]
+        self.layout = CacheLayout(chips, ttnn.core.roundup(max_seq, chips * TILE))
         at = lambda name: None if cache is None else Path(cache) / name
         read = lambda name: checkpoint.read([name])[name]
         self.ops = Ops(device, cfg, ttnn.bfloat16, at("model"))
@@ -55,27 +64,18 @@ class FunctionalModel(LightweightModule):
         for layer in sorted({p.layer for p in self.passes}):
             weights = checkpoint.lazy_layer(layer)
             name = at(f"layer{layer:02d}")
-            self.layers[layer] = FunctionalLayer(device, cfg, layer, weights, max_seq=max_seq, cache=name, **dtypes)
+            self.layers[layer] = FunctionalLayer(device, cfg, layer, weights, layout=self.layout, cache=name, **dtypes)
             logger.info(f"GLM-5.4: layer {layer} of {cfg.num_hidden_layers} is on the device")
 
-    def embed(self, ids: torch.Tensor) -> ttnn.Tensor:
-        """ids [S] -> [1, 1, S, hidden]"""
-        tokens = ttnn.from_torch(
-            ids.reshape(1, -1).to(torch.int32),
-            dtype=ttnn.uint32,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            device=self.device,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.device),
-        )
-        x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
-        return self.ops.gather(ttnn.reshape(x, (1, 1, ids.numel(), x.shape[-1])), dim=3)
+    def tokens(self, ids: torch.Tensor, on_device: bool = True) -> ttnn.Tensor:
+        """ids [S] -> [1, S] on every chip"""
+        ids = ids.reshape(1, -1).to(torch.int32)
+        return copied(ids, self.device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, on_device)
 
-    def forward(self, ids: torch.Tensor, start: int, on_pass=None) -> torch.Tensor:
-        """ids [S] at positions ``start``... -> logits [S, vocab] on the host. A prefill chunk (``start`` and ``S`` multiples
-        of 32, or the last chunk) or one decode token. ``on_pass(layer_pass, x)`` sees the output of every layer pass.
-        """
-        step = StepInputs.build(self.device, self.cfg, start, ids.numel(), self.max_seq)
-        x = cycle_input = self.embed(ids)
+    def run(self, tokens: ttnn.Tensor, step: StepInputs, on_pass=None) -> ttnn.Tensor:
+        """-> logits [1, 1, S, vocab / chips], each chip its part of the vocabulary"""
+        x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        x = cycle_input = self.ops.gather(ttnn.reshape(x, (1, 1, step.length, x.shape[-1])), dim=3)
         cycle = None
         for p in self.passes:
             if p.cycle is not None and p.cycle != cycle:
@@ -86,14 +86,49 @@ class FunctionalModel(LightweightModule):
                 x = self.gates[p.gate_after].forward(cycle_input, x)
             if on_pass is not None:
                 on_pass(p, x)
-        logits = self.ops.linear(self.ops.norm(x, self.norm, self.cfg.rms_norm_eps), self.head, dtype=ttnn.float32)
+        return self.ops.linear(self.ops.norm(x, self.norm, self.cfg.rms_norm_eps), self.head, dtype=ttnn.float32)
+
+    def to_host(self, logits: ttnn.Tensor) -> torch.Tensor:
+        """-> [S, vocab]"""
         parts = [ttnn.to_torch(chip) for chip in ttnn.get_device_tensors(logits)]
         return torch.cat(parts, dim=-1)[0, 0, :, : self.cfg.vocab_size]
 
-    def generate(self, prompt: torch.Tensor, steps: int, chunk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, ids: torch.Tensor, start: int, on_pass=None) -> torch.Tensor:
+        """ids [S] at positions ``start``... -> logits [S, vocab] on the host. A prefill chunk (``start`` a multiple of ``layout.chunk``) or
+        one decode token. ``on_pass(layer_pass, x)`` sees the output of every layer pass."""
+        step = StepInputs.build(self.device, self.cfg, start, ids.numel(), self.layout)
+        return self.to_host(self.run(self.tokens(ids), step, on_pass))
+
+    def generate(self, prompt: torch.Tensor, steps: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Greedy: (the prompt's logits [S, vocab], the new ids [steps])"""
+        chunk = self.layout.chunk
         logits = torch.cat([self.forward(ids, n * chunk) for n, ids in enumerate(prompt.split(chunk))])
         new = [int(logits[-1].argmax())]
         for start in range(len(prompt), len(prompt) + steps - 1):
             new.append(int(self.forward(torch.tensor(new[-1:]), start)[-1].argmax()))
         return logits, torch.tensor(new)
+
+
+class DecodeTrace:
+    """One decode token as a trace: a call writes the token and its position into fixed buffers and replays the step."""
+
+    def __init__(self, model: FunctionalModel, token: int, position: int):
+        """Runs the step for ``token`` at ``position`` (the compile run and the capture write the same cache row)."""
+        self.model, device = model, model.device
+        self.step = StepInputs.build(device, model.cfg, position, 1, model.layout)
+        self.tokens = model.tokens(torch.tensor([token]))
+        model.run(self.tokens, self.step)
+        self.trace = ttnn.begin_trace_capture(device, cq_id=0)
+        self.logits = model.run(self.tokens, self.step)
+        ttnn.end_trace_capture(device, self.trace, cq_id=0)
+
+    def __call__(self, token: int, position: int) -> torch.Tensor:
+        """-> logits [vocab]"""
+        model = self.model
+        ttnn.copy_host_to_device_tensor(model.tokens(torch.tensor([token]), on_device=False), self.tokens)
+        self.step.move(model.device, model.cfg, position, model.layout)
+        ttnn.execute_trace(model.device, self.trace, cq_id=0, blocking=True)
+        return model.to_host(self.logits)[0]
+
+    def release(self) -> None:
+        ttnn.release_trace(self.model.device, self.trace)

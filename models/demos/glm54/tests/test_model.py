@@ -9,6 +9,7 @@
 """
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -20,15 +21,18 @@ from models.common.utility_functions import comp_pcc
 from models.demos.glm53_flash.tt.mesh import mesh_device_params
 from models.demos.glm54.reference.stack import book_ids, run
 from models.demos.glm54.reference.weights import Checkpoint
-from models.demos.glm54.tt.model import FunctionalModel
+from models.demos.glm54.tt.model import DecodeTrace, FunctionalModel
 
 MODEL, GOLDEN, CACHE = (os.environ.get(f"GLM54_{name}") for name in ("HF_MODEL", "GOLDEN", "CACHE"))
 TOKENS, STEPS = 160, 16
+TRACE_BYTES = 400_000_000
 
 pytestmark = [
     pytest.mark.skipif(MODEL is None, reason="GLM54_HF_MODEL is not set"),
     pytest.mark.parametrize(
-        "mesh_device, device_params", [pytest.param((8, 4), mesh_device_params(8, 4), id="8x4")], indirect=True
+        "mesh_device, device_params",
+        [pytest.param((8, 4), mesh_device_params(8, 4, trace_region_size=TRACE_BYTES), id="8x4")],
+        indirect=True,
     ),
 ]
 
@@ -55,7 +59,16 @@ def compare(model: FunctionalModel, golden: dict[str, torch.Tensor], limit: floa
     _, pcc_decode = comp_pcc(golden["logits"][split:], decoded)
     same_decode = (decoded.argmax(-1) == best[split:]).float().mean().item()
     logger.info(f"GLM54_MODEL decode logits: PCC {pcc_decode}, same best token {same_decode:.4f}")
-    assert min(pcc, pcc_decode) >= limit
+    trace = DecodeTrace(model, int(ids[split]), split)
+    start = time.perf_counter()
+    replayed = torch.stack([trace(int(ids[i]), i) for i in range(split, len(ids))])
+    seconds = (time.perf_counter() - start) / STEPS
+    trace.release()
+    _, pcc_trace = comp_pcc(golden["logits"][split:], replayed)
+    logger.info(
+        f"GLM54_MODEL traced decode logits: PCC {pcc_trace}, {len(model.passes)} passes, {1 / seconds:.2f} tok/s"
+    )
+    assert min(pcc, pcc_decode, pcc_trace) >= limit
 
 
 def test_part(mesh_device):

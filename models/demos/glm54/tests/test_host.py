@@ -15,6 +15,7 @@ import torch
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.ops import damp_gate_reference
 from models.demos.glm54.reference.checkpoint_layout import checkpoint_bytes, parameter_counts, text_tensors
+from models.demos.glm54.tt.cache_layout import CacheLayout
 from models.demos.glm54.tt.config import GLM54Config
 from models.demos.glm54.tt.memory_plan import CHIPS, GIB, MemoryPlan, candidates
 
@@ -93,6 +94,28 @@ def test_memory_plan(cfg):
     assert MemoryPlan(cfg, reserve_gib=4.0).headroom_bytes_per_chip == pytest.approx(
         MemoryPlan(cfg, reserve_gib=3.0).headroom_bytes_per_chip - GIB
     )
+
+
+@pytest.mark.parametrize("chips, block, max_seq", [(1, 32, 192), (32, 32, 3072), (32, 128, 1048576)])
+def test_cache_layout(chips, block, max_seq):
+    layout = CacheLayout(chips, max_seq, block)
+    order = layout.order()
+    assert torch.equal(order.sort().values, torch.arange(max_seq))
+    for position in (0, 31, 32, block, layout.chunk - 1, layout.chunk % max_seq, max_seq - 1):
+        chip, row = layout.place(position)
+        assert 0 <= chip < chips and order[chip * layout.rows + row] == position
+    # a chunk's equal parts go to the chips in order, each to one place in its cache
+    chunk = torch.arange(layout.chunk, 2 * layout.chunk).reshape(chips, block)
+    for chip, part in enumerate(chunk):
+        assert [layout.place(int(p)) for p in part] == [(chip, block + i) for i in range(block)]
+    # the ring holds the chunk of the step and the one before it
+    for turn in range(min(4, max_seq // layout.chunk)):
+        start, ring = turn * layout.chunk, layout.ring()
+        tokens = layout.ring_order(start + layout.chunk // 2)
+        assert torch.equal(tokens.sort().values, torch.arange(start - layout.chunk, start + layout.chunk))
+        for position in range(max(0, start - layout.chunk), start + layout.chunk, block // 2):
+            chip, row = ring.place(position % ring.max_seq)
+            assert tokens[chip * ring.rows + row] == position
 
 
 def test_damp_gate_is_the_published_one():
