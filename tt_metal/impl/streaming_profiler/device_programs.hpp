@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -155,11 +156,13 @@ private:
         const DeviceCtx& ctx;
         const Producer& producer;
     };
-    // The idle eth L1 layout shared by the wall-clock core, the eth relay and the check core, plus link and link_ring
-    // on the cores that run link sync ports.
+    // The idle eth L1 layout shared by the wall-clock core, the eth relay and the check core, plus a port's LinkSyncL1
+    // (link) and its frame slots (link_slots) on the active eth cores that run link sync ports.
     struct EthL1 {
         uint32_t frames_cfg = 0, sync_cfg = 0, ctrl = 0, stage = 0, sample_ring = 0, sync_ring = 0, link = 0,
-                 link_ring = 0;
+                 link_slots = 0;
+        // Scratch for relay_link_sync.cpp on the eth relay's tile and, when the sync check runs, the check tile.
+        uint32_t relay_sync_scratch = 0;
     };
     // The L1 addresses of each relay's buffers on its DRAM core, and the address and size of its GDDR spool, which are
     // 0 when the spool is off. The spool is the HAL's PROFILER DRAM region, which MetalEnv sizes for it when the
@@ -185,6 +188,14 @@ private:
     std::unique_ptr<Program> check_program(const DeviceCtx& ctx);
     std::unique_ptr<Program> eth_relay_program(const DeviceCtx& ctx);
     void plan_links();
+    // Warnings when a port died; debug lines after every capture.
+    void log_relay_sync_diagnostics(bool failure);
+    uint32_t relay_sync_parts(const DeviceCtx& ctx) const;
+    std::vector<uint32_t> relay_sync_ports(const DeviceCtx& ctx, uint32_t part) const;
+    void add_relay_sync_kernel(Program& program, const DeviceCtx& ctx, const CoreCoords& core, uint32_t part);
+    // Returns the tile and L1 address of `producer`'s link sync ring: in the relay_link_sync kernel that runs it when
+    // fabric is up, else in its own LinkSyncL1.
+    std::pair<uint32_t, uint32_t> link_ring(const DeviceCtx& ctx, const Producer& producer) const;
     // Returns the link's transmitter port, then its receiver port.
     std::array<LinkPort, 2> link_ports(const CaptureContext::Link& link) const;
     void launch_links();
@@ -203,9 +214,10 @@ private:
     std::vector<DeviceCtx> devices_;
     CaptureContext capture_;
     std::vector<CapturedSocket> sockets_;
-    // Empty when the fabric routers run the ports.
+    // Empty when the eth relay tile runs the ports (fabric up).
     std::vector<std::unique_ptr<Program>> resident_link_programs_;
     bool fabric_link_sync_ = false;
+    bool relay_sync_started_ = false;  // relay sync kernels may be running (fabric up), see stop_links()
     bool links_running_ = false;
     bool quiesced_ = false;
 };

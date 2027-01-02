@@ -79,6 +79,11 @@ static_assert(sizeof(kernel_profiler::ResidentCtrl) <= kCtrlBytes);
 constexpr uint32_t kArmedOffset = kernel_profiler::PROFILER_ARMED * sizeof(uint32_t);
 constexpr uint32_t kLinkCtlOffset = kernel_profiler::SPSC_LINK_SYNC_CTL * sizeof(uint32_t);
 constexpr uint32_t kLinkDoneOffset = kernel_profiler::SPSC_LINK_SYNC_DONE * sizeof(uint32_t);
+// relay_link_sync.cpp's scratch (kernel_profiler::kRelaySyncScratchBytes): a read buffer and its diagnostics in the
+// first 1 KiB, each of up to 16 ports' landing slots for a pass's overlapped reads (10 slots of 64 B), then each port's
+// record ring.
+constexpr uint32_t kRelaySyncDiagOffset = 384;  // global block (8 words), then 16 ports x 8 words
+constexpr uint32_t kRelaySyncDiagBytes = (8 + 16 * 8) * sizeof(uint32_t);
 constexpr auto kResidentTimeout = std::chrono::seconds(10);
 constexpr auto kHeartbeatTimeout = std::chrono::milliseconds(500);
 constexpr auto kLinkRoundsTimeout = std::chrono::seconds(1);
@@ -208,12 +213,13 @@ void DevicePrograms::carve_l1() {
     eth_l1_.sample_ring = (eth_l1_.stage - sizeof(kernel_profiler::SyncSampleRing)) & ~(kPageBytes - 1u);
     eth_l1_.sync_ring = eth_l1_.sample_ring - kEthSyncRingBytes;
     eth_l1_.link = link_sync::l1_addr(hal);
-    eth_l1_.link_ring = eth_l1_.link + offsetof(kernel_profiler::LinkSyncL1, ring);
+    eth_l1_.link_slots = link_sync::slots_addr(hal);
+    eth_l1_.relay_sync_scratch = (eth_l1_.sync_ring - kernel_profiler::kRelaySyncScratchBytes) & ~63u;
     TT_FATAL(
-        eth_l1_.sync_ring >= eth_base,
+        eth_l1_.relay_sync_scratch >= eth_base,
         "streaming profiler: idle-eth L1 too small for the wall-clock core ({} B unreserved, {} B needed)",
         eth_size,
-        eth_base + eth_size - eth_l1_.sync_ring);
+        eth_base + eth_size - eth_l1_.relay_sync_scratch);
 
     const uint32_t spool_mb = mc_->rtoptions().get_streaming_profiler_spool_mb();
     if (spool_mb != 0) {
@@ -310,6 +316,12 @@ bool DevicePrograms::boot(const std::shared_ptr<distributed::MeshDevice>& mesh_d
             eth_relay_program(ctx));
         write_producers_armed(ctx, 1);
     };
+    // The eth relay's program (and the check's) carry the relay sync kernels, which stop_links() must stop even if a
+    // later step of start fails.
+    relay_sync_started_ = fabric_link_sync_;
+    // The links are planned before the resident programs start, because with fabric up the eth relay's
+    // program carries its device's ports.
+    plan_links();
     std::vector<std::future<void>> starts;
     starts.reserve(devices_.size());
     for (DeviceCtx& ctx : devices_) {
@@ -322,7 +334,6 @@ bool DevicePrograms::boot(const std::shared_ptr<distributed::MeshDevice>& mesh_d
         std::ranges::move(ctx.captured, std::back_inserter(sockets_));
         ctx.captured.clear();
     }
-    plan_links();
     log_info(
         tt::LogMetal,
         "[streaming profiler] active on {} device(s){}",
@@ -635,7 +646,92 @@ std::unique_ptr<Program> DevicePrograms::check_program(const DeviceCtx& ctx) {
         ctx.check->core.logical,
         DataMovementProcessor::RISCV_0,
         {{"ctrl", eth_l1_.ctrl}, {"sync_ring", eth_l1_.sync_ring}});
+    if (fabric_link_sync_ && relay_sync_parts(ctx) > 1) {
+        add_relay_sync_kernel(*program, ctx, ctx.check->core, 1);
+    }
     return program;
+}
+
+// With fabric up, a device's link-sync ports run from ERISC1 of the eth relay's tile and drive each port's active eth
+// tile over the NoC. With the sync check on (1 ms rounds), one core can't keep up with 6 ports, so they alternate
+// between that ERISC1 and the sync-check tile's ERISC1, which is otherwise idle.
+uint32_t DevicePrograms::relay_sync_parts(const DeviceCtx& ctx) const { return ctx.check ? 2 : 1; }
+
+std::vector<uint32_t> DevicePrograms::relay_sync_ports(const DeviceCtx& ctx, uint32_t part) const {
+    const uint32_t parts = relay_sync_parts(ctx);
+    std::vector<uint32_t> ports = {0};
+    uint32_t index = 0;
+    for (const CaptureContext::Link& link : capture_.links) {
+        for (const auto& [dev, core, transmitter] :
+             {std::tuple{link.dev_a, link.core_a, 1u}, std::tuple{link.dev_b, link.core_b, 0u}}) {
+            if (dev == ctx.index && index++ % parts == part) {
+                const Producer& port = ctx.producers[core];
+                ports.push_back(packed_xy(port.virt));
+                ports.push_back(static_cast<uint32_t>(port.control_vector_l1));
+                ports.push_back(transmitter);
+                ports[0]++;
+            }
+        }
+    }
+    return ports;
+}
+
+std::pair<uint32_t, uint32_t> DevicePrograms::link_ring(const DeviceCtx& ctx, const Producer& producer) const {
+    if (fabric_link_sync_) {
+        const uint32_t xy = packed_xy(producer.virt);
+        for (uint32_t part = 0; part < relay_sync_parts(ctx); part++) {
+            const std::vector<uint32_t> ports = relay_sync_ports(ctx, part);
+            for (uint32_t i = 0; i < ports[0]; i++) {
+                if (ports[1 + 3 * i] == xy) {
+                    const CoreCoords& core = part == 0 ? ctx.eth_relay.core : ctx.check->core;
+                    return {
+                        packed_xy(core.virt),
+                        eth_l1_.relay_sync_scratch + kernel_profiler::kRelaySyncRingsOffset +
+                            i * kernel_profiler::kRelaySyncRingBytes};
+                }
+            }
+        }
+    }
+    return {
+        packed_xy(producer.virt), eth_l1_.link + static_cast<uint32_t>(offsetof(kernel_profiler::LinkSyncL1, ring))};
+}
+
+void DevicePrograms::add_relay_sync_kernel(
+    Program& program, const DeviceCtx& ctx, const CoreCoords& core, uint32_t part) {
+    const std::vector<uint32_t> ports = relay_sync_ports(ctx, part);
+    TT_FATAL(
+        ports[0] <= kernel_profiler::kRelaySyncMaxPorts,
+        "streaming profiler: device {} has {} link ports on one relay sync core; it holds {}",
+        ctx.chip_id,
+        ports[0],
+        kernel_profiler::kRelaySyncMaxPorts);
+    if (ports[0] == 0) {
+        return;
+    }
+    std::string listing;
+    for (uint32_t i = 0; i < ports[0]; i++) {
+        const auto xy = kernel_profiler::word_as<kernel_profiler::NocXy>(ports[1 + 3 * i]);
+        listing += fmt::format(" {}:{}-{}{}", i, xy.x, xy.y, ports[3 + 3 * i] ? "tx" : "rx");
+    }
+    log_info(
+        tt::LogMetal,
+        "[streaming profiler] relay sync: device {} runs {} ports from {} ERISC1 (part {} of {}), scratch {:#x}:{}",
+        ctx.chip_id,
+        ports[0],
+        core.virt.str(),
+        part,
+        relay_sync_parts(ctx),
+        eth_l1_.relay_sync_scratch,
+        listing);
+    const KernelHandle sync_kernel = create_idle_eth_kernel(
+        program,
+        "tt_metal/impl/streaming_profiler/kernels/relay_link_sync.cpp",
+        core.logical,
+        DataMovementProcessor::RISCV_1,
+        {{"link_slots", eth_l1_.link_slots},
+         {"scratch", eth_l1_.relay_sync_scratch},
+         {"sync_check", capture_.sync_check ? 1u : 0u}});
+    SetRuntimeArgs(program, sync_kernel, core.logical, ports);
 }
 
 std::unique_ptr<Program> DevicePrograms::eth_relay_program(const DeviceCtx& ctx) {
@@ -653,7 +749,6 @@ std::unique_ptr<Program> DevicePrograms::eth_relay_program(const DeviceCtx& ctx)
          {"wall_clock_xy", packed_xy(wall_clock.virt)},
          {"wall_clock_control_vector_l1", static_cast<uint32_t>(wall_clock.control_vector_l1)},
          {"sync_ring", eth_l1_.sync_ring},
-         {"link_ring", eth_l1_.link_ring},
          {"sync_check", ctx.check ? 1u : 0u},
          {"check_xy", ctx.check ? packed_xy(ctx.check->core.virt) : 0u}});
     const auto drained = ctx.drained_by_eth_relay();
@@ -666,10 +761,16 @@ std::unique_ptr<Program> DevicePrograms::eth_relay_program(const DeviceCtx& ctx)
         kernel_profiler::kEthRelayMaxDrained);
     std::vector<uint32_t> runtime_args = {drained_count};
     for (const Producer& producer : drained) {
+        const auto [ring_xy, ring_addr] = link_ring(ctx, producer);
         runtime_args.push_back(packed_xy(producer.virt));
         runtime_args.push_back(static_cast<uint32_t>(producer.control_vector_l1));
+        runtime_args.push_back(ring_xy);
+        runtime_args.push_back(ring_addr);
     }
     SetRuntimeArgs(*program, kernel, ctx.eth_relay.core.logical, runtime_args);
+    if (fabric_link_sync_) {
+        add_relay_sync_kernel(*program, ctx, ctx.eth_relay.core, 0);
+    }
     return program;
 }
 
@@ -755,7 +856,7 @@ void DevicePrograms::launch_links() {
             std::ranges::move(programs, std::back_inserter(resident_link_programs_));
         }
     }
-    // Every transmitter, resident or in a fabric router, sends nothing until its ctl word is Run.
+    // Every transmitter, resident or driven by the eth relay tile, sends nothing until its ctl word is Run.
     for (const CaptureContext::Link& link : capture_.links) {
         const LinkPort transmitter = link_ports(link)[0];
         write_u32(
@@ -767,34 +868,104 @@ void DevicePrograms::launch_links() {
     }
 }
 
+// Logs each relay_link_sync kernel's diagnostics (relay_link_sync.cpp DiagWord), as warnings when a port died and at
+// debug level after a normal stop, when the counters cover the whole capture.
+void DevicePrograms::log_relay_sync_diagnostics(bool failure) {
+    auto& cluster = mc_->get_cluster();
+    const auto emit = [failure](const std::string& line) {
+        if (failure) {
+            log_warning(tt::LogMetal, "{}", line);
+        } else {
+            log_debug(tt::LogMetal, "{}", line);
+        }
+    };
+    for (const DeviceCtx& ctx : devices_) {
+        for (uint32_t part = 0; part < relay_sync_parts(ctx); part++) {
+            if (relay_sync_ports(ctx, part)[0] == 0) {
+                continue;
+            }
+            const CoreCoords& core = part == 0 ? ctx.eth_relay.core : ctx.check->core;
+            std::vector<uint32_t> words;
+            cluster.read_core(
+                words,
+                kRelaySyncDiagBytes,
+                tt_cxy_pair(ctx.chip_id, core.virt),
+                eth_l1_.relay_sync_scratch + kRelaySyncDiagOffset);
+            const uint32_t ports = std::min<uint32_t>(words[3], 16);
+            emit(fmt::format(
+                "[streaming profiler] relay sync diag device {} part {}: magic {:#x} phase {} loops {} ports {} passes "
+                "{} pass "
+                "ticks {} max {}",
+                ctx.chip_id,
+                part,
+                words[0],
+                words[1],
+                words[2],
+                words[3],
+                words[4],
+                words[5],
+                words[6]));
+            for (uint32_t i = 0; i < ports; i++) {
+                const uint32_t* p = &words[8 + 8 * i];
+                emit(fmt::format(
+                    "[streaming profiler] relay sync diag device {} part {} port {} ({}-{}): start {:#x} polls {} "
+                    "bursts {} sent {} "
+                    "busy {} fifo_mismatch {} records {}",
+                    ctx.chip_id,
+                    part,
+                    i,
+                    (p[0] >> 8) & 0xFF,
+                    p[0] & 0xFF,
+                    p[1],
+                    p[2],
+                    p[3],
+                    p[4],
+                    p[5],
+                    p[6],
+                    p[7]));
+            }
+        }
+    }
+}
+
 void DevicePrograms::stop_links() {
-    if (!links_running_) {
+    // With fabric up the relay sync kernels start with the eth relay, before launch_links(), so they are stopped even
+    // when the capture failed before its links ran.
+    if (!links_running_ && !relay_sync_started_) {
         return;
     }
     auto& cluster = mc_->get_cluster();
-    // Each port must record two solved rounds before any port stops, because the clock solver needs two rounds to solve
-    // a link and a port only records a round when the next one starts. Rounds count from 1, and under the sync check
-    // only the rounds numbered a multiple of kLinkSyncCheckSolveEvery are solved.
-    const uint32_t solve_every = capture_.sync_check ? kernel_profiler::kLinkSyncCheckSolveEvery : 1;
-    const uint32_t rounds_needed = 2 * solve_every;
-    for (const CaptureContext::Link& link : capture_.links) {
-        for (const LinkPort& port : link_ports(link)) {
-            const bool recorded = poll_word(
-                cluster,
-                tt_cxy_pair(port.ctx.chip_id, port.producer.virt),
-                port.producer.control_vector_l1 + kernel_profiler::SPSC_LINK_SYNC_TAIL * sizeof(uint32_t),
-                kLinkRoundsTimeout,
-                [&](uint32_t tail) { return tail >= kernel_profiler::kLinkSyncRecordsPerRound * rounds_needed; });
-            TT_FATAL(
-                recorded,
-                "streaming profiler: device {} link sync port {} recorded fewer than {} rounds within {}, so its "
-                "link is dead",
-                port.ctx.chip_id,
-                port.producer.virt.str(),
-                rounds_needed,
-                kLinkRoundsTimeout);
+    std::optional<std::string> failure;
+    if (links_running_) {
+        // Each port must record two solved rounds before any port stops, because the clock solver needs two rounds to
+        // solve a link and a port only records a round when the next one starts. Rounds count from 1, and under the
+        // sync check only the rounds numbered a multiple of kLinkSyncCheckSolveEvery are solved.
+        const uint32_t solve_every = capture_.sync_check ? kernel_profiler::kLinkSyncCheckSolveEvery : 1;
+        const uint32_t rounds_needed = 2 * solve_every;
+        for (const CaptureContext::Link& link : capture_.links) {
+            for (const LinkPort& port : link_ports(link)) {
+                const bool recorded = poll_word(
+                    cluster,
+                    tt_cxy_pair(port.ctx.chip_id, port.producer.virt),
+                    port.producer.control_vector_l1 + kernel_profiler::SPSC_LINK_SYNC_TAIL * sizeof(uint32_t),
+                    kLinkRoundsTimeout,
+                    [&](uint32_t tail) { return tail >= kernel_profiler::kLinkSyncRecordsPerRound * rounds_needed; });
+                if (!recorded && !failure) {
+                    failure = fmt::format(
+                        "streaming profiler: device {} link sync port {} recorded fewer than {} rounds within {}, so "
+                        "its link is dead",
+                        port.ctx.chip_id,
+                        port.producer.virt.str(),
+                        rounds_needed,
+                        kLinkRoundsTimeout);
+                    if (fabric_link_sync_) {
+                        log_relay_sync_diagnostics(/*failure=*/true);
+                    }
+                }
+            }
         }
     }
+    // Every port is stopped, even after a failure, so no relay sync kernel is left driving a port tile.
     for (const CaptureContext::Link& link : capture_.links) {
         for (const LinkPort& port : link_ports(link)) {
             write_u32(
@@ -809,15 +980,29 @@ void DevicePrograms::stop_links() {
                 port.producer.control_vector_l1 + kLinkDoneOffset,
                 kLinkRoundsTimeout,
                 [](uint32_t word) { return word != 0; });
-            TT_FATAL(
-                stopped,
-                "streaming profiler: device {} link sync port {} did not stop within {}",
-                port.ctx.chip_id,
-                port.producer.virt.str(),
-                kLinkRoundsTimeout);
+            if (!stopped && !failure) {
+                failure = fmt::format(
+                    "streaming profiler: device {} link sync port {} did not stop within {}",
+                    port.ctx.chip_id,
+                    port.producer.virt.str(),
+                    kLinkRoundsTimeout);
+            }
         }
     }
+    const bool ran = links_running_;
+    links_running_ = false;
+    relay_sync_started_ = false;
     resident_link_programs_.clear();
+    if (!ran) {
+        if (failure) {
+            log_warning(tt::LogMetal, "{} (stopping after a failed start)", *failure);
+        }
+        return;
+    }
+    TT_FATAL(!failure, "{}", failure.value_or(""));
+    if (fabric_link_sync_) {
+        log_relay_sync_diagnostics(/*failure=*/false);
+    }
 }
 
 void DevicePrograms::start() {
