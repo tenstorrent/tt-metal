@@ -21,7 +21,51 @@ void sdpa_calculate_exponential_face() {
         /*unused scale*/ 0);
 }
 
-// Loads LREG12 = (SCALE_EN ? scale : 1) * (1/ln2), and LREG13 = c2.
+// The body of _sfpu_exp_21f_bf16_tti_ (ckernel_sfpu_exp.h) with FP32 DEST, plus one SFPAND before the store that
+// clears the low 13 mantissa bits of each result. That is the value a matmul reads back from an FP32 CB through
+// SrcA/SrcB, which hold Tf32. SDPA forward truncates P this way so that the row sum it packs from the same DEST tiles
+// adds exactly the weights the P @ V matmul uses. Needs sdpa_calculate_exponential_face_init: LREG12 = scale / ln2 and
+// LREG13 = c2. The mask goes in LREG4, which the shared kernel's overload uses for c2.
+template <int ITERATIONS>
+inline void sdpa_exp_21f_tti_trunc_tf32() {
+    //   LREG4 = 0xFFFFE000 (Tf32 mask), LREG5 = 127.0f, LREG6 = c1, LREG7 = c0, LREG12 = scale / ln2, LREG13 = c2.
+    //   Scratch: LREG0..3, as in the shared kernel.
+    TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0x42fe);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_UPPER, 0x3f28);
+    TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_LOWER, 0x5ada);
+    TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATA, 0x3c02);
+    ckernel::sfpu::_sfpu_load_imm32_(p_sfpu::LREG4, 0xFFFFE000U);
+
+    constexpr int BODY_LEN = 14;
+    static_assert(
+        BODY_LEN <= static_cast<int>(ckernel::math::replay_buf_offset), "the body must fit the SFPU's replay slots");
+    ckernel::load_replay_buf<ckernel::Exec>(0 /*start*/, BODY_LEN, [] {
+        TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+        // xlog2 = x * scale / ln2 + 127, clamped above at 255
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LREG5, p_sfpu::LREG3, 0);
+        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x437f);
+        TTI_SFPSWAP(0, p_sfpu::LREG1, p_sfpu::LREG3, sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);
+        // integer part i = trunc(xlog2) in LREG0, fraction xlog2 - i in LREG1
+        TTI_SFP_STOCH_RND(
+            sfpi::SFPSTOCHRND_RND_ZERO, 0, 9, p_sfpu::LREG3, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_INT16);
+        TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG1, /* SM32 to FP32, RNE */ 0);
+        TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG1, /* NEGATE_VA */ 1);
+        // 2^frac = c0 + frac * (c1 + frac * c2); the mask zeroes the integer part where xlog2 <= 0
+        TTI_SFPGT(0, p_sfpu::LCONST_0, p_sfpu::LREG3, /* SET_VD */ 8);
+        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+        TTI_SFPAND(p_sfpu::LREG0, p_sfpu::LREG3, p_sfpu::LREG0, /* USE_VB */ 1);
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG1, 0);
+        TTI_SFPSETEXP(0, p_sfpu::LREG1, p_sfpu::LREG0, 0);
+        TTI_SFPAND(0, p_sfpu::LREG4, p_sfpu::LREG0, 0);
+        TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    });
+#pragma GCC unroll 8
+    for (int i = 1; i < ITERATIONS; i++) {
+        TTI_REPLAY(0, BODY_LEN, 0, 0);
+    }
+}
+
+// Loads LREG12 = (SCALE_EN ? scale : 1) * (1/ln2), and LREG13 = c2 (EXP_21F_C2_FRAC).
 template <bool SCALE_EN, uint32_t scaler_fp32 = 0>
 inline void sdpa_calculate_exponential_face_init() {
     addr_mod_t{
@@ -51,9 +95,12 @@ inline void sdpa_calculate_exponential_face_init() {
     }
     TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
 
-    // LREG13 = c2 = 4.791750143340323e-15f (0x27aca418)
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, 0x27ac);
-    TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, 0xa418);
+    // LREG13 = c2 for a fraction in [0, 1), EXP_21F_C2_FRAC, which sdpa_exp_21f_tti_trunc_tf32 reads. The shared
+    // kernel's overload for SDPA loads its own copy into LREG4.
+    TTI_SFPLOADI(
+        p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_UPPER, ckernel::sfpu::Converter::hi16(ckernel::sfpu::EXP_21F_C2_FRAC));
+    TTI_SFPLOADI(
+        p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_LOWER, ckernel::sfpu::Converter::lo16(ckernel::sfpu::EXP_21F_C2_FRAC));
     TTI_SFPCONFIG(0, p_sfpu::LREG13, 0);
 }
 
@@ -99,14 +146,19 @@ inline void sfpi_exp() {
     }
 }
 
-template <int ITERATIONS, bool is_fp32_dest_acc_en, uint16_t scale_bf16>
+// TRUNC_TF32 (FP32 DEST only): clear the low 13 mantissa bits of each result, as sdpa_exp_21f_tti_trunc_tf32 does.
+template <int ITERATIONS, bool is_fp32_dest_acc_en, uint16_t scale_bf16, bool TRUNC_TF32 = false>
 inline void mul_then_sfpi_exp() {
+    static_assert(!TRUNC_TF32 || is_fp32_dest_acc_en, "Tf32 truncation needs FP32 DEST");
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat val = sfpi::dst_reg[0];
         val = val * sfpi::sFloat16b(static_cast<uint32_t>(scale_bf16));
         sfpi::vFloat result = ckernel::sfpu::_sfpu_exp_accurate_<is_fp32_dest_acc_en>(val);
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        if constexpr (TRUNC_TF32) {
+            result = sfpi::reinterpret<sfpi::vFloat>(sfpi::reinterpret<sfpi::vInt>(result) & sfpi::vInt(-8192));
         }
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
@@ -182,18 +234,27 @@ inline void sdpa_exp_tile_scaled_init() {
 #endif
 }
 
-// Full tile, 8 face groups.
-template <uint32_t scaler_fp32, uint32_t scaler_bf16>
+// Full tile, 8 face groups. TRUNC_TF32 (FP32 DEST only) truncates each result to Tf32, the value a matmul reads back
+// from an FP32 CB.
+template <uint32_t scaler_fp32, uint32_t scaler_bf16, bool TRUNC_TF32 = false>
 inline void sdpa_exp_tile_scaled(uint32_t idst) {
 #ifdef ARCH_WORMHOLE
 #ifdef TRISC_MATH
     _llk_math_eltwise_unary_sfpu_params_(
-        _sdpa_detail::mul_then_sfpi_exp</*ITERATIONS*/ 8, DST_ACCUM_MODE, static_cast<uint16_t>(scaler_bf16)>,
+        _sdpa_detail::
+            mul_then_sfpi_exp</*ITERATIONS*/ 8, DST_ACCUM_MODE, static_cast<uint16_t>(scaler_bf16), TRUNC_TF32>,
         idst,
         VectorMode::RC);
 #endif
 #elif defined(ARCH_BLACKHOLE)
-    sdpa_exp_tile(idst);
+    if constexpr (TRUNC_TF32) {
+        static_assert(DST_ACCUM_MODE, "Tf32 truncation needs FP32 DEST");
+#ifdef TRISC_MATH
+        _llk_math_eltwise_unary_sfpu_params_(sdpa_exp_21f_tti_trunc_tf32</*ITERATIONS*/ 8>, idst, VectorMode::RC);
+#endif
+    } else {
+        sdpa_exp_tile(idst);
+    }
 #endif
 }
 
