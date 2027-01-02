@@ -98,4 +98,4 @@ gate matmul plus this op (31 us).
 
 Test: `tests/custom_ops/test_router_topk.py` (real layer-4 scores through the real gate weights from the T256
 dump, T = 32 / 4, all three output modes vs the composite and the torch golden; a tie case; trace replay;
-op timing). Wiring: `TtRouter._forward_fused` (`GLM53_ROUTER_FUSED=1`, default off).
+op timing). Wiring: `TtRouter._forward_fused` (`GLM53_ROUTER_FUSED=1`, default on; `GLM53_ROUTER_FUSED=0` selects the composite).
