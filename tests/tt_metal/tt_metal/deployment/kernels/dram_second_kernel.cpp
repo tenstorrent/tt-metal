@@ -109,7 +109,7 @@ static inline uint32_t dram_ncrisc_read_word_from_bank(
     const uint32_t aligned_offset = byte_offset & ~0x1Fu;
     const uint32_t word_index = (byte_offset & 0x1Fu) / sizeof(uint32_t);
     const uint64_t dram_noc_addr = get_noc_addr_from_bank_id<true>(
-        bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(aligned_offset)), noc_id);
+        bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(aligned_offset)), noc_index);
 
     noc_async_read(dram_noc_addr, scratch_l1_addr, 32);
     noc_async_read_barrier();
@@ -281,7 +281,7 @@ void kernel_main() {
 
         if (!diag_only && !skip_writes) {
             const uint64_t write_dram_noc_addr = get_noc_addr_from_bank_id<true>(
-                bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(offset)), write_noc);
+                bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(offset)), noc_index);
 
             const uint64_t write_t0 = timestamp();
             noc_async_write(expect_l1_addr, write_dram_noc_addr, transfer_bytes);
@@ -292,7 +292,7 @@ void kernel_main() {
 
         if (!diag_only && !skip_reads) {
             const uint64_t read_dram_noc_addr = get_noc_addr_from_bank_id<true>(
-                bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(offset)), read_noc);
+                bank_id, static_cast<uint32_t>(bank_offset_base + static_cast<uint64_t>(offset)), noc_index);
 
             const uint64_t read_t0 = timestamp();
             noc_async_read(read_dram_noc_addr, observe_l1_addr, transfer_bytes);
