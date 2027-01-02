@@ -30,6 +30,29 @@ outputs:
 runs:
   using: 'composite'
   steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        INPUT_TAG_TYPE: ${{ inputs.tag-type }}
+        INPUT_FORCE_BUMP_TYPE: ${{ inputs.force-bump-type }}
+        INPUT_IGNORE_COMMITS: ${{ inputs.ignore-commits }}
+      run: |
+        case "$INPUT_TAG_TYPE" in
+          ""|rc|dev) ;;
+          *) echo "::error::Invalid tag-type. Allowed values: empty, rc, dev."; exit 1 ;;
+        esac
+        case "$INPUT_FORCE_BUMP_TYPE" in
+          ""|major|minor|patch|none) ;;
+          *) echo "::error::Invalid force-bump-type. Allowed values: empty, major, minor, patch, none."; exit 1 ;;
+        esac
+        # Empty, or commit SHAs (4 to 40 hex characters) separated by commas.
+        # Spaces around a comma are allowed. No empty entry, no other separator.
+        ignore_commits_re='^ *[0-9a-fA-F]{4,40}( *, *[0-9a-fA-F]{4,40})* *$'
+        if [[ -n "$INPUT_IGNORE_COMMITS" && ! "$INPUT_IGNORE_COMMITS" =~ $ignore_commits_re ]]; then
+          echo "::error::Invalid ignore-commits. Allowed: empty, or hex commit SHAs separated by commas."
+          exit 1
+        fi
+
     - name: Get latest semver tag
       id: get-latest-semver
       shell: bash
@@ -63,11 +86,14 @@ runs:
     - name: Analyze commits for version bump
       id: analyze-commits
       shell: bash
+      env:
+        INPUT_FORCE_BUMP_TYPE: ${{ inputs.force-bump-type }}
+        INPUT_IGNORE_COMMITS: ${{ inputs.ignore-commits }}
       run: |
         latest_tag="${{ steps.get-latest-semver.outputs.latest_semver }}"
         latest_rc="${{ steps.get-latest-semver.outputs.latest_rc }}"
-        force_bump="${{ inputs.force-bump-type }}"
-        ignore_commits="${{ inputs.ignore-commits }}"
+        force_bump="$INPUT_FORCE_BUMP_TYPE"
+        ignore_commits="$INPUT_IGNORE_COMMITS"
 
         # Check if a forced bump type is provided
         if [ -n "$force_bump" ]; then
@@ -138,11 +164,14 @@ runs:
     - name: Calculate new version
       id: calculate-version
       shell: bash
+      env:
+        BUMP_TYPE: ${{ steps.analyze-commits.outputs.bump_type }}
+        INPUT_TAG_TYPE: ${{ inputs.tag-type }}
       run: |
         latest_tag="${{ steps.get-latest-semver.outputs.latest_semver }}"
         latest_rc="${{ steps.get-latest-semver.outputs.latest_rc }}"
-        bump_type="${{ steps.analyze-commits.outputs.bump_type }}"
-        tag_type="${{ inputs.tag-type }}"
+        bump_type="$BUMP_TYPE"
+        tag_type="$INPUT_TAG_TYPE"
 
         if [ "$tag_type" = "dev" ]; then
           echo "Dev tag type - forcing minor version bump"
@@ -221,9 +250,11 @@ runs:
     - name: Format final version with tag type
       id: format-final-version
       shell: bash
+      env:
+        INPUT_TAG_TYPE: ${{ inputs.tag-type }}
       run: |
         baseVersion="${{ steps.calculate-version.outputs.new_version }}"
-        tagType="${{ inputs.tag-type }}"
+        tagType="$INPUT_TAG_TYPE"
 
         if [ "$tagType" = "rc" ]; then
           rcTags=$(git tag | grep "$baseVersion"-rc || true)
