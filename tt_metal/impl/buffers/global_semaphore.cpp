@@ -12,8 +12,15 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/global_semaphore.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
+#include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <cstdint>
+#include <exception>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -49,13 +56,143 @@ GlobalSemaphoreImpl::GlobalSemaphoreImpl(
     this->setup_buffer(initial_value, buffer_type, address, mesh_cq);
 }
 
+GlobalSemaphoreImpl::GlobalSemaphoreImpl(
+    distributed::MeshDevice* device, CoreRangeSet cores, std::optional<distributed::MeshCoordinate> device_coord) :
+    device_{device}, cores_{std::move(cores)}, device_coord_{std::move(device_coord)} {}
+
+GlobalSemaphoreImpl GlobalSemaphoreImpl::create_per_core(
+    distributed::MeshCommandQueue& mesh_cq,
+    CoreRangeSet cores,
+    std::optional<uint32_t> initial_value,
+    const std::optional<distributed::MeshCoordinate>& device_coord) {
+    auto* mesh_device = mesh_cq.device();
+    // Checked the same way on every rank, before anything is reserved or shared.
+    TT_FATAL(cores.num_cores() > 0, "CoreRangeSet must have at least one core");
+    if (device_coord.has_value()) {
+        TT_FATAL(
+            distributed::MeshCoordinateRange(mesh_device->shape()).contains(*device_coord),
+            "Per-core global semaphore: device {} is outside the mesh",
+            *device_coord);
+    }
+
+    GlobalSemaphoreImpl impl(mesh_device, std::move(cores), device_coord);
+
+    // Read the mode through the mesh's own context, as the allocation below resolves it.
+    if (!mesh_device->impl().metal_env().get_rtoptions().get_allocator_mode_hybrid()) {
+        // No per-core L1 without the hybrid allocator: the buffer is the lockstep one every global semaphore has.
+        // device_coord_ still limits the writes to its device.
+        impl.setup_buffer(initial_value, BufferType::L1, std::nullopt, mesh_cq);
+        return impl;
+    }
+
+    const uint32_t num_cores = impl.cores_.num_cores();
+    auto shard_parameters = ShardSpecBuffer(impl.cores_, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_cores, 1});
+    BufferShardingArgs sharding_args(std::move(shard_parameters), TensorMemoryLayout::HEIGHT_SHARDED);
+    experimental::per_core_allocation::set_per_core_allocation(sharding_args, true);
+    const distributed::ReplicatedBufferConfig replicated_config{.size = num_cores * sizeof(uint32_t)};
+    const distributed::DeviceLocalBufferConfig device_local_config{
+        .page_size = sizeof(uint32_t),
+        .buffer_type = BufferType::L1,
+        .sharding_args = std::move(sharding_args),
+    };
+
+    // The co-owners' context exists, on every rank, only when several MPI ranks each drive a device of the mesh.
+    const auto& context = mesh_device->impl().coowner_context();
+    if (!device_coord.has_value()) {
+        // A common address on every device needs every device's free L1, and this rank sees only its own devices.
+        // The co-owners' context exists on every rank sharing the mesh, so they all stop here together.
+        TT_FATAL(
+            context == nullptr,
+            "A per-core global semaphore on every device of the mesh is not supported on a mesh that several MPI "
+            "ranks share. Pass a device coordinate to place it on one device, or create a lockstep GlobalSemaphore.");
+        // Without that context a device can still belong to another rank: one other rank drives the whole mesh.
+        for (const auto& coord : distributed::MeshCoordinateRange(mesh_device->shape())) {
+            TT_FATAL(
+                mesh_device->impl().is_local(coord),
+                "Per-core global semaphore: this process does not drive device {} of the mesh. Without a device "
+                "coordinate the semaphore can only be created by the process that drives every device of the mesh.",
+                coord);
+        }
+        impl.buffer_ = experimental::per_core_allocation::create_at_common_address(
+            replicated_config, device_local_config, mesh_device, std::nullopt);
+        Inspector::global_semaphore_created(impl.buffer_.get(), impl.cores_);
+        if (initial_value.has_value()) {
+            impl.reset_semaphore_value(initial_value.value(), mesh_cq);
+        }
+        return impl;
+    }
+
+    const bool device_is_local = mesh_device->impl().is_local(*device_coord);
+    // A lockstep buffer is no way out here: on a process that drives no device it has address 0, which is not the
+    // address the driving process reserved. So this process cannot learn the address, and it fails.
+    TT_FATAL(
+        device_is_local || context != nullptr,
+        "Per-core global semaphore: this process does not drive device {}, and it cannot learn the address from the "
+        "process that does. The address is only shared between MPI ranks that each drive a device of the mesh. "
+        "Create the semaphore only on the rank that drives the device.",
+        *device_coord);
+
+    // Sent in place of the address when the owner failed, so that the co-owners fail too instead of waiting.
+    constexpr uint32_t allocation_failed = std::numeric_limits<uint32_t>::max();
+    uint32_t local_address = 0;
+    std::exception_ptr failure;
+    if (device_is_local) {
+        try {
+            impl.buffer_ = experimental::per_core_allocation::create_at_common_address(
+                replicated_config, device_local_config, mesh_device, device_coord);
+            local_address = static_cast<uint32_t>(impl.buffer_->address());
+            Inspector::global_semaphore_created(impl.buffer_.get(), impl.cores_, device_coord);
+            // The initial value is written before the address is shared, so that a failed write also reaches the
+            // co-owners. The blocking write takes no call that the other ranks would have to join.
+            if (initial_value.has_value()) {
+                impl.reset_semaphore_value(initial_value.value(), mesh_cq);
+            }
+        } catch (...) {
+            failure = std::current_exception();
+            local_address = allocation_failed;
+            // Frees the L1 if the allocation succeeded and the write failed.
+            impl.buffer_ = nullptr;
+        }
+    }
+    // Only a rank driving the device knows the address. The others send 0, so the maximum is that address.
+    uint32_t shared_address = local_address;
+    if (context) {
+        context->all_reduce(
+            ttsl::Span<uint32_t>(&local_address, 1),
+            ttsl::Span<uint32_t>(&shared_address, 1),
+            distributed::multihost::ReduceOp::MAX);
+    }
+    if (failure) {
+        std::rethrow_exception(failure);
+    }
+    TT_FATAL(
+        shared_address != allocation_failed,
+        "The rank driving device {} failed to create the per-core global semaphore.",
+        *device_coord);
+    if (context) {
+        // Checked on every rank sharing the mesh, the rank that allocated included, so that they all fail together.
+        // 0 means no rank reserved L1: no rank drives the device, or graph capture intercepted the allocation.
+        TT_FATAL(
+            shared_address != 0,
+            "No rank sharing the mesh allocated the per-core global semaphore on device {}.",
+            *device_coord);
+    }
+    if (!device_is_local) {
+        // This rank holds no buffer: there is nothing for it to report or to write.
+        impl.remote_address_ = shared_address;
+    }
+    return impl;
+}
+
 distributed::MeshDevice& GlobalSemaphoreImpl::device() const { return *device_; }
 
 const CoreRangeSet& GlobalSemaphoreImpl::cores() const { return cores_; }
 
-BufferType GlobalSemaphoreImpl::buffer_type() const { return buffer_->device_local_config().buffer_type; }
+BufferType GlobalSemaphoreImpl::buffer_type() const {
+    return buffer_ != nullptr ? buffer_->device_local_config().buffer_type : BufferType::L1;
+}
 
-DeviceAddr GlobalSemaphoreImpl::address() const { return buffer_->address(); }
+DeviceAddr GlobalSemaphoreImpl::address() const { return buffer_ != nullptr ? buffer_->address() : remote_address_; }
 
 void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distributed::MeshCommandQueue& mesh_cq) const {
     // Blocking write here to ensure that Global Semaphore reset value lands on
@@ -65,14 +202,27 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
     std::vector<uint32_t> host_buffer(cores_.num_cores(), reset_value);
     auto& mesh_device = device();
     TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
+    if (buffer_ == nullptr) {
+        // The semaphore lives on a device another MPI rank drives; that rank writes it.
+        return;
+    }
     const auto& rtoptions = mesh_device.impl().metal_env().get_rtoptions();
     bool using_fast_dispatch = rtoptions.get_fast_dispatch();
     bool using_simulator = rtoptions.get_simulator_enabled();
     if (using_fast_dispatch && !using_simulator) {
-        mesh_cq.enqueue_write_mesh_buffer(buffer_, host_buffer.data(), /*blocking=*/true);
+        if (device_coord_.has_value()) {
+            // Only this device holds the semaphore; the address is not reserved on the others.
+            mesh_cq.enqueue_write_shard_to_sub_grid(
+                *buffer_, host_buffer.data(), distributed::MeshCoordinateRange(*device_coord_), /*blocking=*/true);
+        } else {
+            mesh_cq.enqueue_write_mesh_buffer(buffer_, host_buffer.data(), /*blocking=*/true);
+        }
     } else {
         for (const auto& coord : distributed::MeshCoordinateRange(mesh_device.shape())) {
             if (!mesh_device.is_local(coord)) {
+                continue;
+            }
+            if (device_coord_.has_value() && coord != *device_coord_) {
                 continue;
             }
             tt::tt_metal::slow_dispatch::WriteToBuffer(*buffer_->get_device_buffer(coord), host_buffer);
@@ -101,7 +251,7 @@ void GlobalSemaphoreImpl::setup_buffer(
         },
         device_,
         address);
-    Inspector::global_semaphore_created(buffer_.get(), cores_);
+    Inspector::global_semaphore_created(buffer_.get(), cores_, device_coord_);
 
     if (initial_value.has_value()) {
         this->reset_semaphore_value(initial_value.value(), mesh_cq);
@@ -134,6 +284,27 @@ GlobalSemaphore CreateGlobalSemaphore(
     uint8_t cq_id) {
     return CreateGlobalSemaphore(device.mesh_command_queue(cq_id), cores, initial_value, buffer_type, address);
 }
+
+namespace per_core_allocation {
+
+GlobalSemaphore CreatePerCoreGlobalSemaphore(
+    distributed::MeshCommandQueue& mesh_cq,
+    const CoreRangeSet& cores,
+    std::optional<uint32_t> initial_value,
+    const std::optional<distributed::MeshCoordinate>& device_coord) {
+    return GlobalSemaphore{GlobalSemaphoreImpl::create_per_core(mesh_cq, cores, initial_value, device_coord)};
+}
+
+GlobalSemaphore CreatePerCoreGlobalSemaphore(
+    distributed::MeshDevice& device,
+    const CoreRangeSet& cores,
+    std::optional<uint32_t> initial_value,
+    const std::optional<distributed::MeshCoordinate>& device_coord,
+    uint8_t cq_id) {
+    return CreatePerCoreGlobalSemaphore(device.mesh_command_queue(cq_id), cores, initial_value, device_coord);
+}
+
+}  // namespace per_core_allocation
 }  // namespace experimental
 
 // GlobalSemaphore implementation

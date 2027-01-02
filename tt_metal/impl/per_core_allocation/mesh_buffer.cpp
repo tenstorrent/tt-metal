@@ -4,7 +4,9 @@
 
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "impl/buffers/buffer_impl.hpp"
+#include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include "impl/allocator/allocation_request.hpp"
 #include "impl/allocator/allocator.hpp"
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
@@ -12,7 +14,10 @@
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
 #include <map>
+#include <optional>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace tt::tt_metal::experimental::per_core_allocation {
 
@@ -131,6 +136,100 @@ std::shared_ptr<distributed::MeshBuffer> create_on_single_device(
 
     mesh_buffer->address_ = buffer->address();
     mesh_buffer->buffers_.at(coord) = distributed::MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
+    return mesh_buffer;
+}
+
+std::shared_ptr<distributed::MeshBuffer> create_at_common_address(
+    const distributed::ReplicatedBufferConfig& replicated_config,
+    const distributed::DeviceLocalBufferConfig& device_local_config,
+    distributed::MeshDevice* mesh_device,
+    const std::optional<distributed::MeshCoordinate>& coord) {
+    TT_FATAL(mesh_device != nullptr, "create_at_common_address: the mesh device is null");
+    TT_FATAL(
+        device_local_config.buffer_type == BufferType::L1,
+        "create_at_common_address: per-core allocation is only supported for L1 buffers");
+    TT_FATAL(
+        is_per_core_allocation(device_local_config.sharding_args),
+        "create_at_common_address: the sharding args must have per-core allocation set");
+    // get_l1_occupied_ranges() reads the devices' default allocators, not a sub-device's.
+    TT_FATAL(
+        !device_local_config.sub_device_id.has_value(), "create_at_common_address does not support a sub-device id");
+
+    // The devices the buffer is reserved on. This process must drive all of them: it cannot see, or reserve, L1 on
+    // a device another process drives.
+    std::vector<distributed::MeshCoordinate> device_coords;
+    const distributed::MeshCoordinateRange mesh_range(mesh_device->shape());
+    if (coord.has_value()) {
+        TT_FATAL(mesh_range.contains(*coord), "create_at_common_address: device {} is outside the mesh", *coord);
+        device_coords.push_back(*coord);
+    } else {
+        for (const auto& device_coord : mesh_range) {
+            device_coords.push_back(device_coord);
+        }
+    }
+    for (const auto& device_coord : device_coords) {
+        TT_FATAL(
+            mesh_device->impl().is_local(device_coord),
+            "create_at_common_address: device {} is not driven by this process",
+            device_coord);
+    }
+
+    // The same cores the allocator gives an address to.
+    const std::vector<CoreCoord> cores =
+        allocator::per_node_allocation_nodes(device_local_config.sharding_args.shard_spec());
+
+    // Everything that is occupied on any of those cores of any of those devices. Each core's own allocator then
+    // searches the same free ranges in the same direction, so all of them pick the same address. A range that is
+    // occupied on one core only is skipped on every core, which is what a common address needs.
+    AddressRanges occupied;
+    for (const auto& device_coord : device_coords) {
+        for (const auto& core : cores) {
+            const AddressRanges core_ranges = get_l1_occupied_ranges(*mesh_device, device_coord, core);
+            occupied.insert(occupied.end(), core_ranges.begin(), core_ranges.end());
+        }
+    }
+
+    const DeviceAddr device_local_size = replicated_config.size;
+    // As in create_on_single_device: the MeshBuffer holds no lockstep allocation; each device buffer owns its own.
+    auto mesh_buffer = std::shared_ptr<distributed::MeshBuffer>(new distributed::MeshBuffer(
+        replicated_config, device_local_config, /*address=*/0, device_local_size, mesh_device));
+    mesh_buffer->unique_id_ = BufferImpl::allocate_unique_id();
+
+    std::optional<DeviceAddr> common_address;
+    for (const auto& device_coord : device_coords) {
+        auto* device = mesh_device->impl().get_device(device_coord);
+        auto buffer = BufferImpl::create_for_mesh_buffer(
+            device,
+            device_local_size,
+            device_local_config.page_size,
+            device_local_config.buffer_type,
+            device_local_config.sharding_args,
+            device_local_config.bottom_up,
+            device_local_config.sub_device_id,
+            *mesh_buffer->unique_id_,
+            occupied);
+        // Do not rely on the reasoning above: check every address the allocator returned. On a mismatch the
+        // exception unwinds `buffer` and `mesh_buffer`, which frees everything reserved so far. An allocation that
+        // graph capture intercepted reserved nothing and has no addresses to check.
+        for (const auto& [core, address] : buffer->impl().per_core_addresses_) {
+            if (!common_address.has_value()) {
+                common_address = address;
+            }
+            TT_FATAL(
+                address == *common_address,
+                "create_at_common_address: core {} of device {} was placed at {:#x}, but an earlier core at {:#x}. "
+                "L1 changed during the call, or the devices do not share one L1 layout.",
+                core.str(),
+                device_coord,
+                address,
+                *common_address);
+        }
+        mesh_buffer->buffers_.at(device_coord) =
+            distributed::MaybeRemote<std::shared_ptr<Buffer>>::local(std::move(buffer));
+    }
+
+    mesh_buffer->address_ = common_address.value_or(0);
+    Inspector::mesh_buffer_allocated(mesh_buffer.get());
     return mesh_buffer;
 }
 

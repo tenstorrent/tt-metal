@@ -15,6 +15,8 @@
 #include <memory>
 #include <optional>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace tt::tt_metal {
 
@@ -68,6 +70,19 @@ public:
         std::optional<bool> bottom_up,
         std::optional<SubDeviceId> sub_device_id,
         size_t unique_id);
+    // Same, for a per-core L1 buffer that must also keep clear of `per_core_extra_occupied_ranges` on each of its
+    // cores. The ranges are [start, end) L1 addresses. Every device buffer of a MeshBuffer that gets the same list
+    // (one that covers what each of its cores holds) is placed at the same address on every core.
+    static std::shared_ptr<Buffer> create_for_mesh_buffer(
+        IDevice* device,
+        DeviceAddr size,
+        DeviceAddr page_size,
+        BufferType buffer_type,
+        const BufferShardingArgs& sharding_args,
+        std::optional<bool> bottom_up,
+        std::optional<SubDeviceId> sub_device_id,
+        size_t unique_id,
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> per_core_extra_occupied_ranges);
 
     std::shared_ptr<Buffer> view(Buffer& self, const BufferRegion& region);
 
@@ -114,6 +129,9 @@ public:
 
     bool per_core_allocation_ = false;
     std::unordered_map<CoreCoord, DeviceAddr> per_core_addresses_;
+    // Only read while a per-core buffer is being allocated: L1 [start, end) ranges every core of the buffer must
+    // avoid, on top of what the allocator already tracks for that core. Emptied once the buffer is placed.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> per_core_extra_occupied_ranges_;
 
     // Lockstep only across the cores this buffer occupies, rather than every core on the device.
     bool range_lockstep_allocation_ = false;
@@ -135,7 +153,8 @@ private:
         const BufferShardingArgs& sharding_args,
         std::optional<bool> bottom_up,
         std::optional<SubDeviceId> sub_device_id,
-        std::optional<size_t> unique_id);
+        std::optional<size_t> unique_id,
+        std::vector<std::pair<DeviceAddr, DeviceAddr>> per_core_extra_occupied_ranges = {});
 };
 
 // Number of nodes holding the buffer's data, or nullopt for a buffer that is not sharded.
