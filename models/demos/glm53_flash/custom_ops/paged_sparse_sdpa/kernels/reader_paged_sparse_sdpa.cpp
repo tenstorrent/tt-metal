@@ -18,7 +18,7 @@
 // of every pool on its NoC and hands the chunk (base, groups, dst, idx L1) to the writer through cb_kreq, which
 // gathers the odd tiles on ITS NoC into the same cb_k_in L1 and acks through cb_kack; the zero fill waits for both.
 #include <stdint.h>
-#include <tt-metalium/constants.hpp>
+#include "api/tile_constants.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/core_local_mem.h"
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>

@@ -4,10 +4,12 @@
 //
 // paged_sparse_sdpa compute (model-local generic op, custom_ops/paged_sparse_sdpa): tt-metal's sparse_sdpa compute
 // kernel (ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp) with ONE change:
-// under compile-time arg PAGED (index sparse_sdpa::compute_ct_arg::END) the K chunk arrives from the reader already
-// TILED in cb_k_in (gathered out of the paged TILE latent cache), so the per-chunk K tilize of cb_k_rm is skipped.
+// under compile-time arg PAGED (the index after sparse_sdpa::compute_ct_arg::CB_ATTENTION_SINK) the K chunk arrives
+// from the reader already TILED in cb_k_in (gathered out of the paged TILE latent cache), so the per-chunk K tilize of
+// cb_k_rm is skipped.
 // Everything else (Q tilize, QK, masks, online softmax, PV, SALAD, normalize, untilize) is the stock kernel byte for
-// byte, so the paged op's output matches the stock op on the whole-prefix copy bit for bit.
+// byte, so the paged op's output matches the stock op on the whole-prefix copy bit for bit when the stock op keeps
+// each token on one core.
 //
 // sparse_sdpa compute: flash/online-softmax over k_chunks (compute_streaming primitives).
 // Per token: tilize Q. Per chunk: tilize K to [Skt,DHt] (both matmuls read it directly, no Kᵀ/V copies),
@@ -25,7 +27,7 @@
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::MATH_APPROX_MODE) != 0;
 // PAGED: the reader pushes the K chunk pre-tiled into cb_k_in (no cb_k_rm, no per-chunk tilize)
-constexpr bool PAGED_K = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::END) != 0;
+constexpr bool PAGED_K = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::CB_ATTENTION_SINK + 1) != 0;
 // compute_streaming.hpp needs declarations from compute_common.hpp (LightweightMaskContext, reduce helpers,
 // DEST_AUTO_LIMIT); include it first. Only compute_streaming primitives are used.
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
@@ -33,7 +35,7 @@ constexpr bool PAGED_K = get_compile_time_arg_val(sparse_sdpa::compute_ct_arg::E
 #include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "api/dataflow/circular_buffer.h"  // CircularBuffer: COMPILE_FOR_TRISC-aware CB lifecycle
-#include <tt-metalium/constants.hpp>       // tt::constants::TILE_HEIGHT
+#include "api/tile_constants.h"            // tt::constants::TILE_HEIGHT
 
 // In-place scores[tile] += row-broadcast of mask row 0. cb_qk_im is held (hold_wr_ptr), so re-pack at the
 // absolute position. Caller has init'd the bcast-rows op + single-tile pack.

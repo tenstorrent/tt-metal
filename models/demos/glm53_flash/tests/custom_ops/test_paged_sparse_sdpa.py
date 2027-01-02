@@ -23,6 +23,10 @@ L = 512  # the latent width (K_DIM = V_DIM)
 H = 32  # heads after the stock op's padding to a tile row
 P = 4  # tokens per pool
 K_POOLS = 512  # ranked pools per query (index_select_pools)
+# The stock op's cores in the bit-exact comparison. With at least 2*S cores it splits a token's K chunks over two cores,
+# which rounds differently; the paged op keeps every token on one core. 8 divides every S used here, so the stock op does
+# not split on 8 cores. The logged stock time is therefore an 8-core time.
+REF_CORES = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 0))})
 TOPK = 2176  # 512 pools x 4 + up to 3 tail ids, padded to a multiple of 128 (the expansion's width)
 
 
@@ -68,7 +72,14 @@ def _run_pair(mesh_device, S: int, bps: int, slot: int, slots: int, positions: l
     scale = L**-0.5
     t0 = time.perf_counter()
     ref_t = ttnn.transformer.sparse_sdpa(
-        q_t, kv_rm, idx_t, v_dim=L, kv_format=ttnn.transformer.SparseKVFormat.BF16, scale=scale, k_chunk_size=128
+        q_t,
+        kv_rm,
+        idx_t,
+        v_dim=L,
+        kv_format=ttnn.transformer.SparseKVFormat.BF16,
+        scale=scale,
+        k_chunk_size=128,
+        sub_core_grids=REF_CORES,
     )
     ttnn.synchronize_device(mesh_device)
     t_ref = time.perf_counter() - t0
@@ -112,7 +123,14 @@ def test_paged_vs_stock(mesh_device, S, bps, slot, slots):
     )
     ref2 = ttnn.to_torch(
         ttnn.transformer.sparse_sdpa(
-            q_t, kv_rm, idx2, v_dim=L, kv_format=ttnn.transformer.SparseKVFormat.BF16, scale=scale, k_chunk_size=128
+            q_t,
+            kv_rm,
+            idx2,
+            v_dim=L,
+            kv_format=ttnn.transformer.SparseKVFormat.BF16,
+            scale=scale,
+            k_chunk_size=128,
+            sub_core_grids=REF_CORES,
         )
     )
     out2 = ttnn.to_torch(op(q_t, cache_t, idx2, slot_block0=slot * bps, blocks_per_seq=bps, v_dim=L, scale=scale))

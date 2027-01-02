@@ -213,7 +213,7 @@ class PagedSparseSdpa:
             0, CB_K_ROPE_RM, CB_K_SCALE_BCAST, CB_K_LATENT_TILE, CB_K_ROPE_TILE,  # scaled_kv off (ids unused)
             1, qsb, 0,  # math_approx_mode (the stock default), query sub-block, packed_row_bytes
             0, CB_ATTENTION_SINK,  # no attention sink
-            1,  # PAGED (index sparse_sdpa::compute_ct_arg::END): the K chunk arrives tiled in cb_k_in
+            1,  # PAGED (the index after compute_ct_arg::CB_ATTENTION_SINK): the K chunk arrives tiled in cb_k_in
         ]  # fmt: skip
 
         reader_rt, writer_rt, compute_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
