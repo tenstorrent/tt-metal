@@ -579,10 +579,11 @@ Tensor gather_force_codegen(
     TT_FATAL(
         codegen_can_serve(input_tensor, dim, input_index_tensor, memory_config, optional_output_tensor),
         "gather_force_codegen invoked for a case the codegen path does not support (requires a TILE, bfloat16, "
-        "non-sharded input with a TILE non-sharded index, a non-empty shape, an index dtype wide enough to name "
-        "every position on the gathered axis, an interleaved output placement, and enough per-core L1 for the "
-        "shallowest plan any of its factories can be built with). This entry never falls back to native, because "
-        "a forced leg that quietly served native would make any comparison against native vacuous. Use "
+        "uint16, float32, int32 or uint32, non-sharded input with a TILE non-sharded index, a non-empty shape, an "
+        "index dtype "
+        "wide enough to name every position on the gathered axis, an interleaved output placement, and enough per-core "
+        "L1 for the shallowest plan any of its factories can be built with). This entry never falls back to native, "
+        "because a forced leg that quietly served native would make any comparison against native vacuous. Use "
         "ttnn::gather if you want the case routed.");
     return gather_dispatch(
         input_tensor,

@@ -79,9 +79,9 @@ void GatherCodegenDeviceOperation::validate_on_program_cache_miss(
         ttnn::operations::data_movement::gather::supported_by_codegen(
             tensor_args.input_tensor, /*dim=*/-1, tensor_args.input_index_tensor),
         "gather_codegen: input/index tensors are not supported by the codegen prim (see "
-        "supported_by_codegen() -- TILE layout, bfloat16, non-sharded input/index, a uint16 index only "
-        "on an axis it can address, and a shallowest CB plan that fits the device's static per-core L1 "
-        "window)");
+        "supported_by_codegen() -- TILE layout, bfloat16/uint16/float32/int32/uint32, non-sharded input/index, a "
+        "uint16 index only on an axis it can address, and a shallowest CB plan that fits the device's static "
+        "per-core L1 window)");
 
     // Structural preconditions copied from GatherDeviceOperation::validate_on_program_cache_miss
     // (device/gather_device_operation.cpp): supported_by_codegen() only answers layout/dtype/

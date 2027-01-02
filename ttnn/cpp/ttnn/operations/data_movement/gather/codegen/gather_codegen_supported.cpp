@@ -71,10 +71,15 @@ bool supported_by_codegen(const Tensor& input_tensor, int8_t dim, const Tensor& 
     if (!has_default_tile(input_tensor) || !has_default_tile(input_index_tensor)) {
         return false;
     }
-    // Only bfloat16 input is in scope. Wider input dtypes reach these kernels, if at all, through a
-    // host decode->gather->encode composition rather than directly.
-    if (input_tensor.dtype() != DataType::BFLOAT16) {
-        return false;
+    // The kernels copy whole elements, sized from the DFB tile (tile bytes / tile_hw), so any dtype
+    // with a fixed 2- or 4-byte element works. Block-float tiles share exponents (#67315).
+    switch (input_tensor.dtype()) {
+        case DataType::BFLOAT16:
+        case DataType::UINT16:
+        case DataType::FLOAT32:
+        case DataType::INT32:
+        case DataType::UINT32: break;
+        default: return false;
     }
     // These kernels have no sharded path; fall back to native, which handles the full memory-config
     // spectrum through its own TensorAccessor-based kernels.
