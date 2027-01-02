@@ -6,11 +6,12 @@
 through the Qwen36ModelArgs hooks `prefill_sdpa_config_fn`, `prefill_agmm_config_fn` and `prefill_rs_hparams`
 (qwen36 tp_common.prefill_sdpa_chunks / agmm_config_override / prefill_rs_kwargs; unset = the qwen36 defaults).
 
-    PPLX_SDPA_TUNED=0       no SDPA override (qwen36 default q=k=128 chunks below, exp_approx off)
+    PPLX_SDPA_TUNED=0       no SDPA override: the qwen36 defaults (q=k=128 chunks; exp_approx on unless
+                            QWEN36_SDPA_PREFILL_EXP_APPROX=0, tp_common.sdpa_prefill_exp_approx)
     PPLX_AGMM_TUNED=0       no AGMM override
     PPLX_AGMM_WIDE=0        drop the AGMM entries with grid_x > 8 (fallback if a wide grid fails in the model)
     PPLX_RS_TUNED=0         no reduce-scatter override (tt_all_reduce defaults: chunks_per_sync 10, 2 workers, 2 buffers)
-    PPLX_SDPA_EXP_APPROX    1 (default) = the SDPA exp approximation on, 0 = off (the qwen36 default)
+    PPLX_SDPA_EXP_APPROX    1 (default) = the SDPA exp approximation on, 0 = off (with PPLX_SDPA_TUNED=1 only)
     PPLX_SDPA_SP_WINDOWED   1 (default) = the sequence-parallel SDPA runs the windowed plain SDPA (no paged KV fill)
                             where the table has a windowed entry, 0 = always the paged chunked SDPA
 
