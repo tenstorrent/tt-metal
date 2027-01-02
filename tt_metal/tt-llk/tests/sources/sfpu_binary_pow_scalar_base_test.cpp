@@ -2,16 +2,16 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Drives _sfpu_binary_power_ for test_sfpu_binary_pow_zero_base.py (zero bases) and
+// Drives the binary power body (_sfpu_binary_power_) for test_sfpu_binary_pow_zero_base.py (zero bases) and
 // test_sfpu_binary_pow_fp32.py (fp32 accuracy, huge exponents, underflow).
 //
 // Driven through calculate_rpow rather than calculate_sfpu_binary_pow because rpow takes its
 // base as a scalar and its exponent from Dest. SFPU_UNARY_SCALAR pins the base (+-0.0 in the
-// zero-base test) and the input tile carries the exponents. Both entry points call _sfpu_binary_power_<is_fp32_dest_acc_en>.
-//
-// Note: MathOperation.SfpuElwpow (test_eltwise_binary_sfpu.py) runs calculate_sfpu_binary_pow, so it reaches the
-// same _sfpu_binary_power_ with both operands from Dest.
-// Also, sfpu_operations.h hardcodes rpow's base to 2.0f.
+// zero-base test) and the input tile carries the exponents. calculate_sfpu_binary_pow calls
+// _sfpu_binary_power_<is_fp32_dest_acc_en>, and so does calculate_rpow on Wormhole. On Blackhole calculate_rpow does
+// not go through it: it computes log2|base| once per call and runs the rest of the same body per row.
+// Note: MathOperation.SfpuElwpow (test_eltwise_binary_sfpu.py) runs calculate_sfpu_binary_pow, so it reaches
+// _sfpu_binary_power_ with both operands from Dest. Also, sfpu_operations.h hardcodes rpow's base to 2.0f.
 
 #include <cstdint>
 
@@ -71,8 +71,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
         ckernel::DEFAULT_TENSOR_SHAPE, formats.math);
 
-    // sfpu_operations.h uses this init for rpow. It programs vConstFloatPrgm0/1, which only the
-    // bf16 body of _sfpu_binary_power_ reads; the fp32 body does not use them.
+    // sfpu_operations.h uses this init for rpow. It programs vConstFloatPrgm0/1, which only the bf16 body reads. The
+    // fp32 body reads neither value; on Blackhole the fp32 calculate_rpow overwrites both with its own 2*log2|base|.
     llk_math_eltwise_unary_sfpu_init<SfpuType::rpow>(sfpu::sfpu_binary_pow_init<APPROX_MODE>);
 
     _llk_math_wait_for_dest_available_<DST_SYNC>();

@@ -23,6 +23,11 @@ ALWI void rpow_tile_init() { MATH(SFPU_UNARY_INIT_FN(rpow, sfpu::sfpu_binary_pow
  * in DST register at index tile_index. The DST register buffer must be in
  * acquired state via *acquire_dst* call. This call is blocking and is only
  * available on the compute engine.
+ * On Blackhole, this operation overwrites programmable constants at every call:
+ * vConstFloatPrgm0 and vConstFloatPrgm1 (LREG12, LREG13) on an fp32 Dest
+ * (is_fp32_dest_acc_en), vConstFloatPrgm2 (LREG14) on a 16-bit Dest. An SFPU
+ * operation that reads programmable constants must re-run its init after
+ * rpow_tile.
  *
  * Return value: None
  *

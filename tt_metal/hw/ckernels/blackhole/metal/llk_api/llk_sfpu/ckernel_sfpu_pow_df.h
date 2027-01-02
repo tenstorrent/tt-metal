@@ -11,8 +11,10 @@
 namespace ckernel {
 namespace sfpu {
 
-// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow, identical on Wormhole and
-// Blackhole (plain SFPI only).
+// fp32 core shared by pow(tensor, tensor), pow(tensor, scalar) and rpow (plain SFPI only). The Wormhole
+// copy of this file runs the same operations in the same order; this copy differs from it in one place:
+// the second half of _sfpu_pow_z_df_ is a function of its own (_sfpu_pow_z_from_log2x2_df_), so that the
+// Blackhole rpow computes 2*log2|base| once per call.
 //
 // pow(x, y) = 2^(y * log2|x|). The error of z = y*log2|x| reaches the result as |dz| * ln2 relative,
 // so for |z| up to 126 log2|x| has to be good to ~2^-29 of |y*log2 m|, not to one fp32 ulp. Here
@@ -32,7 +34,10 @@ namespace sfpu {
 //  - the shape of _sfpu_exp2_fp32_accurate_ (#46024) for the final step, a degree-6 polynomial in the
 //    reduced f, so there is no f*ln2 product (the binary path used to go through
 //    _sfpu_exp_fp32_accurate_). The coefficients are refitted, see pow_df::E1.
-// The programmable constants are not used: the bf16 paths share the init and read vConstFloatPrgm0..2.
+// The functions of this file read no programmable constant; the bf16 paths share the init and read
+// vConstFloatPrgm0/1. The Blackhole rpow keeps there what it computes once per call: th and tl in
+// vConstFloatPrgm0/1 on an fp32 Dest, which it passes to _sfpu_pow_z_from_log2x2_df_ as arguments, and log2|base|
+// in vConstFloatPrgm2 on a 16-bit Dest (ckernel_sfpu_rpow.h).
 //
 // Registers: the binary path keeps base and pow live across the core, and at its peak (inside
 // _sfpu_log2x2_df_) the core needs the other 6 LRegs, so all 8 are in use. The order of operations
@@ -120,14 +125,21 @@ sfpi_inline void _sfpu_log2x2_df_(sfpi::vFloat abs_base, sfpi::vFloat& th, sfpi:
 // and yl = y/2 - yh exact. Halving y keeps yh finite: rnd8(y) would round |y| >= 0x7F7F8000
 // (~3.3962e38) up to inf and make z NaN, e.g. pow(1, FLT_MAX). Both scalings are exact, so z_hi and
 // z_lo are the same as for splitting y and log2|x| directly.
-sfpi_inline void _sfpu_pow_z_df_(sfpi::vFloat abs_base, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
-    sfpi::vFloat th, tl;
-    _sfpu_log2x2_df_(abs_base, th, tl);
+// The second half is a function of its own: th and tl depend only on the base, so a caller whose base is the same
+// for every row (rpow) computes them once and runs only this part per row.
+sfpi_inline void _sfpu_pow_z_from_log2x2_df_(
+    sfpi::vFloat th, sfpi::vFloat tl, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
     sfpi::vFloat h = pow * 0.5f;
     sfpi::vFloat yh = _pow_df_rnd8_(h);
     sfpi::vFloat yl = h - yh;
     z_hi = yh * th;
     z_lo = yl * th + h * tl;
+}
+
+sfpi_inline void _sfpu_pow_z_df_(sfpi::vFloat abs_base, sfpi::vFloat pow, sfpi::vFloat& z_hi, sfpi::vFloat& z_lo) {
+    sfpi::vFloat th, tl;
+    _sfpu_log2x2_df_(abs_base, th, tl);
+    _sfpu_pow_z_from_log2x2_df_(th, tl, pow, z_hi, z_lo);
 }
 
 // 2^f for |f| <= 0.5 (plus a fraction of an ulp), coefficients in pow_df (see E1).
