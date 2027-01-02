@@ -83,7 +83,7 @@ To run a single test, add a gtest filter with the name of the test. Example:
 
 For tests that require slow dispatch mode (Deinterleave, Conv, and Reshard Hardcoded tests), run with:
 ```
-TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*DeinterleaveHardcoded*|*ConvHardcoded*|*ReshardHardcoded*"
+TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*TensixDataMovementDeinterleave*:*TensixDataMovementConv*:*TensixDataMovementReshardHardcoded*"
 ```
 
 ### Pytest
