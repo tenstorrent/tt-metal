@@ -45,6 +45,9 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceSpec,
     Registers,
     ReuseDestLayout,
+    SfpuModel,
+    SfpuSpec,
+    Typecast,
     get_golden,
     profile_for,
 )
@@ -1552,6 +1555,190 @@ def test_l1_acc_and_the_l1_it_adds_onto_come_together(l1_acc, onto):
             pack=PackEffects(l1_acc=l1_acc),
             l1_acc_onto=onto,
         )
+
+
+# SFPU typecast
+
+
+def _typecast(values, src, dst, dest_format, trace=None, model=SfpuModel.Granular):
+    """`values` copied to Dest as `dest_format`, cast from `src` to `dst`, and
+    packed to `dst`. Float16_b goes through SrcA, as its variants do."""
+    direct = src != DataFormat.Float16_b
+    golden = get_golden(SfpuSpec(Typecast(src, dst), unpack_to_dest=direct), QUASAR)
+    return golden.run(
+        values,
+        src,
+        dst,
+        dest_acc=dest_format in (DataFormat.Float32, DataFormat.Int32),
+        dest_format=dest_format,
+        trace=trace,
+        sfpu_model=model,
+    ).flatten()
+
+
+def _tile_repeating(values, dtype):
+    """A tile of `values` repeated, and how many datums each covers."""
+    return torch.tensor(values * (TILE // len(values) + 1), dtype=dtype)[:TILE]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_float32_to_uint16_clamps_rounds_to_even_and_saturates(model):
+    """The cases test_eltwise_unary_sfpu_quasar.py pins on the device for this
+    pair: a negative clamps to 0, a tie goes to even, and past the range
+    saturates."""
+    cases = [
+        (-2.5, 0),
+        (0.5, 0),
+        (3.5, 4),
+        (100.6, 101),
+        (65535.5, 65535),
+        (float("inf"), 65535),
+        (float("-inf"), 0),
+    ]
+    out = _typecast(
+        _tile_repeating([v for v, _ in cases], torch.float32),
+        DataFormat.Float32,
+        DataFormat.UInt16,
+        DataFormat.Float32,
+        model=model,
+    )
+    assert out.tolist() == _tile_repeating([w for _, w in cases], torch.int64).tolist()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_to_int8_in_a_32_bit_dest_packs_from_an_int32_word(model):
+    """The 8-bit result is stored as a whole Int32 word, which the packer then
+    narrows. Int8 is sign-magnitude, so it saturates at -127."""
+    out = _typecast(
+        _tile_repeating([-200.0, 2.5, 127.4], torch.float32),
+        DataFormat.Float32,
+        DataFormat.Int8,
+        DataFormat.Float32,
+        model=model,
+    )
+    assert out[:3].tolist() == [-127, 2, 127]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_int32_to_float16_b_rounds_ties_to_even(model):
+    out = _typecast(
+        _tile_repeating([257, 259, -257], torch.int32),
+        DataFormat.Int32,
+        DataFormat.Float16_b,
+        DataFormat.Int32,
+        model=model,
+    )
+    assert out[:3].float().tolist() == [256.0, 260.0, -256.0]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_typecast_signed_to_unsigned_integer_clamps_negatives(model):
+    out = _typecast(
+        _tile_repeating([-5, 7, 127], torch.int8),
+        DataFormat.Int8,
+        DataFormat.UInt8,
+        DataFormat.Int8,
+        model=model,
+    )
+    assert out[:3].tolist() == [0, 7, 127]
+
+
+@pytest.mark.parametrize(
+    "src, dst, dest_format, values",
+    [
+        (
+            DataFormat.Float32,
+            DataFormat.Int32,
+            DataFormat.Float32,
+            [-1.0e9, 32767.5, -2.5, 0.49, 100000.5, float("inf")],
+        ),
+        (
+            DataFormat.Float16_b,
+            DataFormat.UInt8,
+            DataFormat.Float16_b,
+            [-3.0, 0.5, 254.5, 300.0],
+        ),
+        (DataFormat.Int32, DataFormat.UInt16, DataFormat.Int32, [-5, 0, 65535]),
+        (DataFormat.UInt16, DataFormat.UInt8, DataFormat.UInt16, [0, 255, 256, 65535]),
+        (DataFormat.Int8, DataFormat.Float16_b, DataFormat.Int8, [-127, 3, 0]),
+        (DataFormat.Int16, DataFormat.Int32, DataFormat.Int16, [-32767, 5]),
+    ],
+)
+def test_typecast_models_agree(src, dst, dest_format, values):
+    """One case per branch of the kernel: the instruction model and the
+    simplified one give the same bytes."""
+    dtype = (
+        torch.float32
+        if src in (DataFormat.Float32, DataFormat.Float16_b)
+        else torch.int64
+    )
+    tile = _tile_repeating(values, dtype)
+    granular, simplified = (
+        _typecast(tile, src, dst, dest_format, model=model) for model in SfpuModel
+    )
+    assert torch.equal(granular, simplified)
+
+
+@pytest.mark.parametrize(
+    "src, dst, runs",
+    [
+        (DataFormat.Float16_b, DataFormat.Float32, False),
+        (DataFormat.Float32, DataFormat.Float16_b, False),
+        (DataFormat.Int32, DataFormat.Float32, True),
+    ],
+)
+def test_typecast_skips_the_sfpu_where_the_kernel_does(src, dst, runs):
+    """is_unary_sfpu_no_op copies the two float widenings and narrowings
+    without an SFPU pass, and the packer converts."""
+    trace = []
+    dest_format = DataFormat.Int32 if src == DataFormat.Int32 else DataFormat.Float32
+    _typecast(torch.ones(TILE), src, dst, dest_format, trace=trace)
+    assert any(r.name.startswith("typecast(") for r in trace) == runs
+
+
+@pytest.mark.parametrize(
+    "dst, dest_format, after",
+    [
+        (DataFormat.Float16_b, DataFormat.Float32, DataFormat.Float32),
+        (DataFormat.Float16_b, DataFormat.Int32, DataFormat.Float32),
+        (DataFormat.Int8, DataFormat.Float32, DataFormat.Int32),
+        (DataFormat.UInt8, DataFormat.Int32, DataFormat.Int32),
+        (DataFormat.Int8, DataFormat.Float16_b, DataFormat.Int8),
+        (DataFormat.Int16, DataFormat.Float32, DataFormat.Int16),
+        (DataFormat.UInt16, DataFormat.Float16_b, DataFormat.UInt16),
+    ],
+)
+def test_typecast_says_what_dest_holds_for_the_pack(dst, dest_format, after):
+    src = DataFormat.Int32 if dst == DataFormat.Float16_b else DataFormat.Float32
+    assert Typecast(src, dst).dest_format_after(dest_format) == after
+
+
+def test_typecast_refuses_float16():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="not modelled"
+    ):  # allow-pytest.raises: host-only test
+        Typecast(DataFormat.Float16, DataFormat.Float32)
+
+
+@pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)
+def test_sfpu_golden_is_quasar_only(arch):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Sfpu is modelled for Quasar"
+    ):  # allow-pytest.raises: host-only test
+        get_golden(SfpuSpec(Typecast(DataFormat.Int32, DataFormat.Float32)), arch)
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["unpack_to_dest", "a2d"])
+def test_sfpu_golden_copies_into_dest_runs_the_op_and_packs(direct):
+    trace = []
+    src, dst = (
+        (DataFormat.Int32, DataFormat.Float32)
+        if direct
+        else (DataFormat.Float16_b, DataFormat.UInt16)
+    )
+    _typecast(torch.ones(TILE), src, dst, src, trace=trace)
+    copy = ["l1_to_dest(in0)"] if direct else ["l1_to_srcA(in0)", "datacopy"]
+    assert [r.name for r in trace] == copy + ["typecast(dest)", "dest_to_l1(out)"]
 
 
 @pytest.mark.parametrize("arch", [WORMHOLE, BLACKHOLE], ids=lambda a: a.name)

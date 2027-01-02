@@ -28,6 +28,7 @@ from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden
+from .pipelines.sfpu import SfpuGolden
 from .specs import OP_SPECS, Op, OpSpec
 
 
@@ -91,6 +92,7 @@ _PIPELINES: Mapping["Op", type] = {
     Op.Matmul: MatmulGolden,
     Op.EltwiseBinaryReuseDest: EltwiseBinaryReuseDestGolden,
     Op.Reduce: ReduceGolden,
+    Op.Sfpu: SfpuGolden,
 }
 
 #: Architectures an operation is modelled and checked on. An allowlist, because
@@ -102,6 +104,7 @@ _MODELLED_ON: Mapping["Op", Tuple[ChipArchitecture, ...]] = {
     Op.Matmul: tuple(_PROFILES),
     Op.EltwiseBinaryReuseDest: (ChipArchitecture.QUASAR,),
     Op.Reduce: (ChipArchitecture.QUASAR,),
+    Op.Sfpu: (ChipArchitecture.QUASAR,),
 }
 
 #: Where an architecture runs a different pipeline for the same operation.

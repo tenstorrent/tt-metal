@@ -13,6 +13,7 @@ from .eltwise import EltwiseBinaryGolden
 from .matmul import MatmulGolden
 from .reduce import ReduceGolden
 from .reuse_dest import EltwiseBinaryReuseDestGolden
+from .sfpu import SfpuGolden
 
 __all__ = [
     "DataCopyGolden",
@@ -20,4 +21,5 @@ __all__ = [
     "EltwiseBinaryReuseDestGolden",
     "MatmulGolden",
     "ReduceGolden",
+    "SfpuGolden",
 ]
