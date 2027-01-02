@@ -83,6 +83,31 @@ so small regressions cannot accumulate. Without `--force` the update writes noth
 errored, is new, or (on an unfiltered run) is missing. With `--force` those are
 accepted: regressions and new cases are written, missing cases are removed. Filtered runs never remove cases.
 
+To record a speedup only when two CI runs agree on it, confirm with a second run:
+
+```bash
+python -m tests.perf update --from-run <run> --confirm-with-run <previous run> --suite NAME --environment ENV
+```
+
+`--confirm-with-run` keeps only the STALE cases the other run also measured as STALE, and refuses a suite and
+environment the other run has no results for. It needs no hardware, only `gh` signed in.
+
+`.github/workflows/runtime-perf-watch.yaml` watches the scheduled runs. It opens one issue per suite and
+environment that regresses in two runs in a row and bisects it on a perf runner. When the same cases are STALE
+in two runs in a row, it opens an issue with the command above, filled in, for a person to run and submit as a
+`[Test Only]` PR. Until the repository variable `RUNTIME_PERF_WATCH_LIVE` is `true`, the watch only reports
+what it would do.
+
+For a regression, the author of the culprit commit the bisect finds is assigned and expected to fix or revert
+it. Only if nobody acts within a grace period (48 working hours by default, 8 for p1; label `autofix:skip` to
+opt out) does an AI agent draft a fix PR, labelled `ai-generated`. It leaves draft only when it is small, passes
+the runtime pipelines it could affect compared with main, and is labelled `pr-risk:low`; review is requested
+only after pre-commit, PR Gate (with clang-tidy) and the static checks pass, and the agent may repair a failed
+check at most twice. Code owners approve it; nothing merges automatically. The same watch covers the nightly
+(Runtime) Unit and Sanity Tests: a job that fails its test step two nights in a row gets one issue (or one
+comment on the CI auto-triage issue for that job), a rerun to rule out a flaky failure, a bisect on the SKU's
+runner and the same author-first fix flow. See `tests/perf/autofix/HANDOFF.md`.
+
 ## Comparing two runs
 
 ```bash
