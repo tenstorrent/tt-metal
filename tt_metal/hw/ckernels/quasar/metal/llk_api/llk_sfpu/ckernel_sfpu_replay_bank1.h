@@ -21,7 +21,7 @@ constexpr std::uint32_t SFPU_REPLAY_BANK_DEPTH = 32;
 constexpr std::uint32_t SFPU_REPLAY_BANK_SWITCH_SLOT = SFPU_REPLAY_BANK_DEPTH - 1;
 
 // On Trinity (4-row FPU), every transpose_dest recording ends in the switch slot; re-init transpose_dest
-// after bank-1 SFPU tiles there. On the 8-row FPU they stop by slot 27.
+// after bank-1 SFPU tiles there. On the 8-row FPU, transpose_dest records nothing.
 constexpr bool SFPU_REPLAY_BANK_SWITCH_SLOT_FREE = (ELTWISE_MATH_ROWS == 8);
 
 /**
