@@ -187,6 +187,32 @@ def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
 
 
 @needs_kernel_config_buffer
+def test_kernel_config_buffer_at_addresses(device, expect_error):
+    data, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
+    compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
+    coord = ttnn.MeshCoordinate(0, 0)
+    core0, core1 = ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0)
+    # Each core's binaries go just above its static CB, which takes the bottom of the allocator's L1; on core1 a tile
+    # higher (a multiple of every alignment), so the two addresses differ.
+    cb_end = ttnn.get_allocator_base_address(device, ttnn.BufferType.L1) + 2 * TILE_BYTES
+    addresses = {coord: {core0: cb_end, core1: cb_end + TILE_BYTES}}
+
+    buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
+    assert buffer.region(coord, core0).address == cb_end
+    assert buffer.region(coord, core1).address == cb_end + TILE_BYTES
+    with expect_error(RuntimeError, "per-core buffer"):
+        ttnn.experimental.create_kernel_config_buffer(device, compiled, addresses=addresses)
+
+    ttnn.experimental.run_compiled_program(compiled, io_tensors, descriptor, kernel_config_buffer=buffer)
+    output = output_of(device, output_tensor)
+    # Freed while the device is open, also when the check below fails and pytest keeps this frame.
+    del buffer
+    assert torch.equal(output, data)
+
+
+@needs_kernel_config_buffer
 def test_run_from_kernel_config_buffer_shared_program(device):
     """Compiled programs of one key share a program, but each runs from its own kernel config buffer."""
     compiled_programs = []

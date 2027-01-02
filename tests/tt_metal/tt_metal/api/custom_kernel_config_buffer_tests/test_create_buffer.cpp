@@ -5,11 +5,15 @@
 // Creating a custom kernel config buffer (experimental::CreateKernelConfigBuffer).
 // Needs a device in slow dispatch; the fixture opens it with the HYBRID allocator.
 
+#include <exception>
+#include <string>
+
 #include <gtest/gtest.h>
 
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/kernel_config_buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
+#include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -55,6 +59,18 @@ std::shared_ptr<distributed::MeshBuffer> allocate_on(
         &device);
 }
 
+std::string error_of_create(
+    distributed::MeshDevice& device,
+    distributed::MeshWorkload& workload,
+    const experimental::KernelConfigBufferAddresses& addresses) {
+    try {
+        experimental::CreateKernelConfigBuffer(device, workload, addresses);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return {};
+}
+
 }  // namespace
 
 // The buffer has a shard on each of the workload's cores and is placed per core: a core whose first free slot is
@@ -96,6 +112,67 @@ TEST_F(CustomKernelConfigBufferTest, SizesEachCoreForItsKernelGroup) {
 
     EXPECT_LT(buffer.region(kDevice, kBlockedCore).size, buffer.region(kDevice, kFreeCore).size);
     EXPECT_EQ(buffer.max_size(), buffer.region(kDevice, kFreeCore).size);
+}
+
+// With addresses, each core's shard sits at its own address.
+TEST_F(CustomKernelConfigBufferTest, PlacesEachShardAtItsAddress) {
+    auto& device = *this->devices_[0];
+    auto workload = make_workload(device);
+    DeviceAddr base = 0;
+    {
+        auto probe = experimental::CreateKernelConfigBuffer(device, workload, /*bottom_up=*/true);
+        base = probe.region(kDevice, kBlockedCore).address;
+    }
+    constexpr DeviceAddr kApart = 64 * 1024;
+
+    auto buffer = experimental::CreateKernelConfigBuffer(
+        device, workload, {{kDevice, {{kBlockedCore, base}, {kFreeCore, base + kApart}}}});
+
+    EXPECT_EQ(buffer.region(kDevice, kBlockedCore).address, base);
+    EXPECT_EQ(buffer.region(kDevice, kFreeCore).address, base + kApart);
+}
+
+// A shard whose range is taken is refused, naming the occupant, and the shards placed before it are freed.
+TEST_F(CustomKernelConfigBufferTest, RefusesATakenRangeAndAllocatesNothing) {
+    auto& device = *this->devices_[0];
+    auto workload = make_workload(device);
+    auto occupant = allocate_on(device, kFreeCore, /*bottom_up=*/true);
+    const DeviceAddr taken = experimental::per_core_allocation::get_per_core_address(*occupant, kDevice, kFreeCore);
+    const experimental::KernelConfigBufferAddresses addresses{{kDevice, {{kBlockedCore, taken}, {kFreeCore, taken}}}};
+
+    const std::string error = error_of_create(device, workload, addresses);
+    EXPECT_NE(
+        error.find(fmt::format("per-core buffer {}", occupant->get_device_buffer(kDevice)->unique_id())),
+        std::string::npos)
+        << error;
+
+    occupant.reset();
+    auto buffer = experimental::CreateKernelConfigBuffer(device, workload, addresses);
+    EXPECT_EQ(buffer.region(kDevice, kBlockedCore).address, taken);
+}
+
+TEST_F(CustomKernelConfigBufferTest, RefusesAddressesForADeviceThatRunsNoProgram) {
+    auto& device = *this->devices_[0];
+    auto workload = make_workload(device);
+    const distributed::MeshCoordinate idle_device(device.shape()[0], 0);
+
+    const std::string error =
+        error_of_create(device, workload, {{kDevice, {{kBlockedCore, 0}, {kFreeCore, 0}}}, {idle_device, {}}});
+    EXPECT_NE(error.find("which runs no program of the workload"), std::string::npos) << error;
+}
+
+TEST_F(CustomKernelConfigBufferTest, NeedsAnAddressForEveryCoreWithKernelsAndNoOther) {
+    auto& device = *this->devices_[0];
+    auto workload = make_workload(device);
+    const CoreCoord idle_core(2, 0);
+
+    EXPECT_NE(
+        error_of_create(device, workload, {{kDevice, {{kBlockedCore, 0}}}}).find("No kernel config buffer address"),
+        std::string::npos);
+    EXPECT_NE(
+        error_of_create(device, workload, {{kDevice, {{kBlockedCore, 0}, {kFreeCore, 0}, {idle_core, 0}}}})
+            .find("which has no kernels"),
+        std::string::npos);
 }
 
 }  // namespace tt::tt_metal

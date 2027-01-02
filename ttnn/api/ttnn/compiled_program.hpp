@@ -76,19 +76,34 @@ private:
     int mesh_device_id_;
 };
 
-// A kernel config buffer on `mesh_device` for `compiled` (experimental::CreateKernelConfigBuffer), for
-// device_operation::run to run its Tensix kernel binaries from instead of the KERNEL_CONFIG window. `mesh_device` must
-// be the MeshDevice `compiled` was compiled for. `bottom_up` allocates it from the bottom of L1 instead of the top.
-// Needs slow dispatch and the device opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1.
-inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
-    ttnn::MeshDevice& mesh_device, CompiledProgram& compiled, bool bottom_up = false) {
+// Throws unless `compiled` was compiled for `mesh_device`.
+inline void require_compiled_for(const ttnn::MeshDevice& mesh_device, const CompiledProgram& compiled) {
     TT_FATAL(
         mesh_device.id() == compiled.mesh_device_id(),
         "\"{}\" was compiled for MeshDevice {}, not MeshDevice {}",
         compiled.operation_name(),
         compiled.mesh_device_id(),
         mesh_device.id());
+}
+
+// A kernel config buffer on `mesh_device` for `compiled` (experimental::CreateKernelConfigBuffer), for
+// device_operation::run to run its Tensix kernel binaries from instead of the KERNEL_CONFIG window. `mesh_device` must
+// be the MeshDevice `compiled` was compiled for. `bottom_up` allocates it from the bottom of L1 instead of the top.
+// Needs slow dispatch and the device opened with TT_METAL_ALLOCATOR_MODE_HYBRID=1.
+inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
+    ttnn::MeshDevice& mesh_device, CompiledProgram& compiled, bool bottom_up = false) {
+    require_compiled_for(mesh_device, compiled);
     return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), bottom_up);
+}
+
+// create_kernel_config_buffer, with each core's shard at the address `addresses` gives it on its device
+// (experimental::CreateKernelConfigBuffer).
+inline tt::tt_metal::experimental::KernelConfigBuffer create_kernel_config_buffer(
+    ttnn::MeshDevice& mesh_device,
+    CompiledProgram& compiled,
+    const tt::tt_metal::experimental::KernelConfigBufferAddresses& addresses) {
+    require_compiled_for(mesh_device, compiled);
+    return tt::tt_metal::experimental::CreateKernelConfigBuffer(mesh_device, compiled.workload(), addresses);
 }
 
 namespace detail {

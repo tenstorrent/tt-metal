@@ -1181,6 +1181,11 @@ HalMemType Device::get_mem_type_of_core(CoreCoord virtual_core) const {
 
 std::shared_ptr<distributed::MeshDevice> Device::get_mesh_device() { return mesh_device.lock(); }
 
+void Device::add_mesh(const std::shared_ptr<distributed::MeshDevice>& mesh) {
+    std::erase_if(meshes_, [](const auto& other) { return other.expired(); });
+    meshes_.push_back(mesh);
+}
+
 // Program tracking for accurate CB memory reporting
 void Device::register_program(detail::ProgramImpl* program) {
     std::lock_guard<std::mutex> lock(active_programs_mutex_);

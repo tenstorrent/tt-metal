@@ -34,6 +34,13 @@ Tensor create_device_tensor(
     const tt::tt_metal::TensorSpec& tensor_spec,
     tt::tt_metal::distributed::MeshDevice* mesh_device,
     std::optional<tt::tt_metal::TensorTopology> tensor_topology = std::nullopt);
+// An L1 or DRAM tensor at `address` on every bank instead of where first fit puts it
+// (tt-metalium/experimental/addressed_allocation/buffer.hpp).
+Tensor create_device_tensor(
+    const tt::tt_metal::TensorSpec& tensor_spec,
+    tt::tt_metal::distributed::MeshDevice* mesh_device,
+    std::optional<tt::tt_metal::TensorTopology> tensor_topology,
+    tt::tt_metal::DeviceAddr address);
 
 void copy_to_device(const Tensor& host_tensor, Tensor& device_tensor, std::optional<QueueId> cq_id = std::nullopt);
 

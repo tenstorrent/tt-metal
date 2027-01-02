@@ -186,6 +186,12 @@ public:
         this->mesh_device = mesh_device;
     };
 
+    // Every initialized MeshDevice over this device, whichever mesh it was made from and in whatever order they close.
+    // An allocation at a given address stays clear of what each of them holds. Use both under
+    // cross_allocator_placement_mutex().
+    void add_mesh(const std::shared_ptr<distributed::MeshDevice>& mesh);
+    const std::vector<std::weak_ptr<distributed::MeshDevice>>& meshes() const { return meshes_; }
+
     // Get SHM stats provider for real-time memory monitoring (used by GraphTracker)
     SharedMemoryStatsProvider* get_shm_stats_provider() const { return shm_stats_provider_.get(); }
 
@@ -250,6 +256,7 @@ private:
 
     // TODO #20966: Remove this member
     std::weak_ptr<distributed::MeshDevice> mesh_device;
+    std::vector<std::weak_ptr<distributed::MeshDevice>> meshes_;
 
     // Host side of the fast-dispatch command queues: where they live, and one HostCq per hardware CQ over it.
     void create_host_cqs();

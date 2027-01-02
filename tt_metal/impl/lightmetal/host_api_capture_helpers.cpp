@@ -8,6 +8,7 @@
 #include "impl/dispatch/hardware_command_queue.hpp"
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/workload/program.hpp>
 
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
@@ -104,6 +105,14 @@ void CaptureBufferCreate(
     const BufferShardingArgs& sharding_args,
     const std::optional<bool> bottom_up,
     const std::optional<SubDeviceId> sub_device_id) {
+    // The command records a view's address but not where an owning buffer was placed, so replay would put it where
+    // first fit does.
+    TT_FATAL(
+        address.has_value() ||
+            (!experimental::addressed_allocation::get_allocation_address(sharding_args).has_value() &&
+             experimental::addressed_allocation::get_per_core_allocation_addresses(sharding_args).empty()),
+        "LightMetal capture cannot record buffer {} allocated at a given address",
+        buffer->unique_id());
     auto& ctx = LightMetalCaptureContext::get();
     auto& fbb = ctx.get_builder();
 
