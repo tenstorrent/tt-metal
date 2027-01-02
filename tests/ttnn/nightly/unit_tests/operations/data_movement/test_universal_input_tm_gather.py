@@ -514,6 +514,17 @@ def test_gather_specless_sharded_output_grid_shrinks_height(device):
             _interleaved_l1,
             id="RM_block_subaligned_shard_row_index_to_interleaved",
         ),
+        # A 20-column uint32 index shard row is 80 B, which is aligned, so the index stays sharded with its rows
+        # padded to 100 columns. Only the 96 logical columns fit in an output row.
+        pytest.param(
+            (1, 1, 32, 96),
+            (1, 1, 32, 96),
+            -1,
+            _interleaved_l1,
+            lambda d: _explicit_block_shard_config(d, 2, 5, 16, 20),
+            lambda d: _explicit_block_shard_config(d, 2, 6, 16, 16),
+            id="RM_block_aligned_shard_row_index_to_block",
+        ),
         # Multi-core RM (W > 60 * TILE_W = 1920).
         pytest.param(
             (1, 1, 4, 1984),

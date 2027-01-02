@@ -905,6 +905,101 @@ def test_gather_rm_from_folded_nd_shard_rows(device):
     assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))
 
 
+# A sharded ROW_MAJOR index pads its rows to a multiple of the shard width. The output's rows can be narrower, so
+# only the index's logical columns may be written to them.
+@pytest.mark.parametrize(
+    "shape, input_config, index_config, output_config",
+    [
+        (
+            [1, 1, 64, 96],
+            ttnn.DRAM_MEMORY_CONFIG,
+            ttnn.create_sharded_memory_config(
+                (64, 64),
+                core_grid=ttnn.CoreGrid(y=1, x=2),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                use_height_and_width_as_shard_shape=True,
+            ),
+            ttnn.create_sharded_memory_config(
+                (64, 32),
+                core_grid=ttnn.CoreGrid(y=1, x=3),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        ),
+        ([1, 1, 64, 96], ttnn.DRAM_MEMORY_CONFIG, block_shards((32, 64), 2, 2), block_shards((32, 32), 2, 3)),
+        (
+            [1, 1, 64, 40],
+            ttnn.DRAM_MEMORY_CONFIG,
+            ttnn.create_sharded_memory_config(
+                (16, 64),
+                core_grid=ttnn.CoreGrid(y=1, x=4),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=True,
+            ),
+            ttnn.create_sharded_memory_config(
+                (16, 40),
+                core_grid=ttnn.CoreGrid(y=1, x=4),
+                strategy=ttnn.ShardStrategy.HEIGHT,
+                use_height_and_width_as_shard_shape=True,
+            ),
+        ),
+        (
+            [3, 2, 33, 160],
+            contiguous_1d_shards([2, 1, 16, 96], grid_end=(3, 2)),
+            contiguous_1d_shards([2, 1, 16, 96], grid_end=(3, 2)),
+            block_shards((66, 32), 3, 5),
+        ),
+    ],
+    ids=["width", "block", "height", "nd"],
+)
+def test_gather_rm_index_rows_padded_to_shard_width(device, shape, input_config, index_config, output_config):
+    x = full_range_input(shape, ttnn.bfloat16)
+    index = torch.randint(0, shape[-1], shape, generator=torch.Generator().manual_seed(0), dtype=torch.int64)
+    t = ttnn.from_torch(x, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=input_config)
+    i = ttnn.from_torch(index, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=index_config)
+
+    output = ttnn.gather(t, -1, index=i, memory_config=output_config)
+
+    assert output.memory_config() == output_config
+    assert_exact(torch.gather(x, -1, index), ttnn.to_torch(output))
+
+
+# The same padded index rows with an interleaved output, on the single- and multi-core factories. L1 allocates from
+# the top down, so `neighbor`, allocated just before `out`, sits right after it.
+@pytest.mark.parametrize(
+    "shape, index_shard_shape",
+    [([1, 1, 64, 96], [64, 64]), ([1, 1, 8, 2080], [8, 1056])],
+    ids=["single_core", "multi_core"],
+)
+def test_gather_rm_padded_index_rows_stay_in_output(device, shape, index_shard_shape):
+    x = full_range_input(shape, ttnn.bfloat16)
+    index = torch.randint(0, shape[-1], shape, generator=torch.Generator().manual_seed(0), dtype=torch.int64)
+    index_config = ttnn.create_sharded_memory_config(
+        index_shard_shape,
+        core_grid=ttnn.CoreGrid(y=1, x=2),
+        strategy=ttnn.ShardStrategy.WIDTH,
+        use_height_and_width_as_shard_shape=True,
+    )
+    t = ttnn.from_torch(x, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    i = ttnn.from_torch(index, ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=index_config)
+    fill = torch.full(shape, 7, dtype=torch.bfloat16)
+    neighbor = ttnn.from_torch(
+        fill, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    out = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16),
+        ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+
+    ttnn.gather(t, -1, index=i, out=out)
+
+    assert_exact(torch.gather(x, -1, index), ttnn.to_torch(out))
+    assert_exact(fill, ttnn.to_torch(neighbor))
+
+
 # The tensors of a cached program are bound by address, so a second dispatch on replacement allocations has to
 # refresh them. Each case sits on a different native factory: width in tiles (or index width) picks single or multi core.
 @pytest.mark.parametrize(

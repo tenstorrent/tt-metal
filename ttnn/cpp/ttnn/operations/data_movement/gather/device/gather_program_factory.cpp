@@ -560,9 +560,10 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowSingl
     const auto input_index_shape = tensor_args.input_index_tensor.padded_shape();
 
     const uint32_t W_input = input_shape[-1];
-    const uint32_t W_index = input_index_shape[-1];
+    // A sharded index pads its rows to the shard width; only the logical columns go to the output.
+    const uint32_t W_index = tensor_args.input_index_tensor.logical_shape()[-1];
     // H = product of all leading dims. For 4D (pre-transform output) this is N*C*H*1.
-    const uint32_t H = tensor_args.input_index_tensor.physical_volume() / W_index;
+    const uint32_t H = tensor_args.input_index_tensor.physical_volume() / input_index_shape[-1];
 
     const uint32_t input_stick_size_bytes = W_input * input_elem_size;
     const uint32_t input_index_stick_size_bytes = W_index * input_index_elem_size;
@@ -771,8 +772,9 @@ ttnn::device_operation::ProgramArtifacts GatherDeviceOperation::RmSingleRowMulti
     const auto input_index_shape = tensor_args.input_index_tensor.padded_shape();
 
     const uint32_t W_input = input_shape[-1];
-    const uint32_t W_index = input_index_shape[-1];
-    const uint32_t H = tensor_args.input_index_tensor.physical_volume() / W_index;
+    // A sharded index pads its rows to the shard width; only the logical columns go to the output.
+    const uint32_t W_index = tensor_args.input_index_tensor.logical_shape()[-1];
+    const uint32_t H = tensor_args.input_index_tensor.physical_volume() / input_index_shape[-1];
 
     const uint32_t input_stick_size_bytes = W_input * input_elem_size;
 
