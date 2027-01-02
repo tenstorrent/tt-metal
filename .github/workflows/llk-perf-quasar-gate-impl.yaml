@@ -1,0 +1,89 @@
+name: "LLK perf Quasar gate impl"
+
+# Compile half of the Quasar perf gate: runs the PR's code, so it has no secrets and no simulator.
+# Builds the Quasar perf ELFs of the PR merge commit and of its base (first parent) and uploads
+# them with base.sha. The simulation runs outside tt-metal and reads only this artifact.
+
+on:
+  workflow_call:
+    inputs:
+      docker-image:
+        description: "The LLK Docker image to use"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  LLK_PATH: tt_metal/tt-llk
+
+jobs:
+  fetch-ttsim:
+    runs-on: ubuntu-slim
+    # Same group as the other ttsim jobs of this run, so only one of them publishes the library.
+    concurrency:
+      group: ttsim-lib-${{ github.run_id }}-libttsim_qsr.so
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout fetch-ttsim action and pinned ttsim version
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 20
+        with:
+          sparse-checkout: |
+            .github/actions/fetch-ttsim
+            tt_metal/ttsim-version
+          sparse-checkout-cone-mode: false
+      - name: Fetch ttsim
+        uses: ./.github/actions/fetch-ttsim
+        timeout-minutes: 10
+        with:
+          lib: libttsim_qsr.so
+
+  quasar-perf-compile:
+    name: "Quasar perf gate: compile"
+    needs: fetch-ttsim
+    runs-on: tt-ubuntu-2204-xlarge-stable
+    timeout-minutes: 60
+    container:
+      image: ${{ inputs.docker-image }}
+    steps:
+      - name: Checkout code
+        uses: tenstorrent/tt-metal/.github/actions/cachew-checkout@7586e1e528b173057dbaa828c9ae1fa945fd2a9f # cachew checkout
+        timeout-minutes: 20
+        with:
+          fetch-depth: 2
+
+      # ${{ github.workspace }} is the host path; $GITHUB_WORKSPACE is the path in the container.
+      - name: Resolve in-container workspace path
+        id: workspace
+        shell: bash
+        run: echo "path=$GITHUB_WORKSPACE" >> "$GITHUB_OUTPUT"
+
+      # Public ttsim: the build takes the ttsim code paths, as a simulator run does.
+      - name: Setup TTSim
+        uses: ./.github/actions/setup-ttsim
+        timeout-minutes: 5
+        with:
+          sku: sim_quasar_xl
+          root: ${{ steps.workspace.outputs.path }}
+
+      - name: Compile base and PR
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          base=$(git rev-parse HEAD^1)
+          ${{ env.LLK_PATH }}/tests/run_llk_perf_quasar_gate.sh "$base" "$(git rev-parse HEAD)" qsr-gate-out
+          echo "$base" > qsr-gate-out/base.sha
+
+      - name: Upload the ELFs
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: llk-perf-quasar-elfs
+          path: qsr-gate-out/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
