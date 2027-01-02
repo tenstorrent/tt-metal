@@ -727,6 +727,68 @@ def test_sort_row_major_layout(shape, dim, descending, torch_dtype, ttnn_dtype, 
         assert_equal(torch_values, ttnn_gathered)
 
 
+# The sort device op needs at least 64 elements, so shorter ROW_MAJOR dims are padded. Every shape holds at most 256 elements: the
+# values are unique and exact in bfloat16, so the indices can be compared too.
+_SHORT_DIM_CASES = [
+    pytest.param([8, 2], -1, id="rank2_n2"),
+    pytest.param([8, 3], -1, id="rank2_n3"),
+    pytest.param([8, 5], -1, id="rank2_n5"),
+    pytest.param([8, 13], -1, id="rank2_n13"),
+    pytest.param([8, 16], -1, id="rank2_n16"),
+    pytest.param([2, 16, 8], -1, id="rank3_n8"),
+    pytest.param([2, 2, 8, 8], -1, id="rank4_n8"),
+    pytest.param([2, 2, 2, 4, 8], -1, id="rank5_n8"),
+    pytest.param([8, 8, 4], 1, id="rank3_nonlast_n8"),
+]
+
+
+@pytest.mark.parametrize("shape, dim", _SHORT_DIM_CASES)
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize("stable", [False, True])
+def test_sort_row_major_short_last_dim_bf16(shape, dim, descending, stable, device):
+    torch.manual_seed(0)
+    numel = math.prod(shape)
+    input_t = torch.randperm(numel).reshape(shape).to(torch.bfloat16)
+
+    ttnn_input = ttnn.from_torch(input_t, ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    torch_values, torch_indices = torch.sort(input_t, dim=dim, descending=descending, stable=stable)
+    ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=dim, descending=descending, stable=stable)
+
+    assert ttnn_values.get_layout() == ttnn.ROW_MAJOR_LAYOUT
+    assert ttnn_indices.get_layout() == ttnn.ROW_MAJOR_LAYOUT
+    assert list(ttnn_values.shape) == list(shape)
+    assert list(ttnn_indices.shape) == list(shape)
+
+    dev_indices = ttnn.to_torch(ttnn_indices).to(torch.int64)
+    assert_equal(torch_values, ttnn.to_torch(ttnn_values))
+    assert_equal(torch_indices, dev_indices)
+    assert_equal(torch_values, torch.gather(input_t, dim, dev_indices))
+
+
+@pytest.mark.parametrize("shape, dim", _SHORT_DIM_CASES)
+@pytest.mark.parametrize("descending", [False, True])
+def test_sort_row_major_short_last_dim_uint16(shape, dim, descending, device):
+    torch.manual_seed(0)
+    numel = math.prod(shape)
+    # Values in [1, 256] never hit the 0 (descending) or 65535 (ascending) pad sentinel.
+    input_t = (torch.randperm(numel) + 1).reshape(shape).to(torch.int32)
+
+    ttnn_input = ttnn.from_torch(input_t, ttnn.uint16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+
+    torch_values, torch_indices = torch.sort(input_t, dim=dim, descending=descending)
+    ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=dim, descending=descending)
+
+    assert ttnn_indices.dtype == ttnn.uint32
+    assert list(ttnn_values.shape) == list(shape)
+    assert list(ttnn_indices.shape) == list(shape)
+
+    dev_indices = ttnn.to_torch(ttnn_indices).to(torch.int64)
+    assert_equal(torch_values, ttnn.to_torch(ttnn_values).to(torch.int32))
+    assert_equal(torch_indices, dev_indices)
+    assert_equal(torch_values, torch.gather(input_t, dim, dev_indices))
+
+
 def _make_sharded_cfg(memory_layout, grid_end_x, grid_end_y, shard_h, shard_w):
     grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_end_x, grid_end_y))})
     spec = ttnn.ShardSpec(grid, [shard_h, shard_w], ttnn.ShardOrientation.ROW_MAJOR)

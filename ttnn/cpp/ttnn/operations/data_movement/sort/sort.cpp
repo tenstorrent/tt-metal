@@ -107,16 +107,16 @@ Tensor pre_sort_transform_tensor(
         }
     }
 
-    // Pad the last dimension to the next power-of-two ≥ 2×TILE_WIDTH.
-    // For TILE format use padded_shape (which includes implicit alignment);
-    // for ROW_MAJOR use logical_shape (they are identical).
+    // Pad the last dimension to at least 2×TILE_WIDTH and to the next
+    // power-of-two when larger. For TILE format use padded_shape (which
+    // includes implicit alignment); for ROW_MAJOR use logical_shape.
     const auto current_shape = is_row_major ? padded_tensor.logical_shape() : padded_tensor.padded_shape();
     const auto last_dim = current_shape[-1];
     auto padded_last_dim = next_power_of_two(last_dim);
     if ((padded_last_dim == last_dim) && (last_dim > tt::constants::TILE_WIDTH)) {
         return padded_tensor;
     }
-    if (padded_last_dim == tt::constants::TILE_WIDTH) {
+    if (padded_last_dim < tt::constants::TILE_WIDTH * 2) {
         padded_last_dim = tt::constants::TILE_WIDTH * 2;
     }
 
