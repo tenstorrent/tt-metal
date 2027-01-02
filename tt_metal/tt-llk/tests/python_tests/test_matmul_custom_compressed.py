@@ -13,8 +13,8 @@ from helpers.compressed_utils import (
     generate_exact_assignment,
     run_compressed,
 )
-from helpers.llk_params import CustomMmDestLayout, DestSync
-from helpers.param_config import parametrize
+from helpers.llk_params import CustomMmDestLayout, DestAccumulation, DestSync
+from helpers.param_config import max_dest_tiles, parametrize
 from helpers.test_variant_parameters import CUSTOM_MM_CALLS
 from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
 
@@ -38,7 +38,10 @@ def encode_meta(assignment, ct, kt, aux):
 
 
 COMPRESSION_GRANULARITY = DEFAULT_TILE_C_DIM
-SUPPORTED_M = {1, 2, 4, 8}
+# Rows of one in0 tile: the short tiles, and a full [32, 32] one.
+SUPPORTED_M = {1, 2, 4, 8, 32}
+# Most k-tiles of [32, 32] in0 tiles, COMPRESSED_CUSTOM_MM_FULL_IN0_MAX_KT_DIM of the unpack LLK
+FULL_IN0_MAX_KT_DIM = 128
 # The tile kernel handles all four BFP precisions.
 SUPPORTED_FORMATS = {FMT_CODE[f] for f in ("bfp0", "bfp2", "bfp4", "bfp8")}
 
@@ -52,12 +55,19 @@ def run_tile_compressed(
     dest_layout=CustomMmDestLayout.Dense,
     dest_sync=DestSync.Half,
     compression_case=None,
+    rt_dim=1,
     *,
     is_perf=False,
     perf_report=None,
     run_types=None,
     loop_factor=1,
 ):
+    # The kernel has a [32, 32] in0 tile in the Default layout only; in another layout the test kernel would run the
+    # short-tile path on it.
+    assert M != DEFAULT_TILE_R_DIM or (
+        dest_layout == CustomMmDestLayout.Default
+        and K // DEFAULT_TILE_R_DIM <= FULL_IN0_MAX_KT_DIM
+    ), "a [32, 32] in0 tile needs the Default layout and at most FULL_IN0_MAX_KT_DIM k-tiles"
     run_compressed(
         M,
         K,
@@ -74,6 +84,7 @@ def run_tile_compressed(
         dest_layout=dest_layout,
         dest_sync=dest_sync,
         compression_case=compression_case,
+        rt_dim=rt_dim,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
@@ -201,11 +212,14 @@ def test_matmul_custom_compressed_interleaved(shape, formats, interleave_n):
 # so tile-kernel vs face-kernel on identical compression is a controlled comparison.
 # Exact-count (not sampled) so the small shapes below still hit the target shares.
 
+# The seed of that weight assignment, for every test of the DeepSeek grids in this file
+DEEPSEEK_SEED = 0
+
 
 @blackhole_only
 @parametrize(
     shape=DEEPSEEK_SHAPES,
-    seed=[0],
+    seed=[DEEPSEEK_SEED],
 )
 def test_matmul_custom_compressed_deepseek(shape, seed):
     M, K, N = shape
@@ -260,6 +274,93 @@ def test_matmul_custom_compressed_wide(M, K, N, dest_layout, dest_sync):
     run_tile_compressed(
         M, K, N, assignment, dest_layout=dest_layout, dest_sync=dest_sync
     )
+
+
+# ---------------------------------------------------------------------------
+# in0 blocks: an in0 of [32, 32] tiles, which gives [32, 32] output tiles in the Default layout, and an in0 of more
+# than one tile-row, each row a pass over the whole weight stream into its own output tiles. M is the row count of
+# one in0 tile, so in0 is [rt_dim * M, K].
+
+# All four weight formats, so that the unpack sequence of each of them and the changes between them run with the
+# SrcB transfer of a [32, 32] in0 tile.
+IN0_BLOCK_FORMATS = ("bfp8", "bfp4", "bfp2", "bfp0")
+IN0_BLOCK_CASES = [
+    # (id, M, rt_dim, K, N, layout, dest sync)
+    ("full-2x1", 32, 1, 64, 32, CustomMmDestLayout.Default, DestSync.Half),
+    ("full-8x4", 32, 1, 256, 128, CustomMmDestLayout.Default, DestSync.Half),
+    ("full-16x7", 32, 1, 512, 224, CustomMmDestLayout.Default, DestSync.Half),
+    # the most k-tiles one walk of [32, 32] in0 tiles covers
+    (
+        "full-128x1",
+        32,
+        1,
+        FULL_IN0_MAX_KT_DIM * DEFAULT_TILE_R_DIM,
+        32,
+        CustomMmDestLayout.Default,
+        DestSync.Half,
+    ),
+    ("full-rt2-8x2", 32, 2, 256, 64, CustomMmDestLayout.Default, DestSync.Half),
+    # eight output tiles, the whole SyncHalf DEST
+    ("full-rt8-4x1", 32, 8, 128, 32, CustomMmDestLayout.Default, DestSync.Half),
+    ("full-rt2-8x7", 32, 2, 256, 224, CustomMmDestLayout.Default, DestSync.Full),
+    # sixteen output tiles, the whole SyncFull DEST
+    ("full-rt4-8x4", 32, 4, 256, 128, CustomMmDestLayout.Default, DestSync.Full),
+    ("short-rt4-m8-8x2", 8, 4, 256, 64, CustomMmDestLayout.Dense, DestSync.Half),
+    ("short-rt3-m1-2x5", 1, 3, 64, 160, CustomMmDestLayout.Compact, DestSync.Half),
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,rt_dim,K,N,dest_layout,dest_sync",
+    [pytest.param(*case[1:], id=case[0]) for case in IN0_BLOCK_CASES],
+)
+def test_matmul_custom_compressed_in0_block(M, rt_dim, K, N, dest_layout, dest_sync):
+    assignment = assign_random(K, N, IN0_BLOCK_FORMATS, COMPRESSION_GRANULARITY)
+    run_tile_compressed(
+        M,
+        K,
+        N,
+        assignment,
+        dest_layout=dest_layout,
+        dest_sync=dest_sync,
+        rt_dim=rt_dim,
+    )
+
+
+# The DeepSeek weight grids under an in0 of one and of two tile-rows of [32, 32] tiles.
+DEEPSEEK_IN0_TILE_ROWS = [1, 2]
+
+
+def run_deepseek_in0_block(shape, rt_dim, seed, **perf_kwargs):
+    # The DEST sync follows the output: 8x7 under two tile-rows is 14 [32, 32] output tiles, more than the SyncHalf
+    # section of a 16-bit DEST holds, so it needs the SyncFull DEST.
+    _, K, N = shape
+    assignment = generate_exact_assignment(K, N, DEEPSEEK_T420, seed=seed)
+    output_tiles = rt_dim * (N // DEFAULT_TILE_C_DIM)
+    run_tile_compressed(
+        DEFAULT_TILE_R_DIM,
+        K,
+        N,
+        assignment,
+        dest_layout=CustomMmDestLayout.Default,
+        dest_sync=(
+            DestSync.Half
+            if output_tiles <= max_dest_tiles(DestAccumulation.No, DestSync.Half)
+            else DestSync.Full
+        ),
+        rt_dim=rt_dim,
+        **perf_kwargs,
+    )
+
+
+@blackhole_only
+@parametrize(
+    shape=DEEPSEEK_SHAPES,
+    rt_dim=DEEPSEEK_IN0_TILE_ROWS,
+)
+def test_matmul_custom_compressed_deepseek_in0_block(shape, rt_dim):
+    run_deepseek_in0_block(shape, rt_dim, DEEPSEEK_SEED)
 
 
 # ---------------------------------------------------------------------------
@@ -318,15 +419,22 @@ def test_matmul_custom_compressed_metadata_word_boundary(shape, formats):
 #             would otherwise mask
 #   boundary  each call ends on bfp2: only the end-of-call stall separates that unpack from the next
 #             call's bfp4/bfp8 format change
+#   rows      in0 of two tile-rows: every call takes its k-tiles of both rows, so the rows of a call are a
+#             whole in0 row apart in L1 and not the k-tiles of the call
+#   full      the race pattern on one row of [32, 32] in0 tiles: the one-row execute the callers of the op
+#             use, with every call starting 128 words per k-tile further into in0
 MULTI_CALL_CASES = [
-    # (id, M, K, N, per-call tiles (row-major kt_per_call x ct), rearm)
-    ("race", 1, 1024, 32, ["bfp8", "bfp4"], False),
-    ("race-m8", 8, 1024, 32, ["bfp8", "bfp4"], False),
-    ("rearm", 1, 1024, 32, ["bfp8", "bfp4"], True),
-    ("rearm-m8", 8, 1024, 32, ["bfp8", "bfp4"], True),
-    ("boundary-bfp4", 1, 2048, 32, ["bfp4", "bfp4", "bfp4", "bfp2"], False),
-    ("boundary-bfp8-m8", 8, 2048, 32, ["bfp8", "bfp8", "bfp8", "bfp2"], False),
-    ("boundary-ct2", 1, 1024, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    # (id, M, rt_dim, K, N, per-call tiles (row-major kt_per_call x ct), rearm)
+    ("race", 1, 1, 1024, 32, ["bfp8", "bfp4"], False),
+    ("race-m8", 8, 1, 1024, 32, ["bfp8", "bfp4"], False),
+    ("rearm", 1, 1, 1024, 32, ["bfp8", "bfp4"], True),
+    ("rearm-m8", 8, 1, 1024, 32, ["bfp8", "bfp4"], True),
+    ("boundary-bfp4", 1, 1, 2048, 32, ["bfp4", "bfp4", "bfp4", "bfp2"], False),
+    ("boundary-bfp8-m8", 8, 1, 2048, 32, ["bfp8", "bfp8", "bfp8", "bfp2"], False),
+    ("boundary-ct2", 1, 1, 1024, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    ("rows-m8", 8, 2, 512, 32, ["bfp8", "bfp4"], False),
+    ("rows-full-ct2", 32, 2, 256, 64, ["bfp4", "bfp8", "bfp4", "bfp2"], False),
+    ("full", 32, 1, 1024, 32, ["bfp8", "bfp4"], False),
 ]
 # Per-call weight slots are sized for the largest compressed tile (bfp8, 32x32).
 BFP8_TILE_BYTES = 1088
@@ -338,11 +446,12 @@ MULTI_CALL_PCC = 0.9995
 
 @blackhole_only
 @pytest.mark.parametrize(
-    "M,K,N,pattern,rearm",
+    "M,rt_dim,K,N,pattern,rearm",
     [pytest.param(*case[1:], id=case[0]) for case in MULTI_CALL_CASES],
 )
 def test_matmul_custom_compressed_multi_call(
     M,
+    rt_dim,
     K,
     N,
     pattern,
@@ -398,7 +507,14 @@ def test_matmul_custom_compressed_multi_call(
         encode_meta_per_call,
         pcc_threshold=MULTI_CALL_PCC,
         calls=CUSTOM_MM_CALLS(num_calls=num_calls, rearm=rearm),
+        # The kernel has a [32, 32] in0 tile in the Default layout only.
+        dest_layout=(
+            CustomMmDestLayout.Default
+            if M == DEFAULT_TILE_R_DIM
+            else CustomMmDestLayout.Dense
+        ),
         compression_case=compression_case,
+        rt_dim=rt_dim,
         is_perf=is_perf,
         perf_report=perf_report,
         run_types=run_types,
