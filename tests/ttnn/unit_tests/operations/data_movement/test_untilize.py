@@ -541,6 +541,20 @@ def test_untilize_multi_core_interleaved_to_interleaved(device, dtype, tensor_sh
     assert_quality(input_torch_tensor, ttnn.to_torch(ttnn_output_tensor), dtype)
 
 
+@pytest.mark.parametrize("memory_config", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["L1", "DRAM"])
+def test_untilize_tiny_tile_interleaved(device, memory_config):
+    """A 16x32 tile's page is half a 32x32 tile; in L1 the last page sits at the top of the bank."""
+    torch_input = torch.randn(1, 1, 32, 32, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input,
+        device=device,
+        layout=ttnn.TILE_LAYOUT,
+        tile=ttnn.Tile((16, 32)),
+        memory_config=memory_config,
+    )
+    assert_equal(torch_input, ttnn.to_torch(ttnn.to_layout(tt_input, ttnn.ROW_MAJOR_LAYOUT)))
+
+
 # The two helpers below copy C++ heuristics and must stay in sync with them, or the shapes the tests pick stop
 # being the ones that used to fall back to a single core (the tests would still pass, but no longer fail on the
 # old code):

@@ -29,13 +29,16 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer dfb_in(dfb::in);
 
-    const uint32_t tile_bytes = dfb_in.get_tile_size();
-
     const auto s = TensorAccessor(tensor::src);
+
+    // A tile smaller than 32x32 has a page shorter than the entry; read only the page, so the read
+    // stays inside the source buffer.
+    const uint32_t entry_bytes = dfb_in.get_tile_size();
+    const uint32_t page_bytes = std::min(s.get_aligned_page_size(), entry_bytes);
 
     for (uint32_t page_id = start_id; page_id < end_page_id; ++page_id) {
         dfb_in.reserve_back(1);
-        noc.async_read(s, dfb_in, tile_bytes, {.page_id = page_id, .offset_bytes = 0}, {.offset_bytes = 0});
+        noc.async_read(s, dfb_in, page_bytes, {.page_id = page_id, .offset_bytes = 0}, {.offset_bytes = 0});
         noc.async_read_barrier();
         dfb_in.push_back(1);
     }

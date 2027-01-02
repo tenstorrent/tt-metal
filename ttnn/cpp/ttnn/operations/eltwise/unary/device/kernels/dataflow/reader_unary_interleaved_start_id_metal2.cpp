@@ -30,10 +30,15 @@ void kernel_main() {
 #else
     // One page per DFB entry (works for both TILE and ROW_MAJOR layouts)
     constexpr uint32_t onepage = 1;
-    const uint32_t page_bytes = dfb.get_entry_size();
+    const uint32_t entry_bytes = dfb.get_entry_size();
 #endif
 
     const auto s = TensorAccessor(tensor::src);
+#ifndef ENTRIES_PER_PAGE
+    // A tile smaller than 32x32 has a page shorter than the entry; read only the page, so the read
+    // stays inside the source buffer.
+    const uint32_t page_bytes = std::min(s.get_aligned_page_size(), entry_bytes);
+#endif
 
 // read a ublock of pages from src to CB, and then push the ublock to unpacker
 #ifdef BACKWARDS
