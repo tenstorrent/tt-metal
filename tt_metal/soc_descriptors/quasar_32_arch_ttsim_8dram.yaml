@@ -1,0 +1,119 @@
+# quasar_32_arch_ttsim.yaml with all eight DRAM links instead of two, for simulator runs that need the whole DRAM
+# bandwidth of the ttsim model. CI uses quasar_32_arch_ttsim.yaml.
+#
+# Each of the four DRAM chiplets (Mimir) has two NoC endpoints that reach the same memory at the same addresses.
+# A chiplet is therefore one channel with two views, the second offset by one view size, so that each link serves
+# its own half of the channel. Listing the eight endpoints as eight channels would make pairs of banks overwrite
+# each other.
+#
+# As in quasar_32_arch_ttsim.yaml, the three dispatch engines are left out: ttsim does not model them and fails to
+# run if it reads them.
+
+# grid is the full NOC coordinate-space extent and must contain every core's coords
+grid:
+  x_size: 10
+  y_size: 8
+
+arc:
+  []
+
+pcie:
+  []
+
+dram:
+  [[2-7, 3-7],
+  [4-0, 5-0],
+  [6-7, 7-7],
+  [8-0, 9-0]]
+
+dram_views:
+  [
+    {
+      channel: 0,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 0,
+      eth_endpoint: [1,1],
+      worker_endpoint: [1,1],
+      address_offset: 536870912
+    },
+    {
+      channel: 1,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 1,
+      eth_endpoint: [1,1],
+      worker_endpoint: [1,1],
+      address_offset: 536870912
+    },
+    {
+      channel: 2,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 2,
+      eth_endpoint: [1,1],
+      worker_endpoint: [1,1],
+      address_offset: 536870912
+    },
+    {
+      channel: 3,
+      eth_endpoint: [0,0],
+      worker_endpoint: [0,0],
+      address_offset: 0
+    },
+    {
+      channel: 3,
+      eth_endpoint: [1,1],
+      worker_endpoint: [1,1],
+      address_offset: 536870912
+    }
+  ]
+
+dram_view_size:
+  536870912
+
+eth:
+  []
+
+functional_workers:
+  [2-2, 3-2, 4-2, 5-2, 6-2, 7-2, 8-2, 9-2,
+  2-3, 3-3, 4-3, 5-3, 6-3, 7-3, 8-3, 9-3,
+  2-4, 3-4, 4-4, 5-4, 6-4, 7-4, 8-4, 9-4,
+  2-5, 3-5, 4-5, 5-5, 6-5, 7-5, 8-5, 9-5]
+
+harvested_workers:
+  []
+
+router_only:
+  [0-2]
+
+worker_l1_size:
+  4194304
+
+dram_bank_size:
+  1073741824
+
+eth_l1_size:
+  0
+
+arch_name: QUASAR
+
+features:
+  unpacker:
+    version: 1
+    inline_srca_trans_without_srca_trans_instr: False
+  math:
+    dst_size_alignment: 32768
+  packer:
+    version: 1
+  overlay:
+    version: 1
