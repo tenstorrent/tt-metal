@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 #
-# Two CHIP_ARCH passes: gathering is @blackhole_only, the out-of-tree contract inherits CHIP_ARCH so blackhole runs it too,
+# Three CHIP_ARCH passes: gathering is @blackhole_only, the out-of-tree contract inherits CHIP_ARCH so blackhole runs it too,
 # and the accuracy suite judges the table of the CHIP_ARCH it runs under, so blackhole runs it over its own table.
+# The fused perf counters test binds the fuser parser to CHIP_ARCH at import, so it gets a quasar pass of its own.
 # -c and --confcutdir keep this suite's pytest.ini when a parent checkout has its own.
 # Do not export PYTHONPATH: the plugin inserts tools/python, and the out-of-tree child copies this environment.
 
@@ -45,6 +46,14 @@ pytest "${COMMON[@]}" ../hardware_free \
 pytest "${COMMON[@]}" "${XDIST[@]}" \
     ../hardware_free/accuracy \
     --junitxml=pytest-report-hardware-free-blackhole-accuracy.xml \
+    || pytest_exit=$?
+
+export CHIP_ARCH=quasar
+# The harness directory plus -k, not the file, for the junit classname; test_run_elf_files.py does not collect under quasar.
+pytest "${COMMON[@]}" ../hardware_free/harness \
+    --ignore=../hardware_free/harness/test_run_elf_files.py \
+    -k test_fused_perf_counters \
+    --junitxml=pytest-report-hardware-free-quasar.xml \
     || pytest_exit=$?
 
 exit "$pytest_exit"
