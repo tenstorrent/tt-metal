@@ -212,8 +212,6 @@ def test_matmul_dram_sharded_single_device(
     in1_dtype,
     out_dtype,
 ):
-    if is_watcher_enabled() and (M, K, N) == (32, 7168, 256):
-        pytest.skip("Fails with watcher enabled. See issue #36314")
     run_test_matmul_dram_sharded(
         device,
         M,
