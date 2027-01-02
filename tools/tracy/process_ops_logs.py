@@ -10,6 +10,7 @@
 import ast
 import os
 import csv
+import shutil
 from pathlib import Path
 import json
 import yaml
@@ -33,6 +34,7 @@ from tracy.common import (
     TRACY_FILE_NAME,
     TRACY_OPS_TIMES_FILE_NAME,
     TRACY_OPS_DATA_FILE_NAME,
+    TRAFFIC_LOG_FILE_NAMES,
     generate_logs_folder,
     generate_reports_folder,
 )
@@ -1051,6 +1053,15 @@ def append_device_data(
     return host_ops_by_device, trace_ops_by_augmented_id
 
 
+def copy_log_csvs(log_folder: Path, report_folder: str) -> None:
+    """Copy Tracy's CSV exports and the DRAM and Ethernet traffic files the run wrote into the report folder."""
+
+    for file_name in (TRACY_OPS_TIMES_FILE_NAME, TRACY_OPS_DATA_FILE_NAME, *TRAFFIC_LOG_FILE_NAMES):
+        source = Path(log_folder) / file_name
+        if source.is_file():
+            shutil.copy(source, report_folder)
+
+
 def get_device_data_generate_report(
     logFolder: Path,
     outputFolder: Optional[Path],
@@ -1095,6 +1106,7 @@ def get_device_data_generate_report(
         perCoreCSVPath = os.path.join(outFolder, f"{perCoreName}.csv")
         logger.info(f"Copying runtime artifacts")
         os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
+        copy_log_csvs(logFolder, outFolder)
         if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
             os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
             write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
@@ -1348,6 +1360,7 @@ def generate_reports(
 
     logger.info(f"Copying runtime artifacts")
     os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
+    copy_log_csvs(logFolder, outFolder)
     if os.path.isfile(f"{logFolder / TRACY_FILE_NAME}"):
         os.system(f"cp {logFolder / TRACY_FILE_NAME} {outFolder}")
     if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):

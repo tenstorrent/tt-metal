@@ -35,6 +35,11 @@ PROFILER_DEFAULT_OP_SUPPORT_COUNT = 1000
 
 TRACY_OPS_TIMES_FILE_NAME = "tracy_ops_times.csv"
 TRACY_OPS_DATA_FILE_NAME = "tracy_ops_data.csv"
+
+# Written to the logs folder when TT_METAL_PROFILE_DRAM_COUNTERS or TT_METAL_PROFILE_ETH_COUNTERS is set.
+# The names match TRAFFIC_LOG, IDLE_LOG and RUN_LOG in tt_llk_perf's dram_counters.py and eth_counters.py.
+TRAFFIC_LOG_FILE_NAMES = ("dram_traffic.csv", "dram_idle.csv", "eth_traffic.csv", "eth_run.csv", "eth_idle.csv")
+
 TRACY_MODULE_PATH = TT_METAL_HOME / "tt_metal/third_party/tracy"
 TRACY_FILE_NAME = "tracy_profile_log_host.tracy"
 
