@@ -44,7 +44,7 @@ target_link_libraries(
         Reflect::Reflect
         enchantum::enchantum
         nlohmann_json::nlohmann_json
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         tt-logger::tt-logger
 )
 

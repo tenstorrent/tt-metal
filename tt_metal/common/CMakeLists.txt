@@ -21,7 +21,7 @@ target_link_libraries(
     PUBLIC
         nlohmann_json::nlohmann_json
         enchantum::enchantum
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         TT::STL
         umd::tt-umd
         simde::simde

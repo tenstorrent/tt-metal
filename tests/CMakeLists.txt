@@ -14,7 +14,7 @@ target_link_libraries(
         gmock_main
         nlohmann_json::nlohmann_json
         enchantum::enchantum
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         Taskflow::Taskflow
         TT::Metalium
 )

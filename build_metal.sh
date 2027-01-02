@@ -46,6 +46,7 @@ show_help() {
     echo "  --build-static-libs              Build tt_metal (not ttnn) as a static lib (BUILD_SHARED_LIBS=OFF)"
     echo "  --disable-pch                    Disable precompiled headers"
     echo "  --disable-unity-builds           Disable Unity builds"
+    echo "  --fmt-header-only                Use fmt in header-only mode instead of compiling it once (slower to build)."
     echo "  --disable-light-metal-trace      Disable Light Metal tracing to binary."
     echo "  --cxx-compiler-path              Set path to C++ compiler."
     echo "  --c-compiler-path                Set path to C++ compiler."
@@ -90,6 +91,7 @@ build_tt_train="OFF"
 build_static_libs="OFF"
 pch="ON"
 unity_builds="ON"
+fmt_header_only="OFF"
 light_metal_trace="ON"
 build_packages="OFF"
 build_all="OFF"
@@ -140,6 +142,7 @@ build-packages
 build-static-libs
 disable-pch
 disable-unity-builds
+fmt-header-only
 disable-light-metal-trace
 release
 development
@@ -239,6 +242,8 @@ while true; do
 	    pch="OFF";;
         --disable-unity-builds)
 	    unity_builds="OFF";;
+        --fmt-header-only)
+            fmt_header_only="ON";;
         --disable-light-metal-trace)
             light_metal_trace="OFF";;
         --cxx-compiler-path)
@@ -335,6 +340,7 @@ echo "INFO: Install Prefix: $cmake_install_prefix"
 echo "INFO: Build tests: $build_tests"
 echo "INFO: Enable PCH: $pch"
 echo "INFO: Enable Unity builds: $unity_builds"
+echo "INFO: Use header-only fmt: $fmt_header_only"
 echo "INFO: TTNN Shared sub libs : $ttnn_shared_sub_libs"
 echo "INFO: Enable Light Metal Trace: $light_metal_trace"
 echo "INFO: Enable Distributed: $enable_distributed"
@@ -452,6 +458,8 @@ if [ "$unity_builds" = "ON" ]; then
 else
     cmake_args+=("-DTT_UNITY_BUILDS=OFF")
 fi
+
+cmake_args+=("-DTT_METAL_FMT_HEADER_ONLY=$fmt_header_only")
 
 if [ "$light_metal_trace" = "ON" ]; then
     cmake_args+=("-DTT_ENABLE_LIGHT_METAL_TRACE=ON")

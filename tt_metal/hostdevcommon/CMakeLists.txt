@@ -21,7 +21,7 @@ target_include_directories(ttmetalium_hostdevcommon INTERFACE "$<BUILD_INTERFACE
 target_link_libraries(
     ttmetalium_hostdevcommon
     INTERFACE
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
         umd::tt-umd
 )
 

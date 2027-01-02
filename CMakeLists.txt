@@ -320,7 +320,7 @@ target_link_libraries(
     metal_common_pch
     PRIVATE
         nlohmann_json::nlohmann_json
-        fmt::fmt-header-only
+        ${TT_METAL_FMT_TARGET}
 )
 if(COMMAND tt_configure_ccache_for_pch)
     tt_configure_ccache_for_pch(metal_common_pch)
