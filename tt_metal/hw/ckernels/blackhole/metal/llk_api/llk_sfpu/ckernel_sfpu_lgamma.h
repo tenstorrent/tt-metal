@@ -22,27 +22,36 @@ inline void calculate_lgamma_stirling() {
     constexpr float r0 = 0.0833333333f;   // 1/12
     constexpr float r1 = -0.0027777777f;  // -1/360
 
-    // Two of the log body's constants are bound here and held in LREGs across the loop; as
-    // literals inside the loop they would be re-materialised on every row. Two is what
-    // this loop has room for next to the reciprocal: a third fails to allocate.
+    // Two of the log body's constants and log(sqrt(2*pi)) are bound here and held in LREGs across the
+    // loop; as literals inside the loop they would be re-materialised on every row. Three is what this
+    // loop has room for next to the reciprocal, and only because the input is not kept in an LREG across
+    // it (it is read again from dest for the final test).
     const sfpi::vFloat log_ln2 = LogPolyNoInit::LN2;
     const sfpi::vFloat log_d = LogPolyNoInit::D;
+    const sfpi::vFloat log_sqrt_2pi = LOG_SQRT_2PI;
+    // The Bernoulli coefficients are read from the programmable constants.
+    sfpi::vConstFloatPrgm1 = r0;
+    sfpi::vConstFloatPrgm2 = r1;
 
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in = sfpi::dst_reg[0];
-        sfpi::vFloat z = in;
+        sfpi::vFloat z = sfpi::dst_reg[0];
 
         // 1. Reflection for x < 0.5
-        v_if(in < 0.5f) { z = 1.0f - in; }
+        v_if(z < 0.5f) { z = 1.0f - z; }
         v_endif;
 
-        // 2. Stirling base: (z - 0.5) * log(z) - z + log(sqrt(2*pi))
-        sfpi::vFloat res = ((z - 0.5f) * _calculate_log_body_no_init_(z, log_ln2, log_d) - z + LOG_SQRT_2PI);
+        // 2. Stirling base: (z - 0.5) * log(z) - z + log(sqrt(2*pi)). The last addition is issued below,
+        //    between two steps of the correction that would otherwise wait for each other.
+        sfpi::vFloat res = (z - 0.5f) * _calculate_log_body_no_init_(z, log_ln2, log_d) - z;
 
         // 3. Bernoulli correction: (1/z)(r0 + r1/z^2).
         sfpi::vFloat inv_z = sfpu_reciprocal_iter<2>(z);
-        sfpi::vFloat correction = inv_z * (r0 + (inv_z * inv_z) * r1);
-        res = res + correction;
+        sfpi::vFloat inv_z2 = inv_z * inv_z;
+        res = res + log_sqrt_2pi;
+        sfpi::vFloat correction = sfpi::vConstFloatPrgm1 + inv_z2 * sfpi::vConstFloatPrgm2;
+        // The input again, for the test below; the load also separates the two multiply-adds.
+        sfpi::vFloat in = sfpi::dst_reg[0];
+        res = res + inv_z * correction;
 
         // TODO: use a polynomial bridge here instead
         v_if(in == 1.0f || in == 2.0f) { res = 0.0f; }
@@ -54,8 +63,8 @@ inline void calculate_lgamma_stirling() {
             res = sfpi::convert<sfpi::vFloat16b>(res, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = res;
-        sfpi::dst_reg++;
+        // The store steps dest through ADDR_MOD_6 (dest += 2, one sfpi row, the Blackhole SFPU invariant).
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = res;
     }
 }
 
@@ -67,7 +76,11 @@ inline void calculate_lgamma_adjusted(
     const uint dst_index_out) {
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
-    constexpr float ln_pi = 1.1447298858f;
+
+    // ln(pi) and the reflection threshold are held in LREGs across the loop; as literals inside the loop
+    // they would be loaded again on every row. The row needs four LREGs, so two more are free throughout.
+    const sfpi::vFloat ln_pi = 1.1447298858f;
+    const sfpi::vFloat reflection_threshold = 0.5f;
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat res_stirling = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -80,7 +93,7 @@ inline void calculate_lgamma_adjusted(
         sfpi::vFloat result = res_stirling;
 
         // For x < 0.5: lgamma(x) = reflection_adj - lgamma(1-x); otherwise use res_stirling.
-        v_if(in < 0.5f) {
+        v_if(in < reflection_threshold) {
             result = reflection_adj - res_stirling;
             // At a pole (x a non-positive integer) log|sin| is -inf, so reflection_adj is +inf and
             // lgamma is +inf whatever res_stirling holds. For x <= about -4e36 (every float that
@@ -102,8 +115,8 @@ inline void calculate_lgamma_adjusted(
         v_if(sfpi::is_inf(in)) { result = std::numeric_limits<float>::infinity(); }
         v_endif;
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
+        // The store steps dest through ADDR_MOD_6 (dest += 2, one sfpi row, the Blackhole SFPU invariant).
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode(ADDR_MOD_6) = result;
     }
 }
 
@@ -119,6 +132,19 @@ inline void calculate_lgamma_stirling_fp32(
     constexpr float r1 = -0.0027777777f;  // -1/360
     constexpr float r2 = 0.0007936507f;   // 1/1260
     constexpr float r3 = -0.0005952380f;  // -1/1680
+
+    // Taylor expansion around z=1 (d = z - 1.0)
+    constexpr float p0 = -0.57721566f;  // -gamma
+    constexpr float p1 = 0.82246703f;   // zeta(2)/2
+    constexpr float p2 = -0.40068563f;  // -zeta(3)/3
+    constexpr float p3 = 0.27058081f;   // zeta(4)/4
+    constexpr float p4 = -0.20738555f;  // -zeta(5)/5
+
+    // Constants that every row needs are loaded once per call: the two leading coefficients of the
+    // expansion around z=1 into the programmable constants, lgamma(0.5) into the one LREG the row leaves free.
+    sfpi::vConstFloatPrgm1 = p4;
+    sfpi::vConstFloatPrgm2 = p3;
+    const sfpi::vFloat log_sqrt_pi = LOG_SQRT_PI;
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat in = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
@@ -139,14 +165,8 @@ inline void calculate_lgamma_stirling_fp32(
         // Polynomial bridge for small range inputs (z near 1 or 2 only)
 
         v_if(abs_range1 <= 0.25f) {
-            // Taylor Expansion around z=1 (d = z - 1.0)
-            constexpr float p0 = -0.57721566f;  // -gamma
-            constexpr float p1 = 0.82246703f;   // zeta(2)/2
-            constexpr float p2 = -0.40068563f;  // -zeta(3)/3
-            constexpr float p3 = 0.27058081f;   // zeta(4)/4
-            constexpr float p4 = -0.20738555f;  // -zeta(5)/5
-            // res = d * (p0 + d * (p1 + d * (p2 + d * (p3 + d * p4))));
-            res = d1 * PolynomialEvaluator::eval(d1, p0, p1, p2, p3, p4);
+            // Taylor expansion around z=1: res = d * (p0 + d * (p1 + d * (p2 + d * (p3 + d * p4))));
+            res = d1 * PolynomialEvaluator::eval(d1, p0, p1, p2, sfpi::vConstFloatPrgm2, sfpi::vConstFloatPrgm1);
         }
         v_elseif(abs_range2 <= 0.25f) {
             // Taylor Expansion around z=2 (d = z - 2.0)
@@ -169,12 +189,14 @@ inline void calculate_lgamma_stirling_fp32(
         v_endif;
 
         // Handle boundary case
-        v_if(sfpi::abs(z - 0.5f) < 0.01f) { res = LOG_SQRT_PI; }
+        sfpi::vFloat dist = z - 0.5f;
+        sfpi::vFloat boundary_width = 0.01f;
+        v_if(sfpi::abs(dist) < boundary_width) { res = log_sqrt_pi; }
         v_endif;
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = res;
-        sfpi::dst_reg++;
+        // The store steps dest through ADDR_MOD_6 (dest += 2, one sfpi row, the Blackhole SFPU invariant).
+        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode(ADDR_MOD_6) = res;
     }
 }
 
@@ -183,6 +205,8 @@ void lgamma_stirling_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     // init for sfpu_reciprocal_iter<2> for Blackhole
     sfpi::vConstFloatPrgm0 = 2.0f;
+    // calculate_lgamma_stirling and calculate_lgamma_stirling_fp32 program vConstFloatPrgm1/2 themselves, once
+    // per call; an op that relies on those registers must re-run its init after them.
 }
 
 }  // namespace ckernel::sfpu
