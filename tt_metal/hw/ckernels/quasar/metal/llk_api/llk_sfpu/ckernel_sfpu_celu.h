@@ -56,6 +56,13 @@ struct math_for<op::Celu, LAYOUT> {
 
 // celu(x) = x for x>=0, alpha*(exp(x/alpha)-1) for x<0
 
+// The param0 the generated celu kernel is fitted for, as FP32 bits; any other param0 runs the stock kernel.
+inline constexpr std::uint32_t celu_bf16_param0_bits = 0x3f800000u;
+// The param1 the generated celu kernel is fitted for, as FP32 bits; any other param1 runs the stock kernel.
+inline constexpr std::uint32_t celu_bf16_param1_bits = 0x3f800000u;
+// Whether BF16 DEST runs the generated celu kernel as one call over the whole tile.
+inline constexpr bool celu_bf16_whole_tile = false;
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_celu(std::uint32_t param0, std::uint32_t param1) {
     sfpi::vFloat alpha = Converter::as_float(param0);
