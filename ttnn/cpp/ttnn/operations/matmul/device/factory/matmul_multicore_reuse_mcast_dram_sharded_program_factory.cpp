@@ -607,19 +607,10 @@ static ttnn::device_operation::ProgramArtifacts create_program_dram_sharded_spec
 
     std::vector<uint32_t> in0_mcast_sender_noc_x;
     std::vector<uint32_t> in0_mcast_sender_noc_y;
-    std::vector<CoreCoord> mcast_senders_coords = corerange_to_cores(mcast_senders);
-    std::sort(mcast_senders_coords.begin(), mcast_senders_coords.end(), [](const CoreCoord& a, const CoreCoord& b) {
-        if (a.y != b.y) {
-            return a.y < b.y;
-        }
-        return a.x < b.x;
-    });
-    // The multi-shard gather reads in0 shard sender_id + j by shard id (ShardView), so storage core i in this
-    // order must hold in0 shard i: in0 is ROW_MAJOR width-sharded, one shard per core, in this grid's core order.
-    TT_FATAL(
-        shards_per_block == 1 ||
-            mcast_senders_coords == corerange_to_cores(input_all_storage_cores, std::nullopt, true),
-        "DRAM-sharded matmul: a multi-shard in0 block needs the in0 shard grid's cores in row-major (y, x) order");
+    // Block i of in0 is sent by the core that holds in0 shard i. in0 is ROW_MAJOR width-sharded, so shard i is on
+    // core i of its shard grid, in the order in which the grid lists its ranges. That need not be (y, x) order.
+    const std::vector<CoreCoord> mcast_senders_coords =
+        corerange_to_cores(input_all_storage_cores, std::nullopt, /*row_wise=*/true);
     in0_mcast_sender_noc_x.reserve(mcast_senders_coords.size());
     for (auto core : mcast_senders_coords) {
         in0_mcast_sender_noc_x.push_back((std::uint32_t)device.worker_core_from_logical_core(core).x);
