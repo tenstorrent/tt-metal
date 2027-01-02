@@ -153,6 +153,20 @@ TEST_F(MeshDeviceFixture, TestCreateCircularBufferWithMismatchingConfig) {
         CircularBufferConfig(cb_config.page_size, {{0, cb_config.data_format}}).set_page_size(1, cb_config.page_size));
 }
 
+TEST_F(MeshDeviceFixture, TestSetPageSizeRejectsZero) {
+    CircularBufferConfig config(2048, {{0, tt::DataFormat::Float16_b}});
+
+    EXPECT_THAT(
+        [&] { config.set_page_size(0, 0); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Circular buffer page size must be greater than 0")));
+
+    // The same check is reached through the Builder, which ops use directly.
+    CircularBufferConfig builder_config(2048);
+    EXPECT_THAT(
+        [&] { builder_config.index(0).set_page_size(0); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("Circular buffer page size must be greater than 0")));
+}
+
 // Verifies that the DataType-based CircularBufferConfig constructor produces a config with identical state to the
 // tt::DataFormat-based constructor when the spec entries map to each other via datatype_to_dataformat_converter.
 // CircularBufferConfig::operator== covers total_size, globally_allocated_address, data_formats, page_sizes, tiles,
