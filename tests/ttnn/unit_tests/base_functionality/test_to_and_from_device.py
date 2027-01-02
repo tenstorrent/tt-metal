@@ -76,7 +76,6 @@ def test_to_and_from_device(device, torch_dtype, ttnn_dtype):
     assert torch.allclose(torch_input_tensor, torch_output_tensor)
 
 
-@pytest.mark.skip(reason="4359: from_device is hanging")
 @pytest.mark.parametrize("b", [1])
 @pytest.mark.parametrize("c", [8])
 @pytest.mark.parametrize("h", [1500])
@@ -88,6 +87,8 @@ def test_from_device_hang(device, b, c, h, w):
     input_tensor = ttnn.to_layout(input_tensor, ttnn.TILE_LAYOUT)
     output_tensor = ttnn.permute(input_tensor, (0, 1, 3, 2))
     output_tensor = ttnn.from_device(output_tensor)
+    torch_output_tensor = ttnn.to_torch(output_tensor)
+    assert torch.equal(torch_input_tensor.permute(0, 1, 3, 2), torch_output_tensor)
 
 
 @pytest.mark.parametrize("b", [1])
