@@ -80,7 +80,7 @@ def test_vision_model(mesh_device, config, reference, grid):
 @CI
 @RING
 @REAL
-@pytest.mark.timeout(600)  # estimate for the CI Galaxy
+@pytest.mark.timeout(450)
 @MODEL_VIDEO_GRIDS
 def test_vision_model_video(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
