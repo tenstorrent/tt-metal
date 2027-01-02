@@ -30,7 +30,9 @@ struct p_gpr_unpack
     constexpr static std::uint32_t ZERO_3                  = 11; // Zero data
     constexpr static std::uint32_t TMP0                    = 12; // Temp data
     constexpr static std::uint32_t TMP1                    = 13; // Temp data
-    // Slots 14, 15 and 17 are free.
+    constexpr static std::uint32_t SRCA_BASE_ADDR          = 14; // SrcA tile base address that a WRCFG moves to config; keeps its upper 16 bits
+    constexpr static std::uint32_t SRCB_BASE_ADDR          = 15; // SrcB tile base address that a WRCFG moves to config; keeps its upper 16 bits
+    // Slot 17 is free.
     constexpr static std::uint32_t TMP_LO                  = 18; // Temp data. Upper 16-bits always 0
     constexpr static std::uint32_t TMP_HI                  = 19; // Temp data. Lower 16-bits always 0
     constexpr static std::uint32_t PERF_FIRST_UNP_LO       = 32; // timestamp for first-unpack-instruction (low 32b)

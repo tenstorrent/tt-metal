@@ -24,6 +24,27 @@
 
 namespace ckernel {
 
+namespace detail {
+// Unpack side of the multiply phase. Blackhole writes the tile addresses through the Tensix stream, so the tiles of
+// one reduction do not wait for an unpack config context (llk_unpack_mul_reduce_scalar.h). No other unpack op may
+// run between the init and the switch to the reduce phase.
+ALWI void mul_reduce_scalar_unpack_init(uint32_t icb0, uint32_t icb1) {
+#ifdef ARCH_BLACKHOLE
+    UNPACK((llk_unpack_mul_reduce_scalar_init(icb0, icb1)));
+#else
+    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+#endif
+}
+
+ALWI void mul_reduce_scalar_unpack_tile(uint32_t icb0, uint32_t icb1, uint32_t itile0, uint32_t itile1) {
+#ifdef ARCH_BLACKHOLE
+    UNPACK((llk_unpack_mul_reduce_scalar_tile(icb0, icb1, itile0, itile1)));
+#else
+    UNPACK((llk_unpack_AB(icb0, icb1, itile0, itile1)));
+#endif
+}
+}  // namespace detail
+
 // clang-format off
 /**
  * Initializes the fused multiply-reduce-scalar operation.
@@ -42,7 +63,7 @@ namespace ckernel {
  */
 // clang-format on
 ALWI void mul_reduce_scalar_init(uint32_t icb0, uint32_t icb1) {
-    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+    detail::mul_reduce_scalar_unpack_init(icb0, icb1);
 #ifdef ARCH_QUASAR
     // Quasar's binary init reads both operand formats.
     MATH((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, icb1, false /*acc_to_dest*/)));
@@ -82,7 +103,7 @@ ALWI void mul_reduce_scalar_tile_impl(uint32_t icb0, uint32_t icb1, uint32_t ocb
     // Step 1: Unpack input tiles from both circular buffers and perform multiplication. ELWMUL accumulates
     // into DEST, so with accumulate_in_one_tile every product lands in dest[0].
     for (uint32_t i = 0; i < num_tiles; i++) {
-        UNPACK((llk_unpack_AB(icb0, icb1, i, i)));
+        mul_reduce_scalar_unpack_tile(icb0, icb1, i, i);
         MATH((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, mul_f>(accumulate_in_one_tile ? 0 : i, icb0)));
     }
 
@@ -224,7 +245,7 @@ ALWI void mul_reduce_scalar_tile(uint32_t icb0, uint32_t icb1, uint32_t ocb, uin
 // clang-format on
 template <MathFidelity mul_fidelity>
 ALWI void mul_reduce_scalar_init_fidelity(uint32_t icb0, uint32_t icb1) {
-    UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
+    detail::mul_reduce_scalar_unpack_init(icb0, icb1);
     MATH((llk_math_eltwise_mul_reduce_scalar_init<mul_fidelity>(icb0, false /*acc_to_dest*/)));
 }
 
@@ -303,7 +324,7 @@ ALWI void mul_reduce_scalar_chunked_tile(uint32_t icb0, uint32_t icb1, uint32_t 
             // Products reuse DEST slots across chunks; preserve the running
             // accumulator while clearing only the next multiplication's tile.
             MATH((llk_math_mul_reduce_scalar_clear_product_tile<dst_capacity, is_fp32_dest_acc_en>(j)));
-            UNPACK((llk_unpack_AB(icb0, icb1, input_start + j, input_start + j)));
+            detail::mul_reduce_scalar_unpack_tile(icb0, icb1, input_start + j, input_start + j);
             MATH((llk_math_eltwise_mul_reduce_scalar<is_fp32_dest_acc_en, MATH_FIDELITY>(j, icb0)));
         }
 
