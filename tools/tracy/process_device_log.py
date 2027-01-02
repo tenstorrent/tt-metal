@@ -7,6 +7,8 @@
 import inspect
 import json
 import os
+import shutil
+import subprocess
 import sys
 
 import click
@@ -14,7 +16,7 @@ import numpy as np
 import pandas as pd
 import tracy.device_post_proc_config as device_post_proc_config
 from loguru import logger
-from tracy.common import PROFILER_ARTIFACTS_DIR
+from tracy.common import PROFILER_ARTIFACTS_DIR, recreate_folder
 
 SUM_MARKER_ID_START = 3000
 
@@ -801,15 +803,17 @@ def import_log_run_stats(setup=device_post_proc_config.default_setup()):
 
 
 def prepare_output_folder(setup):
-    os.system(
-        f"rm -rf {PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}; mkdir -p {PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}; cp {setup.deviceInputLog} {PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}"
-    )
+    output_folder = f"{PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}"
+    recreate_folder(output_folder)
+    if os.path.isfile(setup.deviceInputLog):
+        shutil.copy(setup.deviceInputLog, output_folder)
 
 
 def generate_artifact_tarball(setup):
-    os.system(
-        f"cd {PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}; tar -czf ../{setup.deviceTarball} .; mv ../{setup.deviceTarball} ."
-    )
+    output_folder = f"{PROFILER_ARTIFACTS_DIR}/{setup.outputFolder}"
+    # Written next to the folder first so that the tarball does not include itself.
+    subprocess.run(["tar", "-czf", f"../{setup.deviceTarball}", "."], cwd=output_folder, check=False)
+    shutil.move(f"{output_folder}/../{setup.deviceTarball}", f"{output_folder}/{setup.deviceTarball}")
 
 
 @click.command()

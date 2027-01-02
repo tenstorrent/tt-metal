@@ -71,5 +71,15 @@ def rm(path):
         shutil.rmtree(path)
 
 
+def recreate_folder(path):
+    # Done in Python: in a shell command a path with a space splits into several paths.
+    if os.path.lexists(path):
+        if os.path.islink(path) or not os.path.isdir(path):
+            os.remove(path)
+        else:
+            shutil.rmtree(path)
+    os.makedirs(path)
+
+
 def clear_profiler_runtime_artifacts():
     rm(PROFILER_ARTIFACTS_DIR)

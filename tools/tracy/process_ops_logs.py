@@ -10,6 +10,7 @@
 import ast
 import os
 import csv
+import shutil
 from pathlib import Path
 import json
 import yaml
@@ -35,6 +36,7 @@ from tracy.common import (
     TRACY_OPS_DATA_FILE_NAME,
     generate_logs_folder,
     generate_reports_folder,
+    recreate_folder,
 )
 from tracy import device_post_proc_config
 from tracy.perf_counter_analysis import (
@@ -1094,9 +1096,9 @@ def get_device_data_generate_report(
         allOpsCSVPath = os.path.join(outFolder, f"{name}.csv")
         perCoreCSVPath = os.path.join(outFolder, f"{perCoreName}.csv")
         logger.info(f"Copying runtime artifacts")
-        os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
+        recreate_folder(outFolder)
         if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
-            os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
+            shutil.copy(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
             write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
             write_noc_counters_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
             write_router_counters_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
@@ -1347,16 +1349,16 @@ def generate_reports(
     allOpsCSVPath = os.path.join(outFolder, f"{name}.csv")
 
     logger.info(f"Copying runtime artifacts")
-    os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
+    recreate_folder(outFolder)
     if os.path.isfile(f"{logFolder / TRACY_FILE_NAME}"):
-        os.system(f"cp {logFolder / TRACY_FILE_NAME} {outFolder}")
+        shutil.copy(logFolder / TRACY_FILE_NAME, outFolder)
     if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
-        os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
+        shutil.copy(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
         write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
         write_noc_counters_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
         write_router_counters_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
     if os.path.isdir(f"{logFolder.parent / 'npe_viz'}"):
-        os.system(f"cp -r {logFolder.parent / 'npe_viz'} {outFolder}")
+        shutil.copytree(logFolder.parent / "npe_viz", os.path.join(outFolder, "npe_viz"), symlinks=True)
 
     logger.info(f"Generating OPs CSV")
     allOpsCSVPath = os.path.join(outFolder, f"{name}.csv")
