@@ -409,7 +409,9 @@ SoftmaxDeviceOperation::SoftmaxProgramFactoryAttentionOptimized::create_program_
             reader_rta_names.push_back("mask_offset");
         }
     }
-    KernelSpec::CompileTimeArgs reader_cta;
+    // The reader zeroes the padding columns of the last tile of each row before the compute masks them.
+    KernelSpec::CompileTimeArgs reader_cta = {
+        {"num_datum_padded", num_datum_padded}, {"tile_hw", tile_height * tile_width}};
     if (use_large_kernel) {
         // The large reader pads in0/fused_attn so each streamed pass ends on the fifo base.
         reader_cta.insert({"dfb_length", dfb_length});

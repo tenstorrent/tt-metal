@@ -22,6 +22,10 @@
 #include "api/compute/eltwise_unary/exp.h"
 #endif
 
+#ifdef PAD_KEEP
+#include "api/compute/mask.h"
+#endif
+
 #ifdef FP32_SFPU_PRE_EXP
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_binary_sfpu.h"
@@ -73,6 +77,18 @@ void sfpu_row_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, Op
     }
 }
 #endif
+
+// Makes the next `tiles` tiles of the resident input shard available and waits for them. With IN0_FROM_DM a
+// data-movement kernel pushes each row once it has zeroed the row's padding; otherwise this kernel posts the rows.
+template <typename DFB>
+ALWI void take_in0_rows(DFB& dfb_in0_obj, std::uint32_t tiles) {
+#ifndef IN0_FROM_DM
+    dfb_in0_obj.reserve_back(tiles);
+    dummy_pack(dfb_in0_obj.get_id());
+    dfb_in0_obj.push_back(tiles);
+#endif
+    dfb_in0_obj.wait_front(tiles);
+}
 
 template <
     std::uint32_t block_w,
@@ -151,9 +167,10 @@ void kernel_main() {
 #endif
     DataflowBuffer dfb_max_scaler_obj(dfb::max_scaler);
     DataflowBuffer dfb_sum_scaler_obj(dfb::sum_scaler);
-    // in0 and out0 are the borrowed input / output shards and this kernel is the only producer and consumer of
-    // each (self-loop). The rows below pop in0 (which also advances to the next row) and push out0, so push
-    // each in0 row before it is read and pop each out0 row after it is written to leave both balanced.
+    // in0 and out0 are the borrowed input / output shards. This kernel is the only producer and consumer of out0
+    // (self-loop), and of in0 too unless IN0_FROM_DM, where a data-movement kernel produces in0. The rows below pop
+    // in0 (which also advances to the next row) and push out0, so each in0 row is pushed before it is read and each
+    // out0 row is popped after it is written, which leaves both balanced.
     DataflowBuffer dfb_in0_obj(dfb::in0);
     DataflowBuffer dfb_recip_sum_exps_obj(dfb::recip_sum_exps);
     DataflowBuffer dfb_out0_obj(dfb::out0);
@@ -210,24 +227,60 @@ void kernel_main() {
     constexpr std::uint32_t sbw =
         pass_subblock_w < compute_kernel_lib::DEST_AUTO_LIMIT ? pass_subblock_w : compute_kernel_lib::DEST_AUTO_LIMIT;
     dfb_max_scaler_obj.wait_front(1);
+#ifdef PAD_KEEP
+    DataflowBuffer dfb_pad_keep_obj(dfb::pad_keep);
+    dfb_pad_keep_obj.wait_front(1);
+#endif
     for (std::uint32_t i = 0; i < block_h; i += shk) {
-        dfb_in0_obj.reserve_back(block_w * shk);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w * shk);
+        take_in0_rows(dfb_in0_obj, block_w * shk);
         dfb_mask_padded_obj.wait_front(1);
-        reconfig_data_format(dfb::in0, dfb::mask_padded);
+#ifdef PAD_KEEP
+        // NaN or inf in the padding would turn the -inf mask below into NaN. Copy each row's last tile, with its padding
+        // zeroed (mask_tile with pad_keep, 0 on the padding), into recip_sum_exps (one tile per row of the pass, unused
+        // until the sum below), and mask the copy.
+        pack_reconfig_data_format(dfb::recip_sum_exps);
+        dfb_recip_sum_exps_obj.reserve_back(shk);
+        for (std::uint32_t j = 0; j < shk; ++j) {
+            tile_regs_acquire();
+            reconfig_data_format_srca(dfb::in0);
+            copy_init(dfb::in0);
+            copy_tile(dfb::in0, j * block_w + block_w_unpadded, 0);
+            reconfig_data_format_srca(dfb::pad_keep);
+            copy_init(dfb::pad_keep);
+            copy_tile(dfb::pad_keep, 0, 1);
+            mask_tile_init();
+            mask_tile(0, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_tile(0, dfb::recip_sum_exps);
+            tile_regs_release();
+        }
+        dfb_recip_sum_exps_obj.push_back(shk);
+        dfb_recip_sum_exps_obj.wait_front(shk);
+        constexpr auto last_tiles = dfb::recip_sum_exps;
+        constexpr std::uint32_t last_tile_stride = 1;
+        constexpr std::uint32_t last_tile_offset = 0;
+#else
+        constexpr auto last_tiles = dfb::in0;
+        constexpr std::uint32_t last_tile_stride = block_w;
+        constexpr std::uint32_t last_tile_offset = block_w_unpadded;
+#endif
+        reconfig_data_format(last_tiles, dfb::mask_padded);
         pack_reconfig_data_format(dfb::x);
-        add_bcast_rows_init(dfb::in0, dfb::mask_padded);
+        add_bcast_rows_init(last_tiles, dfb::mask_padded);
         dfb_x_obj.reserve_back(shk);
         for (std::uint32_t j = 0; j < shk; ++j) {
             tile_regs_acquire();
-            add_tiles_bcast_rows(dfb::in0, dfb::mask_padded, j * block_w + block_w_unpadded, 0, 0);
+            add_tiles_bcast_rows(last_tiles, dfb::mask_padded, j * last_tile_stride + last_tile_offset, 0, 0);
             tile_regs_commit();
             tile_regs_wait();
             pack_tile(0, dfb::x);
             tile_regs_release();
         }
         dfb_x_obj.push_back(shk);
+#ifdef PAD_KEEP
+        dfb_recip_sum_exps_obj.pop_front(shk);
+#endif
         dfb_x_obj.wait_front(shk);
         reconfig_data_format(dfb::in0, dfb::max_scaler);
         pack_reconfig_data_format(dfb::max);
@@ -363,10 +416,7 @@ void kernel_main() {
     DataflowBuffer& dfb_src_obj = dfb_in0_obj;
 #endif
     for (std::uint32_t i = 0; i < block_h; i++) {
-        dfb_in0_obj.reserve_back(block_w);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w);
-        dfb_in0_obj.wait_front(block_w);
+        take_in0_rows(dfb_in0_obj, block_w);
 #if defined(FUSED_SCALE_MASK) || defined(MASK_PADDED_DATA) || !defined(NUMERIC_STABLE)
 #ifdef FUSED_SCALE_MASK
         dfb_fused_scale_obj.wait_front(1);
@@ -493,11 +543,9 @@ void kernel_main() {
 #else
     for (std::uint32_t i = 0; i < block_h; i++) {
 #ifndef ARCH_QUASAR
-        // The in0 row is already resident in L1; advance the DFB to make it available (Quasar posted the
-        // whole shard once above). dummy_pack is a no-op on WH/BH.
-        dfb_in0_obj.reserve_back(block_w);
-        dummy_pack(dfb::in0);
-        dfb_in0_obj.push_back(block_w);
+        // The in0 row is already resident in L1; make it available (Quasar posted the whole shard once above).
+        // dummy_pack is a no-op on WH/BH.
+        take_in0_rows(dfb_in0_obj, block_w);
 #endif
 #ifdef FUSED_SCALE_MASK
 #ifdef ARCH_QUASAR
@@ -761,5 +809,8 @@ void kernel_main() {
 #ifdef MASK_PADDED_DATA
     // The padding mask is a single tile re-waited on the last tile of every row; pop it once here.
     dfb_mask_padded_obj.pop_front(1);
+#endif
+#ifdef PAD_KEEP
+    dfb_pad_keep_obj.pop_front(1);
 #endif
 }
