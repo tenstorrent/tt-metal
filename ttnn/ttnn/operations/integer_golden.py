@@ -120,7 +120,10 @@ def logical(input_tensor_a, input_tensor_b, torch_function):
     import torch
 
     lhs = _to_wide(input_tensor_a) != 0
-    rhs = _to_wide(input_tensor_b) != 0 if torch.is_tensor(input_tensor_b) else input_tensor_b != 0
+    if torch.is_tensor(input_tensor_b):
+        rhs = _to_wide(input_tensor_b) != 0
+    else:
+        rhs = torch.tensor(_to_unsigned_scalar(input_tensor_b, input_tensor_a.dtype) != 0, dtype=torch.bool)
     return torch_function(lhs, rhs)
 
 
