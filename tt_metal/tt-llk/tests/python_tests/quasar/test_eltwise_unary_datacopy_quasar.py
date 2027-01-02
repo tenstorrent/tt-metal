@@ -32,6 +32,7 @@ from helpers.param_config import (
     runtime,
     select_perf_tile_sizes,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
@@ -40,6 +41,8 @@ from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
     DEST_SYNC,
+    IN_TILE_DIMS,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     LOOP_FACTOR,
     NUM_BLOCKS,
     NUM_FACES,
@@ -162,7 +165,7 @@ def generate_eltwise_unary_datacopy_combinations(
                                         runtime(dimensions),
                                         dest_sync,
                                         runtime(dest_index),
-                                        runtime(tile_dims),
+                                        tile_dims if is_perf else runtime(tile_dims),
                                     )
                                 )
 
@@ -324,7 +327,22 @@ def test_eltwise_unary_datacopy_quasar(
             ),
             DEST_SYNC(dest_sync),
             COPY_BLOCK(copy_block),
-        ],
+        ]
+        + (
+            [
+                compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+                compile_only(
+                    IN_TILE_DIMS(
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                        tile_shape.tile_dims[0],
+                        tile_shape.tile_dims[1],
+                    )
+                ),
+            ]
+            if is_perf
+            else []
+        ),
         "runtimes": [
             TILE_COUNT(tile_cnt_A),
             NUM_FACES(num_faces),
