@@ -11,6 +11,8 @@ the ranks unbound, or with ``--rank-cpu-binding cores`` fails before any rank ru
 
 from __future__ import annotations
 
+import functools
+import importlib
 import os
 import re
 import subprocess
@@ -35,6 +37,18 @@ MIN_CORES_PER_RANK = 2
 PROBE_LINE = re.compile(r"rank-cpu-affinity rank=(\d+) allowed=(\S+) threads=(\w+) ran_on=(\S+)")
 
 pytestmark = pytest.mark.skipif(not PROBE.is_file(), reason=f"needs the {PROBE.name} build target")
+
+
+@functools.cache
+def on_open_mpi_4() -> bool:
+    """Whether tt-run launches with Open MPI 4.x, which ignores --bind-to none with a rankfile: tt-run binds the ranks
+    by default there and refuses to run them unbound."""
+    ttrun = importlib.import_module("ttnn.distributed.ttrun")
+    version = ttrun._get_openmpi_runtime_version(ttrun.get_mpi_launcher())
+    return version is not None and version < (5, 0)
+
+
+UNBOUND_FAILS_ON_OPEN_MPI_4 = "ignores --bind-to none"
 
 
 def parse_cpus(text: str) -> set[int]:
@@ -121,10 +135,14 @@ def assert_unbound(allowed: list[set[int]], output: str) -> None:
     assert "Running the ranks unbound" in output
 
 
+# Ranks run unbound unless asked, so the tests of the binding ask for it.
+BIND = ("--rank-cpu-binding", "auto")
+
+
 @pytest.mark.parametrize("setup", [SPLIT_T3K, DUAL_HOST], ids=["one_phase1_process", "two_phase1_processes"])
 def test_ranks_get_their_own_cores(setup):
     cores = usable_cores()
-    allowed, output = run_ranks(setup)
+    allowed, output = run_ranks(setup, *BIND)
     if len(cores) < RANKS * MIN_CORES_PER_RANK:
         assert_unbound(allowed, output)
     else:
@@ -136,14 +154,14 @@ def test_excluded_cpus_are_left_out():
     cores = usable_cores(excluded)
     if len(cores) < RANKS * MIN_CORES_PER_RANK:
         pytest.skip("too few cores to split after the exclusion")
-    allowed, _ = run_ranks(DUAL_HOST, "--rank-cpu-exclude", ",".join(map(str, sorted(excluded))))
+    allowed, _ = run_ranks(DUAL_HOST, *BIND, "--rank-cpu-exclude", ",".join(map(str, sorted(excluded))))
     assert_split(allowed, cores)
 
 
 @pytest.mark.parametrize("binding", ["auto", "cores"])
 def test_too_few_cores_after_the_exclusion(binding):
     """Keeping one core fewer than the ranks need leaves a rank short, and the Phase 1 log names the host. auto warns
-    and runs the ranks unbound; cores fails before any rank runs."""
+    and runs the ranks unbound, or on Open MPI 4.x fails; cores fails before any rank runs."""
     cores = sorted(usable_cores(), key=min)
     kept = RANKS * MIN_CORES_PER_RANK - 1
     if len(cores) <= kept:
@@ -152,6 +170,8 @@ def test_too_few_cores_after_the_exclusion(binding):
     args = ("--rank-cpu-binding", binding, "--rank-cpu-exclude", excluded)
     if binding == "cores":
         output = assert_fails("could not give every rank", DUAL_HOST, *args)
+    elif on_open_mpi_4():
+        output = assert_fails(UNBOUND_FAILS_ON_OPEN_MPI_4, DUAL_HOST, *args)
     else:
         allowed, output = run_ranks(DUAL_HOST, *args)
         assert_unbound(allowed, output)
@@ -166,15 +186,26 @@ def test_launcher_affinity_does_not_limit_the_ranks():
     if len(cores) == len(pinned):
         pytest.skip("this host has no cores beyond the ones the launcher would be pinned to")
     cpus = ",".join(map(str, sorted(cpu for core in pinned for cpu in core)))
-    allowed, _ = run_ranks(DUAL_HOST, prefix=("taskset", "-c", cpus))
+    allowed, _ = run_ranks(DUAL_HOST, *BIND, prefix=("taskset", "-c", cpus))
     assert_split(allowed, set(cores))
 
 
 def test_excluding_a_cpu_the_host_lacks_fails():
     missing = max(os.sched_getaffinity(0)) + 4096
-    assert_fails("does not have", DUAL_HOST, "--rank-cpu-exclude", str(missing))
+    assert_fails("does not have", DUAL_HOST, *BIND, "--rank-cpu-exclude", str(missing))
 
 
-def test_binding_none_leaves_ranks_unbound():
-    allowed, _ = run_ranks(DUAL_HOST, "--rank-cpu-binding", "none")
-    assert all(cpus == os.sched_getaffinity(0) for cpus in allowed)
+@pytest.mark.parametrize("ttrun_args", [(), ("--rank-cpu-binding", "none")], ids=["default", "none"])
+def test_ranks_run_unbound_unless_asked(ttrun_args):
+    """Open MPI 5 runs the ranks unbound. Open MPI 4.x binds them by default and refuses an explicit none."""
+    if on_open_mpi_4() and ttrun_args:
+        assert_fails(UNBOUND_FAILS_ON_OPEN_MPI_4, DUAL_HOST, *ttrun_args)
+        return
+    allowed, _ = run_ranks(DUAL_HOST, *ttrun_args)
+    if on_open_mpi_4():
+        cores = usable_cores()
+        if len(cores) < RANKS * MIN_CORES_PER_RANK:
+            pytest.skip("too few cores to split")
+        assert_split(allowed, cores)
+    else:
+        assert all(cpus == os.sched_getaffinity(0) for cpus in allowed)

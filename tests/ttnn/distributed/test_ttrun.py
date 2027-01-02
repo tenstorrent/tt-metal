@@ -689,22 +689,26 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "binding, new_mode, mpi_args, numa, expected, warns",
         [
-            (None, True, [], "", "auto", False),
+            (None, True, [], "", "none", False),
+            ("auto", True, [], "", "auto", False),
             ("cores", True, [], "", "cores", False),
-            (None, True, ["--oversubscribe"], "", "none", True),
+            ("auto", True, ["--oversubscribe"], "", "none", True),
             ("auto", True, ["--bind-to", "core"], "", "none", True),
-            (None, True, [], "1", "none", True),
+            ("auto", True, [], "1", "none", True),
+            (None, True, ["--oversubscribe"], "1", "none", False),
             (None, False, [], "", None, False),
             ("auto", False, [], "", None, False),
             ("none", True, ["--oversubscribe", "--bind-to", "core"], "1", "none", False),
             ("none", False, [], "", "none", False),
         ],
         ids=[
-            "new_mode_binds",
+            "new_mode_unbound_by_default",
+            "auto_binds",
             "cores",
             "auto_oversubscribe",
             "auto_bind_to",
             "auto_numa_affinity",
+            "default_ignores_overrides",
             "rank_binding_run",
             "auto_rank_binding_run",
             "opted_out",
@@ -718,16 +722,49 @@ class TestRankCpuBinding:
         assert fake_logger.warning.called is warns
 
     @pytest.mark.parametrize(
+        "binding, version, expected",
+        [
+            (None, (4, 1), "auto"),
+            (None, (5, 0), "none"),
+            (None, None, "none"),
+            ("none", (4, 1), "none"),
+        ],
+        ids=["ompi4_binds_by_default", "ompi5_unbound", "unknown_unbound", "ompi4_opted_out"],
+    )
+    def test_resolve_binding_open_mpi_version(self, monkeypatch, binding, version, expected):
+        """Open MPI 4.x ignores --bind-to none with a rankfile and pins each rank to one core: it defaults to auto."""
+        monkeypatch.setenv("TT_METAL_NUMA_BASED_AFFINITY", "")
+        assert ttrun_module.resolve_rank_cpu_binding(binding, None, [], True, open_mpi_version=version) == expected
+
+    @pytest.mark.parametrize("version", [(4, 1), (5, 0), None], ids=["ompi4", "ompi5", "unknown"])
+    def test_unbound_rankfile_launch_fails_on_open_mpi_4(self, version):
+        """Open MPI 4.x would pin each rank to one core instead of running it unbound, so tt-run refuses."""
+        if version == (4, 1):
+            with pytest.raises(click.ClickException, match="Open MPI 4.1 ignores --bind-to none"):
+                ttrun_module.require_unbound_rankfile_support(version)
+        else:
+            ttrun_module.require_unbound_rankfile_support(version)
+
+    @pytest.mark.parametrize(
         "binding, exclude, new_mode, mpi_args, numa, message",
         [
             ("cores", None, False, [], "", "needs --mesh-graph-descriptor"),
             (None, "1,2", False, [], "", "needs --mesh-graph-descriptor"),
-            ("none", "1,2", True, [], "", "no effect with --rank-cpu-binding none"),
+            ("none", "1,2", True, [], "", "needs --rank-cpu-binding auto or cores"),
+            (None, "1,2", True, [], "", "needs --rank-cpu-binding auto or cores"),
             ("cores", None, True, ["--bind-to", "core"], "", "--bind-to in --mpi-args would override"),
             ("cores", None, True, ["--oversubscribe"], "", "--oversubscribe in --mpi-args would override"),
             ("cores", "1,2", True, [], "1", "TT_METAL_NUMA_BASED_AFFINITY=1"),
         ],
-        ids=["cores_without_phase1", "exclude_without_phase1", "exclude_opted_out", "bind_to", "oversubscribe", "numa"],
+        ids=[
+            "cores_without_phase1",
+            "exclude_without_phase1",
+            "exclude_opted_out",
+            "exclude_by_default",
+            "bind_to",
+            "oversubscribe",
+            "numa",
+        ],
     )
     def test_resolve_binding_errors(
         self, monkeypatch, expect_error, binding, exclude, new_mode, mpi_args, numa, message
@@ -807,11 +844,12 @@ class TestRankCpuBinding:
     @pytest.mark.parametrize(
         "ttrun_args, phase1_args",
         [
-            ([], []),
-            (["--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
+            ([], ["--no-cpu-binding"]),
+            (["--rank-cpu-binding", "auto"], []),
+            (["--rank-cpu-binding", "auto", "--rank-cpu-exclude", "1,2"], ["--cpu-exclude", "1,2"]),
             (["--rank-cpu-binding", "none"], ["--no-cpu-binding"]),
         ],
-        ids=["auto", "exclude", "opted_out"],
+        ids=["default_unbound", "auto", "exclude", "opted_out"],
     )
     def test_phase1_gets_the_cpu_args_of_the_mode(self, runner, temp_dir, ttrun_args, phase1_args):
         """Unbound ranks need no cores, so Phase 1 leaves them out and cannot fail over a host it has none for."""
@@ -899,6 +937,30 @@ class TestLegacyFlow:
         assert "tt-run-rank --stop-grace 6 --" in result.output
         assert "-x TT_RUN_STOP_GRACE_S" not in result.output
         assert "TT_RUN_STOP_GRACE_S" not in ttrun_module.LaunchedJob.launch_env(["mpirun"])
+
+    @pytest.mark.parametrize("ttrun_args, unbound", [([], False), (["--rank-cpu-binding", "none"], True)])
+    def test_legacy_flow_keeps_its_own_binding_unless_told(
+        self, runner, sample_rank_binding_yaml, temp_dir, ttrun_args, unbound
+    ):
+        """A --rank-binding run's own rankfile binds its ranks: tt-run adds --bind-to none only when asked to."""
+        rankfile = temp_dir / "rankfile"
+        rankfile.write_text("rank 0=localhost slot=0\nrank 1=localhost slot=1\n")
+        with patch.object(ttrun_module, "print_command") as printed:
+            result = runner.invoke(
+                main,
+                [
+                    "--rank-binding",
+                    str(sample_rank_binding_yaml),
+                    *ttrun_args,
+                    "--mpi-args",
+                    f"--rankfile {rankfile}",
+                    "--dry-run",
+                    "echo",
+                ],
+            )
+        assert result.exit_code == 0, result.output
+        cmd = printed.call_args_list[-1].args[0]
+        assert (("--bind-to", "none") in list(zip(cmd, cmd[1:]))) is unbound
 
     def test_legacy_flow_single_process_works(self, runner, temp_dir):
         """Test legacy flow with single process works (multihost args are safe for single-process)."""
@@ -1454,8 +1516,11 @@ class TestNewModeFlow:
         monkeypatch.setattr(ttrun_module, "ORIGINAL_CWD", temp_dir)
         mgd_path = temp_dir / "mesh.textproto"
         mgd_path.write_bytes(b"mgd-for-cache-test")
-        cache_id = compute_phase1_cache_id(mgd_path, sorted(["node1", "node2"]), None)
-        run_dir = temp_dir / "generated" / "ttrun" / cache_id
+        # Ranks run unbound by default, so Phase 1 runs with --no-cpu-binding, which is part of the cache key.
+        fingerprint = compute_phase1_cache_fingerprint_full(
+            mgd_path, sorted(["node1", "node2"]), None, rank_cpu_args=["--no-cpu-binding"]
+        )
+        run_dir = temp_dir / "generated" / "ttrun" / fingerprint[:PHASE1_CACHE_ID_HEX_LEN]
         run_dir.mkdir(parents=True)
         mesh_graph_file = temp_dir / "mesh_graph.yaml"
         mesh_graph_file.touch()
@@ -1467,9 +1532,7 @@ class TestNewModeFlow:
         with open(run_dir / "rank_bindings.yaml", "w") as f:
             yaml.dump(rank_bindings_content, f)
         (run_dir / "rankfile").write_text("rank 0=node1 slot=0\n")
-        write_phase1_cache_key_file(
-            run_dir, compute_phase1_cache_fingerprint_full(mgd_path, sorted(["node1", "node2"]), None)
-        )
+        write_phase1_cache_key_file(run_dir, fingerprint)
 
         with (
             patch.object(ttrun_module, "run_phase1_generate_rank_bindings") as mock_p1,

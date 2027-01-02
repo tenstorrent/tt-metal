@@ -3,16 +3,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <thread>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
@@ -136,6 +143,39 @@ TEST(ThreadPoolTest, ParallelForUsesWorkers) {
     EXPECT_LT(on_caller, static_cast<int64_t>(ran_on.size()));
 }
 
+// A pool sized by thread count, like the profiler's, has no device per worker: its workers spread over the
+// allowed CPUs, one each, instead of crowding into the first devices' CPU blocks.
+TEST(ThreadPoolTest, ThreadCountPoolSpreadsWorkers) {
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    ASSERT_EQ(sched_getaffinity(0, sizeof(allowed), &allowed), 0);
+    const uint32_t num_threads = std::min<uint32_t>(4, CPU_COUNT(&allowed));
+    auto thread_pool = create_device_bound_thread_pool(DEFAULT_CONTEXT_ID, num_threads);
+    std::vector<std::vector<uint32_t>> worker_cpus(num_threads);
+    for (uint32_t worker = 0; worker < num_threads; worker++) {
+        thread_pool->enqueue(
+            [&worker_cpus, worker]() {
+                cpu_set_t mask;
+                CPU_ZERO(&mask);
+                sched_getaffinity(0, sizeof(mask), &mask);
+                for (uint32_t cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+                    if (CPU_ISSET(cpu, &mask)) {
+                        worker_cpus[worker].push_back(cpu);
+                    }
+                }
+            },
+            worker);
+    }
+    thread_pool->wait();
+    std::vector<uint32_t> cpus;
+    for (const auto& worker : worker_cpus) {
+        ASSERT_EQ(worker.size(), 1u);
+        cpus.push_back(worker.front());
+    }
+    std::sort(cpus.begin(), cpus.end());
+    EXPECT_EQ(std::unique(cpus.begin(), cpus.end()), cpus.end());
+}
+
 // Worker placement over explicit per-node CPU lists, as thread_binding::pick_cpu sees them.
 struct ExplicitTopology {
     std::vector<std::vector<uint32_t>> node_cpus;
@@ -202,6 +242,116 @@ TEST(ThreadPoolTest, PickCpuRestartsAfterAllPoolsDestroyed) {
 TEST(ThreadPoolTest, PickCpuFallbackAfterNodePicks) {
     ExplicitTopology placement{.node_cpus = {{0, 1, 2, 3}, {4, 5, 6, 7}, {0, 1, 2, 3, 4, 5, 6, 7}}};
     EXPECT_EQ(distinct(placement.place({0, 0, 1, 1, 2, 2, 2, 2})), 8);
+}
+
+// Devices are numbered per NUMA node in PCIe order; a device with no known node gets no slot.
+TEST(ThreadPoolTest, DeviceSlotsPerNumaNode) {
+    const auto slots = thread_binding::device_slots(
+        {{"0000:01:00.0", 0},
+         {"0000:02:00.0", 1},
+         {"0000:03:00.0", 0},
+         {"0000:04:00.0", 1},
+         {"0000:05:00.0", -1},
+         {"0000:a1:00.0", 0}});
+    EXPECT_FALSE(slots.contains("0000:05:00.0"));
+    for (const auto& [device, slot, count] : std::vector<std::tuple<std::string, size_t, size_t>>{
+             {"0000:01:00.0", 0, 3},
+             {"0000:03:00.0", 1, 3},
+             {"0000:a1:00.0", 2, 3},
+             {"0000:02:00.0", 0, 2},
+             {"0000:04:00.0", 1, 2}}) {
+        EXPECT_EQ(slots.at(device).slot, slot) << "device " << device;
+        EXPECT_EQ(slots.at(device).num_slots, count) << "device " << device;
+    }
+}
+
+// A node's CPUs split into equal blocks in device order, and wrap when there are more devices than CPUs.
+TEST(ThreadPoolTest, DeviceCpuBlock) {
+    const std::vector<uint32_t> cpus = {10, 11, 12, 13, 14, 15, 16, 17, 18};
+    EXPECT_EQ(thread_binding::device_cpu_block(cpus, 0, 4), (std::vector<uint32_t>{10, 11}));
+    EXPECT_EQ(thread_binding::device_cpu_block(cpus, 3, 4), (std::vector<uint32_t>{16, 17}));
+    EXPECT_EQ(thread_binding::device_cpu_block({0, 1}, 3, 4), (std::vector<uint32_t>{1}));
+}
+
+// A host's PCI devices in sysfs: each is a directory with a numa_node file, and the Tenstorrent driver adds a
+// tenstorrent directory to the devices it manages.
+class FakePciDevices {
+public:
+    FakePciDevices() :
+        dir_(
+            std::filesystem::temp_directory_path() /
+            ("tt_thread_pool_pci_" + std::to_string(getpid()) + "_" + std::to_string(next_id_++))) {
+        std::filesystem::create_directories(dir_);
+    }
+    ~FakePciDevices() {
+        std::error_code error;
+        std::filesystem::remove_all(dir_, error);
+    }
+    FakePciDevices(const FakePciDevices&) = delete;
+    FakePciDevices& operator=(const FakePciDevices&) = delete;
+
+    void add(const std::string& address, int numa_node, bool tenstorrent = true) {
+        std::filesystem::create_directories(dir_ / address);
+        std::ofstream(dir_ / address / "numa_node") << numa_node << "\n";
+        if (tenstorrent) {
+            std::filesystem::create_directories(dir_ / address / "tenstorrent");
+        }
+    }
+    const std::filesystem::path& dir() const { return dir_; }
+
+private:
+    static inline int next_id_ = 0;
+    std::filesystem::path dir_;
+};
+
+// Only devices the Tenstorrent driver manages count, and a one-node host's unknown nodes become node 0.
+TEST(ThreadPoolTest, HostPcieDevicesFromSysfs) {
+    FakePciDevices pci;
+    pci.add("0000:01:00.0", 0);
+    pci.add("0000:02:00.0", -1);
+    pci.add("0000:03:00.0", 0, /*tenstorrent=*/false);
+    EXPECT_EQ(
+        thread_binding::host_pcie_device_numa_nodes(pci.dir(), /*one_numa_node=*/false),
+        (std::map<std::string, int>{{"0000:01:00.0", 0}, {"0000:02:00.0", -1}}));
+    EXPECT_EQ(
+        thread_binding::host_pcie_device_numa_nodes(pci.dir(), /*one_numa_node=*/true),
+        (std::map<std::string, int>{{"0000:01:00.0", 0}, {"0000:02:00.0", 0}}));
+}
+
+// Two processes on one host, each with a read and a write pool over only its own two devices, as MPI ranks under
+// TT_VISIBLE_DEVICES or in containers that map only their own devices: every worker of every pool lands on its own
+// CPU, in its device's block on the device's node. Each process builds its slots from the host's sysfs, which lists
+// every device whichever ones the process may open.
+TEST(ThreadPoolTest, DeviceBlocksKeepProcessesApart) {
+    const std::vector<std::vector<uint32_t>> node_cpus = {{0, 1, 2, 3, 4, 5, 6, 7}, {8, 9, 10, 11, 12, 13, 14, 15}};
+    FakePciDevices pci;
+    pci.add("0000:01:00.0", 0);
+    pci.add("0000:41:00.0", 0);
+    pci.add("0000:81:00.0", 1);
+    pci.add("0000:c1:00.0", 1);
+    std::vector<uint32_t> all;
+    for (const std::vector<std::string>& process_devices :
+         {std::vector<std::string>{"0000:01:00.0", "0000:81:00.0"},
+          std::vector<std::string>{"0000:41:00.0", "0000:c1:00.0"}}) {
+        const auto slots = thread_binding::device_slots(thread_binding::host_pcie_device_numa_nodes(pci.dir(), false));
+        // Each process counts only its own workers, as cpu_placement() does.
+        std::unordered_map<uint32_t, uint32_t> workers_per_cpu;
+        for (int pool_index = 0; pool_index < 2; pool_index++) {
+            std::vector<uint32_t> pool;
+            for (const std::string& device : process_devices) {
+                const auto& slot = slots.at(device);
+                const auto block =
+                    thread_binding::device_cpu_block(node_cpus[slot.numa_node], slot.slot, slot.num_slots);
+                size_t next = 0;
+                const uint32_t cpu = thread_binding::pick_cpu(block, pool, workers_per_cpu, next);
+                EXPECT_NE(std::find(block.begin(), block.end(), cpu), block.end()) << "device " << device;
+                pool.push_back(cpu);
+            }
+            all.insert(all.end(), pool.begin(), pool.end());
+        }
+    }
+    EXPECT_EQ(all.size(), 8);
+    EXPECT_EQ(distinct(all), 8);
 }
 
 TEST(ThreadPoolTest, ParallelForOneWorkerRunsOnCaller) {
