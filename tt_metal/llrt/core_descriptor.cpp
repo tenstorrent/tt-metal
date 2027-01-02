@@ -67,11 +67,14 @@ inline std::string get_core_descriptor_file(
                 case tt::ARCH::WORMHOLE_B0: return core_desc_dir + "wormhole_b0_versim_1x1_arch.yaml";
                 case tt::ARCH::BLACKHOLE: return core_desc_dir + "blackhole_simulation_1x2_arch.yaml";
                 case tt::ARCH::QUASAR:
-                    // Small Quasar sims: x_size=1 -> 1x3, x_size=2 -> 2x3
+                    // Small Quasar sims: x_size=1 -> 1x3, x_size=2 -> 2x3, or 2x4 when the grid is four rows tall
                     if (grid_size.x >= 2) {
-                        return core_desc_dir + (quasar_tensix_dispatch_fd
-                                                    ? "quasar_simulation_2x3_arch_tensix_dispatch.yaml"
-                                                    : "quasar_simulation_2x3_arch.yaml");
+                        // Tensix dispatch has no 2x4 layout: it keeps the single worker row of 2x3.
+                        if (quasar_tensix_dispatch_fd) {
+                            return core_desc_dir + "quasar_simulation_2x3_arch_tensix_dispatch.yaml";
+                        }
+                        return core_desc_dir + (grid_size.y == 4 ? "quasar_simulation_2x4_arch.yaml"
+                                                                 : "quasar_simulation_2x3_arch.yaml");
                     }
                     return core_desc_dir + "quasar_simulation_1x3_arch.yaml";
             };
