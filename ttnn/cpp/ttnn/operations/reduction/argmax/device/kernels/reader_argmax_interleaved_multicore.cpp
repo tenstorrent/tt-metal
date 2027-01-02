@@ -394,9 +394,13 @@ void kernel_main() {
             start_sem.set(k + 1);
 
             if constexpr (num_cores > 1) {
-                if (k > 0) {
-                    start_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
-                        noc, start_core_x0, start_core_y0, end_core_x0, end_core_y0, num_cores0);
+                // A group of one core is the reduce core alone: start_sem.set() above already wrote it, and a
+                // multicast to a rectangle that holds only the sender is not supported (see #69018).
+                if constexpr (num_cores0 > 1) {
+                    if (k > 0) {
+                        start_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
+                            noc, start_core_x0, start_core_y0, end_core_x0, end_core_y0, num_cores0);
+                    }
                 }
 
                 if (num_cores1 > 0) {
@@ -555,8 +559,10 @@ void kernel_main() {
         done_sem.set(0);
         start_sem.set(0);
         if constexpr (num_cores > 1) {
-            start_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
-                noc, start_core_x0, start_core_y0, end_core_x0, end_core_y0, num_cores0);
+            if constexpr (num_cores0 > 1) {
+                start_sem.set_multicast<NocOptions::MCAST_INCL_SRC>(
+                    noc, start_core_x0, start_core_y0, end_core_x0, end_core_y0, num_cores0);
+            }
             if (num_cores1 > 0) {
                 start_sem.set_multicast(noc, start_core_x1, start_core_y1, end_core_x1, end_core_y1, num_cores1);
             }
