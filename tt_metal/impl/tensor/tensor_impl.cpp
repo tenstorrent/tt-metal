@@ -333,6 +333,32 @@ std::vector<T> decode_tensor_data(ttsl::Span<const T> physical_data, const Tenso
         physical_data.size(),
         physical_shape);
 
+    const auto& logical_2d_shape = tensor_spec.logical_2d_shape();
+    const auto& logical_shape = tensor_spec.logical_shape();
+    if (tensor_spec.layout() == Layout::TILE &&
+        tensor_spec.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED && logical_shape.rank() >= 2 &&
+        logical_shape[-2] == 1 && logical_shape[-1] == physical_shape.width() && logical_2d_shape.height() == 1 &&
+        logical_2d_shape.width() == physical_shape.width() && logical_shape.volume() == physical_shape.width() &&
+        physical_shape.height() == constants::TILE_HEIGHT && physical_shape.width() % constants::TILE_WIDTH == 0) {
+        const auto& tile = tensor_spec.tile();
+        if (tile.get_tile_shape() == std::array<uint32_t, 2>{constants::TILE_HEIGHT, constants::TILE_WIDTH} &&
+            tile.get_face_shape() == std::array<uint32_t, 2>{constants::FACE_HEIGHT, constants::FACE_WIDTH} &&
+            !tile.get_transpose_within_face() && !tile.get_transpose_of_faces()) {
+            // Each tile contributes exactly one row: the first row in its two upper faces.
+            // Append those disjoint spans in column order. No output element exists until
+            // it is copied from the input, and none of the physical padding is read.
+            std::vector<T> row;
+            row.reserve(physical_shape.width());
+            for (size_t offset = 0; offset < physical_data.size(); offset += constants::TILE_HW) {
+                auto first_face = physical_data.begin() + offset;
+                auto second_face = first_face + constants::FACE_HW;
+                row.insert(row.end(), first_face, first_face + constants::FACE_WIDTH);
+                row.insert(row.end(), second_face, second_face + constants::FACE_WIDTH);
+            }
+            return row;
+        }
+    }
+
     // If needed, convert physical data to row major physical data.
     // `row_major_physical_data_span` stores span unconditionally (cheap), while `row_major_physical_data` stores the
     // converted vector only when needed (expensive).
@@ -348,14 +374,13 @@ std::vector<T> decode_tensor_data(ttsl::Span<const T> physical_data, const Tenso
     // Same pattern as the above - `logical_data` is non empty only when the conversion to logical data was performed.
     std::vector<T> logical_data;
     ttsl::Span<const T> logical_data_span;
-    if (const auto& logical_2d_shape = tensor_spec.logical_2d_shape(); logical_2d_shape != physical_shape) {
+    if (logical_2d_shape != physical_shape) {
         logical_data = CMAKE_UNIQUE_NAMESPACE::convert_to_logical_data(row_major_physical_data_span, tensor_spec);
         logical_data_span = ttsl::make_const_span(logical_data);
     } else {
         logical_data_span = row_major_physical_data_span;
     }
 
-    const auto& logical_shape = tensor_spec.logical_shape();
     TT_FATAL(
         logical_data_span.size() == logical_shape.volume(),
         "Logical data size {} should be same as volume indicated by logical shape {}",
