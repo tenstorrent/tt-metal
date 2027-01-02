@@ -32,7 +32,7 @@ void bind_sort_operation(nb::module_& mod) {
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): Specifies the memory configuration for the output tensor. Defaults to `None`.
-            out (Tuple[ttnn.Tensor, ttnn.Tensor], optional): Preallocated output tensors for the sorted values and indices. Defaults to `None`. The index tensor must be UINT32 for FLOAT32 and UINT16 inputs, and UINT16 or UINT32 for BFLOAT16 inputs. A UINT16 index tensor needs a sort dimension of at most 65536 elements.
+            out (Tuple[ttnn.Tensor, ttnn.Tensor], optional): Preallocated output tensors for the sorted values and indices. Defaults to `None`. The index tensor must be UINT32 or INT32 for FLOAT32 and UINT16 inputs, and UINT16, UINT32 or INT32 for BFLOAT16 inputs. INT32 is accepted only here: without `out`, indices are UINT16 or UINT32. A UINT16 index tensor needs a sort dimension of at most 65536 elements.
 
         Returns:
             List[ttnn.Tensor]: A list containing two tensors: The first tensor contains the sorted values, the second tensor contains the indices of the original elements in the sorted order.
@@ -60,7 +60,7 @@ void bind_sort_operation(nb::module_& mod) {
 
                 * - Dtypes
                   - Layouts
-                * - UINT16, UINT32
+                * - UINT16, UINT32, INT32
                   - TILE, ROW_MAJOR
 
             Input values must not be NaN, so replace or mask NaNs before sorting. ``torch.sort``, by contrast, sorts NaN

@@ -1285,3 +1285,38 @@ def test_embedding_bf8_tile_weight_rejects_bf8_row_major_output(device, expect_e
     weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Can only typecast output embeddings when producing TILE_LAYOUT output"):
         ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat8_b)
+
+
+@pytest.mark.parametrize(
+    "indices_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["rm_indices", "tile_indices"]
+)
+@pytest.mark.parametrize("output_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["rm_output", "tile_output"])
+@pytest.mark.parametrize("embeddings_type", ["generic", "padded", "binary", "runtime_rows"])
+def test_embedding_int32_indices(device, indices_layout, output_layout, embeddings_type):
+    """INT32 indices, torch's index dtype, give the rows that UINT32 ones do (#40693)."""
+    if embeddings_type == "runtime_rows" and output_layout != ttnn.TILE_LAYOUT:
+        pytest.skip("runtime_rows applies to a TILE output")
+    torch.manual_seed(0)
+    rows = 2 if embeddings_type == "binary" else 70000
+    torch_indices = torch.randint(0, rows, (3, 64), dtype=torch.int32)
+    torch_indices[0, 0], torch_indices[-1, -1] = 0, rows - 1
+    torch_weights = torch.randn(rows, 64).bfloat16()
+    weights = ttnn.from_torch(torch_weights, device=device)
+    kwargs = {
+        "generic": {},
+        "padded": {"padding_idx": int(torch_indices[1, 1])},
+        "binary": {"embeddings_type": ttnn.EmbeddingsType.BINARY},
+        "runtime_rows": {"runtime_rows": True},
+    }[embeddings_type]
+    expected = torch.nn.functional.embedding(torch_indices, torch_weights)
+    for dtype in (ttnn.int32, ttnn.uint32):
+        indices = ttnn.from_torch(torch_indices, dtype=dtype, layout=indices_layout, device=device)
+        output = ttnn.embedding(indices, weights, layout=output_layout, **kwargs)
+        assert_equal(expected, ttnn.to_torch(output))
+
+
+def test_embedding_rejects_other_index_dtypes(device, expect_error):
+    indices = ttnn.from_torch(torch.zeros((1, 32), dtype=torch.int32), dtype=ttnn.uint16, device=device)
+    weights = ttnn.from_torch(torch.zeros(4, 32).bfloat16(), device=device)
+    with expect_error(RuntimeError, "Input must be UINT32, INT32 or BFLOAT16"):
+        ttnn.embedding(indices, weights)

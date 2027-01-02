@@ -22,7 +22,7 @@ void py_module(nb::module_& mod) {
         Retrieves word embeddings using input_tensor. The input_tensor is a list of indices, and the embedding matrix, and the output is the corresponding word embeddings.
 
         Args:
-            input_tensor (ttnn.Tensor): the input indices tensor.
+            input_tensor (ttnn.Tensor): the input indices tensor, UINT32, INT32 or BFLOAT16. Indices must be from 0 to the number of rows of :attr:`weight` minus 1; negative ones are not supported.
             weight (ttnn.Tensor): the embeddings tensor that corresponds to the indices tensor.
 
         Keyword args:

@@ -15,6 +15,13 @@
 namespace ttml::ops {
 
 autograd::TensorPtr embedding_op(const autograd::TensorPtr& tensor, const autograd::TensorPtr& weight) {
+    // ttnn::embedding also takes INT32 ids, but ttnn::embedding_bw doesn't, so reject them before the forward pass.
+    const auto ids_dtype = tensor->get_value().dtype();
+    TT_FATAL(
+        ids_dtype == ttnn::DataType::UINT32 || ids_dtype == ttnn::DataType::BFLOAT16,
+        "Embedding token ids must be UINT32 or BFLOAT16, got {}",
+        ids_dtype);
+
     // prepare for embedding
     auto weight_tensor = weight->get_value();
     weight_tensor = ttnn::untilize(weight_tensor);

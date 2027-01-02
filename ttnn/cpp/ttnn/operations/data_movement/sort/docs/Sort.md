@@ -80,7 +80,7 @@ Both `ROW_MAJOR` and `COL_MAJOR` shard orientations are accepted.
 
 - `values` and `indices` may have any supported layout, memory config, and
   the `values` dtype must match the input dtype (kernel-level constraint);
-  the `indices` dtype must be `UINT16` or `UINT32`.
+  the `indices` dtype must be `UINT16`, `UINT32` or `INT32`.
 - The two preallocated tensors may have **different** layouts and memory
   configs from each other and from the input.
 - If the buffer changes during the composite-layer conversions, the user's
