@@ -63,13 +63,13 @@ class TtnnGridSampleCrossBEVAttention:
         self._aw_w, self._aw_b = _prep_linear(ref.attention_weights, device)
         self._op_w, self._op_b = _prep_linear(ref.output_proj, device)
 
-    def _value_proj(self, bev_feature: torch.Tensor):
+    def project_bev(self, bev_feature: torch.Tensor):
         """value_proj conv+relu on device → ROW_MAJOR (B,H,W,256) ready for grid_sample."""
         B, C, H, W = bev_feature.shape
         x_nhwc = bev_feature.permute(0, 2, 3, 1).contiguous().reshape(1, 1, B * H * W, C).to(torch.bfloat16)
         xt = ttnn.from_torch(x_nhwc, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self._device)
-        # Reassign self._vp_w/_b to the device-prepared weights so each per-step
-        # value_proj reuses them (trace-safe; no host re-upload of the conv weights).
+        # Reassign self._vp_w/_b to the device-prepared weights so later
+        # calls reuse them (trace-safe; no host re-upload of the conv weights).
         out, Ho, Wo, self._vp_w, self._vp_b = _ttnn_conv2d(
             self._device, xt, self._vp_w, self._vp_b, B, H, W, C, self._vp_cout, 3, 1, 1, activation=_RELU_ACT
         )
@@ -79,10 +79,10 @@ class TtnnGridSampleCrossBEVAttention:
         return ttnn.reshape(out, (B, Ho, Wo, self._vp_cout))
 
     def _dev(self, q_tt, traj_points: torch.Tensor, bev_feature: torch.Tensor, spatial_shape):
-        """Device-in/device-out core: ``q_tt`` is a device (B,K,D) tile tensor and the
-        result stays on device (no to_torch).  ``traj_points``/``bev_feature`` are the
-        per-step torch loop inputs (grid coords + BEV map); only the grid normalisation
-        and the value_proj input crossing are on host, as in ``__call__``."""
+        return self.sample_projected(q_tt, traj_points, self.project_bev(bev_feature))
+
+    def sample_projected(self, q_tt, traj_points: torch.Tensor, value_nhwc):
+        """Sample a prepared BEV map at the current trajectory points."""
         ref = self._ref
         bs, num_queries, num_points, _ = traj_points.shape
 
@@ -93,7 +93,6 @@ class TtnnGridSampleCrossBEVAttention:
         norm = norm[..., [1, 0]]  # swap x↔y
         grid = norm.view(bs, num_queries, num_points, 2).contiguous()
 
-        value_nhwc = self._value_proj(bev_feature)  # ROW_MAJOR (B,H,W,256)
         g_tt = ttnn.from_torch(grid, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self._device)
         sampled = ttnn.grid_sample(value_nhwc, g_tt)  # (B,K,T,256) ROW_MAJOR
 

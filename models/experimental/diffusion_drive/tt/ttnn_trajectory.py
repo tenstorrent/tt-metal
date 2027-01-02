@@ -268,9 +268,9 @@ class _TtnnDiffDecoderLayer:
 
     Reuses the weights of the Stage-3.5 drop-ins already installed on the layer;
     ``traj_feature`` stays on device across cross-BEV → cross-agent → cross-ego →
-    FFN → FiLM → task heads.  Only the per-step torch loop inputs (``traj_points``,
-    ``bev_feature``) and the small (B,K,T,3) reg/cls outputs cross the host — and
-    the reg post-step (+noisy, tanh-heading) is the documented scalar glue.
+    FFN → FiLM → task heads. The BEV map has already been projected for this
+    layer. Trajectory points and the small regression and classification
+    outputs cross the host at each step.
     """
 
     def __init__(self, layer) -> None:
@@ -284,12 +284,12 @@ class _TtnnDiffDecoderLayer:
         self._d = layer.ffn._d
         self._ts = layer.task_decoder._ts
 
-    def __call__(self, traj_feature, traj_points, bev_feature, spatial_shape, agents_kv, ego_kv, time_tt):
+    def __call__(self, traj_feature, traj_points, projected_bev, agents_kv, ego_kv, time_tt):
         bs, K, _ = traj_feature.shape
         A, E = int(agents_kv.shape[1]), int(ego_kv.shape[1])
 
         tf = ttnn.from_torch(traj_feature.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=self._d)
-        tf = self._cross_bev._dev(tf, traj_points, bev_feature, spatial_shape)
+        tf = self._cross_bev.sample_projected(tf, traj_points, projected_bev)
         tf = self._norm1._dev(ttnn.add(tf, self._cross_agent(tf, agents_kv, bs, K, A)))
         tf = self._norm2._dev(ttnn.add(tf, self._cross_ego(tf, ego_kv, bs, K, E)))
         tf = self._norm3._dev(self._ffn._dev(tf))
@@ -318,6 +318,10 @@ class TtnnDiffDecoder(nn.Module):
         self._layers = [_TtnnDiffDecoderLayer(l) for l in ref_decoder.layers]
         self._d = ref_decoder.layers[0].ffn._d
 
+    def prepare_bev(self, bev_feature: torch.Tensor):
+        """Project the fixed BEV map once for each decoder layer."""
+        return tuple(layer._cross_bev.project_bev(bev_feature) for layer in self._layers)
+
     def forward(
         self,
         traj_feature,
@@ -329,14 +333,15 @@ class TtnnDiffDecoder(nn.Module):
         time_embed,
         status_encoding,
     ):
+        projected_bev = self.prepare_bev(bev_feature) if isinstance(bev_feature, torch.Tensor) else bev_feature
         agents_kv = ttnn.from_torch(agents_query.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=self._d)
         ego_kv = ttnn.from_torch(ego_query.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=self._d)
         time_tt = ttnn.from_torch(time_embed.to(torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=self._d)
 
         traj_points = noisy_traj_points
         reg_list, cls_list = [], []
-        for layer in self._layers:
-            reg, cls = layer(traj_feature, traj_points, bev_feature, bev_spatial_shape, agents_kv, ego_kv, time_tt)
+        for layer, layer_bev in zip(self._layers, projected_bev, strict=True):
+            reg, cls = layer(traj_feature, traj_points, layer_bev, agents_kv, ego_kv, time_tt)
             reg_list.append(reg)
             cls_list.append(cls)
             traj_points = reg[..., :2].clone().detach()
