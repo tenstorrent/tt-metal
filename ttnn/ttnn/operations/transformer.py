@@ -139,21 +139,29 @@ ttnn.attach_golden_function(ttnn.transformer.concatenate_heads, golden_function=
 ttnn.attach_golden_function(ttnn.experimental.concatenate_heads, golden_function=_golden_function)
 
 
-def _golden_function(x, cos_cached, sin_cached, token_idx, **_):
+def _golden_function(x, cos_cached, sin_cached, token_index=None, token_idx=None, **_):
     import torch
+
+    if token_index is None:
+        token_index = token_idx
 
     def rotate_half(x):
         x1 = x[..., : x.shape[-1] // 2]
         x2 = x[..., x.shape[-1] // 2 :]
         return torch.cat((-x2, x1), dim=-1)
 
-    def apply_rotary_pos_emb(x, cos_cached, sin_cached, token_idx=0):
-        cos = cos_cached[:, :, token_idx : token_idx + 1, ...]
-        sin = sin_cached[:, :, token_idx : token_idx + 1, ...]
+    def apply_rotary_pos_emb(x, cos_cached, sin_cached, token_index=None):
+        if token_index is None:
+            seq_len = x.shape[-2]
+            cos = cos_cached[:, :, :seq_len, ...]
+            sin = sin_cached[:, :, :seq_len, ...]
+        else:
+            cos = cos_cached[:, :, token_index : token_index + 1, ...]
+            sin = sin_cached[:, :, token_index : token_index + 1, ...]
         x_embed = (x * cos) + (rotate_half(x) * sin)
         return x_embed
 
-    pt_out = apply_rotary_pos_emb(x, cos_cached, sin_cached, token_idx)
+    pt_out = apply_rotary_pos_emb(x, cos_cached, sin_cached, token_index)
     return pt_out
 
 
