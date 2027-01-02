@@ -29,17 +29,17 @@ void kernel_main() {
     // page N -> page N. 0 for row-major, which needs the row/col re-strider below.
     constexpr uint32_t page_to_page = get_arg(args::page_to_page);
 
-    const uint32_t num_shards = get_arg(args::num_shards);
     const uint32_t shard_id_stride = get_arg(args::shard_id_stride);
 
     const uint32_t first_shard_id = get_arg(args::first_shard_id);
+    const uint32_t end_shard_id = get_arg(args::end_shard_id);
 
     auto accessor_src = TensorAccessor(tensor::input);
     auto accessor_dst = TensorAccessor(tensor::output);
 
     Noc noc;
 
-    for (uint32_t shard_id = first_shard_id; shard_id < num_shards; shard_id += shard_id_stride) {
+    for (uint32_t shard_id = first_shard_id; shard_id < end_shard_id; shard_id += shard_id_stride) {
         if constexpr (is_reader) {
             auto shard_pages = accessor_src.shard_pages(shard_id);
             if constexpr (page_to_page) {

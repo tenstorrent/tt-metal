@@ -24,6 +24,8 @@ def run_nd_reshard_test(
     dtype=ttnn.bfloat16,
     input_buffer_type=ttnn.BufferType.L1,
     output_buffer_type=ttnn.BufferType.L1,
+    input_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
+    output_strategy=ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D,
 ):
     def create_full_grid(device, buffer_type):
         if buffer_type == ttnn.BufferType.DRAM:
@@ -47,10 +49,12 @@ def run_nd_reshard_test(
             output_grid = create_full_grid(device, output_buffer_type)
 
     input_memory_config = ttnn.MemoryConfig(
-        input_buffer_type, ttnn.NdShardSpec(ttnn.Shape(input_shard_shape), input_grid, input_shard_orientation)
+        input_buffer_type,
+        ttnn.NdShardSpec(ttnn.Shape(input_shard_shape), input_grid, input_shard_orientation, input_strategy),
     )
     output_memory_config = ttnn.MemoryConfig(
-        output_buffer_type, ttnn.NdShardSpec(ttnn.Shape(output_shard_shape), output_grid, output_shard_orientation)
+        output_buffer_type,
+        ttnn.NdShardSpec(ttnn.Shape(output_shard_shape), output_grid, output_shard_orientation, output_strategy),
     )
 
     # Create appropriate torch tensor based on dtype
@@ -766,4 +770,163 @@ def test_DRAM_nd_reshard(
         passing3, output3 = comp_pcc(torch_tensor, expected_resharded_tensor)
     assert passing3, output3
     assert passing2, output2
+    assert passing, output
+
+
+# CONTIGUOUS_1D keeps shards [i * k, (i + 1) * k) on core i; every case below has k >= 2 shards per core.
+@pytest.mark.parametrize(
+    "input_shape, layout, shard_shape, grid, dtype",
+    [
+        (
+            [2, 3, 96, 160],
+            ttnn.TILE_LAYOUT,
+            (1, 2, 64, 64),
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 2))]),
+            ttnn.bfloat16,
+        ),
+        (
+            [5, 130, 165],
+            ttnn.TILE_LAYOUT,
+            (2, 64, 64),
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 0))]),
+            ttnn.uint32,
+        ),
+        (
+            [3, 5, 9, 48],
+            ttnn.ROW_MAJOR_LAYOUT,
+            (2, 2, 4, 16),
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(2, 1))]),
+            ttnn.uint32,
+        ),
+        (
+            [4, 7, 64],
+            ttnn.ROW_MAJOR_LAYOUT,
+            (1, 4, 32),
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))]),
+            ttnn.bfloat16,
+        ),
+    ],
+)
+@pytest.mark.parametrize("shard_orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
+@pytest.mark.parametrize("direction", ["contiguous_l1_to_l1", "contiguous_l1_to_dram", "dram_to_contiguous_l1"])
+def test_nd_reshard_contiguous_1d(device, input_shape, layout, shard_shape, grid, dtype, shard_orientation, direction):
+    torch.manual_seed(1)
+    l1, dram = ttnn.BufferType.L1, ttnn.BufferType.DRAM
+    contiguous = ttnn.ShardDistributionStrategy.CONTIGUOUS_1D
+    if direction == "contiguous_l1_to_l1":
+        placement = dict(input_grid=grid, input_buffer_type=l1, output_buffer_type=l1, input_strategy=contiguous)
+    elif direction == "contiguous_l1_to_dram":
+        placement = dict(input_grid=grid, input_buffer_type=l1, output_buffer_type=dram, input_strategy=contiguous)
+    else:
+        placement = dict(output_grid=grid, input_buffer_type=dram, output_buffer_type=l1, output_strategy=contiguous)
+    torch_tensor, torch_tensor_after_round_trip, expected_resharded_tensor = run_nd_reshard_test(
+        device,
+        input_shape,
+        layout,
+        shard_shape,
+        shard_orientation,
+        shard_shape,
+        shard_orientation,
+        dtype=dtype,
+        **placement,
+    )
+    passing, output = comp_equal(torch_tensor, expected_resharded_tensor)
+    assert passing, output
+    passing, output = comp_equal(torch_tensor, torch_tensor_after_round_trip)
+    assert passing, output
+
+
+# ttnn.pad with zero padding passes its input to to_memory_config: here 12 CONTIGUOUS_1D shards on 4 cores (k = 3).
+def test_nd_reshard_contiguous_1d_zero_pad(device):
+    torch.manual_seed(1)
+    torch_tensor = torch.randn([1, 2, 96, 128]).bfloat16()
+    shard_shape = ttnn.Shape([1, 1, 32, 64])
+    input_memory_config = ttnn.MemoryConfig(
+        ttnn.BufferType.L1,
+        ttnn.NdShardSpec(
+            shard_shape,
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))]),
+            ttnn.ShardOrientation.ROW_MAJOR,
+            ttnn.ShardDistributionStrategy.CONTIGUOUS_1D,
+        ),
+    )
+    output_memory_config = ttnn.MemoryConfig(
+        ttnn.BufferType.L1,
+        ttnn.NdShardSpec(
+            shard_shape,
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 2))]),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    tt_tensor = ttnn.from_torch(
+        torch_tensor, dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT, memory_config=input_memory_config
+    )
+    tt_tensor_padded = ttnn.pad(
+        tt_tensor, padding=((0, 0), (0, 0), (0, 0), (0, 0)), value=0.0, memory_config=output_memory_config
+    )
+    passing, output = comp_equal(torch_tensor, ttnn.to_torch(tt_tensor_padded))
+    assert passing, output
+
+
+# Row-major pages that are L1-aligned but not DRAM-aligned: 16 B and 48 B, and 32 B on Blackhole.
+@pytest.mark.parametrize(
+    "input_shape, shard_shape, dtype",
+    [
+        ([3, 5, 24], (2, 2, 8), ttnn.bfloat16),
+        ([3, 5, 7, 72], (2, 2, 3, 24), ttnn.bfloat16),
+        ([4, 5, 48], (3, 2, 16), ttnn.uint8),
+        ([3, 5, 48], (2, 2, 8), ttnn.uint32),
+    ],
+)
+def test_nd_reshard_l1_to_dram_unaligned_page(device, input_shape, shard_shape, dtype):
+    torch.manual_seed(1)
+    torch_tensor, torch_tensor_after_round_trip, expected_resharded_tensor = run_nd_reshard_test(
+        device,
+        input_shape,
+        ttnn.ROW_MAJOR_LAYOUT,
+        shard_shape,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        shard_shape,
+        ttnn.ShardOrientation.ROW_MAJOR,
+        dtype=dtype,
+        input_buffer_type=ttnn.BufferType.L1,
+        output_buffer_type=ttnn.BufferType.DRAM,
+    )
+    passing, output = comp_equal(torch_tensor, expected_resharded_tensor)
+    assert passing, output
+    passing, output = comp_equal(torch_tensor, torch_tensor_after_round_trip)
+    assert passing, output
+
+
+# Legacy BLOCK_SHARDED L1 to WIDTH_SHARDED DRAM takes the same L1 -> DRAM path; its 16 B rows are not DRAM-aligned.
+def test_nd_reshard_block_l1_to_width_dram_unaligned_page(device):
+    torch.manual_seed(1)
+    torch_tensor = torch.randn([1, 1, 64, 32]).bfloat16()
+    input_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 1))]),
+            [32, 8],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    output_memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.DRAM,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))]),
+            [64, 8],
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+    tt_tensor = ttnn.from_torch(
+        torch_tensor,
+        dtype=ttnn.bfloat16,
+        device=device,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=input_memory_config,
+    )
+    tt_tensor_resharded = ttnn.reshard(tt_tensor, output_memory_config)
+    passing, output = comp_equal(torch_tensor, ttnn.to_torch(tt_tensor_resharded))
     assert passing, output

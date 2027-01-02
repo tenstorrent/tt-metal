@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/data_movement/sharded/reshard/device/nd_reshard_program_factory_copy_local.hpp"
 
+#include <algorithm>
 #include <filesystem>
 #include <numeric>
 
@@ -41,19 +42,26 @@ ttnn::device_operation::ProgramArtifacts NdReshardCopyLocalShardFactory<local_is
 
     // Choose buffer and aligned page size based on local_is_input flag
     auto* local_buffer = local_is_input ? input_buffer : output_buffer;
+    auto* other_buffer = local_is_input ? output_buffer : input_buffer;
     const uint32_t aligned_page_size = static_cast<uint32_t>(local_buffer->aligned_page_size());
-    const uint32_t other_aligned_page_size =
-        static_cast<uint32_t>(local_is_input ? output_buffer->aligned_page_size() : input_buffer->aligned_page_size());
+    // The kernel splits byte offsets into the other tensor's page ids, so it needs that page without DRAM padding.
+    const uint32_t other_page_size = static_cast<uint32_t>(other_buffer->page_size());
 
     // This implementation assumes that input and output grids are the same.
-    auto cores_vec = local_buffer->buffer_distribution_spec()->cores_with_data();
+    const auto& local_distribution_spec = local_buffer->buffer_distribution_spec().value();
+    auto cores_vec = local_distribution_spec.cores_with_data();
     auto grid = CoreRangeSet(cores_vec);
 
-    uint32_t num_shards = static_cast<uint32_t>(local_buffer->buffer_distribution_spec()->num_shards());
+    uint32_t num_shards = static_cast<uint32_t>(local_distribution_spec.num_shards());
+    const uint32_t num_cores_with_data = static_cast<uint32_t>(local_distribution_spec.num_cores_with_data());
 
-    // num cores with data * 2 because we have two kernels
-    uint32_t shard_id_stride =
-        static_cast<uint32_t>(local_buffer->buffer_distribution_spec()->num_cores_with_data()) * 2u;
+    // The kernels copy only shards stored on their own core: ROUND_ROBIN_1D keeps shard s on core s % num_cores, and
+    // GRID_2D follows the same rule over its grid; CONTIGUOUS_1D keeps shards [i * k, (i + 1) * k) on core i (see
+    // iterate_over_shards()).
+    const bool contiguous_placement =
+        local_distribution_spec.shard_distribution_strategy() == ShardDistributionStrategy::CONTIGUOUS_1D;
+    const uint32_t shards_per_core = contiguous_placement ? num_shards / std::max(num_cores_with_data, 1u) : 1u;
+    const uint32_t shard_id_stride = contiguous_placement ? 2u : num_cores_with_data * 2u;
 
     // Prepare compile time arguments
     auto logical_size = input.logical_shape();
@@ -102,7 +110,7 @@ ttnn::device_operation::ProgramArtifacts NdReshardCopyLocalShardFactory<local_is
 
     const KernelSpec::CompileTimeArgs compile_time_args = {
         {"src_page_size", aligned_page_size},
-        {"dst_page_size", other_aligned_page_size},
+        {"dst_page_size", other_page_size},
         {"is_reader", static_cast<uint32_t>(local_is_input)},
         {"logical_width", logical_width},
         {"src_width", source_width},
@@ -144,8 +152,8 @@ ttnn::device_operation::ProgramArtifacts NdReshardCopyLocalShardFactory<local_is
             .tensor_bindings = tensor_bindings,
             .compile_time_args = compile_time_args,
             .runtime_arg_schema =
-                {.runtime_arg_names = {"first_shard_id"},
-                 .common_runtime_arg_names = {"num_shards", "shard_id_stride"}},
+                {.runtime_arg_names = {"first_shard_id", "end_shard_id"},
+                 .common_runtime_arg_names = {"shard_id_stride"}},
             .hw_config = std::move(hw_config),
         };
     };
@@ -170,21 +178,22 @@ ttnn::device_operation::ProgramArtifacts NdReshardCopyLocalShardFactory<local_is
     // ProgramRunArgs (mutable)
     // ------------------------------------------------------------------
     KernelRunArgs brisc_run_args{
-        .kernel = KernelSpecName{kCLBriscKernel},
-        .common_runtime_arg_values = {{"num_shards", num_shards}, {"shard_id_stride", shard_id_stride}}};
+        .kernel = KernelSpecName{kCLBriscKernel}, .common_runtime_arg_values = {{"shard_id_stride", shard_id_stride}}};
     KernelRunArgs ncrisc_run_args{
-        .kernel = KernelSpecName{kCLNcriscKernel},
-        .common_runtime_arg_values = {{"num_shards", num_shards}, {"shard_id_stride", shard_id_stride}}};
+        .kernel = KernelSpecName{kCLNcriscKernel}, .common_runtime_arg_values = {{"shard_id_stride", shard_id_stride}}};
 
-    // Per-core unique runtime args: [first_shard_id]
-    // brisc copies shards [0, num_data_cores*2, num_data_cores*4, num_data_cores*6, ...]
-    // ncrisc copies shards [num_data_cores, num_data_cores*3, num_data_cores*5, num_data_cores*7, ...]
-    uint32_t start_shard_id = 0;
-    for (const auto& core : cores_vec) {
-        AddRuntimeArgsForNode(brisc_run_args.runtime_arg_values, core, {{"first_shard_id", start_shard_id}});
+    // Per-core unique runtime args: [first_shard_id, end_shard_id]; brisc and ncrisc take alternate shards of the core.
+    for (uint32_t i = 0; i < cores_vec.size(); ++i) {
+        const uint32_t first_shard_id = contiguous_placement ? i * shards_per_core : i;
+        const uint32_t end_shard_id = contiguous_placement ? first_shard_id + shards_per_core : num_shards;
         AddRuntimeArgsForNode(
-            ncrisc_run_args.runtime_arg_values, core, {{"first_shard_id", start_shard_id + shard_id_stride / 2}});
-        ++start_shard_id;
+            brisc_run_args.runtime_arg_values,
+            cores_vec[i],
+            {{"first_shard_id", first_shard_id}, {"end_shard_id", end_shard_id}});
+        AddRuntimeArgsForNode(
+            ncrisc_run_args.runtime_arg_values,
+            cores_vec[i],
+            {{"first_shard_id", first_shard_id + shard_id_stride / 2}, {"end_shard_id", end_shard_id}});
     }
 
     ProgramRunArgs run_params;
