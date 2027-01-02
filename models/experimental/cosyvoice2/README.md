@@ -115,7 +115,7 @@ $REF $S/prepare_inputs.py --extension --out-dir $COSYVOICE2_INPUTS
 a timing table. `--stream` streams them instead, after warming the streaming set too.
 
 ```bash
-pip install -r models/experimental/cosyvoice2/requirements.txt   # once, into python_env
+uv pip install -r models/experimental/cosyvoice2/requirements.txt   # once, into python_env
 python models/experimental/cosyvoice2/demo/demo.py --inputs $COSYVOICE2_INPUTS --out <run dir>
 ```
 
