@@ -29,16 +29,15 @@ harness drives it end to end instead of three terminals.
 Rank bindings and producer manifests are shared and model-agnostic; the only model-specific file is the one
 in your own package. Swapping models means swapping the model manifest, not editing the other two.
 
-Precedence differs by process. **Runner** (under `tt-run`): `global_env` > model manifest > code default. A
-shell-exported `PREFILL_*` is *not* an override, because `tt-run` forwards only `TT_`, `ARCH_`, `WH_`,
-`TTNN_`, `DEEPSEEK_` and `MESH_` prefixed variables (`ENV_PASSTHROUGH_PREFIXES` in
-`ttnn/ttnn/distributed/ttrun.py`). **Producer** (an ordinary process): CLI flag > exported env > manifest
+Precedence differs by process. **Runner** (under `tt-run`): `global_env` > exported `PREFILL_*` > model
+manifest > code default. `tt-run` forwards every `PREFILL_*` variable in the launching shell to all ranks
+(`ENV_PASSTHROUGH_PREFIXES` in `ttnn/ttnn/distributed/ttrun.py`). **Producer** (an ordinary process): CLI flag > exported env > manifest
 `env:` block > manifest typed block.
 
-That forwarding rule is the reason the harness generates `<run_dir>/prefill_topology.yaml` rather than
-exporting variables: a `PREFILL_*` set in the shell never reaches the runner, so `pd_producer.prefill_env`
-must be merged into the rank binding's `global_env` instead. It is also why Gates 0 and 1 below run the
-runner as a **bare python process** — exported `PREFILL_*` works there because `tt-run` is not in the path.
+The harness generates `<run_dir>/prefill_topology.yaml` rather than exporting variables: it merges
+`pd_producer.prefill_env` into the rank binding's `global_env`, which wins over anything exported in the
+shell. Gates 0 and 1 below run the runner as a **bare python process**, where exported `PREFILL_*` also wins
+over the model manifest.
 
 ---
 
