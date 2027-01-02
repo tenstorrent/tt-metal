@@ -985,6 +985,24 @@ class SFPU_INPUT_OFFSET(TemplateParameter):
 
 
 @dataclass
+class SFPU_OUT_OF_PLACE(TemplateParameter):
+    """Run the binary op once per Dest block, out of place (sources/sfpu_binary_test.cpp).
+
+    It writes tile 2 of the block and reads its operands *left* and *right* tiles away from it.
+    """
+
+    left: int
+    right: int
+
+    def convert_to_cpp(self) -> str:
+        return (
+            "#define SFPU_OUT_OF_PLACE\n"
+            f"#define SFPU_OUT_OF_PLACE_LEFT ({self.left})\n"
+            f"#define SFPU_OUT_OF_PLACE_RIGHT ({self.right})"
+        )
+
+
+@dataclass
 class SFPU_POLYGAMMA_ORDER(TemplateParameter):
     """Order n for polygamma, emitted as the (n, scale) fp32 bit patterns ttnn passes.
 

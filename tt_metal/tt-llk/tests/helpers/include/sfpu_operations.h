@@ -101,7 +101,6 @@
 #include "llk_sfpu/ckernel_sfpu_rsqrt.h"
 #include "llk_sfpu/ckernel_sfpu_rsub_int32.h"
 #include "llk_sfpu/ckernel_sfpu_selu.h"
-#include "llk_sfpu/ckernel_sfpu_shift.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid_appx.h"
 #include "llk_sfpu/ckernel_sfpu_sign.h"
@@ -139,6 +138,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/binary_shift.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -1962,13 +1962,9 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(add1, init_add_top_row);
     }
-    else if constexpr (BINOP == BinaryOp::RSHFT || BINOP == BinaryOp::LOGICAL_RSHFT)
+    else if constexpr (BINOP == BinaryOp::RSHFT || BINOP == BinaryOp::LSHFT || BINOP == BinaryOp::LOGICAL_RSHFT)
     {
-        SFPU_BINARY_INIT(right_shift);
-    }
-    else if constexpr (BINOP == BinaryOp::LSHFT)
-    {
-        SFPU_BINARY_INIT(left_shift);
+        llk::sfpu::BinaryShift::init();
     }
     else if constexpr (
         BINOP == BinaryOp::LT || BINOP == BinaryOp::GT || BINOP == BinaryOp::LE || BINOP == BinaryOp::GE || BINOP == BinaryOp::EQ || BINOP == BinaryOp::NE)
@@ -2405,47 +2401,20 @@ void call_binary_sfpu_operation(
                 vector_mode);
         }
     }
-    else if constexpr (BINOP == BinaryOp::RSHFT)
+    else if constexpr (BINOP == BinaryOp::RSHFT || BINOP == BinaryOp::LSHFT || BINOP == BinaryOp::LOGICAL_RSHFT)
     {
-        // INT32, not INT32_2S_COMP, to match binary_shift.h: native Int32 tiles hold 2's complement
-        // in Dst, so the shift operates on the bits directly. INT32_2S_COMP would ask for a
-        // sign-magnitude conversion that no Blackhole caller wants and that the load/store mode
-        // does not perform there anyway. Drive these ops with twos_complement=True.
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_right_shift,
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
-    }
-    else if constexpr (BINOP == BinaryOp::LSHFT)
-    {
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_binary_left_shift,
-            // See the RSHFT branch above for why this is INT32 rather than INT32_2S_COMP.
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
-    }
-    else if constexpr (BINOP == BinaryOp::LOGICAL_RSHFT)
-    {
-        SFPU_BINARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            calculate_logical_right_shift,
-            // See the RSHFT branch above for why this is INT32 rather than INT32_2S_COMP.
-            (APPROXIMATION_MODE, PER_FACE_ITERATIONS, ckernel::InstrModLoadStore::INT32, false),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_out,
-            vector_mode);
+        // The format picks the load/store layout, and the clamped right shift on UInt32, as in binary_shift.h. Int32
+        // tiles hold 2's complement in Dst: drive them with twos_complement=True.
+        constexpr llk::sfpu::BinaryShiftMode mode = (BINOP == BinaryOp::LSHFT)   ? llk::sfpu::BinaryShiftMode::Left
+                                                    : (BINOP == BinaryOp::RSHFT) ? llk::sfpu::BinaryShiftMode::Right
+                                                                                 : llk::sfpu::BinaryShiftMode::LogicalRight;
+        llk::sfpu::detail::with_legacy_shape<PER_FACE_ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::BinaryShift::execute<mode, static_cast<DataFormat>(MATH_FORMAT), DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index_out, dst_index_in0, dst_index_in1);
+            });
     }
     else if constexpr (BINOP == BinaryOp::ADD_TOP_ROW)
     {

@@ -5,9 +5,18 @@
 #pragma once
 
 #include "api/compute/common_globals.h"
+#ifdef ARCH_QUASAR
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_shift.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
+#endif
+#else
+// Every TRISC: the out-of-place binary shift signatures name PaddingAgnostic and TensorShape.
+#include "sfpu/padding.h"
+#include "tensor_shape.h"
+#ifdef TRISC_MATH
+#include "sfpu/macro/binary_shift.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -38,6 +47,7 @@ namespace ckernel {
 // clang-format on
 template <DataFormat data_format>
 ALWI void binary_left_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+#ifdef ARCH_QUASAR
     static_assert(
         data_format == DataFormat::Int32 || is_uint32_format(data_format) || data_format == DataFormat::UInt16,
         "Unsupported data format for left shift. Supported data formats are: Int32, UInt32, UInt16");
@@ -52,6 +62,11 @@ ALWI void binary_left_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) 
         idst1,
         odst,
         VectorMode::RC)));
+#else
+    MATH((llk::sfpu::BinaryShift::
+              execute<llk::sfpu::BinaryShiftMode::Left, data_format, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  odst, idst0, idst1)));
+#endif
 }
 
 // clang-format off
@@ -83,6 +98,7 @@ ALWI void binary_left_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) 
 // clang-format on
 template <DataFormat data_format>
 ALWI void binary_right_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+#ifdef ARCH_QUASAR
     static_assert(
         data_format == DataFormat::Int32 || is_uint32_format(data_format) || data_format == DataFormat::UInt16,
         "Unsupported data format for right shift. Supported data formats are: Int32, UInt32, UInt16");
@@ -111,6 +127,11 @@ ALWI void binary_right_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
             odst,
             VectorMode::RC)));
     }
+#else
+    MATH((llk::sfpu::BinaryShift::
+              execute<llk::sfpu::BinaryShiftMode::Right, data_format, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  odst, idst0, idst1)));
+#endif
 }
 
 // clang-format off
@@ -140,6 +161,7 @@ ALWI void binary_right_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst)
 // clang-format on
 template <DataFormat data_format>
 ALWI void binary_logical_right_shift_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
+#ifdef ARCH_QUASAR
     static_assert(
         data_format == DataFormat::Int32 || is_uint32_format(data_format) || data_format == DataFormat::UInt16,
         "Unsupported data format for logical right shift. Supported data formats are: Int32, UInt32, UInt16");
@@ -154,11 +176,109 @@ ALWI void binary_logical_right_shift_tile(uint32_t idst0, uint32_t idst1, uint32
         idst1,
         odst,
         VectorMode::RC)));
+#else
+    MATH((llk::sfpu::BinaryShift::
+              execute<llk::sfpu::BinaryShiftMode::LogicalRight, data_format, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  odst, idst0, idst1)));
+#endif
 }
+
+#ifndef ARCH_QUASAR
+// The overloads below spell their parameters std::uint32_t. Each one takes three 32-bit integers, as the legacy call
+// of the same name does, and the docs build (Breathe) tells two overloads apart only by how their parameter types are
+// written.
+// clang-format off
+/**
+ * Performs element-wise computation of output = left << right on the region *shape* of the tiles in DST register.
+ * A shift amount < 0 or >= 32 produces 0. Out of place; any of the three indices may be the same tile.
+ * The output index comes first, unlike binary_left_shift_tile<format>(idst0, idst1, odst), which takes it last.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                               | Type            | Valid Range                                    | Required |
+ * |------------|---------|-----------------------------------------------------------|-----------------|------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
+ * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | left    | The index of the tile in DST REG of the values to shift   | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | right   | The index of the tile in DST REG of the shift amounts     | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void binary_left_shift_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+    MATH((llk::sfpu::BinaryShift::execute<llk::sfpu::BinaryShiftMode::Left, format, DST_SYNC_MODE, shape, padding>(
+        output, left, right)));
+}
+
+// clang-format off
+/**
+ * Performs element-wise computation of output = left >> right on the region *shape* of the tiles in DST register.
+ * Int32 uses an arithmetic shift, UInt32 and UInt16 a logical one. For UInt32 a shift amount < 0 or >= 32 shifts by
+ * 31; for Int32 and UInt16 it produces 0. Out of place; any of the three indices may be the same tile.
+ * The output index comes first, unlike binary_right_shift_tile<format>(idst0, idst1, odst), which takes it last.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                               | Type            | Valid Range                                    | Required |
+ * |------------|---------|-----------------------------------------------------------|-----------------|------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
+ * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | left    | The index of the tile in DST REG of the values to shift   | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | right   | The index of the tile in DST REG of the shift amounts     | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void binary_right_shift_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+    MATH((llk::sfpu::BinaryShift::execute<llk::sfpu::BinaryShiftMode::Right, format, DST_SYNC_MODE, shape, padding>(
+        output, left, right)));
+}
+
+// clang-format off
+/**
+ * Performs element-wise computation of output = left >> right, logical, on the region *shape* of the tiles in DST
+ * register: vacated high bits are filled with zeros. A shift amount < 0 or >= 32 produces 0. Out of place; any of the
+ * three indices may be the same tile.
+ * The output index comes first, unlike binary_logical_right_shift_tile<format>(idst0, idst1, odst), which takes it
+ * last.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                               | Type            | Valid Range                                    | Required |
+ * |------------|---------|-----------------------------------------------------------|-----------------|------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16             | True     |
+ * | Template   | format  | The format DST holds                                      | DataFormat      | Int32, UInt32 or UInt16                        | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                            | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | left    | The index of the tile in DST REG of the values to shift   | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ * | Function   | right   | The index of the tile in DST REG of the shift amounts     | uint32_t        | Must be less than the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <TensorShape shape, DataFormat format, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void binary_logical_right_shift_tile(std::uint32_t output, std::uint32_t left, std::uint32_t right) {
+    MATH((llk::sfpu::BinaryShift::
+              execute<llk::sfpu::BinaryShiftMode::LogicalRight, format, DST_SYNC_MODE, shape, padding>(
+                  output, left, right)));
+}
+#endif
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void binary_shift_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
+ALWI void binary_shift_tile_init() {
+#ifdef ARCH_QUASAR
+    MATH((SFPU_BINARY_INIT(unused)));
+#else
+    MATH((llk::sfpu::BinaryShift::init()));
+#endif
+}
 
 }  // namespace ckernel

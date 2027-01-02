@@ -169,7 +169,7 @@ inline void load_face_data(std::uint32_t upper_face_addr, std::uint32_t lower_fa
  * (tenstorrent/tt-metal#57509).
  *
  * A bare arithmetic right shift would be wrong here, even though Blackhole's SFPSHFT has one
- * (sfpi::ShiftMode::Arithmetic, used by ckernel_sfpu_shift.h): it rounds toward negative infinity
+ * (sfpi::ShiftMode::Arithmetic, used by sfpu/macro/binary_shift.h): it rounds toward negative infinity
  * where the golden truncates toward zero (-33/32 is -1, not -2). So the signed case shifts the
  * magnitude logically and then restores the sign. Unsigned data has no sign to restore and is a
  * bare logical shift.
