@@ -19,6 +19,7 @@
 #include "ttnn/operations/data_movement/untilize_with_unpadding/device/untilize_with_unpadding_device_operation.hpp"
 #include "ttnn/operations/data_movement/untilize/device/untilize_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 using namespace tt::constants;
 using namespace tt::tt_metal;
@@ -77,7 +78,7 @@ UntilizeWithUnpaddingMultiCoreNDShardedProgramFactory::create_program_artifacts(
     uint32_t num_shards = distribution_spec.num_shards();
     const auto page_mapping = distribution_spec.compute_page_mapping();
     const auto& groups = distribution_spec.core_groups();
-    const auto& ordered_cores_with_data = distribution_spec.cores_with_data();
+    const auto& ordered_cores_with_data = get_optimal_worker_cores_for_sharded_tensor(input);
     uint32_t num_compute_cores = ordered_cores_with_data.size();
     const auto& compute_core_range = CoreRangeSet(ttsl::Span<const CoreCoord>(ordered_cores_with_data));
 
@@ -262,40 +263,21 @@ UntilizeWithUnpaddingMultiCoreNDShardedProgramFactory::create_program_artifacts(
     // Run-time args
     // Logic for ND sharding makes as few assumptions about page locations as possible. Padded pages will be handled
     // in the writer kernel.
-    const auto& mapped_cores = page_mapping.all_cores;
-
-    // Use page_mapping to count non-padding blocks per core
-    // page_mapping.core_host_page_indices[core_id] contains host page indices for all device pages on that core,
-    // with UncompressedBufferPageMapping::PADDING indicating padding pages
+    // Core i of ordered_cores_with_data (a shard core for L1, the bank's optimal worker for DRAM) walks shards
+    // i, i + num_cores, ... in the reader/writer, so compute untilizes the non-padding blocks of exactly those shards.
     uint32_t start_shard_id = 0;
     KernelRunArgs reader_run_args{.kernel = ND_READER};
     KernelRunArgs writer_run_args{.kernel = ND_WRITER};
     KernelRunArgs compute_run_args{.kernel = ND_COMPUTE};
     writer_run_args.advanced_options.common_runtime_varargs = std::move(writer_common_varargs);
-    for (auto core : ordered_cores_with_data) {
-        auto core_it = std::find(mapped_cores.begin(), mapped_cores.end(), core);
-        uint32_t num_input_blocks_to_process = 0;
-
-        if (core_it != mapped_cores.end()) {
-            const size_t core_idx = std::distance(mapped_cores.begin(), core_it);
-            const auto& host_page_indices = page_mapping.core_host_page_indices[core_idx];
-
-            // Iterate through device pages in blocks of num_tiles_per_input_block.
-            uint32_t page_offset = 0;
-            const uint32_t total_pages = host_page_indices.size();
-
-            while (page_offset < total_pages) {
-                if (host_page_indices[page_offset] != UncompressedBufferPageMapping::PADDING) {
-                    num_input_blocks_to_process++;
-                } else if (page_offset == 0) {  // First page is PADDING means this core has no shards, no need to
-                                                // iterate further. This should never happen, as we are iterating over
-                                                // only cores with data.
-                    break;
-                }
-                // Advance by num_tiles_per_input_block
-                page_offset += num_tiles_per_input_block;
-            }
-        }
+    for (const auto& core : ordered_cores_with_data) {
+        const uint32_t num_input_blocks_to_process = operations::data_movement::count_nd_shard_blocks(
+            page_mapping,
+            distribution_spec,
+            num_tiles_per_input_block,
+            num_blocks_per_shard,
+            start_shard_id,
+            num_compute_cores);
         // Reader run-time args
         AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"start_shard_id", start_shard_id}});
 

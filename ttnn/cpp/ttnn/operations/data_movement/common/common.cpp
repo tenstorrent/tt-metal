@@ -1034,6 +1034,36 @@ uint32_t get_num_pages(const ttnn::Tensor& tensor) {
     return tt::div_up(tensor.padded_shape().volume(), tile_shape[0] * tile_shape[1]);
 }
 
+uint32_t count_nd_shard_blocks(
+    const tt::tt_metal::UncompressedBufferPageMapping& page_mapping,
+    const tt::tt_metal::BufferDistributionSpec& distribution_spec,
+    uint32_t num_tiles_per_block,
+    uint32_t num_blocks_per_shard,
+    uint32_t start_shard_id,
+    uint32_t stride) {
+    const uint32_t num_shards = distribution_spec.num_shards();
+    const uint32_t num_cores = page_mapping.all_cores.size();
+    const uint32_t shards_per_core = distribution_spec.max_num_shards_per_core();
+    const uint32_t pages_per_shard = num_tiles_per_block * num_blocks_per_shard;
+    const bool contiguous_placement =
+        distribution_spec.shard_distribution_strategy() == tt::tt_metal::ShardDistributionStrategy::CONTIGUOUS_1D;
+
+    uint32_t count = 0;
+    for (uint32_t shard_id = start_shard_id; shard_id < num_shards; shard_id += stride) {
+        // Must match iterate_over_shards() in tt_metal/impl/buffers/buffer_distribution_spec.cpp; a mismatch
+        // gives the compute kernel the wrong block count and the writer hangs.
+        const uint32_t core_idx = contiguous_placement ? shard_id / shards_per_core : shard_id % num_cores;
+        const uint32_t slot = contiguous_placement ? shard_id % shards_per_core : shard_id / num_cores;
+        const auto& host_page_indices = page_mapping.core_host_page_indices[core_idx];
+        for (uint32_t page = slot * pages_per_shard; page < (slot + 1) * pages_per_shard; page += num_tiles_per_block) {
+            if (host_page_indices[page] != tt::tt_metal::UncompressedBufferPageMapping::PADDING) {
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
 uint32_t per_shard_page_size_bytes(const ttnn::Tensor& t, uint32_t row_bytes) {
     const auto& mc = t.memory_config();
     if (mc.is_sharded() && (mc.memory_layout() == tt::tt_metal::TensorMemoryLayout::BLOCK_SHARDED ||
