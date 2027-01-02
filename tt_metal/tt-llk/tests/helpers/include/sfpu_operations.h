@@ -1440,8 +1440,20 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
         }
         else
         {
+            // As SFPU_RELU_MAX_THRESHOLD, for relu_min; a zero threshold is relu_tile.
+#ifdef SFPU_RELU_MIN_THRESHOLD
+            constexpr std::uint32_t RELU_MIN_THRESHOLD_BITS = SFPU_RELU_MIN_THRESHOLD;
+#else
+            constexpr std::uint32_t RELU_MIN_THRESHOLD_BITS = 0x40A00000u; // 5.0f
+#endif
             SFPU_UNARY_CALL(
-                DST_SYNC_MODE, DST_ACCUM_MODE, _relu_min_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, float), dst_index, vector_mode, 5.0f /* threshold */);
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                _relu_min_,
+                (sfpi::vFloat, APPROX_MODE, ITERATIONS, std::uint32_t),
+                dst_index,
+                vector_mode,
+                RELU_MIN_THRESHOLD_BITS);
         }
     }
     else if constexpr (OPERATION == SfpuType::add_int32)

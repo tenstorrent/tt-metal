@@ -2699,6 +2699,7 @@ class UnarySFPUGolden:
         shift_amount: int = 3,
         relu_min_int_threshold: int = int(RELU_MIN_THRESHOLD),
         relu_max_threshold: float = RELU_MAX_THRESHOLD,
+        relu_min_threshold: float = RELU_MIN_THRESHOLD,
         max_min_scalar=None,
         tile_dimensions: tuple[int, int] = TILE_DIMENSIONS,
         polygamma_order: int = 1,
@@ -2722,6 +2723,8 @@ class UnarySFPUGolden:
         self._relu_min_int_threshold = relu_min_int_threshold
         # Mirrors the SFPU_RELU_MAX_THRESHOLD template parameter; only relu_max reads it.
         self._relu_max_threshold = relu_max_threshold
+        # Mirrors the SFPU_RELU_MIN_THRESHOLD template parameter; only relu_min on a float format reads it.
+        self._relu_min_threshold = relu_min_threshold
         # Mirrors SFPU_UNARY_MAX_MIN_SCALAR; None restores the dispatcher defaults.
         self._UNARY_MAX_MIN_VALUE = (
             UNARY_MAX_MIN_VALUE if max_min_scalar is None else float(max_min_scalar)
@@ -3749,7 +3752,7 @@ class UnarySFPUGolden:
         # negative one besides the fixed default.
         return sfpu_relu_max(float(x), float(self._relu_max_threshold))
 
-    def _relu_min(self, x, threshold=RELU_MIN_THRESHOLD):
+    def _relu_min(self, x):
         if isinstance(x, int):
             # Integer dst: an exact integer max, independent of both dst_format and of how
             # each arch performs the compare, since none of those can change the result.
@@ -3758,9 +3761,9 @@ class UnarySFPUGolden:
             return max(x, int(self._relu_min_int_threshold))
         # Float dst: a max under the SFPU's total order rather than IEEE's -- see
         # sfpu_total_order_key. It diverges from torch.max only on -NaN, which the device
-        # discards in favour of the threshold exactly as it does -inf. No sweep injects -NaN
-        # today, so the choice changes no current result.
-        return sfpu_max(float(x), float(threshold))
+        # discards in favour of the threshold exactly as it does -inf; the relu_min threshold
+        # sweep injects it.
+        return sfpu_max(float(x), float(self._relu_min_threshold))
 
     def _lrelu(self, x, negative_slope=LRELU_NEGATIVE_SLOPE):
         input_tensor = (

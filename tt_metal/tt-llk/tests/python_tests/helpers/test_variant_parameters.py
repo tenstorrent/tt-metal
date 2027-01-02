@@ -62,6 +62,7 @@ from .sfpu_dispatch_constants import (
     DROPOUT_SCALE,
     DROPOUT_SEED,
     RELU_MAX_THRESHOLD,
+    RELU_MIN_THRESHOLD,
 )
 from .tile_shape import construct_tile_shape
 
@@ -772,6 +773,21 @@ class SFPU_RELU_MAX_THRESHOLD(TemplateParameter):
     def convert_to_cpp(self) -> str:
         bits = fp32_bits(self.relu_max_threshold)
         return f"#define SFPU_RELU_MAX_THRESHOLD {bits:#010x}u"
+
+
+@dataclass
+class SFPU_RELU_MIN_THRESHOLD(TemplateParameter):
+    """Float threshold for relu_min, emitted as its fp32 bit pattern.
+
+    The twin of :class:`SFPU_RELU_MAX_THRESHOLD`. 0.0 is relu_tile, which is relu_min at zero.
+    Unset means the kernel's fixed 5.0 (RELU_MIN_THRESHOLD on the golden side).
+    """
+
+    relu_min_threshold: float = RELU_MIN_THRESHOLD
+
+    def convert_to_cpp(self) -> str:
+        bits = fp32_bits(self.relu_min_threshold)
+        return f"#define SFPU_RELU_MIN_THRESHOLD {bits:#010x}u"
 
 
 @dataclass
