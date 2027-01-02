@@ -45,41 +45,41 @@ namespace move = hal::move;
 inline constexpr std::uint32_t SRCB_HI16 = move::face(1).row(0);
 inline constexpr std::uint32_t SRCB_LO16 = move::face(0).row(0);
 
-// Copy Rows rows of 32-bit Dest, from dest_row, into SrcB as their hi16 and lo16 halves.
-template <move::RowCount Rows>
-inline __attribute__((always_inline)) void split_dest_into_srcb(const std::uint32_t dest_row)
+// Copy Rows rows of 32-bit Dest, from intra-tile row DestRow, into SrcB as their hi16 and lo16 halves.
+template <move::RowCount Rows, std::uint32_t DestRow>
+inline __attribute__((always_inline)) void split_dest_into_srcb()
 {
-    hal::fpu::MatrixUnit.transfer(
-        move::Span<move::Dst, move::SrcB> {.from_row = dest_row, .to_row = SRCB_HI16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3});
-    hal::fpu::MatrixUnit.transfer(move::Span<move::Dst, move::SrcB> {
-        .from_row = dest_row, .to_row = SRCB_LO16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3, .source_32bit_low = true});
+    hal::fpu::MatrixUnit.transfer<move::Span<move::Dst, move::SrcB> {
+        .from_row = DestRow, .to_row = SRCB_HI16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3}>();
+    hal::fpu::MatrixUnit.transfer<move::Span<move::Dst, move::SrcB> {
+        .from_row = DestRow, .to_row = SRCB_LO16, .rows = Rows, .address_modifier = hal::AddressModifier::AddrMod3, .source_32bit_low = true}>();
 }
 
 // One SrcB half into 32-bit Dest with broadcast B.
-template <move::Broadcast B, move::RowCount Rows, bool Lo32>
-inline __attribute__((always_inline)) void srcb_half_into_dest(const std::uint32_t dest_row)
+template <move::Broadcast B, move::RowCount Rows, bool Lo32, std::uint32_t DestRow>
+inline __attribute__((always_inline)) void srcb_half_into_dest()
 {
-    hal::fpu::MatrixUnit.transfer(move::Span<move::SrcB, move::Dst> {
+    hal::fpu::MatrixUnit.transfer<move::Span<move::SrcB, move::Dst> {
         .from_row              = Lo32 ? SRCB_LO16 : SRCB_HI16,
-        .to_row                = dest_row,
+        .to_row                = DestRow,
         .rows                  = Rows,
         .broadcast             = B,
         .address_modifier      = hal::AddressModifier::AddrMod3,
-        .destination_32bit_low = Lo32});
+        .destination_32bit_low = Lo32}>();
 }
 
-// Write the SrcB halves back into 32-bit Dest with broadcast B, Rows rows at dest_base + each of Offsets: hi16 with
+// Write the SrcB halves back into 32-bit Dest with broadcast B, Rows rows at each intra-tile row of DestRows: hi16 with
 // SrcA=Tf32, then lo16 with SrcA=Float32 and Fp32 dest mode off (BH HW bug: MOVB2D DEST_32B_LOW is ignored while it
 // is on), then Fp32 dest mode back on.
-template <move::Broadcast B, move::RowCount Rows, std::uint32_t... Offsets>
-inline __attribute__((always_inline)) void broadcast_srcb_into_dest(const std::uint32_t dest_base)
+template <move::Broadcast B, move::RowCount Rows, std::uint32_t... DestRows>
+inline __attribute__((always_inline)) void broadcast_srcb_into_dest()
 {
     set_srca_format<DataFormat::Tf32>();
-    (srcb_half_into_dest<B, Rows, false>(dest_base + Offsets), ...);
+    (srcb_half_into_dest<B, Rows, false, DestRows>(), ...);
 
     set_fp32_enabled<0>();
     set_srca_format<DataFormat::Float32>();
-    (srcb_half_into_dest<B, Rows, true>(dest_base + Offsets), ...);
+    (srcb_half_into_dest<B, Rows, true, DestRows>(), ...);
 
     set_fp32_enabled<1>();
 }
@@ -121,6 +121,48 @@ inline constexpr std::uint32_t SRCA_8_ROWS_TO_DEST = hal::fpu::MatrixUnit.operat
 
 } // namespace datacopy
 } // namespace hal_lib
+
+/**
+ * @brief Column-broadcast one face pair of a 32-bit tile already unpacked into DEST.
+ *
+ * @tparam face_base: Intra-tile DEST row of the face pair, values = <0 (faces 0+1)/2 * FACE_R_DIM (faces 2+3)>
+ * @note Point the math dest offset at the target tile (@ref hal_lib::set_dst_write_addr) before calling:
+ *       the move operands are intra-tile rows only.
+ */
+template <std::uint32_t face_base>
+inline void eltwise_unary_bcast_col_32b_face_pair()
+{
+    static_assert(face_base == 0 || face_base == 2 * FACE_R_DIM, "face_base must be the first row of a face pair");
+    namespace datacopy = hal_lib::datacopy;
+
+    // All 16 source rows of the left face, then column 0 broadcast into the left and right faces.
+    datacopy::split_dest_into_srcb<hal::move::rows::Face, face_base>();
+    datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Column0, hal::move::rows::Face, face_base, face_base + FACE_R_DIM>();
+}
+
+/**
+ * @brief Row-broadcast one source row of a 32-bit tile already unpacked into DEST.
+ *
+ * @tparam src_row: Intra-tile DEST row of the source row, values = <0 (faces 0+2)/FACE_R_DIM (faces 1+3)>
+ * @note Point the math dest offset at the target tile (@ref hal_lib::set_dst_write_addr) before calling:
+ *       the move operands are intra-tile rows only.
+ */
+template <std::uint32_t src_row>
+inline void eltwise_unary_bcast_row_32b_src_row()
+{
+    static_assert(src_row == 0 || src_row == FACE_R_DIM, "src_row must be the first row of face 0 or face 1");
+    namespace datacopy = hal_lib::datacopy;
+
+    // The source row, then broadcast over the top and bottom faces of its column.
+    datacopy::split_dest_into_srcb<hal::move::rows::One, src_row>();
+    datacopy::broadcast_srcb_into_dest<
+        hal::move::Broadcast::Row,
+        hal::move::rows::Eight,
+        src_row,
+        src_row + 8,
+        src_row + 2 * FACE_R_DIM,
+        src_row + 2 * FACE_R_DIM + 8>();
+}
 
 /**
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
@@ -177,15 +219,11 @@ inline void _llk_math_eltwise_unary_datacopy_(
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         hal_lib::math_unpack_to_dest_tile_ready();
 
-        // Pin the math dest offset to the bank base: hardware adds it to the MOVD2B/MOVB2D immediates
-        // (dst_index * 64 + row) of the broadcast sequences below, and a preceding op may have left another
-        // tile's offset here. A plain copy (NONE) only issues the budabackend#2730 ZEROACC below, whose CLR_16
-        // block index is absolute within the bank: the offset only feeds its bank select, which flips once
-        // offset + index reaches 512 (tt-metal#53693), and a 32-bit bank never gets there (offset <= 240,
-        // index <= 15). So NONE skips the write, as on Wormhole, and keeps its per-tile cost unchanged.
-        if constexpr (src_b_bcast_type != BroadcastType::NONE)
+        // The tile offset picks the bank for the ZEROACC below and the tile for the broadcast moves; a SyncHalf
+        // plain copy keeps its inherited offset, which already selects the bank of the current DEST half.
+        if constexpr (src_b_bcast_type != BroadcastType::NONE || Dst == DstSync::SyncFull)
         {
-            cfg::write<cfg::Access::TensixCfgUnit, cfg::DestTargetRegCfgMath::Offset, cfg::Sec::S0>(ckernel::get_dest_buffer_base());
+            hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
         }
 
         // Due to bug in Blackhole Tensix (more details in budabackend/#2730) when an event with side effect of clearing DEST zero flags
@@ -238,15 +276,12 @@ inline void _llk_math_eltwise_unary_datacopy_(
             //      SrcA=Float32 + MOVB2D(DEST_32B_LOW, MOV_8_ROW_BRCST): broadcast lo16 from B to dest
             //   5. Fp32_enabled=1: restore FP32 dest mode
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
 
             // Source row 0 -> faces 0 (rows 0-15) and 2 (rows 32-47)
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 0);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Row, hal::move::rows::Eight, 0, 8, 32, 40>(tile_base);
+            eltwise_unary_bcast_row_32b_src_row<0 /*src_row*/>();
 
             // Source row 16 -> faces 1 (rows 16-31) and 3 (rows 48-63)
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 16);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Row, hal::move::rows::Eight, 16, 24, 48, 56>(tile_base);
+            eltwise_unary_bcast_row_32b_src_row<FACE_R_DIM /*src_row*/>();
 
             hal::tensix_registers::SrcB.release();
         }
@@ -257,34 +292,20 @@ inline void _llk_math_eltwise_unary_datacopy_(
             // but uses MOV_8_ROW_BRCST_D0_BRCST which broadcasts both across rows AND across
             // all 16 datums within each row.
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
 
             // Source scalar is datum 0 of Dest row 0; broadcast over the four faces.
-            datacopy::split_dest_into_srcb<hal::move::rows::One>(tile_base + 0);
-            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Scalar, hal::move::rows::faces(4), 0>(tile_base);
+            datacopy::split_dest_into_srcb<hal::move::rows::One, 0 /*DestRow*/>();
+            datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Scalar, hal::move::rows::faces(4), 0 /*DestRows*/>();
 
             hal::tensix_registers::SrcB.release();
         }
         else if constexpr (src_b_bcast_type == BroadcastType::COL)
         {
-            // Column broadcast for 32-bit unpack-to-dest: each source row's datum[0] is
-            // replicated across all 16 datums of that row, preserving per-row uniqueness.
-            // Processes 2 face pairs (offset 0: faces 0+1, offset 1: faces 2+3). Within
-            // each pair, all 16 source rows are extracted in groups of 4, then broadcast
-            // via MOV_4_ROWS_D0_BRCST to both the left face (rows 0-15) and the right
-            // face (rows 16-31). Same hi16/lo16 split as ROW/SCALAR broadcasts.
+            // Column broadcast for 32-bit unpack-to-dest, one face pair at a time.
             // _llk_unpack_A_ hands this thread the SrcB bank (SETDVALID is unsupported on Blackhole)
-            const std::uint32_t tile_base = dst_index * 64;
 
-#pragma GCC unroll 2
-            for (int offset = 0; offset < 2; ++offset)
-            {
-                const std::uint32_t face_base = tile_base + offset * 32;
-
-                // All 16 source rows of the left face, then column 0 broadcast into the left and right faces.
-                datacopy::split_dest_into_srcb<hal::move::rows::Face>(face_base);
-                datacopy::broadcast_srcb_into_dest<hal::move::Broadcast::Column0, hal::move::rows::Face, 0, 16>(face_base);
-            }
+            eltwise_unary_bcast_col_32b_face_pair<0 /*face_base*/>();
+            eltwise_unary_bcast_col_32b_face_pair<2 * FACE_R_DIM /*face_base*/>();
 
             hal::tensix_registers::SrcB.release();
         }
