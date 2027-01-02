@@ -1,6 +1,7 @@
 set(PROFILER_TEST_SRCS
     ${CMAKE_CURRENT_SOURCE_DIR}/test_full_buffer.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_conditional_zones.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/test_non_ascii_zone_name.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_timestamped_events.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_active_eth_slow_dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/test_riscv_pmc_more_cores.cpp

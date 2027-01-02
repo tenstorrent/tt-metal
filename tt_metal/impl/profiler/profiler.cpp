@@ -289,7 +289,8 @@ tracy::TTDeviceMarkerType get_marker_type_from_packet_type(kernel_profiler::Pack
 }
 
 uint32_t hash32CT(const char* str, size_t n, uint32_t basis) {
-    return n == 0 ? basis : hash32CT(str + 1, n - 1, (basis ^ str[0]) * UINT32_C(16777619));
+    // The bytes as unsigned char, as the RISC-V kernels hash them (Hash32_CT): char is signed on x86_64.
+    return n == 0 ? basis : hash32CT(str + 1, n - 1, (basis ^ static_cast<unsigned char>(str[0])) * UINT32_C(16777619));
 }
 
 uint16_t hash16CT(const std::string& str) {
