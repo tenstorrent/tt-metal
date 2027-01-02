@@ -272,7 +272,10 @@ def run_bert_linear_batch4(
     bias = torch.randn(bias_shape).bfloat16().float()
 
     in0_t = torch2tt_tensor(in0, device, tt_memory_config=interleaved_mem_config_DRAM, tt_dtype=ttnn.bfloat8_b)
-    in1_t = torch2tt_tensor(in1, device, tt_memory_config=interleaved_mem_config_DRAM, tt_dtype=ttnn.bfloat8_b)
+    in1_mem_config = interleaved_mem_config_DRAM if in1_in_dram else interleaved_mem_config_L1
+    in1_t = torch2tt_tensor(in1, device, tt_memory_config=in1_mem_config, tt_dtype=ttnn.bfloat8_b)
+    expected_in1_buffer = ttnn.BufferType.DRAM if in1_in_dram else ttnn.BufferType.L1
+    assert in1_t.memory_config().buffer_type == expected_in1_buffer
 
     output_mem_config = sharded_mem_config if out_sharded else interleaved_mem_config_L1
     bias_t = ttnn.from_torch(
