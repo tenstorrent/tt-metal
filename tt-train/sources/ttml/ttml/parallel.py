@@ -57,6 +57,56 @@ class TPStrategy(Enum):
         return self is TPStrategy.TENSOR_SEQUENCE
 
 
+def fuse_sequence_parallel(model: AbstractModuleBase) -> list[str]:
+    """Fuse the sequence collective of ``model``'s sequence-parallel linear layers into their matmul; returns the
+    dotted names of the layers it marked.
+
+    A fused column-parallel layer gathers its sequence-sharded input over fabric while its matmul runs, and a fused
+    row-parallel layer sums its partial outputs and scatters them along the sequence while its matmul runs
+    (``ttml.ops.linear.all_gather_linear`` / ``reduce_scatter_linear``), instead of an all-gather before and a
+    reduce-scatter after.
+
+    Only ``ColumnParallelLinear`` and ``RowParallelLinear`` themselves are marked, not layers with a forward of their
+    own such as the LoRA ones, and only across more than one device. A column-parallel layer whose caller gathers its
+    input (``replicate_input=False``) has no collective of its own and is skipped. A marked layer still runs the
+    separate collective where the fused ops cannot run: on an axis of more than 2 devices that is not a ring, or with
+    rows or features that are not whole tiles per device.
+
+    Call it after ``ttml.fsdp.fully_shard``: on a layer where FSDP also marked the weight for ``fused_linear``, SP
+    takes precedence and the weight returns to FSDP's pre-forward gather. Non-SP linears (e.g. ``LinearLayer`` or
+    ``replicate_input=False``) stay FSDP-fused.
+    """
+    from ttml.modules.linear import ColumnParallelLinear, RowParallelLinear
+
+    fsdp_states = [
+        (prefix, mod._fsdp_state)
+        for prefix, mod in model.named_modules()
+        if getattr(mod, "_fsdp_state", None) is not None
+    ]
+
+    fused = []
+    for name, layer in model.named_modules():
+        if (
+            type(layer) in (ColumnParallelLinear, RowParallelLinear)
+            and layer.sequence_parallel
+            and ttml.mesh().shape[layer.cluster_axis] > 1
+            and getattr(layer, "replicate_input", True)
+        ):
+            if getattr(layer.weight, "_fsdp_fused_forward", False):
+                layer.weight._fsdp_fused_forward = False
+                weight_name = f"{name}.weight" if name else "weight"
+                for prefix, state in fsdp_states:
+                    if prefix and not weight_name.startswith(f"{prefix}."):
+                        continue
+                    rel = weight_name[len(prefix) + 1 :] if prefix else weight_name
+                    if rel in state.fused_linear:
+                        state.fused_linear.remove(rel)
+                        break
+            layer.fused_sequence_parallel = True
+            fused.append(name)
+    return fused
+
+
 def mark_partial(target: Parameter | AbstractModuleBase, axis_name: str) -> None:
     """Mark a parameter, or every parameter of a module, as having a partial gradient across mesh axis ``axis_name``.
 

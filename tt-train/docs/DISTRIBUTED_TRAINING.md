@@ -249,6 +249,64 @@ optimizer.step()
 Skip it and the copies of these parameters silently drift apart. The C++
 `ttml::core::distributed::synchronize_gradients` won't help: it only averages over the data-parallel axes.
 
+#### Sequence collectives inside the matmul (`sp_fused_linear`)
+
+With sequence parallelism every TP rank holds its stripe of the sequence. A column-parallel layer all-gathers the
+stripes before its matmul, a row-parallel layer reduce-scatters its output after it, and the backward does the mirror
+image. With `sp_fused_linear` these collectives run over fabric while the layer's matmul runs, so they are hidden
+behind compute instead of preceding or following it:
+
+```yaml
+device_config:
+  enable_tp: true
+  enable_sp: true
+  sp_fused_linear: true
+```
+
+or, in code, on the built model (after `ttml.fsdp.fully_shard`, if FSDP is used):
+
+```python
+fused = ttml.parallel.fuse_sequence_parallel(model)  # the names of the layers it marked
+```
+
+A layer is marked when all of these hold; any other layer keeps its separate
+collectives as usual:
+
+- it is a `ColumnParallelLinear` or a `RowParallelLinear` (not a LoRA linear)
+  with `sequence_parallel=True`,
+- the TP axis has more than one device,
+- for `ColumnParallelLinear`, `replicate_input=True` (a layer whose caller
+  already gathers its input has no collective of its own).
+
+When both `fsdp_fused_linear` and `sp_fused_linear` are enabled, SP fusion
+takes precedence on sequence-parallel layers, returning their weights to
+FSDP's pre-forward gather while non-SP linears stay FSDP-fused.
+
+In the forward and backward, each layer swaps its collective + linear for one
+fused op:
+
+- `ColumnParallelLinear` calls `ttml.ops.linear.all_gather_linear`:
+  forward gathers the sequence-sharded input inside the matmul
+  (`all_gather_minimal_matmul_outer_dim_async`), and backward sums and
+  scatters the input gradient along the sequence inside its matmul
+  (`minimal_matmul_row_reduce_scatter_async`).
+- `RowParallelLinear` calls `ttml.ops.linear.reduce_scatter_linear`:
+  forward sums and scatters the partial outputs along the sequence inside the
+  matmul (`minimal_matmul_row_reduce_scatter_async`), and backward gathers the
+  output gradient inside the input gradient's matmul
+  (`all_gather_minimal_matmul_outer_dim_async`).
+
+A marked layer falls back to the separate collectives when the fused ops cannot
+run: on a TP axis of more than 2 devices that is not a ring, when the TP axis
+spans multiple hosts, or when the rows or features are not whole tiles per
+device. On a 4x8 Blackhole Galaxy, use
+`tt-train/configs/mgd/bh_galaxy_4_8_ring_ring.textproto` so the 8-device TP
+axis is wired as a ring.
+
+**Cost.** A fused column-parallel layer keeps the gathered input in a buffer
+until its backward has run, just as the unfused layer keeps the gathered
+activation.
+
 ---
 
 ### Context Parallelism (CP)
@@ -445,6 +503,7 @@ In the device config, you can specify which parallelism strategies to use:
 
 - **`enable_tp`**: Enable tensor parallelism (shard model parameters). With DP and without `enable_sp`, dropout on the residual stream, which is replicated across TP ranks and sharded across DP ranks, draws the same mask on every DP rank until dropout can seed per mesh axis (#55947).
 - **`enable_sp`**: Enable Megatron sequence parallelism on top of TP (norms and residual adds run on a sequence-sharded stream; requires `enable_tp`, Llama only, `examples/train/train.py` only)
+- **`sp_fused_linear`**: With `enable_sp`, the sequence-parallel linear layers run their sequence all-gather / reduce-scatter inside their matmul (default off; see [Sequence collectives inside the matmul](#sequence-collectives-inside-the-matmul-sp_fused_linear))
 - **`enable_ddp`**: Enable data parallelism (replicate model, shard data)
 - **`enable_cp`**: Enable context parallelism (shard input along sequence dimension). In `examples/train/train.py` (Llama only) it runs alone or with `enable_tp`; DDP, FSDP and SP with CP are rejected
 - **`cp_reuse_forward_kv`**: With CP, ring attention keeps the forward's K/V for backward instead of shifting them again (default off; costs 2 × (cp_size − 2) K-sized tensors per device per layer that holds them)
