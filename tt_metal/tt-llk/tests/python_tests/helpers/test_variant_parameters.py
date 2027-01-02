@@ -585,6 +585,21 @@ class LERP_FAST_INTERPOLATE(TemplateParameter):
 
 
 @dataclass
+class SFPU_TERNARY_TILES(TemplateParameter):
+    """Dest tiles of ``sources/sfpu_ternary_test.cpp``'s functional run: A, B and C are copied to *a*, *b* and *c*,
+    in that order, the op writes *out* and the pack reads it. A tile named twice holds the later copy.
+    """
+
+    a: int
+    b: int
+    c: int
+    out: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define SFPU_TERNARY_TILES {self.a}, {self.b}, {self.c}, {self.out}"
+
+
+@dataclass
 class OVERLAPPED_WORKLOAD(TemplateParameter):
     """Marks a 4-TRISC kernel whose FPU and SFPU workloads run in parallel, as a perf CSV column.
 
