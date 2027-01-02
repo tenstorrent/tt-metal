@@ -50,7 +50,7 @@ One row per test result, plus one row per categorized runtime error.
 | `domain` | string | Always `dispatch` |
 | `record_type` | string | `test_result` or `error` |
 | `test_name` | string | GTest name (e.g. `TestSuite.TestName`). Empty for `error` rows |
-| `test_status` | string | `PASSED`, `FAILED`, or `SKIPPED`. Empty for `error` rows |
+| `test_status` | string | `PASSED`, `FAILED`, `SKIPPED`, or `INCOMPLETE` (started, no result). Empty for `error` rows |
 | `error_category` | string | Error classification (see Error Categories below) |
 | `error_severity` | string | `critical`, `warning`, `error`, or `info` |
 | `error_message` | string | Raw error text (truncated to 500 chars) |
