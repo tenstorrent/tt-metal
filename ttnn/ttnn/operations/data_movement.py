@@ -590,7 +590,7 @@ def _golden_function_sort(input_tensor, dim=-1, descending=False, stable=False, 
     import torch
 
     values, indices = torch.sort(input_tensor, dim=dim, descending=descending, stable=stable)
-    if not stable and values.shape[dim] > 1:
+    if not stable and values.ndim > 0 and values.shape[dim] > 1:
         adjacent_values = values.narrow(dim, 1, values.shape[dim] - 1)
         previous_values = values.narrow(dim, 0, values.shape[dim] - 1)
         adjacent_ties = adjacent_values == previous_values
