@@ -182,3 +182,15 @@ def test_col_tilize_to_device_and_back(device, dtype, K, N):
     assert result_col.shape == result_manual.shape
     pcc_threshold = 0.99 if dtype == ttnn.bfloat8_b else 0.98
     assert_with_pcc(result_manual, result_col, pcc=pcc_threshold)
+
+
+def test_to_torch_torch_rank_above_tensor_rank_raises(expect_error):
+    tensor = ttnn.from_torch(torch.rand(2, 3, dtype=torch.float32))
+    with expect_error(RuntimeError, "Unable to squeeze to desired rank"):
+        ttnn.to_torch(tensor, torch_rank=3)
+
+
+def test_to_torch_torch_rank_negative_raises(expect_error):
+    tensor = ttnn.from_torch(torch.rand(1, 1, 1, dtype=torch.float32))
+    with expect_error(RuntimeError, "Unable to squeeze to desired rank"):
+        ttnn.to_torch(tensor, torch_rank=-1)
