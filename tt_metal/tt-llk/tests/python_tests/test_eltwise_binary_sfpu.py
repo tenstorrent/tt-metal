@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
 import itertools
 import math
 import struct
@@ -42,6 +43,7 @@ from helpers.param_config import (
     parametrize,
     runtime,
 )
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import assert_against_contract
 from helpers.sfpu_domains import (
@@ -72,6 +74,7 @@ from helpers.test_variant_parameters import (
     OUT_ZERO_POINT,
     SFPU_BCAST_DIM,
     SFPU_DST_ROUNDING_MODE,
+    SFPU_OUT_OF_PLACE,
     SIGN_MAGNITUDE_FORMAT,
     TILE_COUNT,
     VECTOR_MODE,
@@ -82,6 +85,7 @@ from helpers.test_variant_parameters import (
 from helpers.tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
+    FACE_C_DIM,
     MAX_FACE_ELEMENTS,
     MAX_TILE_ELEMENTS,
 )
@@ -254,6 +258,7 @@ _UNREGISTERED_BINARY_OPS = frozenset(
         MathOperation.SfpuClampedSiluGlu,
         MathOperation.SfpuSituGlu,
         MathOperation.SfpuMoeGateSqrtSoftplusAddBias,
+        MathOperation.SfpuEluBw,
     }
 )
 
@@ -533,6 +538,7 @@ _PROCESSED_FACES = {
     VectorMode.R: (0, 1),
     VectorMode.C: (0, 2),
     VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.None_: (0,),
 }
 
 
@@ -543,6 +549,49 @@ def _skipped_result_faces(vector_mode, num_elements):
     face = position // MAX_FACE_ELEMENTS
     processed = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
     return (position < MAX_TILE_ELEMENTS) & ~processed
+
+
+def _out_of_place_binary_golden(
+    mathop,
+    golden_src,
+    out_of_place,
+    num_tiles_in_block,
+    vector_mode,
+    golden_format,
+    dest_acc,
+    output_format,
+    dtype,
+):
+    """The result of an out-of-place run: in each Dest block, the faces *vector_mode* selects
+    of tile _OUT_OF_PLACE_TILE hold left <op> right, read from the tiles *out_of_place* away
+    from it. Every other lane keeps its datacopied input."""
+    for offset in out_of_place:
+        if not 0 <= _OUT_OF_PLACE_TILE + offset < num_tiles_in_block:
+            raise ValueError(
+                f"tile offset {offset} is outside the Dest block of {num_tiles_in_block} tiles"
+            )
+    generate_golden = get_golden_generator(BinarySFPUGolden)
+    tiles = golden_src.flatten().to(dtype).view(-1, _ELEMENTS_PER_TILE)
+    result = tiles.clone()
+    face = torch.arange(_ELEMENTS_PER_TILE) // MAX_FACE_ELEMENTS
+    written = torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
+    left, right = out_of_place
+    for block in range(0, tiles.shape[0], num_tiles_in_block):
+        out = block + _OUT_OF_PLACE_TILE
+        value = generate_golden(
+            mathop,
+            torch.cat((tiles[out + left], tiles[out + right])),
+            0,
+            1,
+            0,
+            32,
+            [64, 32],
+            golden_format,
+            dest_acc=dest_acc,
+            output_format=output_format,
+        ).flatten()[:_ELEMENTS_PER_TILE]
+        result[out] = torch.where(written, value.to(dtype), tiles[out])
+    return result.flatten()
 
 
 def _override_src_A(src_A, src_A_override, *, repeat):
@@ -616,9 +665,18 @@ def sfpu_binary(
     dst_rounding_mode=DstRoundingMode.Default,
     check_contract=True,
     vector_mode=VectorMode.RC,
+    out_of_place=None,
+    raw_words=False,
 ):
     """*vector_mode* selects the faces of the even (result) tile the op runs on; the
     other faces keep the datacopied in0.
+
+    *out_of_place*, a (left, right) pair of tile offsets, runs the op once per Dest block: it
+    writes tile ``_OUT_OF_PLACE_TILE`` from the tiles that far from it (SFPU_OUT_OF_PLACE), and
+    every other lane keeps its datacopied input. Only the llk::sfpu op classes support it.
+
+    *raw_words* writes the operand words to L1 as they are: the host packer would rewrite
+    every bfloat16 NaN payload to 0x7FC0 / 0xFFC0.
 
     *unspecified_nonfinite_sign* compares a non-finite result by magnitude only.
 
@@ -797,11 +855,13 @@ def sfpu_binary(
         golden_chunks.append(chunk.flatten())
     golden_tensor = torch.cat(golden_chunks)
 
-    if vector_mode != VectorMode.RC:
+    if vector_mode != VectorMode.RC or out_of_place is not None:
         if mixed_formats or broadcast_type not in (None, LlkBroadcastType.None_):
             raise ValueError(
-                "a partial vector_mode is modelled only for unbroadcast, same-format operands"
+                "a partial vector_mode or an out-of-place run is modelled only for "
+                "unbroadcast, same-format operands"
             )
+    if vector_mode != VectorMode.RC and out_of_place is None:
         skipped = _skipped_result_faces(vector_mode, golden_tensor.numel())
         golden_tensor[skipped] = golden_src.flatten().to(golden_tensor.dtype)[skipped]
 
@@ -810,6 +870,19 @@ def sfpu_binary(
     num_blocks, num_tiles_in_block = get_num_blocks_and_num_tiles_in_block(
         DestSync.Half, dest_acc, formats, block_dimensions, TILE_DIMENSIONS
     )
+
+    if out_of_place is not None:
+        golden_tensor = _out_of_place_binary_golden(
+            mathop,
+            golden_src,
+            out_of_place,
+            num_tiles_in_block,
+            vector_mode,
+            golden_format,
+            dest_acc,
+            formats.output_format,
+            golden_tensor.dtype,
+        )
 
     run_types = _resolve_perf_args(is_perf, perf_report, run_types)
 
@@ -835,7 +908,13 @@ def sfpu_binary(
             SFPU_DST_ROUNDING_MODE(dst_rounding_mode),
             SIGN_MAGNITUDE_FORMAT(sign_magnitude),
             VECTOR_MODE(vector_mode),
-        ],
+        ]
+        # The out-of-place run is functional only: its tile offsets add no perf report column.
+        + (
+            []
+            if out_of_place is None
+            else [compile_only(SFPU_OUT_OF_PLACE(*out_of_place))]
+        ),
         "runtimes": [
             TILE_COUNT(result_tile_cnt),
             NUM_BLOCKS(num_blocks),
@@ -845,7 +924,11 @@ def sfpu_binary(
             OUT_ZERO_POINT(0),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            (
+                src_A.contiguous().view(torch.int16).numpy().tobytes()
+                if raw_words
+                else src_A
+            ),
             formats.input_format,
             src_B,
             stimuli_b_format,
@@ -902,6 +985,286 @@ def sfpu_binary(
         golden_tensor,
         res_tensor,
         approx_mode=_APPROX_MODE,
+    )
+
+
+# =============================================================================
+# Fused BF16 backward kernels (<op>_bw_tile): helpers their tests share. x and grad are raw bf16 words in tiles
+# of a 16-bit Dest, run through sources/sfpu_binary_test.cpp. Each op's model of its kernel's arithmetic sits
+# with that op's tests.
+# =============================================================================
+
+_BF16_SIGN = 0x8000
+_BF16_MAGNITUDE = 0x7FFF
+# +inf, and the exponent field of a bf16 word.
+_BF16_INF = 0x7F80
+_BF16_QNAN = 0x7FC0
+_BF16_SMALLEST_NORMAL = 0x0080
+_BF16_WORDS = 1 << 16
+
+
+def _bf16_as_fp32(words):
+    """bf16 words (uint16) as the fp32 values the SFPU loads them as."""
+    return (np.asarray(words).astype(np.uint32) << 16).view(np.float32)
+
+
+def _bf16_from_srca(words):
+    """bf16 words as SrcA delivers them: a subnormal becomes a zero of its sign."""
+    words = np.asarray(words, dtype=np.uint16)
+    return np.where(
+        (words & _BF16_MAGNITUDE) < _BF16_SMALLEST_NORMAL, words & _BF16_SIGN, words
+    ).astype(np.uint16)
+
+
+def _bf16_packed(words):
+    """Dest words as they come back to L1: a NaN as the infinity of its sign, a zero of either sign as +0."""
+    words = np.asarray(words, dtype=np.uint16)
+    words = np.where(
+        (words & _BF16_MAGNITUDE) > _BF16_INF, (words & _BF16_SIGN) | _BF16_INF, words
+    )
+    return np.where((words & _BF16_MAGNITUDE) == 0, 0, words).astype(np.uint16)
+
+
+def _bf16_round_trip(words):
+    """bf16 words as SrcA delivers them to Dest and the packer writes them back: a zero or subnormal as +0, a NaN as
+    the infinity of its sign."""
+    return _bf16_packed(_bf16_from_srca(words))
+
+
+def _bf16_nearest_even(values):
+    """fp32 values as bf16 words, nearest even."""
+    return (
+        torch.from_numpy(np.asarray(values, dtype=np.float32))
+        .to(torch.bfloat16)
+        .view(torch.int16)
+        .numpy()
+        .view(np.uint16)
+    )
+
+
+def _bf16_cycled(words, count):
+    """*count* words: *words* over and over."""
+    return np.resize(np.array(words, dtype=np.uint16), count)
+
+
+# The tile SFPU_OUT_OF_PLACE writes in each Dest block, as in sources/sfpu_binary_test.cpp.
+_OUT_OF_PLACE_TILE = 2
+# The faces of each tile a vector mode walks.
+_BW_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
+}
+_BW_VECTOR_MODES = list(_BW_FACES)
+# Rows a face walk covers: whole bands of four, so a face of 1 or 2 rows has its band computed.
+_BW_DEST_VECTOR_ROWS = 4
+_BW_VECTORS_PER_BAND = 2
+_BW_PER_FACE_ITERATIONS = 8
+_BW_WHOLE_TILE_ITERATIONS = 32
+
+
+def _bw_walked_lanes(vector_mode, iterations, *, whole_tile_at_32):
+    """The lanes of a tile the binary harness walks: the shape with_legacy_shape maps *vector_mode* and *iterations*
+    to, 32 iterations as 8 per face. *whole_tile_at_32*: the op's harness branch makes 32 iterations one call over
+    the whole tile, whatever *vector_mode* is."""
+    if iterations == _BW_WHOLE_TILE_ITERATIONS:
+        if whole_tile_at_32:
+            return np.full(_ELEMENTS_PER_TILE, True)
+        iterations = _BW_PER_FACE_ITERATIONS
+    rows = _BW_DEST_VECTOR_ROWS * -(-iterations // _BW_VECTORS_PER_BAND)
+    lane = np.arange(_ELEMENTS_PER_TILE)
+    face = lane // MAX_FACE_ELEMENTS
+    row = (lane % MAX_FACE_ELEMENTS) // FACE_C_DIM
+    return np.isin(face, _BW_FACES[vector_mode]) & (row < rows)
+
+
+def _bw_offsets_id(offsets):
+    return "x{:+d}_grad{:+d}".format(*offsets)
+
+
+def _bw_bf16_input_dimensions(tile_cnt):
+    """The [rows, columns] of a buffer of *tile_cnt* tiles: four tiles wide when they divide by four."""
+    tiles_wide = 4 if tile_cnt % 4 == 0 else 1
+    return [
+        DEFAULT_TILE_R_DIM * tile_cnt // tiles_wide,
+        DEFAULT_TILE_C_DIM * tiles_wide,
+    ]
+
+
+def _bw_bf16_blocks(tile_cnt):
+    """(Dest blocks, tiles per block) of a run over *tile_cnt* tiles."""
+    return get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        DestAccumulation.No,
+        _BF16_FORMATS,
+        _bw_bf16_input_dimensions(tile_cnt),
+        TILE_DIMENSIONS,
+    )
+
+
+def _run_bw_bf16_tiles(
+    mathop,
+    tiles,
+    *,
+    iterations=32,
+    vector_mode=VectorMode.RC,
+    out_of_place=None,
+    **run_kwargs,
+):
+    """Run the backward kernel *mathop* on Dest tiles of raw bf16 words (one row of *tiles* per tile); return every
+    tile's words as they come back to L1, or None for a perf run.
+
+    In place, each even tile holds x and the next one grad, and the result replaces x. *out_of_place*, an (x, grad)
+    pair of tile offsets, runs one call per Dest block instead (SFPU_OUT_OF_PLACE): it writes tile _OUT_OF_PLACE_TILE
+    from the tiles that far from it. The words go to L1 as they are: the host's bf16 packer would rewrite every NaN
+    payload.
+    """
+    tile_cnt = tiles.shape[0]
+    input_dimensions = _bw_bf16_input_dimensions(tile_cnt)
+    formats = _BF16_FORMATS
+    dest_acc = DestAccumulation.No
+    num_blocks, num_tiles_in_block = _bw_bf16_blocks(tile_cnt)
+    is_perf = run_kwargs.get("is_perf", False)
+    run_types = _resolve_perf_args(
+        is_perf, run_kwargs.get("perf_report"), run_kwargs.get("run_types")
+    )
+    test_config_kwargs = {
+        "test_name": "sources/sfpu_binary_test.cpp",
+        "formats": formats,
+        "templates": [
+            LOOP_FACTOR(run_kwargs.get("loop_factor", 1)),
+            generate_input_dim(input_dimensions, input_dimensions),
+            MATH_OP(mathop=mathop),
+            APPROX_MODE(run_kwargs.get("approx_mode", ApproximationMode.No)),
+            ITERATIONS(iterations),
+            BROADCAST_TYPE(LlkBroadcastType.None_),
+            SFPU_BCAST_DIM(LlkBroadcastType.None_),
+            # Unread by sfpu_binary_test.cpp. Present so the report columns match the bcast kernel.
+            SFPU_BCAST_NORMALIZE(),
+            SFPU_DST_ROUNDING_MODE(),
+            SIGN_MAGNITUDE_FORMAT(False),
+            VECTOR_MODE(vector_mode),
+        ]
+        # The out-of-place run is functional only: its tile offsets add no perf report column.
+        + (
+            []
+            if out_of_place is None
+            else [compile_only(SFPU_OUT_OF_PLACE(*out_of_place))]
+        ),
+        "runtimes": [
+            TILE_COUNT(tile_cnt),
+            NUM_BLOCKS(num_blocks),
+            NUM_TILES_IN_BLOCK(num_tiles_in_block),
+            NUM_FACES(),
+            ZERO_POINT(0),
+            OUT_ZERO_POINT(0),
+        ],
+        "variant_stimuli": StimuliConfig(
+            np.ascontiguousarray(tiles, dtype=np.uint16).tobytes(),
+            formats.input_format,
+            torch.zeros(_ELEMENTS_PER_TILE, dtype=torch.bfloat16),
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt,
+            tile_count_B=1,
+            tile_count_res=tile_cnt,
+        ),
+        "dest_acc": dest_acc,
+        "unpack_to_dest": False,
+        "compile_time_formats": True,
+    }
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
+    )
+    if is_perf:
+        configuration.run(run_kwargs["perf_report"])
+        return None
+
+    configuration.run()
+    raw = configuration.variant_stimuli.collect_raw_result_bytes(
+        TestConfig.TENSIX_LOCATION
+    )
+    return np.frombuffer(raw, dtype=np.uint16).reshape(tile_cnt, _ELEMENTS_PER_TILE)
+
+
+def _run_bw_bf16_pairs(mathop, x_words, grad_words, grad_after=None, **run_kwargs):
+    """Run *mathop* in place on (x, grad) tile pairs of raw bf16 words; return the words of the x tiles, or None for
+    a perf run.
+
+    The grad tiles come back to L1 too. *grad_after*(grad_words), where given, is what the kernel leaves in them, and
+    they are checked against it.
+    """
+    pairs = x_words.size // _ELEMENTS_PER_TILE
+    assert pairs * _ELEMENTS_PER_TILE == x_words.size == grad_words.size
+    tiles = np.empty((pairs, 2, _ELEMENTS_PER_TILE), dtype=np.uint16)
+    tiles[:, 0, :] = x_words.reshape(pairs, _ELEMENTS_PER_TILE)
+    tiles[:, 1, :] = grad_words.reshape(pairs, _ELEMENTS_PER_TILE)
+    words = _run_bw_bf16_tiles(
+        mathop, tiles.reshape(-1, _ELEMENTS_PER_TILE), **run_kwargs
+    )
+    if words is None:
+        return None
+    words = words.reshape(pairs, 2, _ELEMENTS_PER_TILE)
+    if grad_after is not None:
+        assert np.array_equal(
+            words[:, 1, :].reshape(-1), grad_after(grad_words)
+        ), f"{mathop.name}: the grad tiles did not come back as the kernel leaves them"
+    return words[:, 0, :].reshape(-1).copy()
+
+
+def _bw_pair_words(pairs):
+    """The x and grad words of (x, grad) *pairs*, cycled over one tile pair more than they fill and one lane further
+    on each tile pair, so a kernel reading the wrong tile can't pass."""
+    tile_pairs = -(-len(pairs) // _ELEMENTS_PER_TILE) + 1
+    lanes = np.arange(tile_pairs * _ELEMENTS_PER_TILE)
+    index = (lanes + lanes // _ELEMENTS_PER_TILE) % len(pairs)
+    chosen = np.array(pairs, dtype=np.uint16)[index]
+    return chosen[:, 0].copy(), chosen[:, 1].copy()
+
+
+def _bw_expected_tiles(tiles, calls, walked, expected, grad_after=None):
+    """Every tile's words after the kernel ran *calls*, (output, x, grad) tile indices in order, over the *walked*
+    lanes of each tile, as they come back to L1. *expected*(x_words, grad_words) gives the words the op writes;
+    *grad_after*(grad_words), where given, what it leaves in the grad tile."""
+    result = _bf16_from_srca(tiles)
+    for output, x, grad in calls:
+        value = expected(result[x], result[grad])
+        if grad_after is not None:
+            result[grad] = np.where(walked, grad_after(result[grad]), result[grad])
+        result[output] = np.where(walked, value, result[output])
+    return _bf16_packed(result)
+
+
+def _assert_bw_words(name, x_words, grad_words, got, want, other=None):
+    """Every lane of *got* holds its word of *want*, or of *other* where the op allows a second word."""
+    wrong = got != want
+    if other is not None:
+        wrong &= got != other
+    wrong = np.flatnonzero(wrong)
+    assert (
+        wrong.size == 0
+    ), f"{name}: {wrong.size} of {got.size} lanes differ; first " + ", ".join(
+        f"(x {x_words[i]:#06x}, grad {grad_words[i]:#06x}) -> {got[i]:#06x}, want {want[i]:#06x}"
+        for i in wrong[:8]
+    )
+
+
+def _assert_bw_tiles(name, tiles, got, want, other=None):
+    """Every word of *got*, a (tiles, 1024) array, is its word of *want*, or of *other* where the op allows a second
+    word."""
+    wrong = got != want
+    if other is not None:
+        wrong &= got != other
+    wrong = np.argwhere(wrong)
+    assert (
+        wrong.size == 0
+    ), f"{name}: {len(wrong)} of {got.size} words differ; first " + ", ".join(
+        f"tile {t} lane {lane}: {tiles[t, lane]:#06x} -> {got[t, lane]:#06x}, "
+        f"want {want[t, lane]:#06x}"
+        for t, lane in wrong[:8]
     )
 
 
@@ -1573,6 +1936,350 @@ def test_eltwise_binary_sfpu_logsigmoid(formats, dest_acc, mathop, **run_kwargs)
         mathop,
         spec_A=_logsigmoid_stimuli_spec(),
         **run_kwargs,
+    )
+
+
+# =============================================================================
+# EluBw: elu_bw_tile, grad * d/dx elu(x) at alpha 1 on a 16-bit Dest. Tile 2k of each
+# pair holds x and tile 2k + 1 grad; the result replaces x.
+# =============================================================================
+
+# The one combination elu_bw_tile runs: bfloat16 tiles on a 16-bit Dest. Shared with
+# perf_eltwise_binary_sfpu.py.
+ELU_BW_SWEEP = dict(
+    formats=[_BF16_FORMATS],
+    dest_acc=[DestAccumulation.No],
+    mathop=[MathOperation.SfpuEluBw],
+)
+# 32 operand pairs: 32,768 lanes of x.
+_ELU_BW_DIMS = [512, 128]
+_ELU_BW_LANES = _ELU_BW_DIMS[0] * _ELU_BW_DIMS[1] // 2
+
+# The kernel's exp(x): t = x * log2(e) clamped to [_ELU_BW_T_MIN, _ELU_BW_T_MAX], n = t
+# rounded to an integer by adding and subtracting 1.5 * 2^23, a cubic p in r = t - n, the
+# exponent of p raised by n + _ELU_BW_EXPONENT_OFFSET, and that times 2^-64.
+_ELU_BW_LOG2E = np.float32(1.4426950216293335)
+_ELU_BW_T_MIN = np.float32(-191.0)
+_ELU_BW_T_MAX = np.float32(127.0)
+_ELU_BW_ROUNDING_BIAS = np.float32(1.5 * 2**23)
+# Highest degree first.
+_ELU_BW_CUBIC = tuple(
+    np.float32(c)
+    for c in (0.05500870198011398, 0.24221089482307434, 0.693282961845398, 1.0)
+)
+_ELU_BW_EXPONENT_OFFSET = 64
+_ELU_BW_UNSCALE = np.float32(2.0**-64)
+# Below this t, grad * p is rounded to bfloat16 before the 2^-64 scale.
+_ELU_BW_SCALED_BELOW = np.float32(-100.0)
+
+_FP32_SIGN = 0x80000000
+_FP32_EXPONENT = 0x7F800000
+_FP32_MANTISSA = 0x007FFFFF
+_FP32_EXPONENT_SHIFT = 23
+_FP32_EXPONENT_FIELD = 0xFF
+_FP32_QUIET_NAN = 0x7FC00000
+_FP32_SMALLEST_NORMAL = 2.0**-126
+_BF16_SHIFT = 16
+_BF16_HALF_ULP = 0x8000  # half a bfloat16 ulp, in fp32 bits
+_BF16_DROPPED = 0xFFFF
+
+
+def _elu_bw_flush(values):
+    """Denormals to zero of their sign: what the SFPU reads and writes for them."""
+    words = values.view(np.uint32)
+    denormal = ((words & _FP32_EXPONENT) == 0) & ((words & _FP32_MANTISSA) != 0)
+    return np.where(denormal, (words & _FP32_SIGN).view(np.float32), values)
+
+
+def _elu_bw_fma(a, b, c, flush_before_rounding):
+    """fp32 a * b + c as the SFPU computes it: rounded once, to nearest even, with denormal
+    operands read as zero and a denormal result flushed to zero. *flush_before_rounding*
+    flushes by the exponent before rounding, so a result that only rounds up to the smallest
+    normal is flushed too."""
+    shape = np.broadcast_shapes(np.shape(a), np.shape(b), np.shape(c))
+    a, b, c = (
+        _elu_bw_flush(np.broadcast_to(np.float32(v), shape).astype(np.float32))
+        for v in (a, b, c)
+    )
+    with np.errstate(all="ignore"):
+        product = a.astype(np.float64) * b.astype(np.float64)  # exact
+        total = product + c.astype(np.float64)
+        # The float64 sum's rounding error (two-sum). Rounding that sum to odd makes the cast
+        # to fp32 below round once.
+        back = total - product
+        error = (product - (total - back)) + (c.astype(np.float64) - back)
+        even = (total.view(np.uint64) & 1) == 0
+        total = np.where(
+            np.isfinite(total) & (error != 0) & even,
+            np.nextafter(total, total + error),
+            total,
+        )
+        if flush_before_rounding:
+            total = np.where(
+                np.abs(total) < _FP32_SMALLEST_NORMAL, np.copysign(0.0, total), total
+            )
+        return _elu_bw_flush(total.astype(np.float32))
+
+
+def _elu_bw_round_to_bf16(values):
+    """fp32 rounded to bfloat16 as the SFPU's RoundMode::Nearest does, to nearest with ties
+    away from zero, kept as fp32; a NaN is left as it is."""
+    words = values.view(np.uint32).astype(np.uint64)
+    rounded = (words + _BF16_HALF_ULP) & ~np.uint64(_BF16_DROPPED)
+    return np.where(
+        np.isnan(values), values, rounded.astype(np.uint32).view(np.float32)
+    )
+
+
+def _elu_bw_product(x_words, grad_words, flush_before_rounding):
+    """x and grad as the kernel reads them, t, the kernel's exp(x) scaled by 2^64, and
+    the fp32 grad * exp(x) it rounds to bfloat16."""
+    fma = functools.partial(_elu_bw_fma, flush_before_rounding=flush_before_rounding)
+    x = _elu_bw_flush(_bits_f32(np.asarray(x_words, np.int64) << _BF16_SHIFT))
+    grad = _elu_bw_flush(_bits_f32(np.asarray(grad_words, np.int64) << _BF16_SHIFT))
+    grad = np.where(np.isnan(grad), _bits_f32(_FP32_QUIET_NAN), grad)
+    t = np.clip(fma(x, _ELU_BW_LOG2E, 0.0), _ELU_BW_T_MIN, _ELU_BW_T_MAX)
+    shifted = fma(t, 1.0, _ELU_BW_ROUNDING_BIAS)
+    n = fma(shifted, 1.0, -_ELU_BW_ROUNDING_BIAS)
+    k = _f32_bits(shifted).astype(np.int64) - int(_f32_bits(_ELU_BW_ROUNDING_BIAS))
+    r = fma(t, 1.0, -n)
+    p = np.broadcast_to(_ELU_BW_CUBIC[0], r.shape)
+    for coefficient in _ELU_BW_CUBIC[1:]:
+        p = fma(p, r, coefficient)
+    p_words = _f32_bits(p).astype(np.int64)
+    exponent = (
+        ((p_words >> _FP32_EXPONENT_SHIFT) & _FP32_EXPONENT_FIELD)
+        + k
+        + _ELU_BW_EXPONENT_OFFSET
+    )
+    raised = (p_words & ~_FP32_EXPONENT) | (
+        (exponent & _FP32_EXPONENT_FIELD) << _FP32_EXPONENT_SHIFT
+    )
+    p = np.where(exponent <= 0, np.float32(0.0), _bits_f32(raised))
+    product = fma(grad, fma(p, _ELU_BW_UNSCALE, 0.0), 0.0)
+    scaled = fma(_elu_bw_round_to_bf16(fma(grad, p, 0.0)), _ELU_BW_UNSCALE, 0.0)
+    product = np.where(t < _ELU_BW_SCALED_BELOW, scaled, product)
+    product = np.where(p == 0.0, np.float32(0.0), product)
+    return x, grad, t, p, product
+
+
+def _elu_bw_golden(x_words, grad_words, flush_before_rounding):
+    """The bfloat16 words elu_bw_tile leaves in L1, bit for bit: grad where x > 0,
+    grad * exp(x) rounded to bfloat16 where x <= 0, NaN where x is NaN. The store
+    turns a NaN into an infinity of its sign, and a zero reaches L1 as +0."""
+    x, grad, _, _, product = _elu_bw_product(x_words, grad_words, flush_before_rounding)
+    result = np.where(x <= 0.0, _elu_bw_round_to_bf16(product), grad)
+    result = np.where(np.isnan(x), _bits_f32(_FP32_QUIET_NAN), result)
+    words = (result.view(np.uint32) >> _BF16_SHIFT).astype(np.int64)
+    nan = ((words & _BF16_INF) == _BF16_INF) & ((words & _BF16_MAGNITUDE) != _BF16_INF)
+    words = np.where(nan, (words & _BF16_SIGN) | _BF16_INF, words)
+    return np.where((words & _BF16_MAGNITUDE) == 0, 0, words)
+
+
+def _elu_bw_goldens(x_words, grad_words):
+    """The goldens this architecture may give. Wormhole flushes a denormal SFPU result by its
+    exponent before rounding; Blackhole ttsim flushes after rounding, and silicon is not pinned
+    here, so on Blackhole either rule passes on the few lanes where they differ."""
+    before = _elu_bw_golden(x_words, grad_words, flush_before_rounding=True)
+    if TestConfig.CHIP_ARCH == ChipArchitecture.WORMHOLE:
+        return before, before
+    return before, _elu_bw_golden(x_words, grad_words, flush_before_rounding=False)
+
+
+def _bf16_words(*values):
+    """bfloat16 words of float values, rounded to nearest even."""
+    return [
+        int(w) & _BF16_DROPPED
+        for w in torch.tensor(values, dtype=torch.bfloat16).view(torch.int16)
+    ]
+
+
+# grad words for the every-x sweep: zeros, denormals, the smallest and largest normals, a few
+# ordinary values, infinities, and NaNs of either sign, quiet and signaling, with the smallest
+# and largest payloads.
+_ELU_BW_GRAD_EDGES = (
+    *(0x0000, 0x8000, 0x0001, 0x807F, 0x0080, 0x8080, 0x7F7F, 0xFF7F),
+    *_bf16_words(1.0, -1.0, 0.5, 3.0, -2.5, 0.1, 1e30, -1e-30),
+    *(0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7F81, 0xFF81, 0x7FFF, 0xFFFF),
+)
+# x words for the every-grad sweep: both zeros and denormals, ordinary values, the bfloat16
+# neighbours of the two boundaries in t = x * log2(e) (the scaled path below t = -100, at
+# x = -69.3, and the clamp at t = -191, at x = -132.4), the largest finite, infinities, NaNs.
+_ELU_BW_X_EDGES = (
+    *(0x0000, 0x8000, 0x0001, 0x807F, 0x0080, 0x8080),
+    *_bf16_words(1.0, 3.0, -0.5, -1.0, -2.0, -10.0, -69.0, -69.5, -87.0),
+    *_bf16_words(-126.0, -131.0, -132.0, -133.0),
+    *(0x7F7F, 0xFF7F, 0x7F80, 0xFF80, 0x7FC0, 0xFFC0, 0x7F81, 0xFFFF),
+)
+
+
+def _elu_bw_rounding_ties():
+    """(x, grad) pairs whose fp32 grad * exp(x) lies halfway between two bfloat16 values, by
+    the model above: the normal x with x * log2(e) above the scaled path, against every grad
+    mantissa. The scaled path has no such pair."""
+    x = np.arange(0x8080, _bf16_words(-69.0)[0] + 1, dtype=np.int64)
+    grad = np.arange(*_bf16_words(1.0, 2.0), dtype=np.int64)
+    x, grad = (w.ravel() for w in np.meshgrid(x, grad, indexing="ij"))
+    _, _, t, p, product = _elu_bw_product(x, grad, flush_before_rounding=True)
+    tie = (
+        (t >= _ELU_BW_SCALED_BELOW)
+        & (p != 0.0)
+        & ((product.view(np.uint32) & _BF16_DROPPED) == _BF16_HALF_ULP)
+    )
+    return x[tie], grad[tie]
+
+
+def _elu_bw_stimulus(name):
+    """x and grad words for each lane of one run, as int64 arrays."""
+    lanes = np.arange(_ELU_BW_LANES)
+    if name.startswith("every_x"):
+        x = lanes + int(name.removeprefix("every_x_")) * _ELU_BW_LANES
+        return x, np.asarray(_ELU_BW_GRAD_EDGES)[lanes % len(_ELU_BW_GRAD_EDGES)]
+    if name.startswith("every_grad"):
+        grad = lanes + int(name.removeprefix("every_grad_")) * _ELU_BW_LANES
+        return np.asarray(_ELU_BW_X_EDGES)[lanes % len(_ELU_BW_X_EDGES)], grad
+    x, grad = _elu_bw_rounding_ties()
+    # Ties above an even bfloat16 tell ties-away from ties-to-even; above an odd one, from
+    # truncation.
+    odd_below = (
+        (_elu_bw_product(x, grad, True)[4].view(np.uint32) >> _BF16_SHIFT) & 1
+    ) == 1
+    assert odd_below.any() and not odd_below.all(), "the ties must sit above both"
+    return np.resize(x, _ELU_BW_LANES), np.resize(grad, _ELU_BW_LANES)
+
+
+def _elu_bw_pairs(x, grad):
+    """The operand buffer: per pair of tiles, x then grad."""
+    tile_pairs = np.stack(
+        (x.reshape(-1, _ELEMENTS_PER_TILE), grad.reshape(-1, _ELEMENTS_PER_TILE)),
+        axis=1,
+    )
+    return torch.from_numpy(tile_pairs.astype(np.int16).reshape(-1)).view(
+        torch.bfloat16
+    )
+
+
+def _assert_elu_bw_words(result, x, grad, goldens):
+    """The result tile of each pair against the golden words, by bits."""
+    got = (
+        result.contiguous()
+        .view(torch.int16)
+        .numpy()
+        .astype(np.int64)
+        .reshape(-1, 2, _ELEMENTS_PER_TILE)[:, 0]
+        .reshape(-1)
+        & _BF16_DROPPED
+    )
+    wrong = np.flatnonzero((got != goldens[0]) & (got != goldens[1]))
+    assert (
+        wrong.size == 0
+    ), f"{wrong.size} of {got.size} lanes differ; first: " + ", ".join(
+        f"x={x[i]:#06x} grad={grad[i]:#06x} got {got[i]:#06x} want {goldens[0][i]:#06x}"
+        for i in wrong[:8]
+    )
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "stimulus",
+    ["every_x_0", "every_x_1", "every_grad_0", "every_grad_1", "rounding_ties"],
+)
+def test_eltwise_binary_sfpu_elu_bw(stimulus):
+    """elu_bw_tile exactly against a bit-level model of its kernel: every bfloat16 word as x
+    against the grad edge words, every word as grad against the x edge words (both sides of
+    each piecewise boundary), and the pairs whose product is a bfloat16 tie. Words go to L1
+    raw, so NaN payloads reach the kernel."""
+    x, grad = _elu_bw_stimulus(stimulus)
+    result, _ = sfpu_binary(
+        _BF16_FORMATS,
+        DestAccumulation.No,
+        MathOperation.SfpuEluBw,
+        src_A_override=_elu_bw_pairs(x, grad),
+        input_dimensions=_ELU_BW_DIMS,
+        check_contract=False,
+        raw_words=True,
+    )
+    _assert_elu_bw_words(result, x, grad, _elu_bw_goldens(x, grad))
+
+
+# x's and grad's tiles relative to the result's, in a Dest block of operand tiles: elu_bw_tile's
+# own layout, both before the result, one on each side, the result on grad's tile, and x and
+# grad on one tile.
+_ELU_BW_OUT_OF_PLACE = [(0, 1), (-2, -1), (-2, 1), (1, 0), (-1, -1)]
+# Seeded uniform operands, so every tile differs: finite normal values on both sides of x = 0
+# and below the clamp, which the datacopy passes through unchanged.
+_ELU_BW_OUT_OF_PLACE_RANGE = (-140.0, 10.0)
+_ELU_BW_SHAPES = [
+    (VectorMode.RC, _BW_WHOLE_TILE_ITERATIONS),
+    (VectorMode.R, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.C, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.None_, _BW_PER_FACE_ITERATIONS),
+    (VectorMode.R, 4),
+    (VectorMode.R, 2),
+]
+
+
+def _elu_bw_out_of_place_goldens(words, out_of_place, vector_mode, iterations):
+    """The goldens of an out-of-place run (see _elu_bw_goldens) for every lane: in each Dest
+    block, the lanes the shape walks of tile _OUT_OF_PLACE_TILE hold the op on the tiles
+    *out_of_place* away from it, and every other lane keeps its input."""
+    _, block_tiles = get_num_blocks_and_num_tiles_in_block(
+        DestSync.Half,
+        DestAccumulation.No,
+        _BF16_FORMATS,
+        _ELU_BW_DIMS,
+        TILE_DIMENSIONS,
+    )
+    tiles = words.reshape(-1, _ELEMENTS_PER_TILE)
+    goldens = (tiles.copy(), tiles.copy())
+    written = _bw_walked_lanes(vector_mode, iterations, whole_tile_at_32=False)
+    left, right = out_of_place
+    for block in range(0, tiles.shape[0], block_tiles):
+        out = block + _OUT_OF_PLACE_TILE
+        for golden, value in zip(
+            goldens, _elu_bw_goldens(tiles[out + left], tiles[out + right])
+        ):
+            golden[out] = np.where(written, value, tiles[out])
+    return tuple(golden.reshape(-1) for golden in goldens)
+
+
+@skip_for_quasar
+@pytest.mark.parametrize(
+    "out_of_place",
+    _ELU_BW_OUT_OF_PLACE,
+    ids=_bw_offsets_id,
+)
+@pytest.mark.parametrize("vector_mode,iterations", _ELU_BW_SHAPES)
+def test_eltwise_binary_sfpu_elu_bw_out_of_place(out_of_place, vector_mode, iterations):
+    """llk::sfpu::EluBw writing one Dest tile from x and grad on others, over the legacy shape
+    of the vector mode and iterations, against the model of test_eltwise_binary_sfpu_elu_bw.
+    In place, a lane the op fails to store can still hold the right value; out of place it
+    holds the output tile's own input."""
+    generator = torch.Generator().manual_seed(0)
+    low, high = _ELU_BW_OUT_OF_PLACE_RANGE
+    lanes = _ELU_BW_DIMS[0] * _ELU_BW_DIMS[1]
+    operands = (torch.rand(lanes, generator=generator) * (high - low) + low).to(
+        torch.bfloat16
+    )
+    result, _ = sfpu_binary(
+        _BF16_FORMATS,
+        DestAccumulation.No,
+        MathOperation.SfpuEluBw,
+        src_A_override=operands,
+        input_dimensions=_ELU_BW_DIMS,
+        check_contract=False,
+        vector_mode=vector_mode,
+        iterations=iterations,
+        out_of_place=out_of_place,
+    )
+    words = operands.view(torch.int16).numpy().astype(np.int64) & _BF16_DROPPED
+    goldens = _elu_bw_out_of_place_goldens(words, out_of_place, vector_mode, iterations)
+    got = result.contiguous().view(torch.int16).numpy().astype(np.int64) & _BF16_DROPPED
+    wrong = np.flatnonzero((got != goldens[0]) & (got != goldens[1]))
+    assert (
+        wrong.size == 0
+    ), f"{wrong.size} of {got.size} lanes differ; first: " + ", ".join(
+        f"[{i}] got {got[i]:#06x} want {goldens[0][i]:#06x}" for i in wrong[:8]
     )
 
 

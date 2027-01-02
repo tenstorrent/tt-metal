@@ -139,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/elu_bw.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -178,7 +179,6 @@
 #include "llk_sfpu/ckernel_sfpu_asinh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_atanh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_cosh_bw_bf16.h"
-#include "llk_sfpu/ckernel_sfpu_elu_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_erf_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_erfinv_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_exp2_bw_bf16.h"
@@ -217,7 +217,6 @@
     X(ASINH_BW, asinh)               \
     X(ATANH_BW, atanh)               \
     X(COSH_BW, cosh)                 \
-    X(ELU_BW, elu)                   \
     X(ERF_BW, erf)                   \
     X(ERFINV_BW, erfinv)             \
     X(EXP2_BW, exp2)                 \
@@ -2034,6 +2033,10 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // gcd_init records the per-iteration REPLAY buffer used by the binary-GCD loop.
         SFPU_BINARY_INIT_FN_NO_ARGS(add1, sfpu::calculate_sfpu_gcd_init);
     }
+    else if constexpr (BINOP == BinaryOp::ELU_BW)
+    {
+        llk::sfpu::EluBw::init();
+    }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (BINOP == BinaryOp::GEGLU_TANH)
     {
@@ -2279,7 +2282,9 @@ void call_binary_sfpu_operation(
     // therefore be 8 (one face's worth of SFPU rows), not 32 (a full tile),
     // matching how every production llk_math_eltwise_binary_sfpu_* wrapper
     // dispatches into _calculate_sfpu_binary_ / _calculate_*_shift_.
-    static_assert(ITERATIONS == 8 || ITERATIONS == 32, "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
+    static_assert(
+        ITERATIONS == 8 || ITERATIONS == 32 || BINOP == BinaryOp::ELU_BW,
+        "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
     static_assert(
         DST_ROUNDING == ckernel::DstRoundingMode::Default || ((BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && !DST_ACCUM_MODE),
         "A non-Default DST_ROUNDING is applied only for ADD/SUB/RSUB with a 16-bit Dest");
@@ -2574,6 +2579,17 @@ void call_binary_sfpu_operation(
     {
         // int32 gcd via the binary-GCD REPLAY loop recorded in gcd_init.
         SFPU_BINARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sfpu_gcd, (PER_FACE_ITERATIONS), dst_index_in0, dst_index_in1, dst_index_out, vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ELU_BW)
+    {
+        // elu_bw_tile runs on the EluBw op class: x in in0, grad in in1. RC with 32 iterations is the whole tile, as
+        // elu_bw_tile(idst) runs it; any other mode or count walks the shape with_legacy_shape maps it to.
+        static_assert(!DST_ACCUM_MODE, "elu_bw_tile evaluates a BF16 Dest");
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS == WHOLE_TILE_ITERATIONS ? PER_FACE_ITERATIONS : ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::EluBw::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index_out, dst_index_in0, dst_index_in1); });
     }
 #ifdef ARCH_BLACKHOLE
     else if constexpr (is_bw_bf16_binop(BINOP))

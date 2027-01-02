@@ -1264,6 +1264,9 @@ _BINARY_SPECIALS_NOT_READY: frozenset[MathOperation] = frozenset(
         MathOperation.SfpuMaskPosinf,
         MathOperation.SfpuLogsigmoid,
         MathOperation.SfpuCopyDest,
+        # Every special is checked exactly against a model of the kernel by test_eltwise_binary_sfpu_elu_bw, not
+        # against BinarySFPUGolden's autograd golden.
+        MathOperation.SfpuEluBw,
     }
 )
 
