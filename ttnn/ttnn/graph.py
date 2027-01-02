@@ -671,6 +671,9 @@ def flush_comparison_records_to_db(report_dir, *, rank=None, world_size=None):
     (enable_graph_report=false). PCC still runs during the model; this persists
     local/global_tensor_comparison_records for the visualizer.
 
+    A db.sqlite this run wrote (as for an earlier test sharing its report_name) is added to; one an earlier run left
+    in report_dir is replaced (see ``graph_report.write_comparison_records``).
+
     On a multi-rank run every rank would write comparison_records.json and open the same db.sqlite at once, so each
     rank writes only its own file and no database: a caller must then have rank 0 merge the files into db.sqlite with
     ``graph_report.import_rank_comparison_records`` once every rank has written, as the pytest graph report fixture
