@@ -43,6 +43,7 @@ inline void calculate_expm1_cw()
     }
 }
 
+#ifndef ARCH_BLACKHOLE // Blackhole runs mask through llk::sfpu::Mask, which takes the two tiles itself.
 // Adapts calculate_mask / calculate_mask_posinf to the 2-tile binary SFPU harness signature.
 // The indices are unused: both hard-code their operands (data at dst_reg[0], mask at
 // dst_reg[32], result in place), so only the default in0=0/in1=1/out=0 placement works.
@@ -60,6 +61,7 @@ inline void calculate_mask_binary(const std::uint32_t /*dst_index_in0*/, const s
         calculate_mask<APPROXIMATION_MODE, ITERATIONS>();
     }
 }
+#endif
 
 // Runs _float_to_int32_positive_ on the raw fp32 words of in0 and writes the int32 result to out, both
 // as raw 32-bit Dest words, so every exponent edge of the helper is checked bit-exactly.

@@ -10,12 +10,19 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_mask.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/mask.h"
+#endif
 #endif
 
 namespace ckernel {
 
 ALWI void mask_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Mask::init()));
+#else
     MATH(SFPU_UNARY_INIT(mask));  // TODO(AP): move out init
+#endif
 }
 
 // clang-format off
@@ -41,6 +48,18 @@ ALWI void mask_tile_init() {
  */
 // clang-format on
 ALWI void mask_tile(uint32_t idst_data, uint32_t idst2_mask, DataFormat data_format = DataFormat::Float16_b) {
+#ifdef ARCH_BLACKHOLE
+    // The mask is read from idst_data + 1, as before: idst2_mask is not used.
+    if (data_format == DataFormat::Float16_b || data_format == DataFormat::Float16) {
+        MATH((llk::sfpu::Mask::
+                  execute<llk::sfpu::MaskFill::Zero, DataFormat::Float16_b, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                      idst_data, idst_data + 1)));
+    } else if (data_format == DataFormat::Int32) {
+        MATH((
+            llk::sfpu::Mask::execute<llk::sfpu::MaskFill::Zero, DataFormat::Int32, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                idst_data, idst_data + 1)));
+    }
+#else
     if (data_format == DataFormat::Float16_b || data_format == DataFormat::Float16) {
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_mask, (true /* APPROXIMATE */), idst_data, VectorMode::RC));
@@ -48,11 +67,19 @@ ALWI void mask_tile(uint32_t idst_data, uint32_t idst2_mask, DataFormat data_for
         MATH(SFPU_UNARY_CALL(
             DST_SYNC_MODE, DST_ACCUM_MODE, calculate_int_mask, (true /* APPROXIMATE */), idst_data, VectorMode::RC));
     }
+#endif
 }
 
 ALWI void mask_posinf_tile(uint32_t idst_data, uint32_t idst2_mask) {
+#ifdef ARCH_BLACKHOLE
+    // The mask is read from idst_data + 1, as before: idst2_mask is not used.
+    MATH((llk::sfpu::Mask::
+              execute<llk::sfpu::MaskFill::FloatPosInf, DataFormat::Float16_b, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+                  idst_data, idst_data + 1)));
+#else
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_mask_posinf, (true /* APPROXIMATE */), idst_data, VectorMode::RC));
+#endif
 }
 
 }  // namespace ckernel
