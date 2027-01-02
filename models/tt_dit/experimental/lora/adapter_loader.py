@@ -160,7 +160,7 @@ def load_adapter_into(
         A = ab["A"]
         B = ab["B"]
         rank = A.shape[0]
-        alpha = alphas.get(_lightx2v_for_path(diff_path), float(rank))
+        alpha = alphas.get(_lightx2v_for_path(diff_path), alphas.get(diff_path, float(rank)))
         eff_scale = scale * (alpha / rank)
         idx = target.register_lora(A, B, scale=eff_scale, name=name)
         target_indices[canonical] = idx
@@ -340,10 +340,10 @@ def _register_fused_qkv(
     B_fused = _head_interleave_lora_B(B_per_padded, n_dev=n_dev, n_local_heads=n_local_heads, head_dim=head_dim)
     assert B_fused.shape == (n * out_per, n * r), f"B_fused {B_fused.shape}"
 
-    # Effective scale: pick the first source's alpha (alphas are usually
-    # identical across Q/K/V in a single adapter; if not, the choice is
-    # safe-ish because we apply scale to all three the same way).
+    # Fused projections share one scale. Try lightx2v keys first to preserve lookup order.
     alpha_keys = [_lightx2v_qkv_key(attn, block_idx, r_name) for r_name in required]
+    attn_name = "attn1" if attn.is_self else "attn2"
+    alpha_keys.extend(f"blocks.{block_idx}.{attn_name}.to_{r_name}" for r_name in required)
     alpha = next((alphas[k] for k in alpha_keys if k in alphas), float(r))
     eff_scale = scale * (alpha / r)
 
