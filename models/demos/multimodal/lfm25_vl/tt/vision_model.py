@@ -106,7 +106,7 @@ class TtLfm25VlVisionModel(LightweightModule):
     ) -> ttnn.Tensor:
         """
         Args:
-            pixel_values: ``[B, C, H, W]`` or SigLIP2 patchified ``[B, N, C*P*P]``
+            pixel_values: ``[B, C, H, W]`` or SigLIP2 patchified ``[B, N, P*P*C]``
             spatial_shapes: ``[B, 2]`` (required for patchified inputs)
             pixel_attention_mask: ``[B, N]`` optional; used to unpad before projection
         Returns:

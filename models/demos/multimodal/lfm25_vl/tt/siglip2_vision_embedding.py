@@ -4,7 +4,7 @@
 """SigLIP2-NaFlex vision embeddings for LFM2.5-VL.
 
 Unlike Gemma3's SigLIP tower (Conv2d patch embed over ``[B, C, H, W]``), SigLIP2-NaFlex
-expects already-patchified pixels ``[B, max_num_patches, C * P * P]`` plus per-image
+expects already-patchified pixels ``[B, max_num_patches, P * P * C]`` plus per-image
 ``spatial_shapes`` used to bicubically resize the fixed ``num_patches`` position table.
 """
 
@@ -46,7 +46,8 @@ class TtSiglip2VisionEmbeddings(LightweightModule):
             weight_key = f"{state_dict_prefix}patch_embedding.weight"
         weight = state_dict[weight_key]
         if weight.ndim == 4:
-            weight = weight.view(hidden_dim, -1)
+            # Conv layout [D, C, P, P] -> Linear over patches flattened as (P, P, C), the HF processor's order.
+            weight = weight.permute(0, 2, 3, 1).reshape(hidden_dim, -1)
         assert weight.shape == (hidden_dim, self.patch_dim), (weight.shape, hidden_dim, self.patch_dim)
 
         pad_len = nearest_32(weight.shape[-1]) - weight.shape[-1]
@@ -98,7 +99,7 @@ class TtSiglip2VisionEmbeddings(LightweightModule):
         grid_h, grid_w = height // patch_size, width // patch_size
         patches = (
             images.reshape(bsz, channels, grid_h, patch_size, grid_w, patch_size)
-            .permute(0, 2, 4, 1, 3, 5)
+            .permute(0, 2, 4, 3, 5, 1)
             .reshape(bsz, grid_h * grid_w, channels * patch_size * patch_size)
         )
         spatial_shapes = torch.tensor([[grid_h, grid_w]] * bsz, dtype=torch.long, device=images.device)
@@ -128,7 +129,7 @@ class TtSiglip2VisionEmbeddings(LightweightModule):
     ) -> ttnn.Tensor:
         """
         Args:
-            pixel_values: either ``[B, C, H, W]`` or already-patchified ``[B, N, C*P*P]``
+            pixel_values: either ``[B, C, H, W]`` or already-patchified ``[B, N, P*P*C]``
             spatial_shapes: ``[B, 2]`` required when pixel_values are patchified; inferred when 4D
         Returns:
             ttnn embeddings ``[B, N, hidden_dim]``
