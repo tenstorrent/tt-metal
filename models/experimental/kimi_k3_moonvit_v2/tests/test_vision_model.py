@@ -38,7 +38,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     build_model,
     random_patches,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
+from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32, use_chunked_attention
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     ATTENTION_GRIDS,
     MODEL_SMALL_IMAGE_GRIDS,
@@ -58,7 +58,7 @@ def check_vision_model(mesh_device, config, reference, grid) -> None:
     computed here. Every bucket runs and is logged before any failure is raised."""
     tt = build_model(mesh_device, config, reference)
     pixels, grid_thws = random_patches(config, grid)
-    with torch.no_grad():
+    with torch.no_grad(), use_chunked_attention():
         (golden,) = to_fp32(copy.deepcopy(reference))(pixels.float(), grid_thws)
     (grid_row,) = grid
     parts = [
