@@ -12,105 +12,6 @@
 
 namespace ckernel::sfpu {
 
-sfpi_inline sfpi::vFloat _sfpu_neg_exp_f32_(sfpi::vFloat val) {
-    sfpi::vFloat result = 0.0f;
-
-    constexpr float UNDERFLOW_THRESHOLD = -126.5f;
-
-    // Step 1: Compute k = round(x / ln(2))
-    // z = x / ln(2) = x * (1/ln(2))
-    sfpi::vFloat z = val * sfpi::vConstFloatPrgm0;
-
-    // Clamp z to -126.5: exp(x) underflows to 0 for large negative x
-    z = sfpi::max(z, UNDERFLOW_THRESHOLD);
-
-    // Round z to nearest integer using round-to-nearest
-    sfpi::vInt k_int;
-    sfpi::vFloat k = _sfpu_round_to_nearest_int32_(z, k_int);
-
-    // Step 2: Cody-Waite range reduction
-    // Compute r = x - k*ln(2) in extended precision
-    // r = x - k*LN2_HI - k*LN2_LO
-    // This provides better accuracy than simple r = x - k*ln(2)
-    // Cody-Waite constants: ln(2) split into high and low parts for extended precision.
-    // LN2_HI is chosen so that k*LN2_HI can be computed exactly for integer k in the valid range.
-    // LN2_LO contains the remainder: LN2_HI + LN2_LO ≈ -ln(2)
-
-    // We want to do:
-    // 1) r_hi = val - k * LN2_HI
-    // 2) r = r_hi - k * LN2_LO
-    // On Wormhole, we can only do VD = VA * VB + VC, so we need to transform the expressions to
-    // ensure optimization to a single SFPMAD instruction.
-    // On Blackhole, SFFPMAD has SFPMAD_MOD1_NEGATE_VA and SFPMAD_MOD1_NEGATE_VC for this purpose.
-    // However, negating constants maintains consistency with Wormhole, and ensures higher chance
-    // of optimization to a single SFPMAD instruction.
-    // The transformation is as follows:
-    // 1) r_hi = val + k * (-LN2_HI)
-    // 2) r = r_hi + k * (-LN2_LO)
-    // Where LN2_HI and LN2_LO are negated.
-    // This way, compiler can more easily optimize this expression to a single SFPMAD instruction.
-    constexpr float LN2_HI = -0.6931152343750000f;  // High bits of ln(2)
-    constexpr float LN2_LO = -3.19461832987e-05f;   // Low bits of ln(2)
-
-    // First subtract k * LN2_HI
-    sfpi::vFloat r_hi = k * LN2_HI + val;
-
-    // Then subtract k * LN2_LO
-    sfpi::vFloat r = k * LN2_LO + r_hi;
-
-    // Step 3: Polynomial approximation for exp(r) using Taylor series
-    // exp(r) ~= 1 + r + r²/2! + r³/3! + r⁴/4! + r⁵/5! + r⁶/6! + r⁷/7!
-    // Use 7th order polynomial (Taylor series coefficients) for < 1 ULP accuracy
-    // Coefficients in ascending order of powers: c0, c1, c2, c3, c4, c5, c6, c7
-    sfpi::vFloat p = PolynomialEvaluator::eval(
-        r,
-        1.0f,           // c0 = 1
-        1.0f,           // c1 = 1
-        0.5f,           // c2 = 1/2!
-        1.0f / 6.0f,    // c3 = 1/3!
-        1.0f / 24.0f,   // c4 = 1/4!
-        1.0f / 120.0f,  // c5 = 1/5!
-        1.0f / 720.0f,  // c6 = 1/6!
-        1.0f / 5040.0f  // c7 = 1/7!
-    );
-
-    // Step 4: Scale by 2^k using exponent manipulation
-    // ldexp(p, k_int) = p * 2^k
-    // We do this by adding k_int to the exponent of p
-    // Get the biased exponent of p
-    sfpi::vInt p_exp = sfpi::exexp(p, sfpi::ExponentMode::Biased);
-    // Add k_int to get the new exponent
-    sfpi::vInt new_exp = p_exp + k_int;
-
-    // Set the new exponent.
-    //
-    // Guard against exponent underflow.  The clamp on z above stops the Cody-Waite
-    // range reduction short for very negative inputs, so p keeps a small exponent
-    // while k_int stays pinned near the clamp, which leaves new_exp <= 0.  setexp
-    // writes only the low bits of new_exp into the exponent field, so a negative
-    // new_exp wraps to a large positive exponent and this helper returns a huge
-    // value or Inf where the true result underflows to zero.  result is already
-    // initialised to 0.0f, which is the correct underflow answer.
-    //
-    // This mirrors the guard in _sfpu_exp_fp32_accurate_ (ckernel_sfpu_exp.h).
-    // Only the underflow half is needed here: this helper is called exclusively
-    // with negative inputs, so exp(val) < 1 and the exponent cannot overflow.
-    v_if(new_exp >= 1) { result = sfpi::setexp(p, new_exp); }
-    v_endif;
-
-    return result;
-}
-
-// mul_a * mul_b + addend (MAD)
-template <bool is_fp32_dest_acc_en>
-sfpi_inline void _xielu_mad_(sfpi::vFloat mul_a, sfpi::vFloat mul_b, sfpi::vFloat addend) {
-    sfpi::vFloat result = mul_a * mul_b + addend;
-    if constexpr (!is_fp32_dest_acc_en) {
-        result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-    }
-    sfpi::dst_reg[0] = result;
-}
-
 /*
  * This function implements the xIELU (Expanded Integral of ELU) activation function,
  * a trainable piecewise function with learnable alpha_p and alpha_n parameters.
@@ -127,6 +28,26 @@ sfpi_inline void _xielu_mad_(sfpi::vFloat mul_a, sfpi::vFloat mul_b, sfpi::vFloa
  * Negative input
  * if x < 0 : alpha_n * expm1(minimum(x, eps)) - alpha_n * x + beta * x
  *        --> alpha_n * (expm1(minimum(x, eps)) - x) + beta * x
+ *
+ * The four ranges of x are
+ *   x > 0                : result = (alpha_p * x) * x + beta * x
+ *   eps <= x <= 0        : exp_term = expm1(eps) - x
+ *   -0.5 < x < eps       : exp_term = x^2 * P(x)          (Taylor series, avoids cancellation)
+ *   otherwise            : exp_term = exp(x) - 1 - x
+ * with result = alpha_n * exp_term + beta * x for the last three.
+ *
+ * A predicated instruction costs the same as an unpredicated one, so a v_if / v_elseif ladder pays for every
+ * arm in every row, plus its flag instructions and a rounding step and a store per arm. The row below writes the
+ * result of the last range for all lanes and then overrides it under the condition of each narrower range, in
+ * the reverse order of the ladder: the last override that applies wins, which is the first arm of the ladder
+ * that applies. One rounding step and one store serve all four ranges. Every range keeps its own expression
+ * (multiplier * term + beta * x) written as before, so each lane gets the same operations on the same operands
+ * in the same order as with the ladder. The results are bit-identical.
+ *
+ * Statements are ordered so that an instruction that does not depend on a multiply-add follows it wherever one
+ * is available: a multiply-add writes its result one cycle later than other instructions and its reader would
+ * otherwise wait for it. Keep that order when editing. The store advances Dest through ADDR_MOD_6 (dest += 2,
+ * set by the hw configure) instead of a separate dst_reg++.
  */
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
@@ -134,38 +55,123 @@ inline void calculate_xielu(const uint32_t param0, const uint32_t param1) {
     sfpi::vFloat alpha_n = Converter::as_float(param1);
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
+
+        // ---- exp(x) - 1 - x, for all lanes. Only the lanes that no range below overrides keep it.
+        //
+        // Step 1: Compute k = round(x / ln(2))
+        // z = x / ln(2) = x * (1/ln(2))
+        sfpi::vFloat z = x * sfpi::vConstFloatPrgm0;
+
+        // Clamp z to -126.5: exp(x) underflows to 0 for large negative x
+        constexpr float UNDERFLOW_THRESHOLD = -126.5f;
+        z = sfpi::max(z, UNDERFLOW_THRESHOLD);
+
+        // Round z to nearest integer using round-to-nearest (Hacker's Delight):
+        //   k = (z + c231) - c231, k_int = int32(z + c231) - int32(c231), c231 = 0x4B400000 (2^23 + 2^22)
+        // These are the operations of _sfpu_round_to_nearest_int32_ (ckernel_sfpu_exp.h), with k_int taken
+        // before k so that k overwrites the sum and no copy of it is needed.
+        constexpr float C231 = __builtin_bit_cast(float, 0x4B400000U);
+        sfpi::vFloat k = z + C231;
+        const sfpi::vFloat c231 = C231;
+        sfpi::vInt k_int = sfpi::as<sfpi::vInt>(k) - sfpi::as<sfpi::vInt>(c231);
+        k = k - C231;
+
+        // Step 2: Cody-Waite range reduction
+        // Compute r = x - k*ln(2) in extended precision
+        // r = x - k*LN2_HI - k*LN2_LO
+        // This provides better accuracy than simple r = x - k*ln(2)
+        // Cody-Waite constants: ln(2) split into high and low parts for extended precision.
+        // LN2_HI is chosen so that k*LN2_HI can be computed exactly for integer k in the valid range.
+        // LN2_LO contains the remainder: LN2_HI + LN2_LO ~= -ln(2)
+        //
+        // The constants are negated so that each step is a single SFPMAD on Wormhole too:
+        // 1) r_hi = x + k * (-LN2_HI)
+        // 2) r = r_hi + k * (-LN2_LO)
+        constexpr float LN2_HI = -0.6931152343750000f;  // High bits of ln(2)
+        constexpr float LN2_LO = -3.19461832987e-05f;   // Low bits of ln(2)
+        sfpi::vFloat r = k * LN2_HI + x;
+        r = k * LN2_LO + r;
+
+        // Step 3: Polynomial approximation for exp(r) using Taylor series
+        // exp(r) ~= 1 + r + r^2/2! + r^3/3! + r^4/4! + r^5/5! + r^6/6! + r^7/7!
+        // 7th order polynomial (Taylor series coefficients) for < 1 ULP accuracy, by Horner's method.
+        sfpi::vFloat p = PolynomialEvaluator::eval(
+            r,
+            0.5f,           // c2 = 1/2!
+            1.0f / 6.0f,    // c3 = 1/3!
+            1.0f / 24.0f,   // c4 = 1/4!
+            1.0f / 120.0f,  // c5 = 1/5!
+            1.0f / 720.0f,  // c6 = 1/6!
+            1.0f / 5040.0f  // c7 = 1/7!
+        );
+        // The last two Horner steps (c1 = 1, c0 = 1) take their addend from a constant register, so nothing
+        // would separate them: beta * x and x * x go in between.
+        p = 1.0f + r * p;
         sfpi::vFloat beta_mul_x = 0.5f * x;
-        v_if(x > 0.0f) {  // positive
-            _xielu_mad_<is_fp32_dest_acc_en>(alpha_p * x, x, beta_mul_x);
-        }
-        v_elseif(x >= sfpi::vConstFloatPrgm1) {  // very small negative
-            sfpi::vFloat exp_term = sfpi::vConstFloatPrgm2 - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(alpha_n, exp_term, beta_mul_x);
-        }
-        v_elseif(x > -0.5f) {  // moderate negative region
-            // For small x >- 0.5: use Taylor series to avoid cancellation
-            // Use a polynomial approximation around 0 to avoid catastrophic cancellation
-            // Polynomial coefficients found using Sollya with the following commands:
-            // > fpminimax(exp(x)-1, [|1,2,3,4,5,6,7|], [|single...|], [-0.5; -2^(-40)] + [2^(-40); 0.5], relative);
-            // expm1(x) = 0 + x + c2*x^2 + c3*x^3 + ... + c7*x^7
-            // Hence, expm1(x)-x = c2*x^2 + ... + c7*x^7 = x^2 * (c2 + c3*x + c4*x^2 + ... + c7*x^5)
-            sfpi::vFloat exp_term = x * x *
-                                    PolynomialEvaluator::eval(
-                                        x,
-                                        0.500000059604644775390625f,
-                                        0.16666667163372039794921875f,
-                                        4.16650883853435516357421875e-2f,
-                                        8.333188481628894805908203125e-3f,
-                                        1.400390756316483020782470703125e-3f,
-                                        1.99588379473425447940826416015625e-4f);
-            _xielu_mad_<is_fp32_dest_acc_en>(alpha_n, exp_term, beta_mul_x);
-        }
-        v_else {  // large negative
-            sfpi::vFloat exp_term = _sfpu_neg_exp_f32_(x) - 1.0f - x;
-            _xielu_mad_<is_fp32_dest_acc_en>(alpha_n, exp_term, beta_mul_x);
-        }
+        p = 1.0f + r * p;
+        sfpi::vFloat x2 = x * x;
+
+        // Step 4: Scale by 2^k using exponent manipulation
+        // ldexp(p, k_int) = p * 2^k: add k_int to the biased exponent of p.
+        sfpi::vInt new_exp = sfpi::exexp(p, sfpi::ExponentMode::Biased) + k_int;
+
+        // Guard against exponent underflow.  The clamp on z above stops the Cody-Waite
+        // range reduction short for very negative inputs, so p keeps a small exponent
+        // while k_int stays pinned near the clamp, which leaves new_exp <= 0.  setexp
+        // writes only the low bits of new_exp into the exponent field, so a negative
+        // new_exp wraps to a large positive exponent and the result would be a huge
+        // value or Inf where the true result underflows to zero.  exp_x is already
+        // initialised to 0.0f, which is the correct underflow answer.
+        //
+        // This mirrors the guard in _sfpu_exp_fp32_accurate_ (ckernel_sfpu_exp.h).
+        // Only the underflow half is needed: the lanes that keep this value have
+        // negative inputs, so exp(x) < 1 and the exponent cannot overflow.
+        sfpi::vFloat exp_x = 0.0f;
+        v_if(new_exp > 0) { exp_x = sfpi::setexp(p, new_exp); }
         v_endif;
-        sfpi::dst_reg++;
+
+        sfpi::vFloat exp_term = exp_x - 1.0f;
+
+        // ---- -0.5 < x: Taylor series to avoid catastrophic cancellation.
+        // Polynomial coefficients found using Sollya with the following commands:
+        // > fpminimax(exp(x)-1, [|1,2,3,4,5,6,7|], [|single...|], [-0.5; -2^(-40)] + [2^(-40); 0.5], relative);
+        // expm1(x) = 0 + x + c2*x^2 + c3*x^3 + ... + c7*x^7
+        // Hence, expm1(x)-x = c2*x^2 + ... + c7*x^7 = x^2 * (c2 + c3*x + c4*x^2 + ... + c7*x^5)
+        // The polynomial is computed for all lanes (only the override below reads it); its coefficient loads
+        // separate the two subtractions above and below it.
+        sfpi::vFloat poly = PolynomialEvaluator::eval(
+            x,
+            0.500000059604644775390625f,
+            0.16666667163372039794921875f,
+            4.16650883853435516357421875e-2f,
+            8.333188481628894805908203125e-3f,
+            1.400390756316483020782470703125e-3f,
+            1.99588379473425447940826416015625e-4f);
+        exp_term = exp_term - x;
+        const sfpi::vFloat neg_half = -0.5f;
+
+        // ---- result = alpha_n * exp_term + beta * x, overridden range by range
+        sfpi::vFloat result = alpha_n * exp_term + beta_mul_x;
+
+        // Each override below keeps its whole expression inside the predicated block, as the arm of the ladder
+        // had it: with a literal alpha of 1.0 or -1.0 the compiler folds the multiply or the sign into the
+        // neighbouring instruction (one SFPMAD rounds differently from a multiply followed by an add), and it
+        // only does so within one block.
+        v_if(x > neg_half) { result = alpha_n * (x2 * poly) + beta_mul_x; }
+        v_endif;
+
+        // eps <= x: very small negative
+        v_if(x >= sfpi::vConstFloatPrgm1) { result = alpha_n * (sfpi::vConstFloatPrgm2 - x) + beta_mul_x; }
+        v_endif;
+
+        // 0 < x: alpha_p * x * x + beta * x
+        v_if(x > 0.0f) { result = (alpha_p * x) * x + beta_mul_x; }
+        v_endif;
+
+        if constexpr (!is_fp32_dest_acc_en) {
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+        }
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
     }
 }
 
