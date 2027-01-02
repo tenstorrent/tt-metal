@@ -181,7 +181,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
     _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles_per_pack*/);
     // Start on bank 0 like math: a previous program that ran an odd number of SyncHalf sections leaves the packer on bank 1.
-    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    _llk_pack_dest_init_<dest_sync>();
     if constexpr (unpack_to_dest)
     {
         for (std::uint32_t block = 0; block < num_blocks; ++block)
@@ -202,7 +202,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             if constexpr (dest_sync == ckernel::DstSync::SyncHalf)
             {
                 ckernel::trisc::_update_dest_register_offset_<is_fp32_dest_acc_en>();
-                ckernel::trisc::_set_packer_dest_registers_<p_pacr::PACK0, dest_sync>();
+                ckernel::trisc::_set_packer_dest_registers_<dest_sync>();
             }
         }
     }
@@ -216,7 +216,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _llk_pack_(tile /*dest_idx*/, block * NUM_TILES_IN_BLOCK + tile, ckernel::DEFAULT_TENSOR_SHAPE);
             }
-            _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+            _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
         }
         _llk_pack_reduce_mask_clear_();
     }

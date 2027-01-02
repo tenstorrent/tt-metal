@@ -168,7 +168,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
         _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles_per_pack*/);
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        _llk_pack_dest_init_<dest_sync>();
         _llk_pack_reduce_mask_config_<ReduceDim::REDUCE_SCALAR>(tensor_shape);
         PROFILER_SYNC();
     }
@@ -179,7 +179,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_packer_wait_for_math_done_();
             // Each pass packs to its own tile, so a pass that reads the wrong half of DEST is caught.
             _llk_pack_(0 /*dest_tile_idx*/, loop /*l1_tile_idx*/, tensor_shape);
-            _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+            _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
         }
         _llk_pack_reduce_mask_clear_();
         PROFILER_SYNC();

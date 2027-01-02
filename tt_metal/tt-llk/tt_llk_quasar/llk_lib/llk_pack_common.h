@@ -307,13 +307,12 @@ inline void _llk_packer_set_math_semaphore_()
  *
  * Uses the semaphore math <-> pack synchronization scheme (the alternative to @ref _llk_pack_dest_dvalid_section_done_).
  *
- * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
  * @note Kept noinline to save TRISC2 .text space.
  */
-template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
+template <DstSync DST, bool EN_32BIT_DEST>
 NOINLINE void _llk_pack_dest_semaphore_section_done_()
 {
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::NOTHING, p_stall::NOTHING, p_stall::PACK); // wait for pack to finish
@@ -335,20 +334,19 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     if constexpr (DST == DstSync::SyncHalf)
     {
         _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        _set_packer_dest_registers_<DST>();
     }
 }
 
 /**
  * @brief Reset the pack thread's dest-bank tracking to bank 0 at the start of a program.
  *
- * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @note Pair with @ref _llk_math_pack_sync_init_ (T1); call once per program before the first pack.
  */
-template <std::uint32_t PACK_SEL, DstSync DST>
+template <DstSync DST>
 inline void _llk_pack_dest_init_()
 {
     _reset_dest_register_offset_();
-    _set_packer_dest_registers_<PACK_SEL, DST>();
+    _set_packer_dest_registers_<DST>();
 }
