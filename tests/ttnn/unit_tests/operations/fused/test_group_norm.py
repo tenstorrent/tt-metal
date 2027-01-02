@@ -2180,6 +2180,16 @@ def test_group_norm_tile_layout_declines_negative_mask(device):
     )
 
 
+def test_group_norm_dram_grid_size_non_tile_aligned_channels(device):
+    grid_size = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device,
+        num_channels=40,
+        num_groups=5,
+        input_nhw=32 * 32,
+    )
+    assert grid_size.x > 0 and grid_size.y > 0
+
+
 @pytest.mark.parametrize("N, C, H, W, num_groups", DRAM_GRID_SIZE_SHAPES)
 @pytest.mark.parametrize("specify_grid", [True])
 def test_group_norm_dram_grid_size(device, N, C, H, W, num_groups, specify_grid):
