@@ -127,6 +127,14 @@ def assert_exact(expected, actual, signed_zeros=True):
     )
 
 
+def int_values(tensor, dtype):
+    """Sorted distinct values of an INT32 or UINT32 torch tensor, with UINT32 read as unsigned."""
+    values = tensor.to(torch.int64)
+    if dtype == ttnn.uint32:
+        values &= 0xFFFFFFFF
+    return sorted(set(values.flatten().tolist()))
+
+
 # Fraction bits that each block float holds for values that share one exponent.
 _BLOCK_FLOAT_FRACTION_BITS = {ttnn.bfloat8_b: 6, ttnn.bfloat4_b: 2}
 

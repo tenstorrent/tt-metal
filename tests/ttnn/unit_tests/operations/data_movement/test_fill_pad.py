@@ -19,7 +19,11 @@ from tests.ttnn.utils.docstring_support import (
     docstring_quasar_dtypes,
     interleaved_memory_config,
 )
-from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import (
+    assert_exact,
+    full_range_input,
+    int_values,
+)
 
 
 def assert_quality(expected_tensor, actual_tensor):
@@ -248,6 +252,25 @@ def test_fill_pad_int(
     padded_torch_output_tensor = ttnn.from_device(output_tensor).to_torch_with_padded_shape()
 
     assert_equal(padded_torch_tensor, padded_torch_output_tensor)
+
+
+# An INT32 or UINT32 fill value is truncated toward zero and saturated, and NaN gives 0. A plain float-to-integer
+# cast is undefined for these values, so the padding depended on the host.
+@pytest.mark.parametrize(
+    "dtype, fill_value, expected",
+    [(ttnn.uint32, -1.0, 0), (ttnn.int32, float("nan"), 0), (ttnn.int32, 3.0e9, 2**31 - 1)],
+    ids=["uint32_minus_1", "int32_nan", "int32_3e9"],
+)
+def test_fill_pad_int_float_fill_value(device, dtype, fill_value, expected):
+    torch_input = torch.arange(30 * 16, dtype=torch.int32).reshape(1, 30, 16)
+    input_tensor = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output = ttnn.fill_implicit_tile_padding(input_tensor, fill_value)
+    output = ttnn.from_device(output).to_torch_with_padded_shape()
+
+    assert int_values(output[..., :30, :16], dtype) == list(range(30 * 16))
+    assert int_values(output[..., 30:, :], dtype) == [expected]
+    assert int_values(output[..., 16:], dtype) == [expected]
 
 
 @pytest.mark.parametrize("fill_value", [1])

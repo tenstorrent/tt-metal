@@ -7,6 +7,7 @@
 #include "fill_pad_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/metal_v2_artifacts.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <array>
 #include <bit>
@@ -63,8 +64,8 @@ inline std::uint32_t pack_fill_value_for_dtype(ttnn::DataType dtype, const ttnn:
         case ttnn::DataType::FLOAT32:
         case ttnn::DataType::BFLOAT16: return pack_fill_value(fill_value);
         case ttnn::DataType::UINT16: return pack_fill_value(static_cast<std::uint16_t>(fill_value));
-        case ttnn::DataType::UINT32: return pack_fill_value(static_cast<std::uint32_t>(fill_value));
-        case ttnn::DataType::INT32: return pack_fill_value(static_cast<std::int32_t>(fill_value));
+        case ttnn::DataType::UINT32:
+        case ttnn::DataType::INT32: return ttnn::operations::data_movement::pack_scalar_into_uint32(dtype, fill_value);
         default: TT_THROW("fill_pad: unsupported dtype"); return 0u;
     }
 }
