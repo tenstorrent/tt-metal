@@ -75,7 +75,16 @@ ALWI void rsub_unary_int32_tile(uint32_t idst, uint32_t scalar) {
 
 /**
  * Please refer to documentation for any_init.
+ *
+ * On Blackhole this init also programs the SFPLOADMACRO sequence rsub_unary_int32_tile runs: call it before
+ * rsub_unary_int32_tile, and again after the init of any other SFPU op that uses SFPLOADMACRO.
  */
-ALWI void rsub_unary_int32_tile_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void rsub_unary_int32_tile_init() {
+#if defined(ARCH_BLACKHOLE)
+    MATH(llk_math_eltwise_unary_sfpu_init<SfpuType::unused>(ckernel::sfpu::rsub_scalar_int32_init));
+#else
+    MATH(SFPU_UNARY_INIT(unused));
+#endif
+}
 
 }  // namespace ckernel
