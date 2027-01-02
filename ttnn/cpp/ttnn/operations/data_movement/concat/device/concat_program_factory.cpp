@@ -18,8 +18,34 @@
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 namespace ttnn::prim {
+
+uint32_t ConcatProgramFactory::quasar_tiles_per_batch(
+    const ConcatParams& operation_attributes, const ConcatInputs& tensor_args) {
+    using namespace tt::tt_metal;
+    const auto& input = tensor_args.input_tensors.front();
+    auto* device = input.device();
+    if (device->arch() != tt::ARCH::QUASAR || input.layout() != Layout::TILE ||
+        operation_attributes.output_mem_config.is_sharded() ||
+        std::ranges::any_of(tensor_args.input_tensors, [](const Tensor& t) { return t.is_sharded(); })) {
+        return 0;
+    }
+    // The writer's barrier waits for the acknowledgements of a whole batch, which for a DRAM output is a round trip
+    // over a DRAM link, so a batch is kept to 16 KB (8 bfloat16 tiles, 4 float32 tiles) and 32 tiles.
+    constexpr uint32_t max_tiles_per_batch = 32;
+    constexpr uint32_t max_batch_bytes = 16 * 1024;
+    const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(input.dtype()));
+    const uint32_t tiles = std::clamp(max_batch_bytes / tile_bytes, 1u, max_tiles_per_batch);
+    // The staging ring holds two batches where the per-tile kernels need two tiles. A batch of one tile is the
+    // per-tile path.
+    const uint64_t ring_bytes = uint64_t{2} * tiles * tile_bytes;
+    if (tiles < 2 || ring_bytes > ttnn::operations::core::usable_program_l1_capacity(device)) {
+        return 0;
+    }
+    return tiles;
+}
 
 ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_artifacts(
     const ConcatParams& operation_attributes, const ConcatInputs& tensor_args, Tensor& tensor_return_value) {
@@ -152,9 +178,18 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     if (num_input_pages * single_page_size > l1_budget) {
         num_input_pages = 1;
     }
+    // On Quasar the tile path syncs the staging ring once per batch of tiles instead of once per tile: the reader
+    // takes one read barrier per batch of consecutive tiles of an input and the writer one write barrier per
+    // batch. The writer lays a batch out by stepping one address from the ring's read pointer, so the ring is a
+    // whole number of batches; it holds two. Explicit sync needs implicit sync off.
+    const uint32_t tiles_per_batch = quasar_tiles_per_batch(operation_attributes, tensor_args);
+    const bool batched = tiles_per_batch != 0;
+    if (batched) {
+        num_input_pages = 2 * tiles_per_batch;
+    }
 
-    // The staging buffer the reader fills a page at a time and the writer drains: one locked FIFO
-    // producer and one locked FIFO consumer, so a plain 1:1 DFB.
+    // The staging buffer the reader fills and the writer drains, a page at a time or, when batched, a batch of
+    // pages at a time: one locked FIFO producer and one locked FIFO consumer, so a plain 1:1 DFB.
     DataflowBufferSpec src0_dfb{
         .unique_id = SRC0_DFB,
         .entry_size = single_page_size,
@@ -266,8 +301,10 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
         .unique_id = READER,
         .source = rm_layout ? "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
                               "reader_concat_stick_layout_interleaved_start_id.cpp"
-                            : "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
-                              "reader_concat_interleaved_start_id.cpp",
+                            : (batched ? "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+                                         "reader_concat_interleaved_start_id_batched.cpp"
+                                       : "ttnn/cpp/ttnn/operations/data_movement/concat/device/kernels/dataflow/"
+                                         "reader_concat_interleaved_start_id.cpp"),
         .compiler_options = {.defines = std::move(reader_defines)},
         .dfb_bindings =
             {
@@ -278,13 +315,17 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
                 },
             },
         .tensor_bindings = std::move(reader_tensor_bindings),
+        .compile_time_args =
+            batched
+                ? KernelSpec::CompileTimeArgs{{"tiles_per_batch", tiles_per_batch}, {"ring_entries", num_input_pages}}
+                : KernelSpec::CompileTimeArgs{},
         .runtime_arg_schema =
             {
                 // Slot 0's name follows each reader's own local: the tiled reader counts tiles, the
                 // row-major one counts pages.
                 .runtime_arg_names = {rm_layout ? "num_pages" : "num_tiles", "start_tensor", "start_tensor_id"},
             },
-        .hw_config = ttnn::create_reader_datamovement_config(),
+        .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/batched),
         .advanced_options = std::move(reader_advanced_options),
     };
 
@@ -295,8 +336,10 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
     KernelSpec writer_spec{
         .unique_id = WRITER,
         .source = rm_layout ? "ttnn/cpp/ttnn/kernel/dataflow/writer_unary_stick_layout_interleaved_start_id_metal2.cpp"
-                            : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
-                              "writer_unary_interleaved_start_id_metal2.cpp",
+                            : (batched ? "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                         "writer_unary_interleaved_start_id_batched.cpp"
+                                       : "ttnn/cpp/ttnn/operations/eltwise/unary/device/kernels/dataflow/"
+                                         "writer_unary_interleaved_start_id_metal2.cpp"),
         .dfb_bindings =
             {
                 DFBBinding{
@@ -309,12 +352,14 @@ ttnn::device_operation::ProgramArtifacts ConcatProgramFactory::create_program_ar
             {
                 TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"},
             },
+        .compile_time_args =
+            batched ? KernelSpec::CompileTimeArgs{{"pages_per_batch", tiles_per_batch}} : KernelSpec::CompileTimeArgs{},
         .runtime_arg_schema =
             {
                 .runtime_arg_names = rm_layout ? Group<std::string>{"stick_size", "num_sticks", "start_id"}
                                                : Group<std::string>{"num_pages", "start_id"},
             },
-        .hw_config = ttnn::create_writer_datamovement_config(),
+        .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/batched),
     };
 
     Group<KernelSpec> kernels;
