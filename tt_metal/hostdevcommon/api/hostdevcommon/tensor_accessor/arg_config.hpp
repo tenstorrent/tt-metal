@@ -11,19 +11,22 @@ namespace tensor_accessor {
 
 /**
  * @brief Encodes a fundamental configuration of a tensor accessor, which must be available at compile time.
- * Specifies whether the tensor is sharded, stored in DRAM, and which arguments should be passed as compile-time vs
- * runtime arguments.
+ * Specifies whether the tensor is sharded, the memory it is stored in, and which arguments should be passed as
+ * compile-time vs runtime arguments.
  */
-enum class ArgConfig : uint8_t {
+enum class ArgConfig : uint32_t {
     None = 0,
     Sharded = 1 << 0,
-    IsDram = 1 << 1,
+    // Bit 1 is unused.
     RuntimeRank = 1 << 2,
     RuntimeNumBanks = 1 << 3,
     RuntimeTensorShape = 1 << 4,
     RuntimeShardShape = 1 << 5,
     RuntimeBankCoords = 1 << 6,
     RuntimePageSize = 1 << 7,
+    /// Holds a MemoryType value. Reserves 8 bits, so that it can grow without moving flags added after it. This is
+    /// currently free, because kernels receive a 32-bit word in any case.
+    MemoryTypeBits = 0xFF << 8,
     Runtime =
         RuntimeRank | RuntimeNumBanks | RuntimeTensorShape | RuntimeShardShape | RuntimeBankCoords | RuntimePageSize
 };

@@ -5,6 +5,7 @@
 #pragma once
 
 #include <type_traits>
+#include "hostdev/memory_type.hpp"
 #include "api/tensor/tensor_accessor_args.h"
 #include "api/tensor/tensor_binding_token.h"
 #include "internal/tensor/array_wrapper.h"
@@ -40,8 +41,8 @@ using NullDSpec = DistributionSpec<
     /* TensorShapeWrapper */ ArrayStaticWrapperU32<1>,
     /* ShardShapeWrapper */ ArrayStaticWrapperU32<1>,
     /* BankCoordsWrapper */ ArrayStaticWrapperU16<0>,
+    /* Memory */ tt::tt_metal::MemoryType::Sram,
     /* IsInterleaved */ false,
-    /* IsDram */ false,
     /* IsShardContiguous */ false>;
 
 // This helper gets proper additional offset from interleaved_addr_gen::get_bank_offset +
@@ -518,7 +519,7 @@ template <
     typename TensorShapeWrapper,
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
-    bool IsDram,
+    tt::tt_metal::MemoryType Memory,
     uint32_t BindingId,
     uint32_t PageSizeCT>
 struct TensorAccessor<tensor_accessor::DistributionSpec<
@@ -527,28 +528,29 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     TensorShapeWrapper,
     ShardShapeWrapper,
     BankCoordsWrapper,
+    Memory,
     /* IsInterleaved */ true,
-    IsDram,
     /* IsShardContiguous */ false,
     BindingId,
-    PageSizeCT>> : public InterleavedAddrGen<IsDram> {
+    PageSizeCT>> : public InterleavedAddrGen<Memory == tt::tt_metal::MemoryType::Dram> {
     using DSpec = tensor_accessor::DistributionSpec<
         RankCT,
         NumBanksCT,
         TensorShapeWrapper,
         ShardShapeWrapper,
         BankCoordsWrapper,
+        Memory,
         /* IsInterleaved */ true,
-        IsDram,
         /* IsShardContiguous */ false,
         BindingId,
         PageSizeCT>;
+    using AddrGen = InterleavedAddrGen<DSpec::is_dram>;
 
     // Read the page size from `args`, not from a default-constructed TensorAccessorArgs: `args` may have been given its
     // common runtime arg offset at runtime, which a default-constructed one doesn't know.
     template <std::size_t CTA_OFFSET, std::size_t CRTA_OFFSET>
     TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, const uint32_t bank_base_address_in) :
-        InterleavedAddrGen<IsDram>(
+        AddrGen(
             {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
              .page_size = args.get_aligned_page_size()}),
         aligned_page_size(args.get_aligned_page_size()) {
@@ -562,8 +564,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
         const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& /*args*/,
         const uint32_t bank_base_address_in,
         const uint32_t page_size_in) :
-        InterleavedAddrGen<IsDram>(
-            {.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
+        AddrGen({.bank_base_address = static_cast<uint32_t>(bank_base_address_in), .page_size = page_size_in}),
         aligned_page_size(page_size_in) {
         static_assert(
             PageSizeCT == 0,
@@ -588,7 +589,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     template <typename DSpec_ = DSpec, std::enable_if_t<std::is_same_v<std::decay_t<DSpec_>, DSpec>, int> = 0>
     constexpr explicit TensorAccessor(
         DSpec_&& dspec, const size_t bank_base_address_in, const uint32_t page_size_in = 0) :
-        InterleavedAddrGen<IsDram>(
+        AddrGen(
             {.bank_base_address = static_cast<uint32_t>(bank_base_address_in),
              .page_size = PageSizeCT != 0 ? PageSizeCT : page_size_in}),
         aligned_page_size(PageSizeCT != 0 ? PageSizeCT : page_size_in) {
@@ -610,7 +611,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     /// InterleavedAddrGen addresses them. Equal to get_aligned_page_size() unless the kernel passed an unaligned page
     /// size, such as a ROW_MAJOR row.
     FORCE_INLINE
-    uint32_t get_bank_page_stride() const { return InterleavedAddrGen<IsDram>::aligned_page_size; }
+    uint32_t get_bank_page_stride() const { return AddrGen::aligned_page_size; }
 
     // Op-to-op R/W inference: the public address getters hand the kernel a raw address, which it can then use with any
     // NoC call (noc_async_read/write, a UnicastEndpoint, ...) or none, so the access can't be attributed later. Each
@@ -627,7 +628,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
     // Contiguity APIs
     // Pages round-robin across banks, so within a bank every num_banks'th page id is contiguous.
     FORCE_INLINE
-    uint32_t contiguous_page_stride() const { return IsDram ? NUM_DRAM_BANKS : NUM_L1_BANKS; }
+    uint32_t contiguous_page_stride() const { return DSpec::is_dram ? NUM_DRAM_BANKS : NUM_L1_BANKS; }
 
     // As for the sharded accessor, but end_page_id is required and is the only run bound.
     // Bank pages sit get_bank_page_stride() apart; if the ctor's page size is not aligned, they are not
@@ -721,11 +722,10 @@ private:
     FORCE_INLINE
     std::uint64_t transfer_noc_addr(const uint32_t id, const uint32_t offset, uint8_t noc) const {
         if constexpr (PageSizeCT != 0) {
-            const InterleavedAddrGen<IsDram> addrgen{
-                .bank_base_address = this->bank_base_address, .page_size = PageSizeCT};
+            const AddrGen addrgen{.bank_base_address = this->bank_base_address, .page_size = PageSizeCT};
             return addrgen.get_noc_addr(id, offset, noc);
         } else {
-            return InterleavedAddrGen<IsDram>::get_noc_addr(id, offset, noc);
+            return AddrGen::get_noc_addr(id, offset, noc);
         }
     }
 
@@ -753,8 +753,8 @@ TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t)
             !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::bank_coords_is_crta,
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::BankCoordsCTAOffset,
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::NumBanksCT>::type,
+        /* Memory */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::memory_type,
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_sharded,
-        /* IsDram */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram,
         /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous>>;
 
 // CTAD deduction guide for the Metal 2.0 binding-token ctor.
@@ -781,8 +781,8 @@ TensorAccessor(tensor_accessor::TensorBindingToken<CTA_OFFSET, ADDR_CRTA_OFFSET>
             !TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::bank_coords_is_crta,
             TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::BankCoordsCTAOffset,
             TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::NumBanksCT>::type,
+        /* Memory */ TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::memory_type,
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_sharded,
-        /* IsDram */ TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_dram,
         /* IsShardContiguous */
         TensorAccessorArgs<CTA_OFFSET, ADDR_CRTA_OFFSET / sizeof(uint32_t) + 1>::is_shard_contiguous,
         /* BindingId (op-to-op R/W inference): the token's ADDR_CRTA_OFFSET -- the byte offset of this
@@ -821,8 +821,8 @@ TensorAccessor(const TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>& args, size_t, 
             !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::bank_coords_is_crta,
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::BankCoordsCTAOffset,
             TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::NumBanksCT>::type,
+        /* Memory */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::memory_type,
         /* IsInterleaved */ !TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_sharded,
-        /* IsDram */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_dram,
         /* IsShardContiguous */ TensorAccessorArgs<CTA_OFFSET, CRTA_OFFSET>::is_shard_contiguous>>;
 
 template <
@@ -831,8 +831,8 @@ template <
     typename TensorShapeWrapper,
     typename ShardShapeWrapper,
     typename BankCoordsWrapper,
+    tt::tt_metal::MemoryType Memory,
     bool IsInterleaved,
-    bool IsDram,
     bool IsShardContiguous>
 TensorAccessor(
     tensor_accessor::DistributionSpec<
@@ -841,8 +841,8 @@ TensorAccessor(
         TensorShapeWrapper,
         ShardShapeWrapper,
         BankCoordsWrapper,
+        Memory,
         IsInterleaved,
-        IsDram,
         IsShardContiguous>,
     size_t,
     uint32_t)
@@ -852,8 +852,8 @@ TensorAccessor(
         TensorShapeWrapper,
         ShardShapeWrapper,
         BankCoordsWrapper,
+        Memory,
         IsInterleaved,
-        IsDram,
         IsShardContiguous>>;
 
 namespace tensor_accessor::detail {

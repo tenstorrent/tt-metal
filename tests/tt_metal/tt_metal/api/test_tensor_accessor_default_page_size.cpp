@@ -33,7 +33,9 @@
 #include <tt-metalium/vocabulary/shape.hpp>
 #include <tt-metalium/vocabulary/shape2d.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
-#include <hostdevcommon/tensor_accessor/arg_config.hpp>  // tensor_accessor::ArgConfig (RuntimePageSize / IsDram)
+#include <hostdevcommon/tensor_accessor/arg_config.hpp>  // tensor_accessor::ArgConfig (RuntimePageSize)
+#include "hostdev/memory_type.hpp"
+#include "hostdev/tensor_accessor_memory_type.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/execution/slow_dispatch.hpp>
 
@@ -166,7 +168,7 @@ void verify_runtime_page_size(
     TensorAccessorArgs(input_buffer, tensor_accessor::ArgConfig::RuntimePageSize)
         .append_to(compile_time_args, common_runtime_args);
     const uint32_t input_config_word =
-        (tensor_accessor::ArgConfig::IsDram | tensor_accessor::ArgConfig::RuntimePageSize).raw();
+        tensor_accessor::set_memory_type(tensor_accessor::ArgConfig::RuntimePageSize, MemoryType::Dram).raw();
     EXPECT_EQ(compile_time_args, std::vector<uint32_t>{input_config_word});
     EXPECT_EQ(common_runtime_args, std::vector<uint32_t>{static_cast<uint32_t>(input_buffer.aligned_page_size())});
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
