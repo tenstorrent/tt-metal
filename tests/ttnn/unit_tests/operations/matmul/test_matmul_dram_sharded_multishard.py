@@ -131,14 +131,16 @@ def test_dram_sharded_multishard_block_padded_k(device, k_logical, in0_block_w, 
     assert passed, pcc
 
 
-def _dram_width_sharded_2d_matmul(device, m, k, n, grid_x, in0_block_w):
+def _dram_width_sharded_2d_matmul(device, m, k, n, grid_x, in0_block_w, out_block_w=None):
     """2D-mcast matmul (MatmulMultiCoreReuseMultiCastProgramConfig) with in1 DRAM width-sharded and
     per_core_N narrower than one DRAM shard -- the configuration from issue #57732."""
     dram_x = device.dram_grid_size().x
     grid_size = (grid_x, 1)
     per_core_M = m // 32
     per_core_N = math.ceil(n / 32 / grid_x)
-    out_subblock_w = math.gcd(per_core_N, 4)
+    out_subblock_w = math.gcd(out_block_w or per_core_N, 4)
+    # out_block_w < per_core_N needs one tile row per output block
+    out_block = {} if out_block_w is None else {"out_block_h": 1, "out_block_w": out_block_w}
     out_subblock_h = 1
 
     torch.manual_seed(0)
@@ -159,6 +161,7 @@ def _dram_width_sharded_2d_matmul(device, m, k, n, grid_x, in0_block_w):
         in0_block_w=in0_block_w,
         out_subblock_h=out_subblock_h,
         out_subblock_w=out_subblock_w,
+        **out_block,
         per_core_M=per_core_M,
         per_core_N=per_core_N,
         transpose_mcast=False,
@@ -186,6 +189,24 @@ def test_dram_width_sharded_2d_mcast_narrow_worker_block(device, n, grid_x):
     passed, pcc = comp_pcc(ref, out, 0.999)
     assert passed, pcc
     assert torch.isfinite(out).all(), "non-finite output indicates the narrow-block clamp regressed"
+
+
+@pytest.mark.parametrize(
+    "n, grid_x, out_block_w",
+    [
+        (6144, 8, 12),  # per_core_N 24, two output blocks per core
+        (6144, 8, 6),  # four output blocks per core
+        (6144, 9, 11),  # per_core_N 22 (issue #57732 shape): blocks straddle DRAM shards
+    ],
+)
+def test_dram_width_sharded_2d_mcast_out_block_narrower_than_per_core_n(device, n, grid_x, out_block_w):
+    """With out_block_w < per_core_N each core reads in1 one output block at a time; every block must read
+    its own columns of the DRAM shards, not the core's first out_block_w columns."""
+    if grid_x > device.compute_with_storage_grid_size().x:
+        pytest.skip("grid_x larger than the device compute grid")
+    out, ref = _dram_width_sharded_2d_matmul(device, 128, 1024, n, grid_x, in0_block_w=8, out_block_w=out_block_w)
+    passed, pcc = comp_pcc(ref, out, 0.999)
+    assert passed, pcc
 
 
 @pytest.mark.parametrize("in0_block_w", [8, 16])

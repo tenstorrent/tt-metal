@@ -20,6 +20,22 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args.hpp"
+
+// Of a DRAM shard covering this node's columns [shard_start, shard_start + shard_w), the columns in the output block
+// [block_start, block_start + block_w) are the `count` after the first `skip`.
+struct ShardColsInBlock {
+    uint32_t skip;
+    uint32_t count;
+};
+inline ShardColsInBlock shard_cols_in_block(
+    uint32_t shard_start, uint32_t shard_w, uint32_t block_start, uint32_t block_w) {
+    const uint32_t lo = shard_start > block_start ? shard_start : block_start;
+    const uint32_t shard_end = shard_start + shard_w;
+    const uint32_t block_end = block_start + block_w;
+    const uint32_t hi = shard_end < block_end ? shard_end : block_end;
+    return {lo - shard_start, hi > lo ? hi - lo : 0};
+}
+
 void kernel_main() {
     // READER
     uint32_t rt_args_idx = 0;
@@ -347,10 +363,11 @@ void kernel_main() {
                 for (uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
                     uint32_t in1_tensor_current_inner_dim_block_start_tile_id = in1_tensor_current_w_dim_block_tile_id;
 #ifdef IN1_DRAM_WIDTH_SHARDED
-                    // Reset DRAM read offset for each bh block — the inner dim loop
-                    // advances through K, and each output row block re-reads the same
-                    // in1 columns from K=0. (bw is always 1 for DRAM-sharded senders.)
+                    // Reset DRAM read offset for each output block: the inner dim loop
+                    // advances through K, and each output block reads its in1 columns from K=0.
                     uint32_t l1_read_addr_in1_offset = 0;
+                    // Block bw is columns [bw * in1_block_w, (bw + 1) * in1_block_w) of those this node's shards cover.
+                    const uint32_t in1_block_col_start = bw * in1_block_w;
 #endif  // IN1_DRAM_WIDTH_SHARDED
 
                     for (uint32_t block = 0; block < num_blocks_inner_dim; ++block) {
@@ -377,11 +394,21 @@ void kernel_main() {
 
                         uint32_t l1_write_addr_in1_offset = 0;
                         uint32_t next_bank_id_and_dram_stride_index = 0;
+                        uint32_t shard_col_start = 0;
 
                         const BankView dram_bank(s1);
                         for (uint32_t i = 0; i < num_dram_shards_to_read; ++i) {
                             uint32_t shard_bank_id = current_dram_bank_id[next_bank_id_and_dram_stride_index];
-                            uint32_t shard_base_offset = 0;
+                            const uint32_t shard_w = in1_block_w_dram_stride_bytes[next_bank_id_and_dram_stride_index] /
+                                                     in1_single_tile_size_bytes;
+                            next_bank_id_and_dram_stride_index += 2;
+                            const auto cols =
+                                shard_cols_in_block(shard_col_start, shard_w, in1_block_col_start, in1_block_w);
+                            shard_col_start += shard_w;
+                            if (cols.count == 0) {
+                                continue;
+                            }
+                            uint32_t shard_base_offset = cols.skip * in1_single_tile_size_bytes;
                             if (i == 0) {
                                 shard_base_offset += dram_tensor_start_offset;
                             }
@@ -393,9 +420,7 @@ void kernel_main() {
 
                             uint32_t l1_read_addr_in1 = l1_read_addr_in1_offset;
                             uint32_t l1_write_addr_in1 = dfb_in1.get_write_ptr() + l1_write_addr_in1_offset;
-                            uint32_t in1_block_w_dram =
-                                in1_block_w_dram_stride_bytes[next_bank_id_and_dram_stride_index] /
-                                in1_single_tile_size_bytes;
+                            uint32_t in1_block_w_dram = cols.count;
 
                             for (uint32_t m = 0; m < in1_block_h; ++m) {
                                 uint32_t l1_read_addr_in1_temp = l1_read_addr_in1;
@@ -415,9 +440,7 @@ void kernel_main() {
                                 l1_read_addr_in1 += in1_block_w_dram_bytes;
                                 l1_write_addr_in1 += in1_block_w_bytes;
                             }
-                            l1_write_addr_in1_offset +=
-                                in1_block_w_dram_stride_bytes[next_bank_id_and_dram_stride_index];
-                            next_bank_id_and_dram_stride_index += 2;
+                            l1_write_addr_in1_offset += in1_block_w_dram * in1_single_tile_size_bytes;
                         }
                         l1_read_addr_in1_offset += in1_dram_block_size_bytes;
                         noc.async_read_barrier();
@@ -532,9 +555,22 @@ void kernel_main() {
 
                         // Bias is read by bank, like in1.
                         const BankView bias_dram_bank(s3);
+                        uint32_t bias_shard_col_start = 0;
                         for (uint32_t i = 0; i < num_dram_shards_to_read; ++i) {
                             uint32_t bias_shard_bank_id = current_dram_bank_id[next_bank_id_and_dram_stride_index];
-                            uint32_t bias_shard_base_offset = 0;
+                            // in1_block_w_dram_stride_bytes is in in1 tile bytes, so divide
+                            // by in1_single_tile_size_bytes (not bias) to get the tile count.
+                            const uint32_t bias_shard_w =
+                                in1_block_w_dram_stride_bytes[next_bank_id_and_dram_stride_index] /
+                                in1_single_tile_size_bytes;
+                            next_bank_id_and_dram_stride_index += 2;
+                            const auto cols = shard_cols_in_block(
+                                bias_shard_col_start, bias_shard_w, in1_block_col_start, in1_block_w);
+                            bias_shard_col_start += bias_shard_w;
+                            if (cols.count == 0) {
+                                continue;
+                            }
+                            uint32_t bias_shard_base_offset = cols.skip * bias_single_tile_size_bytes;
                             if (i == 0) {
                                 // dram_tensor_start_offset is in in1 tile bytes; convert to
                                 // bias tile bytes since bias_dtype may differ from in1_dtype.
@@ -550,11 +586,7 @@ void kernel_main() {
 
                             uint32_t l1_read_addr_in3 = 0;
                             l1_write_addr_in3 = dfb_in3.get_write_ptr() + l1_write_addr_in3_offset;
-                            // in1_block_w_dram_stride_bytes is in in1 tile bytes, so divide
-                            // by in1_single_tile_size_bytes (not bias) to get the tile count.
-                            uint32_t in3_block_w_dram =
-                                in1_block_w_dram_stride_bytes[next_bank_id_and_dram_stride_index] /
-                                in1_single_tile_size_bytes;
+                            uint32_t in3_block_w_dram = cols.count;
 
                             for (uint32_t w = 0; w < in3_block_w_dram; ++w) {
                                 noc.async_read_with_state<NocOptions::CUSTOM_VC, NOC_MAX_BURST_SIZE>(
@@ -571,7 +603,6 @@ void kernel_main() {
                             }
                             // Advance L1 offset in bias tile bytes, not in1 stride bytes.
                             l1_write_addr_in3_offset += in3_block_w_dram * bias_single_tile_size_bytes;
-                            next_bank_id_and_dram_stride_index += 2;
                         }
                         noc.async_read_barrier();
 #else
