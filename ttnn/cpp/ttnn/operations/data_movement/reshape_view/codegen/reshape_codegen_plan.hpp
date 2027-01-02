@@ -85,8 +85,13 @@ std::optional<std::pair<Shape3, Shape3>> normalize_pair(const ttnn::Shape& in_sh
 // Largest single NOC read the coalesced RM reader issues.
 constexpr uint32_t kMaxReadSize = 2048;
 
+// Longest output stick for which an input page is cut into pieces: beyond it a core is bound by bytes more than by
+// the number of writes, and more cores on one page gain little.
+constexpr uint32_t kRmMaxCutStick = 2048;
+
 // The non-aligned stick reader gathers this many source sticks per NOC barrier into one scratch slot each. A slot is
-// the aligned source page plus one NOC read-alignment unit of slack, so the read can keep the source's residue.
+// the aligned source page, or the piece of it a core reads, plus one NOC read-alignment unit of slack, so the read can
+// keep the source's residue.
 constexpr uint32_t kRmScratchSticks = 8;
 // The reader's `read_alignment`: the largest NOC read alignment of any arch (64 B on BH, 32 B on WH), so its residue
 // mask holds on both.
@@ -130,6 +135,9 @@ struct RmPlan {
     uint32_t push_sticks = 0;
     uint32_t scratch_bytes = 0;
     uint64_t l1_bytes = 0;
+    // Equal pieces each input page is read in. Above 1, `old_stick` and `ratio` describe one piece, and the split
+    // counts pieces.
+    uint32_t chunks_per_stick = 1;
     WorkCounts split;
 };
 
