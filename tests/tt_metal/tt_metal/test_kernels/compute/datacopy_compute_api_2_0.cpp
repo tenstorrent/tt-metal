@@ -9,8 +9,8 @@
 //
 // The copy path: copy_direct_to_dest_* (unpack-to-dest, under one experimental::tile_regs_borrow per block) for a
 // Float32 input at 32-bit Dest, copy_src_to_dest_* (FPU datacopy) otherwise. Compile-time args: num_tiles (per compute
-// thread), tiles_per_section (the most tiles per section; each run uses the <B, 1> block forms with B the largest
-// divisor of its tile count that fits, so the block divides the full dim), mode: 0 = one run, 6 = three runs of 3, 5, 3
+// thread), tiles_per_section (the tiles of one Dest section; each run uses the <tiles_per_section, 1> block forms and
+// is a whole number of sections, so the block divides the full dim), mode: 0 = one run, 6 = three runs of 3, 5, 3
 // sections, re-init between, 7 = two DFB pairs (in0 -> out0 then in1 -> out1, num_tiles / 2 each), 12 = early return by
 // runtime arg skip: 1 = before compute_kernel_hw_startup, 2 = right after it, 3 = after one copied + packed section,
 // inside a second section after its copy; 0 = one run. 20 = one run packed with ReLU (pack_init<Relu::Zero>), 21 = one
@@ -121,17 +121,6 @@ void copy_section(DfbIn& in, DfbOut& out) {
     in.pop_front(N);
 }
 
-// No tails: the block divides the full dim. The largest divisor of NumTiles that fits one section (1 for a prime
-// above TPS).
-template <std::uint32_t NumTiles>
-constexpr std::uint32_t block() {
-    std::uint32_t b = TPS < NumTiles ? TPS : NumTiles;
-    while (NumTiles % b != 0) {
-        --b;
-    }
-    return b;
-}
-
 template <
     std::uint32_t NumTiles,
     typename In,
@@ -141,8 +130,7 @@ template <
     typename DfbIn,
     typename DfbOut>
 void copy_sections(DfbIn& in, DfbOut& out) {
-    constexpr std::uint32_t B = block<NumTiles>();
-    static_assert(NumTiles % B == 0);
+    static_assert(NumTiles % TPS == 0, "no tails: the section divides the run");
     if constexpr (MODE == 42 && !DIRECT<In>) {
 #ifndef ARCH_QUASAR
         ex::transpose_init(in.template front<In>());
@@ -155,8 +143,8 @@ void copy_sections(DfbIn& in, DfbOut& out) {
 #else
     ex::pack_init(out.template back<Out>());
 #endif
-    for (std::uint32_t i = 0; i < NumTiles / B; ++i) {
-        copy_section<B, In, Out, L1_ACC>(in, out);
+    for (std::uint32_t i = 0; i < NumTiles / TPS; ++i) {
+        copy_section<TPS, In, Out, L1_ACC>(in, out);
     }
 }
 

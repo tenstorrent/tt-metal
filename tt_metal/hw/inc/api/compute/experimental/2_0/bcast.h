@@ -112,29 +112,6 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
 // it. BroadcastType::NONE (plain binary) belongs to experimental::add/sub/mul_tiles in eltwise_binary.h.
 // =====================================================================================================
 
-#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
-// clang-format off
-/**
- * Paired init for any_tiles_bcast (generic op/dim). Configures MATH + the AB unpacker; call before
- * any_tiles_bcast. compute_kernel_hw_startup(a, b, out) must already have run. Geometry comes from operand
- * A (A.shape == B.shape assumed for the non-broadcast dims).
- *
- * | Param Type | Name      | Description                                                  | Type              | Valid Range | Required |
- * |------------|-----------|--------------------------------------------------------------|-------------------|-------------|----------|
- * | Template   | tBcastOp  | The binary op (ELWADD / ELWSUB / ELWMUL)                     | EltwiseBinaryType | N/A         | True     |
- * | Template   | tBcastDim | The broadcast dim (ROW / COL / SCALAR)                       | BroadcastType     | N/A         | True     |
- * | Template   | AFormat   | Operand A L1 data format (deduced from the LLKOperand)       | DataFormat        | N/A         | True     |
- * | Template   | AShape    | Operand A tile geometry (deduced from the LLKOperand)        | TensorShape       | N/A         | True     |
- * | Function   | a         | Operand A (drives geometry; address unused here)            | LLKOperand        | N/A         | True     |
- */
-// clang-format on
-template <EltwiseBinaryType tBcastOp, BroadcastType tBcastDim, DataFormat AFormat, TensorShape AShape>
-ALWI void bcast_init(LLKOperand<AFormat, AShape> a) {
-    static_assert(tBcastDim != BroadcastType::NONE, "bcast_init: use add/sub/mul_init for BroadcastType::NONE.");
-    detail::binary_init<tBcastOp, tBcastDim>(a, a, false);
-}
-#endif
-
 // clang-format off
 /**
  * Binary broadcast: C = A [tBcastOp] broadcast(B) for one tile pair, writing DST[idst]. B is broadcast
@@ -176,15 +153,15 @@ ALWI void any_tiles_bcast(
 
 // clang-format off
 /**
- * Paired init for any_tiles_bcast with both operands (the portable form). Blackhole needs only operand A at init (B is
- * ignored); Quasar programs both operands' buffer descriptors. Re-init when another op ran in between (Quasar rule).
+ * Paired init for any_tiles_bcast with both operands (the portable form). Re-init when another op ran in between (Quasar rule).
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name      | Description                              | Type              | Valid Range | Required |
  * |------------|-----------|------------------------------------------|-------------------|-------------|----------|
  * | Template   | tBcastOp  | The binary op (ELWADD / ELWSUB / ELWMUL) | EltwiseBinaryType | N/A         | True     |
  * | Template   | tBcastDim | The broadcast dim (ROW / COL / SCALAR)   | BroadcastType     | not NONE    | True     |
  * | Function   | a         | Operand A (drives geometry)              | LLKOperand        | N/A         | True     |
- * | Function   | b         | Operand B (unused on Blackhole)          | LLKOperand        | N/A         | True     |
+ * | Function   | b         | Operand B (Blackhole: its format only)   | LLKOperand        | N/A         | True     |
  */
 // clang-format on
 template <

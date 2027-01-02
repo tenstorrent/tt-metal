@@ -2,18 +2,18 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 //
-// Quasar 2.0 compute API datacopy over the Dest-sync cases S1-S8 (Phase 1 matrix; S9, S1 under LLK asserts, is a
-// build flag, not a case) x SyncHalf/SyncFull x 16/32-bit Dest, with Float16_b L1 (FPU datacopy at either Dest
-// width) and, at 32-bit Dest, Float32 L1 (fp32in: unpack-to-dest, all 32 bits). Checked bit-exact against the input;
-// outputs start as a sentinel. Test names: <S>_<sync>_<dest>, e.g. S3_full_fp32, S3_half_fp32in.
-// _lta: S2 with in/out as resident L1 tensors read through LocalTensorAccessor (no DFBs, no DM kernels), per L1
-// format; the Dest sync is the same as the DFB runs, so SyncHalf only.
+// Quasar 2.0 compute API datacopy over the Dest-sync cases S2, S3, S6, S7 and S8 (S8 is S1 run twice; S4 and S5 took
+// the paths of S1 and S3; S9, S1 under LLK asserts, is a build flag, not a case) x SyncHalf/SyncFull x 16/32-bit Dest,
+// with Float16_b L1 (FPU datacopy at either Dest width) and, at 32-bit Dest, Float32 L1 (fp32in: unpack-to-dest, all 32
+// bits). Checked bit-exact against the input; outputs start as a sentinel. Test names: <S>_<sync>_<dest>, e.g.
+// S3_full_fp32, S3_half_fp32in. _lta: S2 with in/out as resident L1 tensors read through LocalTensorAccessor (no DFBs,
+// no DM kernels), per L1 format; the Dest sync is the same as the DFB runs, so SyncHalf only.
 // T_<rd><ci>_<co><wr>_r<R>c<C>w<W>: a DFB topology, Float16_b, SyncHalf, 16-bit Dest, 64 tiles. R DM readers -> in ->
 // C compute threads -> out -> W DM writers; <rd><ci> are the in DFB's producer / consumer patterns and <co><wr> the out
 // DFB's (S = STRIDED, B = BLOCKED, A = ALL). 1:N, N:1 and N:M thread counts on every pairing. The DFB rule: a
-// multi-tile op needs a BLOCKED side on its ring and adjacent tiles (stride 1), so a compute op moves a block of 4
-// tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait, op
-// and pop everywhere else.
+// block form needs a BLOCKED side on its ring and adjacent tiles (stride 1), so a compute op moves a block of 4
+// tiles where the compute side is BLOCKED or one compute thread faces BLOCKED DM threads, and one tile per wait and
+// pop through the tile forms everywhere else.
 // Blackhole2_0: the same cases on Blackhole silicon, minus what Gen1 host validation rejects: more than one thread per
 // kernel (the T_ topologies) and more than two DM kernels per core (S7 has four). The _relu / _l1acc cases are
 // Quasar-only for now (not yet run on Blackhole).
@@ -141,7 +141,8 @@ std::vector<CopyCase> copy_cases() {
     std::vector<CopyCase> cases;
     for (bool full : {false, true}) {
         for (bool fp32 : {false, true}) {
-            for (std::uint32_t s = 1; s <= 8; ++s) {
+            // No S1 on its own (S8 is S1 run twice), no S4 and S5 (they took the paths of S1 and S3).
+            for (std::uint32_t s : {2u, 3u, 6u, 7u, 8u}) {
                 cases.push_back({s, full, fp32});
                 if (fp32) {
                     cases.push_back({s, full, true, true});
@@ -272,14 +273,6 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             tps = 3;
             n = 33;
             break;
-        case 4:
-            tps = cap < 8 ? cap : 8;
-            n = 37;
-            break;  // 37 is prime: block 1
-        case 5:
-            tps = 2;
-            n = 32;
-            break;  // DFB depth 4 < N
         case 6:
             tps = 2;
             n = 22;
@@ -297,7 +290,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             n = 8;
             mode = 12;
             break;       // an early return, then a checked run
-        default: break;  // S1, S8 (S1 twice)
+        default: break;  // S1 (the variants), S8 (S1 twice)
     }
     if (c.variant != 0) {
         mode = c.variant;
@@ -316,6 +309,9 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         const bool compute_blocked = fam->in == B_ || fam->out == B_;
         const bool dm_blocked = fam->reader == B_ || fam->writer == B_;
         tps = compute_blocked || (dm_blocked && c.c == 1) ? TOPO_BLOCK : 1;
+        if (tps == 1) {
+            mode = 40;  // a block form needs adjacent tiles, also for one tile: the tile forms
+        }
         if (!compute_blocked && dm_blocked) {
             block = tps * c.c;  // a STRIDED compute thread's share of a BLOCKED DM side's block is one op
         }

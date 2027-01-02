@@ -159,7 +159,7 @@ void kernel_main() {
     using OutOp = LLKOperandFrom<dfb::out>;
 
     compute_kernel_hw_startup(AOp{0}, BOp{0}, OutOp{0});
-    ckernel::experimental::mul_init(AOp{0}, /*acc_to_dest=*/false);
+    ckernel::experimental::mul_init(AOp{0}, BOp{0}, /*acc_to_dest=*/false);
 
     in0.wait_front(1);
     in1.wait_front(1);
@@ -282,7 +282,7 @@ void kernel_main() {
     using COp = LLKOperandFrom<tensor::c>;
 
     compute_kernel_hw_startup(AOp{0}, BOp{0}, COp{0});
-    ckernel::experimental::mul_init(AOp{0}, /*acc_to_dest=*/false);
+    ckernel::experimental::mul_init(AOp{0}, BOp{0}, /*acc_to_dest=*/false);
 
     tile_regs_acquire();
     ckernel::experimental::mul_tiles(a.operand<AOp>(), b.operand<BOp>(), 0, 0, 0);
@@ -396,7 +396,7 @@ void kernel_main() {
 #endif
 
     compute_kernel_hw_startup(InOp{0}, InOp{0}, OutOp{0});
-    ckernel::experimental::mul_init(InOp{0}, /*acc_to_dest=*/false);
+    ckernel::experimental::mul_init(InOp{0}, InOp{0}, /*acc_to_dest=*/false);
 
     out.reserve_back(1);
 

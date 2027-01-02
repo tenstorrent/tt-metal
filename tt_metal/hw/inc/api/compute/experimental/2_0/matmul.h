@@ -111,9 +111,7 @@ ALWI void matmul_block(
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(S0), "matmul_block: illegal tile shape for in0.");
     static_assert(is_legal_tile_shape(S1), "matmul_block: illegal tile shape for in1.");
-    LLK_ASSERT(
-        (ct_dim == 1 && rt_dim == 1) || (detail::contiguous(in0) && detail::contiguous(in1)),
-        "matmul_block: a block step needs contiguous operand tiles");
+    LLK_ASSERT(detail::contiguous(in0) && detail::contiguous(in1), "matmul_block: contiguous operands only");
     LLK_CHECK_INIT_BASE(UNPACK, UNP1, in0);
     LLK_CHECK_INIT_BASE(UNPACK, UNP0, in1);
     // The tile index is folded into the per-tile "where" (Blackhole: base + index * stride, the same address).

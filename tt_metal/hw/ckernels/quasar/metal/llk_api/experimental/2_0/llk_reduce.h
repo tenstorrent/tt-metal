@@ -87,12 +87,7 @@ template <
     bool is_fp32_dest_acc_en,
     MathFidelity math_fidelity>
 inline void llk_math_reduce(const std::uint32_t dst_index) {
-    LLK_ASSERT(
-        (dst_index <
-         ckernel::trisc::
-             get_dest_max_tiles<DST_SYNC_MODE, is_fp32_dest_acc_en, ckernel::trisc::DstTileShape::Tile32x32>()),
-        "reduce: Dest tile exceeds the Dest section");
-    _llk_math_reduce_<type, dim>(dst_index, DATA_DESC.shape);
+    llk_math_reduce<type, dim>(dst_index, DATA_DESC.shape);
 }
 #endif
 

@@ -8,6 +8,7 @@
 #include "llk_pack_tile_api.h"  // legacy CB-id API + unified llk_pack_init_impl / llk_pack_impl
 #include "data_format_derive.h"
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
+#include "experimental/2_0/llk_formats.h"  // tile_stride_words
 #include "sanitizer/api.h"
 
 /*************************************************************************

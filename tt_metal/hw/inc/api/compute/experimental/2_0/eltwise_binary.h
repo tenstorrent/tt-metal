@@ -80,80 +80,40 @@ ALWI void binary_tile(
           MATH_FIDELITY,
           EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
 }
+
+// Shared execute of a block (add/sub/mul_block): Dest[start_idst + i] = A[start_itile0 + i] [op] B[start_itile1 + i],
+// i < ct_dim * rt_dim.
+template <
+    EltwiseBinaryType type,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
+    DataFormat FA,
+    TensorShape SA,
+    DataFormat FB,
+    TensorShape SB>
+ALWI void binary_block(
+    LLKOperand<FA, SA> a,
+    LLKOperand<FB, SB> b,
+    std::uint32_t start_itile0,
+    std::uint32_t start_itile1,
+    std::uint32_t start_idst) {
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "binary block: exceeds Dest");
+    LLK_ASSERT(contiguous(a) && contiguous(b), "binary block: contiguous operands only");
+    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
+        binary_tile<type, BroadcastType::NONE>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
+    }
+}
 }  // namespace detail
 
-#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
-// clang-format off
-/**
- * Paired init for add_tiles (ELWADD). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at add_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST           | bool                   | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void add_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    detail::binary_init<EltwiseBinaryType::ELWADD>(a, a, acc_to_dest);
-}
-
-#endif
-#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
-// clang-format off
-/**
- * Paired init for sub_tiles (ELWSUB). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at sub_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST           | bool                   | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void sub_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    detail::binary_init<EltwiseBinaryType::ELWSUB>(a, a, acc_to_dest);
-}
-
-#endif
-#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
-// clang-format off
-/**
- * Paired init for mul_tiles (ELWMUL). Configures MATH + the AB unpacker from operand A's descriptor;
- * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at mul_tiles).
- * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
- *
- * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
- * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
- * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
- * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST (no-op for ELWMUL) | bool          | N/A         | False    |
- */
-// clang-format on
-template <DataFormat AFormat, TensorShape AShape>
-ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    detail::binary_init<EltwiseBinaryType::ELWMUL>(a, a, acc_to_dest);
-}
-
-#endif
 // clang-format off
 /**
  * Paired init for add_tiles / add_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
  */
 // clang-format on
@@ -165,12 +125,12 @@ ALWI void add_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
 // clang-format off
 /**
  * Paired init for sub_tiles / sub_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
  */
 // clang-format on
@@ -182,12 +142,12 @@ ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
 // clang-format off
 /**
  * Paired init for mul_tiles / mul_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
- * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ * Blackhole programs operand A at init and reads only B's L1 format, and only when A is Float32 (it picks the pair's Src format); Quasar programs both operands' buffer descriptors.
  *
  * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
  * |------------|-------------|--------------------------------|------------|-------------|----------|
  * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
- * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Blackhole: its format only)    | LLKOperand | N/A         | True     |
  * | Function   | acc_to_dest | Ignored for mul on Blackhole (ELWMUL never accumulates); Quasar accumulates | bool | N/A | False |
  */
 // clang-format on
@@ -196,7 +156,8 @@ ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b,
     detail::binary_init<EltwiseBinaryType::ELWMUL>(a, b, acc_to_dest);
 }
 
-// detail::tile_address (absolute per-tile L1 base) lives in llk_operand.h -- shared by every block op.
+// detail::tile_address (the per-tile L1 "where" of an operand) lives in each architecture's
+// experimental/2_0/llk_operand_arch.h (reached through llk_operand.h) -- shared by every block op.
 
 // clang-format off
 /**
@@ -266,7 +227,7 @@ ALWI void mul_tiles(
 /**
  * Block add: Dest[start_idst + i] = A[start_itile0 + i] + B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with add_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
@@ -290,22 +251,14 @@ ALWI void add_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "add_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "add_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "add_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "add_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        add_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWADD, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // clang-format off
 /**
  * Block sub: Dest[start_idst + i] = A[start_itile0 + i] - B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with sub_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
@@ -329,22 +282,14 @@ ALWI void sub_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "sub_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "sub_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "sub_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "sub_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        sub_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWSUB, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // clang-format off
 /**
  * Block mul: Dest[start_idst + i] = A[start_itile0 + i] * B[start_itile1 + i],
  * i < ct_dim * rt_dim. Pair with mul_init.
- * Quasar: a block of more than one tile needs adjacent tiles (stride_tiles == 1, asserted): on a STRIDED side shared
+ * Quasar: a block form needs adjacent tiles (stride_tiles == 1, asserted), also for one tile: on a STRIDED side shared
  * by several threads loop the tile form over the tiles of each wait, or bind the side BLOCKED.
  *
  * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
@@ -368,15 +313,7 @@ ALWI void mul_block(
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
     std::uint32_t start_idst = 0) {
-    static_assert(is_legal_tile_shape(AShape), "mul_block: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "mul_block: operands A and B must have the same tile shape.");
-    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "mul_block: exceeds Dest");
-    LLK_ASSERT(
-        ct_dim * rt_dim == 1 || (detail::contiguous(a) && detail::contiguous(b)),
-        "mul_block: contiguous operands only");
-    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
-        mul_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
-    }
+    detail::binary_block<EltwiseBinaryType::ELWMUL, ct_dim, rt_dim>(a, b, start_itile0, start_itile1, start_idst);
 }
 
 // =====================================================================================================================
@@ -457,7 +394,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void add_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call add_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call add_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWADD, reuse_dest>(in);
 }
 
@@ -476,7 +413,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void sub_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call sub_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call sub_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWSUB, reuse_dest>(in);
 }
 
@@ -495,7 +432,7 @@ template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape 
 ALWI void mul_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
-        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(a).");
+        "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(a, b).");
     detail::binary_reuse_dest_init<EltwiseBinaryType::ELWMUL, reuse_dest>(in);
 }
 

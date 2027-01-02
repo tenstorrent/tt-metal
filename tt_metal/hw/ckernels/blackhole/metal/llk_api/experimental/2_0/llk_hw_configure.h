@@ -8,6 +8,7 @@
 
 #include "data_format_derive.h"
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
+#include "experimental/2_0/llk_formats.h"  // tile_stride_words
 #include "sanitizer/api.h"
 
 /*************************************************************************

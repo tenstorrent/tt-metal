@@ -35,8 +35,8 @@ namespace experimental {
 
 namespace detail {
 
-// Legality, from the BH LLK: SrcA is 19 bits wide, so a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32)
-// cannot take this path. The unpacker transposes only 16-row faces, 1 or 4 per tile (_llk_unpack_A_init_).
+// Legality: the arch's llk_transpose_supported names the formats its unpacker transposes on the way into SrcA (none
+// where the 2.0 wrapper has no transpose). Only 16-row faces, 1 or 4 per tile, are transposed (_llk_unpack_A_init_).
 template <DataFormat Format, TensorShape Shape>
 constexpr void transpose_check() {
     static_assert(
@@ -44,10 +44,10 @@ constexpr void transpose_check() {
             (Shape.total_num_faces() == 1 || Shape.total_num_faces() == 4),
         "transpose: the unpacker transposes only 16x16 faces, 1 or 4 per tile (32x32 or 16x16 tiles).");
     static_assert(
-        !is_unpack_to_dest<Format, DST_ACCUM_MODE>(),
-        "transpose: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA; "
-        "use copy_direct_to_dest_block under one experimental::tile_regs_borrow, then transpose_dest "
-        "(api/compute/transpose_dest.h).");
+        llk_transpose_supported<Format, DST_ACCUM_MODE>(),
+        "transpose: not supported for this format on this architecture (llk_transpose_supported in its llk_formats.h). "
+        "For a format that unpacks straight to Dest: copy_direct_to_dest_block under one "
+        "experimental::tile_regs_borrow, then transpose_dest (api/compute/transpose_dest.h).");
 }
 
 }  // namespace detail
@@ -136,7 +136,7 @@ ALWI void transpose_tile(LLKOperand<Format, Shape> src, std::uint32_t itile, std
 // clang-format on
 template <std::uint32_t ct_dim, std::uint32_t rt_dim, DataFormat Format, TensorShape Shape>
 ALWI void transpose_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, std::uint32_t start_idst = 0) {
-    LLK_ASSERT(ct_dim * rt_dim == 1 || detail::contiguous(src), "transpose_block: contiguous src only");
+    LLK_ASSERT(detail::contiguous(src), "transpose_block: contiguous src only");
     for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
         transpose_tile(src, start_itile + i, start_idst + i);
     }

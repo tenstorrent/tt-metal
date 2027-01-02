@@ -9,6 +9,7 @@
 #include "data_format_derive.h"
 #include "experimental/2_0/llk_unpack_A.h"  // llk_unpack_AB_float32_format_srca
 #include "api/compute/experimental/2_0/internal/llk_descriptor.h"
+#include "experimental/2_0/llk_formats.h"  // tile_stride_words
 #include "sanitizer/api.h"
 
 /*************************************************************************
