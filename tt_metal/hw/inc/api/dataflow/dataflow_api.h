@@ -1815,6 +1815,7 @@ inline void noc_semaphore_set_remote(
  * | num_dests              | Number of destinations that the multicast source is targeting            | uint32_t | 0..(number of cores - 1)                   | True     |
  * | linked                 | Whether the transaction is linked                                        | bool     | true or false                              | False    |
  * | noc                    | Which NOC to use for the transaction                                     | uint8_t  | 0 to NUM_NOCS - 1                          | False    |
+ * | vc                     | Which VC to use for the transaction                                      | uint8_t  | Architecture-dependent (default NOC_MULTICAST_WRITE_VC) | False    |
  */
 // clang-format on
 inline void noc_semaphore_set_multicast(
