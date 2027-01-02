@@ -2,8 +2,8 @@
 
 [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4), prefill and decode in one process on one 8x4 Galaxy, for vLLM.
 
-**Status: bring-up. No device code yet.** This folder has the config, the checkpoint layout, the DRAM plan and their host
-tests. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
+**Status: bring-up.** One layer of each type runs on one chip and agrees with the CPU reference. The full model does not run
+yet. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
 
 ## Model
 
@@ -40,7 +40,8 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 | Step | Content | State |
 |---|---|---|
 | 1 | Config, loop schedule, checkpoint layout, DRAM plan | Done |
-| 2 | One layer of each type on the device against a CPU reference with the real weights: dense, sparse, cycle 1, gate | Next |
+| 2 | One layer of each type on one chip against the CPU reference, real weights: dense, sparse, both loop cycles, gates. Prefill and decode, up to 2048 tokens | Done |
+| 2b | The indexer: contexts above 2048 tokens | Next |
 | 3 | 78 layers on the 8x4 mesh, short prompts, logits against the reference | |
 | 4 | Chunked prefill and traced decode up to 1M tokens | |
 | 5 | MTP speculative decode | |
@@ -50,9 +51,25 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 Code to reuse: the gate, the two-bank attention and their CPU references from `models/demos/deepseek_v3_d_p` (`tt/glm54`,
 `reference/glm_5_4`), and the expert, sparse-attention and vLLM adapter code from `models/demos/glm53_flash`.
 
+## One layer on one chip
+
+`tt/functional_decoder.py` uses plain ttnn ops and is the correctness path, not the fast one. Input: real text after the
+reference layers 0-2 (layer 0: the embeddings). A prefill of 160 tokens, then 4 decode steps. The table shows the lowest PCC
+of these steps, for the layer output and for the part that the layer adds to its input.
+
+| Layer | Prefill, output | Prefill, added | Decode, output | Decode, added |
+|---|---|---|---|---|
+| 0 (dense) | 0.99999 | 0.99998 | 0.99999 | 0.99998 |
+| 3 (sparse) | 0.99999 | 0.99987 | 0.99999 | 0.99982 |
+| 26, cycle 0 | 0.99997 | 0.99997 | 0.99999 | 0.99999 |
+| 26, cycle 1 | 0.99994 | 0.99996 | 0.99996 | 0.99998 |
+
+The damp gates: `beta` agrees to 0.0003 or better.
+
 ## Tests
 
 ```bash
-pytest --noconftest models/demos/glm54/tests/test_host.py
+pytest --noconftest models/demos/glm54/tests/test_host.py                                      # no device, no weights
 GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest --noconftest models/demos/glm54/tests/test_host.py  # also the published files
+GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_functional_decoder.py  # one Blackhole chip
 ```
