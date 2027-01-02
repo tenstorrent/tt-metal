@@ -123,3 +123,42 @@ def test_moreh_adamw_rejects_output_dtype_other_than_param(device, expect_error)
             amsgrad=False,
             param_out=param_out,
         )
+
+
+@pytest.mark.parametrize(
+    "mismatched",
+    [
+        "grad",
+        "exp_avg_in",
+        "exp_avg_sq_in",
+        "max_exp_avg_sq_in",
+        "param_out",
+        "exp_avg_out",
+        "exp_avg_sq_out",
+        "max_exp_avg_sq_out",
+    ],
+)
+def test_moreh_adamw_rejects_shape_other_than_param(mismatched, device, expect_error):
+    # The program walks param_in's tiles in every buffer, so a smaller input is read past its end and a smaller
+    # output is written past its end, into whatever DRAM follows it.
+    shape, small = (1, 1, 64, 64), (1, 1, 32, 32)
+    tt = lambda s: ttnn.from_torch(torch.randn(s), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tensors = {name: tt(small if name == mismatched else shape) for name in ("grad", "exp_avg_in", "exp_avg_sq_in")}
+    tensors["max_exp_avg_sq_in"] = tt(small if mismatched == "max_exp_avg_sq_in" else shape)
+    outputs = {mismatched: tt(small)} if mismatched.endswith("_out") else {}
+    with expect_error(RuntimeError, f"{mismatched} shape .* must match the param shape"):
+        ttnn.moreh_adamw(
+            tt(shape),
+            tensors["grad"],
+            tensors["exp_avg_in"],
+            tensors["exp_avg_sq_in"],
+            lr=0.001,
+            beta1=0.9,
+            beta2=0.999,
+            eps=1e-8,
+            weight_decay=0.0,
+            step=1,
+            amsgrad=True,
+            max_exp_avg_sq_in=tensors["max_exp_avg_sq_in"],
+            **outputs,
+        )
