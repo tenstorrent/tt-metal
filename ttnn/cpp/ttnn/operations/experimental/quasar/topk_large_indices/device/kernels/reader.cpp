@@ -153,6 +153,24 @@ void kernel_main() {
                 }
             }
             noc.async_read_barrier();
+            if (active_chunk_bytes < chunk_bytes) {
+                // Pad the inactive tail [active_chunk_bytes .. chunk_bytes) — including any trailing
+                // empty tile in a K=2048 chunk — with -inf in L1 on DM0 so Quasar compute can use
+                // ordinary full-tile copy_tile without a custom partial-tile unpacker.
+                const uint32_t base_addr = input_cb.get_write_ptr();
+                uint32_t offset = active_chunk_bytes;
+                if ((offset & sizeof(uint16_t)) != 0U) {
+                    *reinterpret_cast<volatile tt_l1_ptr uint16_t*>(base_addr + offset) =
+                        static_cast<uint16_t>(neginf_bf16_pair);
+                    offset += sizeof(uint16_t);
+                }
+                auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_addr + offset);
+                const uint32_t word_count = (chunk_bytes - offset) / sizeof(uint32_t);
+                for (uint32_t w = 0; w < word_count; ++w) {
+                    words[w] = neginf_bf16_pair;
+                }
+                clobber_all_memory();
+            }
             input_cb.push_back(tiles_per_chunk);
         }
     }
