@@ -62,12 +62,17 @@ ALWI void recip_tile_init() {
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | vector_mode | Specifies the vector mode for computation (e.g., Row, Column). (default: VectorMode::RC) | VectorMode | Subject to specific hardware/kernel limits          | False    |
+ * | ITERATIONS     | Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar. | int | 1 to 8 | False (8) |
  */
 // clang-format on
 template <
     ReciprocalDestAcc dest_acc = DST_ACCUM_MODE ? ReciprocalDestAcc::FP32 : ReciprocalDestAcc::BF16,
-    ReciprocalApproxMode approximation = ReciprocalApproxMode::Default>
+    ReciprocalApproxMode approximation = ReciprocalApproxMode::Default,
+    int ITERATIONS = 8>
 ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
+#ifdef ARCH_QUASAR
+    static_assert(ITERATIONS == 8, "recip_tile: ITERATIONS is fixed at 8 on Quasar");
+#endif
     [[maybe_unused]] constexpr bool is_fp32_dest_acc_en = dest_acc == ReciprocalDestAcc::FP32;
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
@@ -75,7 +80,7 @@ ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
         calculate_reciprocal,
         (approximation == ReciprocalApproxMode::Default ? APPROX : approximation == ReciprocalApproxMode::Approximate,
          is_fp32_dest_acc_en,
-         8 /*ITERATIONS*/),
+         ITERATIONS),
         idst,
         vector_mode));
 }

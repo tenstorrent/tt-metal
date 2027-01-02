@@ -183,6 +183,35 @@ struct is_post_reduce_op<T, std::void_t<decltype(std::declval<T>()(std::declval<
 template <typename T>
 inline constexpr bool is_post_reduce_op_v = is_post_reduce_op<T>::value;
 
+/**
+ * @brief The VectorMode and SFPU ITERATIONS that cover exactly the DST rows a reduce writes, for SFPU ops on its result
+ *
+ * The other DST rows still hold an earlier tile's data on silicon: ZEROACC only clears their valid bits, which SFPLOAD
+ * ignores. The rows each reduce writes, on a 32x32 tile and on a 32x16 one (narrow_tile = true); other tile shapes are
+ * not covered:
+ *
+ * | reduce        | 32x32                                      | 32x16                                      |
+ * |---------------|--------------------------------------------|--------------------------------------------|
+ * | REDUCE_ROW    | faces 0 and 2: C, 8 iterations             | faces 0 and 1: R, 8 iterations             |
+ * | REDUCE_COL    | rows 0-3 of faces 0 and 1: R, 2 iterations | rows 0-3 of face 0: None, 2 iterations     |
+ * | REDUCE_SCALAR | rows 0-3 of face 0: None, 2 iterations     | rows 0-3 of face 0: None, 2 iterations     |
+ *
+ * On a 32x16 tile the two faces are stacked: REDUCE_ROW moves DST by 16 rows between them, and REDUCE_COL pools both
+ * into face 0. The SFPU ops on Quasar run every iteration of a face, so there COL and SCALAR cover their faces whole.
+ */
+template <ReduceDim reduce_dim, bool narrow_tile = false>
+inline constexpr VectorMode reduce_output_vector_mode =
+    reduce_dim == ReduceDim::REDUCE_ROW                   ? (narrow_tile ? VectorMode::R : VectorMode::C)
+    : reduce_dim == ReduceDim::REDUCE_COL && !narrow_tile ? VectorMode::R
+                                                          : VectorMode::None;
+
+template <ReduceDim reduce_dim>
+#ifdef ARCH_QUASAR
+inline constexpr int reduce_output_iterations = 8;
+#else
+inline constexpr int reduce_output_iterations = reduce_dim == ReduceDim::REDUCE_ROW ? 8 : 2;
+#endif
+
 // =============================================================================
 // Main Reduce Function
 // =============================================================================

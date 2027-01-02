@@ -274,7 +274,7 @@ void kernel_main() {
             ckl::NoAccumulation{},
             [](uint32_t dst_idx) {
                 log_tile_init();
-                log_tile(dst_idx);
+                log_tile(dst_idx, ckl::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
             });
 #else
         // compute 1/sum(exp(x)) - pop tile after reduce
@@ -293,7 +293,7 @@ void kernel_main() {
             ckl::NoAccumulation{},
             [](uint32_t dst_idx) {
                 recip_tile_init();
-                recip_tile(dst_idx);
+                recip_tile(dst_idx, ckl::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
             });
 #endif
 

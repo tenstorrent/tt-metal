@@ -585,10 +585,11 @@ void kernel_main() {
                 // Preserve the FP32 row sum's precision in its reciprocal, independently of exp approximation.
                 if constexpr (DST_ACCUM_MODE) {
                     recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
-                    recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(0);
+                    recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(
+                        0, compute_kernel_lib::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
                 } else {
                     recip_tile_init();
-                    recip_tile(0);
+                    recip_tile(0, compute_kernel_lib::reduce_output_vector_mode<ReduceDim::REDUCE_ROW>);
                 }
             });
 
