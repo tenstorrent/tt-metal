@@ -25,7 +25,7 @@ ALWI void relu_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
 // clang-format off
 /**
  * Performs element-wise computation of relu(x) = (0 if x is negative else x) on each element of a tile
- * in DST register at index tile_index. The DST register buffer must be in
+ * in DST register at index idst. The DST register buffer must be in
  * acquired state via *tile_regs_acquire* call. This call is blocking and is only
  * available on the compute engine.
  *
@@ -33,7 +33,7 @@ ALWI void relu_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  */
 // clang-format on
 ALWI void relu_tile(uint32_t idst) {
@@ -49,8 +49,8 @@ ALWI void relu_tile(uint32_t idst) {
 
 // clang-format off
 /**
- * Performs element-wise computation of relu min (relu(min(x, lower_limit))) on each element of a tile
- * in DST register at index tile_index. The DST register buffer must be in
+ * Performs element-wise computation of relu min (max(x, param0)) on each element of a tile
+ * in DST register at index idst. The DST register buffer must be in
  * acquired state via *tile_regs_acquire* call. This call is blocking and is only
  * available on the compute engine.
  *
@@ -58,9 +58,8 @@ ALWI void relu_tile(uint32_t idst) {
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | lower_limit    | Upper limit of relu_min                                                    | uint32_t | Greater than 0                                        | True     |
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | param0         | fp32 bits of the lower limit                                               | uint32_t | Any                                                   | True     |
  */
 // clang-format on
 ALWI void relu_min_tile(uint32_t idst, uint32_t param0) {
@@ -78,8 +77,8 @@ ALWI void relu_min_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
 
 // clang-format off
 /**
- * Performs element-wise computation of relu max (relu(max(x, upper_limit))) on each element of a tile
- * in DST register at index tile_index. The DST register buffer must be in
+ * Performs element-wise computation of relu max (relu(min(x, param0))) on each element of a tile
+ * in DST register at index idst. The DST register buffer must be in
  * acquired state via *tile_regs_acquire* call. This call is blocking and is only
  * available on the compute engine.
  *
@@ -87,9 +86,8 @@ ALWI void relu_min_tile_init() { MATH(SFPU_UNARY_INIT(relu_min)); }
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | upper_limit    | Upper limit of relu_min                                                    | uint32_t | Greater than 0                                        | True     |
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | param0         | fp32 bits of the upper limit                                               | uint32_t | Any                                                   | True     |
  */
 // clang-format on
 ALWI void relu_max_tile(uint32_t idst, uint32_t param0) {
@@ -141,7 +139,7 @@ ALWI void relu_tile_int32(uint32_t idst) {
 // clang-format off
 /**
  * Performs element-wise computation of leaky relu (relu(x) + slope*-relu(-x)) on each element of a tile
- * in DST register at index tile_index. The DST register buffer must be in
+ * in DST register at index idst. The DST register buffer must be in
  * acquired state via *tile_regs_acquire* call. This call is blocking and is only
  * available on the compute engine.
  *
@@ -149,9 +147,8 @@ ALWI void relu_tile_int32(uint32_t idst) {
  *
  * | Argument       | Description                                                                | Type     | Valid Range                                           | Required |
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | tile_index     | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
- * | slope          | slope used in leaky relu - will reinterpret unsigned int to float          | uint32_t | Greater than 0                                        | True     |
+ * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | slope          | fp32 bits of the factor applied to negative inputs                         | uint32_t | Any (default 0)                                       | False    |
  */
 // clang-format on
 ALWI void leaky_relu_tile(uint32_t idst, uint32_t slope = 0) {
