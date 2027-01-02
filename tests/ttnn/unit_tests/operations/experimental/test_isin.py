@@ -44,6 +44,33 @@ def test_isin_spans_two_subchunks(dtype, size, device):
     assert torch.equal(ttnn_result != 0, torch_result)
 
 
+def _assert_int32_isin(elements, test_elements, invert, device):
+    elements_ttnn = ttnn.from_torch(elements, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    test_elements_ttnn = ttnn.from_torch(test_elements, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    torch_result = torch.isin(elements, test_elements, invert=invert)
+    ttnn_result = ttnn.to_torch(ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, invert=invert))
+    assert torch.equal(ttnn_result != 0, torch_result)
+
+
+# More int32 values per core than one L1 chunk holds, ending in a partial chunk.
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_elements_span_several_chunks_per_core(invert, device):
+    grid = device.compute_with_storage_grid_size()
+    elements = torch.arange(grid.x * grid.y * 2**17 + 37, dtype=torch.int64) % 1009
+    test_elements = torch.arange(0, 1009, 17, dtype=torch.int64)
+    _assert_int32_isin(elements, test_elements, invert, device)
+
+
+# More int32 test values than one L1 chunk holds; some elements match only in the partial final test chunk.
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_test_elements_span_several_chunks(invert, device):
+    test_elements = torch.arange(3 * 2**17 + 37, dtype=torch.int64) * 2
+    first, last = test_elements[:64], test_elements[-64:]
+    elements = torch.cat([torch.stack([first, last, first + 1], dim=1).flatten(), last[-5:]])
+    _assert_int32_isin(elements, test_elements, invert, device)
+
+
 @pytest.mark.parametrize(
     "case, message",
     [
@@ -110,3 +137,162 @@ def test_isin_empty_elements_rejects_unfit_out(out_dtype, out_shape, message, ex
 
     with expect_error(RuntimeError, message):
         ttnn.experimental.isin(elements, test_elements, out=out)
+
+
+TORCH_DTYPE = {
+    ttnn.int32: torch.int32,
+    ttnn.uint32: torch.int64,
+    ttnn.float32: torch.float32,
+    ttnn.uint16: torch.int32,
+    ttnn.bfloat16: torch.bfloat16,
+    ttnn.uint8: torch.uint8,
+}
+VALUE_RANGE = {
+    ttnn.int32: (-(2**31), 2**31 - 1),
+    ttnn.uint32: (0, 2**32 - 1),
+    ttnn.float32: (-(2**20), 2**20),
+    ttnn.uint16: (0, 2**16 - 1),
+    ttnn.bfloat16: (-(2**7), 2**7),
+    ttnn.uint8: (0, 2**8 - 1),
+}
+
+# (elements, test elements) per core count, around the thresholds that select each of the three paths.
+SIZES = {
+    "one_test_value": lambda cores: (cores * 1024, 1),
+    "little_work": lambda cores: (63, 16),
+    "few_test_values": lambda cores: (cores * 1024 - 7, 16),
+    "few_test_values_wide": lambda cores: (cores * 2048, 100),
+    "many_test_values": lambda cores: (cores * 64 + 5, 1000),
+    "many_test_values_wide": lambda cores: (cores * 1024, 300),
+}
+
+
+def _sizes(name, device):
+    grid = device.compute_with_storage_grid_size()
+    return SIZES[name](grid.x * grid.y)
+
+
+def _run(elements, test_elements, dtype, invert, device, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    elements_ttnn = ttnn.from_torch(
+        elements, device=device, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config
+    )
+    test_elements_ttnn = ttnn.from_torch(
+        test_elements, device=device, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=memory_config
+    )
+    result = ttnn.to_torch(ttnn.experimental.isin(elements_ttnn, test_elements_ttnn, invert=invert)).to(torch.int64)
+    assert torch.all((result == 0) | (result == 0xFFFFFFFF))
+    return result != 0
+
+
+def _expected(elements, test_elements, invert):
+    if elements.dtype == torch.bfloat16:
+        elements, test_elements = elements.float(), test_elements.float()
+    return torch.isin(elements, test_elements, invert=invert)
+
+
+def _random(dtype, size, generator):
+    low, high = VALUE_RANGE[dtype]
+    values = torch.randint(low, high, (size,), generator=generator, dtype=torch.int64)
+    return values.to(TORCH_DTYPE[dtype])
+
+
+@pytest.mark.parametrize("dtype", list(TORCH_DTYPE))
+@pytest.mark.parametrize("invert", [False, True])
+@pytest.mark.parametrize("sizes", list(SIZES))
+def test_isin_paths_match_torch(dtype, invert, sizes, device):
+    elements_size, test_elements_size = _sizes(sizes, device)
+    generator = torch.Generator().manual_seed(elements_size * 7 + test_elements_size)
+    test_elements = _random(dtype, test_elements_size, generator)
+    elements = _random(dtype, elements_size, generator)
+    # about half of the elements are present
+    take = torch.randint(0, test_elements_size, (elements_size // 2,), generator=generator)
+    elements[: elements_size // 2] = test_elements[take]
+    assert torch.equal(_run(elements, test_elements, dtype, invert, device), _expected(elements, test_elements, invert))
+
+
+def _special_case(values, test_values, filler_start, sizes, device):
+    """values repeated to the elements size; test_values followed by distinct fillers that match none of them."""
+    elements_size, test_elements_size = _sizes(sizes, device)
+    elements = torch.tensor(values * (elements_size // len(values) + 1))[:elements_size]
+    fillers = filler_start + torch.arange(test_elements_size - len(test_values), dtype=torch.int64)
+    return elements, torch.cat([torch.tensor(test_values, dtype=elements.dtype), fillers.to(elements.dtype)])
+
+
+SPECIAL = [-0.0, 0.0, float("nan"), -float("nan"), 1.0, -1.0, float("inf"), -float("inf"), 2.5]
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("test_values", [[0.0], [-0.0], [float("nan"), 1.0], [float("inf"), -float("inf"), 2.5]])
+@pytest.mark.parametrize("sizes", ["few_test_values", "many_test_values"])
+@pytest.mark.parametrize("invert", [False, True])
+def test_isin_paths_signed_zero_nan_inf(dtype, test_values, sizes, invert, device):
+    elements, test_elements = _special_case(SPECIAL, test_values, 10, sizes, device)
+    elements, test_elements = elements.to(TORCH_DTYPE[dtype]), test_elements.to(TORCH_DTYPE[dtype])
+    assert torch.equal(_run(elements, test_elements, dtype, invert, device), _expected(elements, test_elements, invert))
+
+
+# 0 marks an empty hash slot and -1 is all ones, so both need their own handling.
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.uint32])
+@pytest.mark.parametrize("test_values", [[0], [-1], [0, -1, 5], [7]])
+@pytest.mark.parametrize("sizes", ["few_test_values", "many_test_values"])
+def test_isin_paths_zero_and_all_ones(dtype, test_values, sizes, device):
+    mask = 0xFFFFFFFF if dtype == ttnn.uint32 else -1
+    elements, test_elements = _special_case([0, -1, 5, 7, 1, -2], test_values, 1000, sizes, device)
+    elements, test_elements = (elements & mask).to(TORCH_DTYPE[dtype]), (test_elements & mask).to(TORCH_DTYPE[dtype])
+    assert torch.equal(_run(elements, test_elements, dtype, False, device), _expected(elements, test_elements, False))
+
+
+def _fits_in_l1(dtype, size, device):
+    """Whether size values of dtype, their uint32 mask and 16 test values fit in L1 together."""
+    tensors = []
+    try:
+        for tensor_dtype, tensor_size in ((dtype, size), (ttnn.uint32, size), (dtype, 16)):
+            values = torch.zeros(tensor_size, dtype=TORCH_DTYPE[tensor_dtype])
+            tensors.append(
+                ttnn.from_torch(
+                    values,
+                    device=device,
+                    dtype=tensor_dtype,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.L1_MEMORY_CONFIG,
+                )
+            )
+        return True
+    except RuntimeError:
+        return False
+    finally:
+        for tensor in tensors:
+            ttnn.deallocate(tensor)
+
+
+# Inputs in L1 so large that the L1 left over is only a little more than the multi-core compare needs on each core.
+@pytest.mark.parametrize("dtype", list(TORCH_DTYPE))
+def test_isin_paths_large_l1_inputs(dtype, device):
+    grid = device.compute_with_storage_grid_size()
+    low, high = 64, 128
+    while _fits_in_l1(dtype, high, device):
+        low, high = high, 2 * high
+    while high - low > 64:
+        middle = (low + high) // 2 // 64 * 64
+        low, high = (middle, high) if _fits_in_l1(dtype, middle, device) else (low, middle)
+    elements_size = int(low * (1 - 1.25 / (grid.x * grid.y))) // 64 * 64
+    generator = torch.Generator().manual_seed(elements_size)
+    test_elements = _random(dtype, 16, generator)
+    elements = _random(dtype, elements_size, generator)
+    take = torch.randint(0, 16, (elements_size // 2,), generator=generator)
+    elements[: elements_size // 2] = test_elements[take]
+    result = _run(elements, test_elements, dtype, False, device, ttnn.L1_MEMORY_CONFIG)
+    assert torch.equal(result, _expected(elements, test_elements, False))
+
+
+# More test values than one hash table holds, so the set is built and probed in several pieces.
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.uint32, ttnn.float32])
+def test_isin_paths_long_test_elements(dtype, device):
+    generator = torch.Generator().manual_seed(5)
+    test_elements = torch.randperm(600000, generator=generator)[:400000].to(torch.int64) * 3 + 1
+    elements = torch.cat([test_elements[::5000], test_elements[-7:], torch.tensor([0, 2, 5, 1799999])])
+    test_elements, elements = test_elements.to(TORCH_DTYPE[dtype]), elements.to(TORCH_DTYPE[dtype])
+    for invert in (False, True):
+        assert torch.equal(
+            _run(elements, test_elements, dtype, invert, device), _expected(elements, test_elements, invert)
+        )
