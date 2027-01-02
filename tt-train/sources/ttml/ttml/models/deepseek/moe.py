@@ -34,7 +34,7 @@ from ttml.common.memory_utils import memory_snapshot
 from ttml.common.profiler_utils import profiler_marker
 from ttml.modules import AbstractModuleBase, Buffer, LinearLayer, ModuleList, Parameter
 
-from .transformer import DeepSeekMLP
+from .transformer import SWIGLUOAI_ALPHA, SWIGLUOAI_LIMIT, DeepSeekMLP, check_glu_activation
 from .autograd_ops import (
     autograd_sigmoid,
     autograd_softmax,
@@ -145,13 +145,14 @@ class MoE(AbstractModuleBase):
         self.n_limited_groups = config.n_limited_groups
         self.score_func = config.score_func
         self.route_scale = config.route_scale
-        self.expert_activation = str(getattr(config, "routed_expert_activation", "silu")).lower()
-        if self.expert_activation not in ("silu", "swigluoai"):
-            raise ValueError(
-                f"routed_expert_activation={self.expert_activation!r} is not supported: use 'silu' or 'swigluoai'."
-            )
-        self.swiglu_alpha = float(getattr(config, "swiglu_alpha", 1.702))
-        self.swiglu_limit = float(getattr(config, "swiglu_limit", 7.0))
+        self.expert_activation = check_glu_activation(
+            getattr(config, "routed_expert_activation", "silu"), "routed_expert_activation"
+        )
+        self.shared_expert_activation = check_glu_activation(
+            getattr(config, "shared_expert_activation", "silu"), "shared_expert_activation"
+        )
+        self.swiglu_alpha = float(getattr(config, "swiglu_alpha", SWIGLUOAI_ALPHA))
+        self.swiglu_limit = float(getattr(config, "swiglu_limit", SWIGLUOAI_LIMIT))
 
         # Router gate
         self.gate = LinearLayer(config.dim, config.n_routed_experts, has_bias=False)
@@ -223,6 +224,9 @@ class MoE(AbstractModuleBase):
                 config.dim,
                 config.n_shared_experts * config.moe_inter_dim,
                 tp_axis_name=shared_axis,
+                activation=self.shared_expert_activation,
+                alpha=self.swiglu_alpha,
+                limit=self.swiglu_limit,
             )
         else:
             self.shared_experts = None

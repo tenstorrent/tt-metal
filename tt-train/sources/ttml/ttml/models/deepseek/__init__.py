@@ -23,7 +23,7 @@ from ttml.common.utils import round_up_to_tile
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, Embedding, LinearLayer, ModuleList
 
 from .. import RunnerType, memory_efficient_runner
-from .transformer import RMSNormLayer, DeepSeekBlock
+from .transformer import SWIGLUOAI_ALPHA, SWIGLUOAI_LIMIT, RMSNormLayer, DeepSeekBlock
 
 
 @dataclass
@@ -50,10 +50,10 @@ class DeepSeekConfig:
     route_scale: float = 2.5
     # Activation of the routed experts under sparse_ep: "silu" (h = silu(gate) * up) or "swigluoai"
     # (h = (clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit)). The shared expert and
-    # the dense layers run SiLU either way.
+    # the dense layers run SiLU here; MoE also reads a shared_expert_activation from configs that have one.
     routed_expert_activation: Literal["silu", "swigluoai"] = "silu"
-    swiglu_alpha: float = 1.702
-    swiglu_limit: float = 7.0
+    swiglu_alpha: float = SWIGLUOAI_ALPHA
+    swiglu_limit: float = SWIGLUOAI_LIMIT
     # MoE FFN variant:
     #   dense     — on-device masked experts, reference/debug path (no grouping)
     #   sparse_ep — moe_group/ungroup sparse dispatch with expert-parallel experts
