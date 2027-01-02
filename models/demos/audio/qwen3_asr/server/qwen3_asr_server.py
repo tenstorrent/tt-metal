@@ -29,11 +29,11 @@ import numpy as np
 import soundfile as sf
 import torch
 from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+from models.tt_transformers.tt.model_config import ModelArgs
 from safetensors import safe_open
 from transformers import AutoTokenizer
 
 import ttnn
-from models.tt_transformers.tt.model_config import ModelArgs
 
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 sys.path.insert(0, os.path.join(ROOT, "tt"))
@@ -48,6 +48,7 @@ Qwen3ASRProcessor = load_processor_cls()
 CKPT = os.environ.get("HF_MODEL", "/ttwork/qwen3_asr_text_decoder")
 AUDIO_TOKEN_ID = 151676
 _LOCK = threading.Lock()
+
 
 app = FastAPI()
 STATE = {}
@@ -253,6 +254,36 @@ def health():
     return {"status": "ok" if STATE else "loading"}
 
 
+def _is_unspaced_script_char(ch):
+    """True for characters of scripts written without inter-word spaces (CJK ideographs, kana, CJK and fullwidth punctuation, Thai)."""
+    cp = ord(ch)
+    return (
+        0x3000 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xF900 <= cp <= 0xFAFF
+        or 0xFF01 <= cp <= 0xFF0F
+        or 0xFF1A <= cp <= 0xFF20
+        or 0xFF3B <= cp <= 0xFF40
+        or 0xFF5B <= cp <= 0xFF9F
+        or 0x0E00 <= cp <= 0x0E7F
+        or 0x20000 <= cp <= 0x2FA1F
+    )
+
+
+def _join_segment_texts(parts):
+    """Join long-form segment transcripts, adding a space only where both sides of the cut use spaces."""
+    out = ""
+    for text in parts:
+        text = text.strip()
+        if not text:
+            continue
+        if out and not (_is_unspaced_script_char(out[-1]) or _is_unspaced_script_char(text[0])):
+            out += " "
+        out += text
+    return out
+
+
 def _transcribe_blocking(raw, force):
     """Decode the upload and run the (device-serialized) transcription. Blocking.
 
@@ -292,7 +323,7 @@ def _transcribe_blocking(raw, force):
                 if tx and not _hallucinated(tx):
                     parts.append(tx)
                     langs.append(lg)
-            text = " ".join(parts)
+            text = _join_segment_texts(parts)
         dt = time.time() - t0
     return text, langs, nseg, dt, dur
 
