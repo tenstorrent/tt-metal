@@ -164,6 +164,13 @@ struct TimestampedDataSize<TS_DATA_16B> {
 // TODO: use data types in profile_msg_t rather than addresses/sizes
 constexpr static std::uint32_t PROFILER_L1_CONTROL_VECTOR_SIZE = 64;
 constexpr static std::uint32_t PROFILER_L1_CONTROL_BUFFER_SIZE = PROFILER_L1_CONTROL_VECTOR_SIZE * sizeof(uint32_t);
+// The control vector lives in mailboxes_t, which is sized per core type in the L1 memory maps, so it cannot simply grow
+// with ControlBuffer. DRAM_PROFILER_ADDRESS_T2_0 (64) has no L1 storage: TRISC2's debug-dump DRAM address slot is
+// unsupported, and host code must not index the control buffer at slots for which this returns false.
+constexpr bool control_buffer_slot_in_l1(std::uint32_t slot) { return slot < PROFILER_L1_CONTROL_VECTOR_SIZE; }
+static_assert(
+    DRAM_PROFILER_ADDRESS_T1_0 < PROFILER_L1_CONTROL_VECTOR_SIZE,
+    "Only DRAM_PROFILER_ADDRESS_T2_0 may lie past the end of the profiler L1 control vector");
 constexpr static std::uint32_t PROFILER_L1_MARKER_UINT32_SIZE = 2;
 constexpr static std::uint32_t PROFILER_L1_PROGRAM_ID_COUNT = 2;
 constexpr static std::uint32_t PROFILER_L1_GUARANTEED_MARKER_COUNT = 4;
