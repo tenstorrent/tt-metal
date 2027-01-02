@@ -31,6 +31,7 @@
 #include <tt-metalium/workload/legacy/workload_descriptor.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <internal/dry_run.hpp>
 #include <internal/mesh_device.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
@@ -909,6 +910,29 @@ TEST_F(UncachedWorkloadLifetimeTest, PrepareWithProgramCacheDisabledDoesNotHoldW
     ttnn::device_operation::prepare<GatedOp<ParkedSemaphoreFactory>>(Attrs{.global_semaphores = {gate}}, args);
     EXPECT_EQ(num_pending(), 0u) << "prepare() must not hold a never-dispatched workload";
     EXPECT_EQ(l1_allocated(), baseline_l1) << "prepare() factory allocations should be freed on return";
+}
+
+// A dry run on a mock queues the kernel builds and sends nothing to the command queue, so no completion would ever
+// release a held workload. On a board a dry run does nothing.
+TEST_F(UncachedWorkloadLifetimeTest, DryRunWithProgramCacheDisabledDoesNotHoldWorkload) {
+    mesh_device_->disable_and_clear_program_cache();
+    const GlobalSemaphore gate = make_semaphore(mesh_device_.get());
+    const Args args = input();
+    const size_t baseline_l1 = l1_allocated();
+
+    {
+        const metal::internal::dry_run::Scope dry_run(metal::internal::dry_run::process_default_env());
+        if (!metal::internal::dry_run::active(*mesh_device_)) {
+            GTEST_SKIP() << "A dry run applies to mock devices only";
+        }
+        // A descriptor factory: its workload is constructed in a dry run too, unlike one made from ProgramSpecs.
+        (void)ttnn::device_operation::launch<GatedOp<DescriptorSemaphoreFactory>>(
+            Attrs{.global_semaphores = {gate}}, args);
+    }
+    EXPECT_EQ(num_pending(), 0u) << "A dry run must not hold a never-dispatched workload";
+    EXPECT_EQ(l1_allocated(), baseline_l1) << "The factory's allocations should be freed when launch returns";
+    metal::internal::dry_run::finish_queued_builds(
+        metal::internal::dry_run::process_default_env(), /*drop_queued=*/true);
 }
 
 // Command-list recording retains factory-allocated resources on the builder and built CommandList rather than

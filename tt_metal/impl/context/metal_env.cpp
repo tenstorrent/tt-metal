@@ -23,6 +23,7 @@
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/drisc_service/seat_lock.hpp"
 #include "impl/profiler/profiler_state_manager.hpp"
+#include "jit_build/kernel_build_job.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
 #include "tt_metal/llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
@@ -57,7 +58,8 @@ void MetalEnvImpl::prefork_check_all() {
     }
 }
 
-MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::move(descriptor)) {
+MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) :
+    descriptor_(std::move(descriptor)), kernel_build_queue_(std::make_unique<KernelBuildQueue>()) {
     initialize_base_objects();
     verify_fw_capabilities();
 

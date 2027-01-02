@@ -38,6 +38,8 @@ class DistributedContext;
 
 namespace tt::tt_metal {
 
+class KernelBuildQueue;
+
 class MetalEnvImpl {
 public:
     explicit MetalEnvImpl(MetalEnvDescriptor descriptor);
@@ -50,6 +52,8 @@ public:
     const Cluster& get_cluster() const;
     distributed::SystemMesh& get_system_mesh();
     const MetalEnvDescriptor& get_descriptor() const;
+    // The kernel builds queued by dry runs on this environment's mock devices (internal/dry_run.hpp).
+    KernelBuildQueue& get_kernel_build_queue() const { return *kernel_build_queue_; }
 
     // Why the DRAM programmable cores are off, for errors from code that needs them; empty while they are on.
     const std::string& get_dram_cores_off_reason() const { return dram_cores_off_reason_; }
@@ -157,6 +161,10 @@ private:
     std::string dram_cores_off_reason_;
 
     std::atomic<int> use_count_{0};
+
+    // Here and not in MetalContext: the context of a mesh device opened from this environment can end when the device
+    // closes, and the queued builds are finished after that.
+    std::unique_ptr<KernelBuildQueue> kernel_build_queue_;
 
     // MetalContext id registered lazily for this env (see ensure_context_registered). Stored as a raw int
     // to avoid pulling metal_context.hpp into this header; wrapped back into a ContextId at the

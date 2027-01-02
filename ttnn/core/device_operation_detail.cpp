@@ -20,6 +20,7 @@
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt_stl/small_vector.hpp>
+#include <internal/dry_run.hpp>
 
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/tensor/tensor.hpp"
@@ -316,6 +317,17 @@ void validate_no_per_core_allocation(const ttnn::Tensor& tensor, std::string_vie
         operation_name,
         input_index,
         tensor.memory_config());
+}
+
+bool dry_run_active(const tt::tt_metal::distributed::MeshDevice& mesh_device) {
+    return tt::tt_metal::internal::dry_run::active(mesh_device);
+}
+
+void queue_spec_kernel_builds(
+    tt::tt_metal::distributed::MeshDevice& mesh_device,
+    const MeshCoordinateRange& range,
+    const tt::tt_metal::ProgramSpec& spec) {
+    tt::tt_metal::internal::dry_run::queue_kernel_builds(mesh_device, range, spec);
 }
 
 }  // namespace ttnn::device_operation::detail
