@@ -28,7 +28,7 @@ Printing the shape would show the actual shape:
 .. code-block:: python
 
     >>> print(ttnn.Shape([16, 32]))
-    ttnn.Shape([16, 32])
+    Shape([16, 32])
 
 .. _ttnn.Layout:
 
