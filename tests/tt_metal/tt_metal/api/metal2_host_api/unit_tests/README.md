@@ -18,5 +18,5 @@ Put a test elsewhere when:
 | `program/` | What the `Program` constructor produces from a valid spec |
 | `program_run_args/` | How a program behaves when runtime arguments are supplied or patched |
 | `tensor_spec_relaxations/` | The `TensorSpecRelaxations` match and hash relation |
-| `utility/` | Utilities used by Metal 2.0 |
+| `utils/` | Utilities used by Metal 2.0 |
 | `spec_type_properties.cpp` | Every spec struct stays an aggregate (designated initializers work) and ttsl-hashable |
