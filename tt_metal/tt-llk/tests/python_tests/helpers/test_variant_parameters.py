@@ -2240,8 +2240,8 @@ class MOE_GATE_TOPK(TemplateParameter):
 
     Defaults match the compute API. ``generate_indices=False`` preserves the
     caller's expert IDs, while ``scores_include_bias=True`` returns biased
-    scores as well as using them to select experts. Extra scaling stays disabled
-    in this driver.
+    scores as well as using them to select experts. ``apply_extra_scale`` is the
+    kernel's ``do_extra_scale``.
     """
 
     num_selected_experts: int = 8
@@ -2251,6 +2251,7 @@ class MOE_GATE_TOPK(TemplateParameter):
     full_sort: bool = False
     generate_indices: bool = True
     scores_include_bias: bool = False
+    apply_extra_scale: bool = False
 
     def convert_to_cpp(self) -> str:
         lines: list[str] = [
@@ -2261,6 +2262,7 @@ class MOE_GATE_TOPK(TemplateParameter):
             f"constexpr bool MOE_GATE_FULL_SORT = {str(self.full_sort).lower()};",
             f"constexpr bool MOE_GATE_GENERATE_INDICES = {str(self.generate_indices).lower()};",
             f"constexpr bool MOE_GATE_SCORES_INCLUDE_BIAS = {str(self.scores_include_bias).lower()};",
+            f"constexpr bool MOE_GATE_DO_EXTRA_SCALE = {str(self.apply_extra_scale).lower()};",
         ]
         return "\n".join(lines)
 

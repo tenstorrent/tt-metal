@@ -2695,8 +2695,9 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_sfpu_gated_reduce": "perf_sfpu_gated_reduce"},
     },
     "perf_sfpu_generic_moe_gate_topk": {
-        "version": 2,
+        "version": 3,
         "columns": [
+            "apply_extra_scale",
             "dest_acc",
             "dest_sync",
             "eps_bits",
@@ -2726,6 +2727,8 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {
             "perf_sfpu_generic_moe_gate_topk": "perf_sfpu_generic_moe_gate_topk"
         },
+        # A baseline without the column ran every normalize without the extra scale.
+        "column_defaults": {"apply_extra_scale": False},
     },
     "perf_sfpu_add_rsqrt": {
         "version": 1,

@@ -23,6 +23,7 @@
   "perf_reduce": 103.1,
   "perf_sfpu_binop_scalar": 31.1,
   "perf_sfpu_ema": 0.4,
+  "perf_sfpu_generic_moe_gate_topk": 94.2,
   "perf_sfpu_reduce": 19.0,
   "perf_sfpu_reduce_dispatch": 19.0,
   "perf_sfpu_reduce_sdpa": 4.1,
