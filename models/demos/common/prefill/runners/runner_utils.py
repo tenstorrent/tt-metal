@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 
 
+import ctypes
 import faulthandler
 import os
 import resource
@@ -36,12 +37,21 @@ def raise_nproc_limit(tag: str = "prefill") -> None:
 # a handled one (logger.exception, a retry path) or an "Exception ignored in" at shutdown never does.
 UNCAUGHT_EXCEPTION_MARKER = "PREFILL_UNCAUGHT_EXCEPTION"
 
+# prctl option and argument: any same-user process may ptrace this one (Yama).
+PR_SET_PTRACER = 0x59616D61
+PR_SET_PTRACER_ANY = (1 << 64) - 1
+
 
 def install_crash_diagnostics() -> None:
     """SIGUSR1 prints every thread's Python stack to stderr and keeps running (run_multirank_pcc.sh's stall
     watchdog sends it to a hung run), and an exception that escapes any thread prints
-    UNCAUGHT_EXCEPTION_MARKER after its traceback. Call it first thing in main()."""
+    UNCAUGHT_EXCEPTION_MARKER after its traceback. Any same-user py-spy or gdb may attach to this process, not
+    to the children it forks (needed under Yama ptrace_scope=1, where only ancestors may). Call it early in main()."""
     faulthandler.register(signal.SIGUSR1, all_threads=True)
+    prctl = ctypes.CDLL(None, use_errno=True).prctl
+    prctl.argtypes = (ctypes.c_int,) + (ctypes.c_ulong,) * 4
+    if prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY, 0, 0, 0) != 0:
+        logger.debug(f"PR_SET_PTRACER failed: {os.strerror(ctypes.get_errno())}")
     prev_sys_hook, prev_thread_hook = sys.excepthook, threading.excepthook
 
     def _mark(exc_type):
