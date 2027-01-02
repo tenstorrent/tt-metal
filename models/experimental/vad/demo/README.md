@@ -157,10 +157,11 @@ python -m models.experimental.vad.demo.demo \
 
 Use `--scene-token` instead of `--scene-index` when the manifest scene token is known.
 
-The camera images are scaled by 0.4, padded to 640x384 and normalized as the released VAD-Tiny
-weights were trained: BGR, with the mean `(103.53, 116.28, 123.675)` subtracted and no division by
-a standard deviation. This differs from the RGB mean and standard deviation in the published
-VAD-Tiny config; images normalized that way yield near-random detections.
+The camera images are scaled by 0.4, or by a smaller factor if needed to fit within 640x384, and
+padded to that size. Normalization follows the released VAD-Tiny weights: BGR, with the mean
+`(103.53, 116.28, 123.675)` subtracted and no division by a standard deviation. This differs from
+the RGB mean and standard deviation in the published VAD-Tiny config; images normalized that way
+yield near-random detections.
 
 ## Output
 

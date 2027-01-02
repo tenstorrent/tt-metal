@@ -85,7 +85,7 @@ def synthetic_frames(count, seed):
 
 
 def _load_manifest_images(frame):
-    """VAD's test pipeline: normalize, scale by IMAGE_SCALE and pad; scale lidar2img with the images."""
+    """Normalize, resize and pad the images, and scale lidar2img to match."""
     import cv2
     import torch
     from PIL import Image
@@ -97,6 +97,10 @@ def _load_manifest_images(frame):
             array = np.asarray(image.convert("RGB"), dtype=np.float32)[..., ::-1]
         source_height, source_width = array.shape[:2]
         width, height = int(source_width * IMAGE_SCALE + 0.5), int(source_height * IMAGE_SCALE + 0.5)
+        if width > IMAGE_WIDTH or height > IMAGE_HEIGHT:
+            resize_scale = min(IMAGE_WIDTH / source_width, IMAGE_HEIGHT / source_height)
+            width = max(1, int(source_width * resize_scale + 0.5))
+            height = max(1, int(source_height * resize_scale + 0.5))
         resized = cv2.resize(array - mean, (width, height), interpolation=cv2.INTER_LINEAR)
         padded = np.zeros((IMAGE_HEIGHT, IMAGE_WIDTH, 3), dtype=np.float32)
         padded[:height, :width] = resized
