@@ -293,9 +293,13 @@ inline constexpr std::uint32_t canonical_unpA_tile_x_dim_cntx(const std::uint32_
  * In that mode, LLK prefers unpacking to Float16/Float16_b to keep behavior aligned with
  * inferred formats and to avoid mixed-precision ambiguity.
  *
- * This is one half of the full unpacker conversion support check; it validates only constraints
- * related to is_fp32_dest_acc_en.  For a complete check, also call
+ * This is one half of the full unpacker conversion support check.  It rejects the pairs that hang or
+ * corrupt SrcA (non-identity Lf8, Fp8, Bfp* and Int8 configs) and applies the is_fp32_dest_acc_en gate to
+ * TF32.  It does not look at unpack_to_dest.  For a complete check, also call
  * is_unpacker_format_conversion_supported_dest().
+ *
+ * "ISA conversions" bullets in the cases below describe what the ISA allows.  Bullets marked
+ * "ISA-only" are not accepted by this check.
  *
  * \param unpack_src_format   Data format of tiles in L1 (maps to InDataFormat config field).
  * \param unpack_dst_format   Desired register output format (maps to OutDataFormat config field).
@@ -371,13 +375,13 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //    ISA conversions (same rule for all; A-format exponent family):
         //      SrcA/SrcB and Dst: FP16/FP8 → FP16 (Float16) in the register.
-        //    Config: InDataFormat and OutDataFormat can each be any of these code points;
-        //    the hardware always produces FP16 data in the register.
+        //    Config: identity (InDataFormat == OutDataFormat); the hardware produces FP16 data
+        //    in the register on its own. Lf8/Fp8_e4m3 → Float16 hangs the next MOVA2D/MOVB2D.
         //    Fp8_e4m3 is a Blackhole-only variant distinguished by the Unp_LF8_4b_exp bit.
         case DataFormat::Float16:
         case DataFormat::Lf8:
         case DataFormat::Fp8_e4m3:
-            return unpack_dst_format == DataFormat::Float16 || unpack_src_format == unpack_dst_format;
+            return unpack_src_format == unpack_dst_format;
 
         // -------------------------------------------------------------------------
         // 4. Float16_b (BF16, e8m7) in L1.
@@ -413,16 +417,11 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //    Config: InDataFormat and OutDataFormat are set to the same BFP code point
         //    (identity config). The actual register content is always FP16.
+        //    OutDataFormat=FP16 hangs (Bfp8) or corrupts SrcA (Bfp4/Bfp2).
         case DataFormat::Bfp8:
         case DataFormat::Bfp4:
         case DataFormat::Bfp2:
-            switch (unpack_dst_format)
-            {
-                case DataFormat::Float16:
-                    return true;
-                default:
-                    return unpack_src_format == unpack_dst_format;
-            }
+            return unpack_src_format == unpack_dst_format;
 
         // -------------------------------------------------------------------------
         // 6. Bfp8_b / Bfp4_b / Bfp2_b (B-side block float: BFP8/BFP4/BFP2, 8-bit exponent) in L1.
@@ -431,12 +430,14 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //      SrcA/SrcB path:
         //        → TF32  (Tf32):      valid when is_fp32_dest_acc_en (checked below)
         //                              and !unpack_to_dest (checked in _dest).
-        //        → BF16  (Float16_b): always valid.
+        //        → BF16  (Float16_b): ISA-only, not accepted here (hangs or corrupts SrcA).
         //      Dst path:
-        //        → BF16  (Float16_b): always valid.
+        //        → BF16  (Float16_b): ISA-only, not accepted here.
         //
         //    ISA config: identity (InDataFormat == OutDataFormat). The actual register
         //    content is TF32 (when fp32_dest_acc_en, SrcA/SrcB) or BF16 (otherwise).
+        //    OutDataFormat=Float16_b hangs (Bfp8_b) or corrupts SrcA (Bfp4_b/Bfp2_b);
+        //    OutDataFormat=Tf32 behaves like the identity config.
         //
         //    Sub-byte formats (Bfp4_b, Bfp2_b) additionally support expansion to
         //    Bfp8_b via InDataFormat=BFP4/BFP2, OutDataFormat=BFP8 (used by
@@ -448,7 +449,6 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
             {
                 case DataFormat::Tf32:
                     return is_fp32_dest_acc_en;
-                case DataFormat::Float16_b:
                 case DataFormat::Bfp8_b:
                     return true;
                 default:
@@ -496,28 +496,20 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //     ISA conversions:
         //       SrcA/SrcB path:
-        //         INT8 → TF32  (Tf32):      valid when is_fp32_dest_acc_en (checked below)
-        //                                    and !unpack_to_dest (checked in _dest).
+        //         INT8 → TF32  (Tf32):      ISA-only, not accepted here.
         //                                    TF32 is the 19-bit SrcA/SrcB format used to preserve
         //                                    maximum precision when DEST accumulates in FP32 mode.
         //                                    Uses InDataFormat=BFP8 with REG2_Force_shared_exp set
         //                                    and a fixed exponent supplied via FORCED_SHARED_EXP.
-        //         INT8 → BF16  (Float16_b): always valid (same BFP8+force_shared_exp mechanism).
+        //         INT8 → BF16  (Float16_b): ISA-only, not accepted here (same BFP8+force_shared_exp mechanism).
         //         INT8 → Integer "8" (Int8): always valid.
         //       Dst path:
-        //         INT8 → BF16  (Float16_b): always valid (BFP8+force_shared_exp).
+        //         INT8 → BF16  (Float16_b): ISA-only, not accepted here (BFP8+force_shared_exp).
         //         INT8 → Integer "8" (Int8): always valid.
+        //     configure_unpack_AB does not set up the BFP8+force_shared_exp mechanism, so only
+        //     Int8 → Int8 is accepted; writing Int8 → Tf32/Float16_b directly hangs.
         case DataFormat::Int8:
-            switch (unpack_dst_format)
-            {
-                case DataFormat::Tf32:
-                    return is_fp32_dest_acc_en;
-                case DataFormat::Float16_b:
-                case DataFormat::Int8:
-                    return true;
-                default:
-                    return false;
-            }
+            return unpack_dst_format == DataFormat::Int8;
 
         // -------------------------------------------------------------------------
         // 12. Unknown or not-yet-handled formats.
@@ -610,13 +602,13 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //    ISA conversions (same rule for all; A-format exponent family):
         //      SrcA/SrcB and Dst: FP16/FP8 → FP16 (Float16) in the register.
-        //    Config: InDataFormat and OutDataFormat can each be any of these code points;
-        //    the hardware always produces FP16 data in the register.
+        //    Config: identity (InDataFormat == OutDataFormat); the hardware produces FP16 data
+        //    in the register on its own. Lf8/Fp8_e4m3 → Float16 hangs the next MOVA2D/MOVB2D.
         //    Fp8_e4m3 is a Blackhole-only variant distinguished by the Unp_LF8_4b_exp bit.
         case DataFormat::Float16:
         case DataFormat::Lf8:
         case DataFormat::Fp8_e4m3:
-            return unpack_dst_format == DataFormat::Float16 || unpack_src_format == unpack_dst_format;
+            return unpack_src_format == unpack_dst_format;
 
         // -------------------------------------------------------------------------
         // 4. Float16_b (BF16, e8m7) in L1.
@@ -652,10 +644,11 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //    Config: InDataFormat and OutDataFormat are set to the same BFP code point
         //    (identity config). The actual register content is always FP16.
+        //    OutDataFormat=FP16 hangs (Bfp8) or corrupts SrcA (Bfp4/Bfp2).
         case DataFormat::Bfp8:
         case DataFormat::Bfp4:
         case DataFormat::Bfp2:
-            return unpack_dst_format == DataFormat::Float16 || unpack_src_format == unpack_dst_format;
+            return unpack_src_format == unpack_dst_format;
 
         // -------------------------------------------------------------------------
         // 6. Bfp8_b / Bfp4_b / Bfp2_b (B-side block float: BFP8/BFP4/BFP2, 8-bit exponent) in L1.
@@ -670,6 +663,8 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //
         //    ISA config: identity (InDataFormat == OutDataFormat). The actual register
         //    content is TF32 (when fp32_dest_acc_en, SrcA/SrcB) or BF16 (otherwise).
+        //    OutDataFormat=Float16_b hangs (Bfp8_b) or corrupts SrcA (Bfp4_b/Bfp2_b), so
+        //    the "→ BF16" bullets above are ISA-only and not accepted here.
         //
         //    Sub-byte formats (Bfp4_b, Bfp2_b) additionally support expansion to
         //    Bfp8_b via InDataFormat=BFP4/BFP2, OutDataFormat=BFP8 (used by
@@ -681,7 +676,6 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
             {
                 case DataFormat::Tf32:
                     return !unpack_to_dest;
-                case DataFormat::Float16_b:
                 case DataFormat::Bfp8_b:
                     return true;
                 default:
@@ -740,17 +734,10 @@ __attribute__((noinline, optimize("no-jump-tables"))) bool is_unpacker_format_co
         //       Dst path:
         //         INT8 → BF16  (Float16_b): always valid (BFP8+force_shared_exp).
         //         INT8 → Integer "8" (Int8): always valid.
+        //     configure_unpack_AB does not set up the BFP8+force_shared_exp mechanism, so only
+        //     Int8 → Int8 is accepted; the Tf32/Float16_b bullets above are ISA-only.
         case DataFormat::Int8:
-            switch (unpack_dst_format)
-            {
-                case DataFormat::Tf32:
-                    return !unpack_to_dest;
-                case DataFormat::Float16_b:
-                case DataFormat::Int8:
-                    return true;
-                default:
-                    return false;
-            }
+            return unpack_dst_format == DataFormat::Int8;
 
         // -------------------------------------------------------------------------
         // 12. Unknown or not-yet-handled formats.
