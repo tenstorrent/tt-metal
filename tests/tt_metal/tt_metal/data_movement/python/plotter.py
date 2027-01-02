@@ -77,6 +77,15 @@ class Plotter:
         test_data = test_info.get("tests", {}).get(test_id, {})
         return test_data.get("bandwidth_unit", "bpc")
 
+    def should_plot(self, test_id):
+        """Returns False for tests marked `plot: false` in test_information.yaml, such as directed
+        tests whose one or two data points make a meaningless plot. Defaults to True."""
+        if self.metadata_loader is None:
+            return True
+        test_info = self.metadata_loader.load_test_information()
+        test_data = test_info.get("tests", {}).get(test_id, {})
+        return test_data.get("plot", True) is not False
+
     def plot_dm_stats(self):
         # Ensure output directory exists
         os.makedirs(self.output_dir, exist_ok=True)
@@ -88,6 +97,10 @@ class Plotter:
                 test_ids.add(stats["attributes"]["Test id"])
 
         test_ids = sorted(test_ids)  # Sort for consistent ordering
+        excluded = [test_id for test_id in test_ids if not self.should_plot(test_id)]
+        if excluded:
+            logger.info(f"Not plotting tests marked `plot: false` in test_information.yaml: {excluded}")
+            test_ids = [test_id for test_id in test_ids if test_id not in excluded]
 
         # Prepare data for plotting
         plot_data = {}

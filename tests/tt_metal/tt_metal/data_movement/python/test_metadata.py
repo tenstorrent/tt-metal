@@ -49,10 +49,10 @@ class TestMetadataLoader:
         if "memory_type" not in test_data or "mechanism" not in test_data or "pattern" not in test_data:
             raise KeyError(f"Test ID {test_id} does not have complete metadata (memory, mechanism, pattern)")
 
-        # Build result with all metadata fields, excluding 'name' and 'comment'
+        # Build result with all metadata fields, excluding 'name', 'comment' and the plot-only 'plot' flag
         result = {}
         for key, value in test_data.items():
-            if key not in ["name", "comment"]:
+            if key not in ["name", "comment", "plot"]:
                 result[key] = value
 
         # Set architecture based on runtime environment
