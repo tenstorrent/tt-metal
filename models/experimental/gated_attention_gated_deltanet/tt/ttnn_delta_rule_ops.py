@@ -389,9 +389,14 @@ def recurrent_gated_delta_rule_decode_ttnn(
     scale=None,
     initial_state=None,
     device=None,
-    high_precision=False,
+    high_precision=True,
 ):
-    """T=1 decode path: no loop/slice overhead. Returns o [B,1,H,V], state [B,H,K,V]."""
+    """T=1 decode path: no loop/slice overhead. Returns o [B,1,H,V], state [B,H,K,V].
+
+    high_precision defaults to True: the recurrent state compounds every step, so
+    keeping it in fp32 avoids the bf16 RNE drift the step-fused kernel otherwise
+    carries forward. See the comment below where high_precision is consumed.
+    """
     B = q.shape[0]
     H = q.shape[2]
     K = q.shape[3]
@@ -490,9 +495,12 @@ def recurrent_gated_delta_rule_decode_inplace_ttnn(
     state_buffer,
     scale=None,
     device=None,
-    high_precision=False,
+    high_precision=True,
 ):
-    """Decode with in-place state copy to pre-allocated buffer (trace-safe addresses)."""
+    """Decode with in-place state copy to pre-allocated buffer (trace-safe addresses).
+
+    high_precision defaults to True: matches recurrent_gated_delta_rule_decode_ttnn.
+    """
     o, new_h = recurrent_gated_delta_rule_decode_ttnn(
         q=q,
         k=k,
