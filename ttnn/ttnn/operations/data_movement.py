@@ -668,16 +668,9 @@ def _quantized_output_dtype(dtype, output_tensor):
 def _round_add_zp_saturate(scaled_input, zero_point, torch_dtype):
     import torch
 
-    # A scalar zero point takes the fused kernel. It rounds, adds the zero point and saturates.
-    # A tensor zero point takes the composite path. It adds the zero point first. int32 and uint8 are then
-    # truncated by a typecast that does not saturate, while int8 is rounded and saturated.
-    if isinstance(zero_point, torch.Tensor):
-        output = scaled_input + zero_point
-        if torch_dtype in (torch.int32, torch.uint8):
-            return output.to(torch_dtype)
-        output = torch.round(output)
-    else:
-        output = torch.round(scaled_input) + zero_point
+    # Both the fused kernel (scalar zero point) and the composite path (tensor zero point) round to nearest
+    # even, add the zero point and saturate.
+    output = torch.round(scaled_input) + zero_point
     q_min, q_max = (0, 255) if torch_dtype == torch.uint8 else (-128, 127)
     return torch.clamp(output, q_min, q_max).to(torch_dtype)
 
@@ -689,7 +682,8 @@ def _golden_function_quantize(input_tensor, scale, zero_point, *_, axis=None, dt
     scale = _broadcast_quantization_arg(scale, input_tensor, axis)
     zero_point = _broadcast_quantization_arg(zero_point, input_tensor, axis)
     torch_dtype = _quantized_output_dtype(dtype, output_tensor)
-    return _round_add_zp_saturate(torch.div(input_tensor, scale), zero_point, torch_dtype)
+    # ttnn computes x / scale in float32 for a BFLOAT16 input too.
+    return _round_add_zp_saturate(torch.div(input_tensor.float(), scale), zero_point, torch_dtype)
 
 
 ttnn.attach_golden_function(ttnn.quantize, golden_function=_golden_function_quantize)

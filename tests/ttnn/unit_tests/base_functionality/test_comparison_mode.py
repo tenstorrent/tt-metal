@@ -660,9 +660,13 @@ def test_quantize_goldens_with_preallocated_output_and_tensor_zero_point():
     assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, 0, output_tensor=output_tensor), expected)
 
     zero_point = torch.tensor([0])
-    expected = torch.tensor([[200, -200]], dtype=torch.int32)
+    expected = torch.tensor([[127, -128]], dtype=torch.int32)
     assert torch.equal(quantize(input_tensor, 1.0, zero_point), expected)
     assert torch.equal(requantize(input_tensor, 1.0, 0, 1.0, zero_point), expected)
+
+    # x / scale is 100.625, which BFLOAT16 would round to 100.5 and then to 100.
+    bfloat16_input = torch.ones((1, 1), dtype=torch.bfloat16)
+    assert quantize(bfloat16_input, 1 / 100.625, zero_point).item() == 101
 
 
 def test_nonzero_golden_packs_count_and_flat_indices_with_masks(expect_error):

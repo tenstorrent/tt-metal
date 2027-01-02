@@ -933,8 +933,9 @@ def check_dequant_matches_composite(composite, fused, out_dtype):
 
 
 def check_within_one_lsb(composite, fused):
-    """Quantize/requantize: the composite fallback narrows with a truncating typecast where the
-    fused LLK rounds to nearest even, so the two disagree by at most 1 LSB."""
+    """Quantize/requantize: both routes round to nearest even, but the composite fallback first rounds
+    x / scale to float32 where the fused LLK rounds once, so a value next to a rounding boundary can
+    land on either side of it. The two disagree by at most 1 LSB."""
     diff = (composite.to(torch.int64) - fused.to(torch.int64)).abs().max().item()
     assert diff <= 1, f"fused and composite differ by {diff} LSB, expected at most 1"
 
@@ -1210,16 +1211,8 @@ def test_requantize_per_channel_scalar_zero_point(device, shape, in_zero_point, 
 
 
 def test_quantize_per_channel_scalar_zero_point_saturation(device):
-    """Pin the int8 saturation of the fused per-channel quantize path.
-
-    The QUANT LLK saturates an int32 output to the int8 range [-128, 127]. The fused
-    per-channel path therefore behaves exactly like per-tensor quantize has always done. The
-    composite (per-channel tensor zero-point) path narrows with a plain typecast instead and
-    does not saturate, so the two disagree once values leave that range. The divergence
-    predates this change on the per-tensor side; it is pinned here so the per-channel
-    behaviour is a deliberate, visible choice rather than an accident. Unifying the composite
-    path is left to the composite-op cleanup TODO in
-    ttnn/cpp/ttnn/operations/eltwise/quantization/quantization.cpp.
+    """Verify that both scalar and tensor zero-point paths saturate per-channel
+    int32 outputs to the int8 range [-128, 127], matching per-tensor quantization.
     """
     row = [-20.0, -10.0, -5.0, -2.0, 0.0, 2.0, 5.0, 20.0]
     input_tr = torch.tensor([row], dtype=torch.float32).repeat(32, 1)
@@ -1241,9 +1234,170 @@ def test_quantize_per_channel_scalar_zero_point_saturation(device):
     per_tensor_tr = ttnn.to_torch(ttnn.quantize(input_tt, scale, 0)).to(torch.int32)
     assert torch.equal(fused_tr, per_tensor_tr)
 
-    # Documents (does not endorse) the composite path's lack of saturation.
     comp_tr = ttnn.to_torch(ttnn.quantize(input_tt, scale_tt, zp_vec_tt, axis=-1)).to(torch.int32)
-    assert comp_tr.abs().max().item() > 127
+    assert torch.equal(comp_tr, expected), f"got {comp_tr[0].tolist()} expected {expected[0].tolist()}"
+
+
+@pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize(
+    "output_dtype,q_min,q_max", [(ttnn.int32, -128, 127), (ttnn.int8, -128, 127), (ttnn.uint8, 0, 255)]
+)
+@pytest.mark.parametrize("zero_point", [0, 3, -7])
+def test_quantize_tensor_zero_point_matches_scalar(device, input_dtype, output_dtype, q_min, q_max, zero_point):
+    """#51304: a tensor zero-point takes the composite path. It must round to nearest even before adding
+    the zero-point and saturate, exactly like the fused path a scalar zero-point takes.
+
+    Before conversion to the input dtype, x / scale spans [-170, 170] in steps of 0.5, plus 256, 260 and 300.
+    Exact ties expose incorrect rounding order with an odd zero-point. The range exercises both signed
+    saturation bounds and both unsigned ones; the three extra values are exact in bfloat16.
+    """
+    scale = 0.5
+    x = torch.cat(
+        [
+            torch.arange(-340, 341, dtype=torch.float32) * 0.25,
+            torch.tensor([128.0, 130.0, 150.0]),
+        ]
+    ).repeat(32, 1)
+    x_tt = ttnn.from_torch(x, dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([zero_point], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+
+    expected = torch.clamp(torch.round(x / scale) + zero_point, q_min, q_max).to(torch.int32)
+
+    fused = ttnn.to_torch(ttnn.quantize(x_tt, scale, zero_point, dtype=output_dtype)).to(torch.int32)
+    composite = ttnn.to_torch(ttnn.quantize(x_tt, scale, zp_tt, dtype=output_dtype)).to(torch.int32)
+    assert torch.equal(fused, expected)
+    assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
+
+
+@pytest.mark.parametrize("scale_is_tensor", [False, True])
+@pytest.mark.parametrize(
+    "value,scale,zero_point,expected",
+    [
+        (1.0, 1 / 100.625, 0, 101),  # the reciprocal is 100.5 in bfloat16, which rounds to 100
+        (1.0, 1 / 257.0, -200, 57),  # x / scale is 257, which isn't a bfloat16 value
+        (258.0, 1.0, -201, 57),
+    ],
+)
+def test_quantize_tensor_zero_point_computes_in_float32(device, scale_is_tensor, value, scale, zero_point, expected):
+    """A bfloat16 input doesn't narrow the reciprocal of the scale, x / scale or the zero-point to bfloat16."""
+    x_tt = ttnn.from_torch(torch.full((32, 32), value), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([zero_point], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    scale_arg = scale
+    if scale_is_tensor:
+        scale_arg = ttnn.from_torch(
+            torch.tensor([scale], dtype=torch.float32), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+
+    fused = ttnn.to_torch(ttnn.quantize(x_tt, scale_arg, zero_point))
+    composite = ttnn.to_torch(ttnn.quantize(x_tt, scale_arg, zp_tt))
+    assert (fused == expected).all(), f"fused gives {fused[0, 0].item()}, expected {expected}"
+    assert (composite == expected).all(), f"composite gives {composite[0, 0].item()}, expected {expected}"
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 100000}], indirect=True)
+@pytest.mark.parametrize("input_dtype", [ttnn.float32, ttnn.bfloat16])
+@pytest.mark.parametrize("scale_is_tensor", [False, True])
+@pytest.mark.parametrize("zero_point_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_quantize_tensor_zero_point_in_trace(device, scale_is_tensor, input_dtype, zero_point_layout):
+    """The composite path doesn't write from the host, which a trace capture rejects."""
+    scale, zero_point = 0.5, 3
+    x_tt = ttnn.from_torch(torch.full((32, 32), 6.0), dtype=input_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    zp_tt = ttnn.from_torch(
+        torch.tensor([[zero_point]], dtype=torch.int32), dtype=ttnn.int32, layout=zero_point_layout, device=device
+    )
+    scale_arg = scale
+    if scale_is_tensor:
+        scale_arg = ttnn.from_torch(torch.tensor([scale]), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ttnn.quantize(x_tt, scale_arg, zp_tt)  # fill the program cache before the capture
+    trace_id = ttnn.begin_trace_capture(device, cq_id=0)
+    output = ttnn.quantize(x_tt, scale_arg, zp_tt)
+    ttnn.end_trace_capture(device, trace_id, cq_id=0)
+    ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+    assert (ttnn.to_torch(output) == 15).all()
+    ttnn.release_trace(device, trace_id)
+
+
+@pytest.mark.parametrize("in_zero_point,out_zero_point", [(0, 7), (3, -5), (0, 0)])
+def test_requantize_per_channel_tensors_round_before_zero_point(device, in_zero_point, out_zero_point):
+    """With tensors for all parameters, a tie rounds to even before the output zero-point is added, as with scalars:
+    round(12.5) + 7 = 19, not round(19.5) = 20."""
+    channels = 32
+    in_scale, out_scale = 0.25, 0.5  # every odd q - in_zero_point is a tie
+    q = torch.arange(-128, 128, dtype=torch.int32).repeat(channels, 1)
+    expected = torch.clamp(torch.round((q - in_zero_point) * (in_scale / out_scale)) + out_zero_point, -128, 127).to(
+        torch.int32
+    )
+
+    q_tt = ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    scales = [
+        ttnn.from_torch(torch.full((channels,), v), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for v in (in_scale, out_scale)
+    ]
+    zero_points = [
+        ttnn.from_torch(
+            torch.full((channels,), v, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for v in (in_zero_point, out_zero_point)
+    ]
+
+    fused = ttnn.to_torch(ttnn.requantize(q_tt, in_scale, in_zero_point, out_scale, out_zero_point))
+    composite = ttnn.to_torch(ttnn.requantize(q_tt, scales[0], zero_points[0], scales[1], zero_points[1], axis=0))
+    assert torch.equal(fused, expected)
+    assert torch.equal(composite, expected), f"{(composite != expected).sum().item()} elements differ"
+
+
+def test_requantize_per_channel_tensors_honor_output_tensor(device):
+    """With tensors for all parameters, requantize writes into a preallocated output tensor in its memory config."""
+    channels = 32
+    q = torch.arange(-128, 128, dtype=torch.int32).repeat(channels, 1)
+    expected = torch.clamp(torch.round((q - 3) * 0.5) + 7, -128, 127).to(torch.int32)
+
+    q_tt = ttnn.from_torch(q, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device)
+    in_scale, out_scale = (
+        ttnn.from_torch(torch.full((channels,), v), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        for v in (0.25, 0.5)
+    )
+    in_zero_point, out_zero_point = (
+        ttnn.from_torch(
+            torch.full((channels,), v, dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+        )
+        for v in (3, 7)
+    )
+    output_tt = ttnn.zeros(
+        q.shape, dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+
+    result = ttnn.requantize(
+        q_tt,
+        in_scale,
+        in_zero_point,
+        out_scale,
+        out_zero_point,
+        axis=0,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        output_tensor=output_tt,
+    )
+    assert result.buffer_address() == output_tt.buffer_address()
+    assert result.memory_config().buffer_type == ttnn.BufferType.L1
+    assert torch.equal(ttnn.to_torch(output_tt), expected)
+
+
+def test_requantize_mixed_parameters_dequantize_in_float32(device):
+    """Mixed scalar and tensor parameters requantize through dequantize and quantize. 1 * 1.498046875 isn't a bfloat16
+    value: a bfloat16 intermediate rounds it to 1.5, which then rounds to 2 instead of 1."""
+    q = ttnn.from_torch(
+        torch.ones((32, 32), dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    zero_point = ttnn.from_torch(
+        torch.tensor([0], dtype=torch.int32), dtype=ttnn.int32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    result = ttnn.to_torch(ttnn.requantize(q, 1.498046875, 0, 1.0, zero_point))
+    assert (result == 1).all(), f"got {result[0, 0].item()}"
 
 
 NARROW_INPUT_DTYPES = [(ttnn.uint8, torch.uint8, 0, 256), (ttnn.int8, torch.int8, -128, 128)]

@@ -4,6 +4,8 @@
 
 #include "quantization.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
+#include "ttnn/operations/core/to_layout/to_layout_op.hpp"
+#include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/eltwise/unary/unary.hpp"
@@ -164,9 +166,8 @@ ttnn::Tensor reshape_per_channel_vector_args(
 // reshape the 1D per-channel vectors into a form that broadcasts against the input and let the
 // per-tensor dispatch handle both. Scalars pass through untouched.
 //
-// The caller picks out_dtype because the two ops want different things: quantize casts the
-// zero-point to the input's (floating-point) dtype, while dequantize must never cast a scale to
-// the input's dtype, which is integral there.
+// Both operations use float32 scales. Quantize also casts zero-points to float32 for
+// composite arithmetic, while dequantize keeps them in int32 so the subtraction stays exact.
 template <typename T>
 std::variant<ttnn::Tensor, T> reshape_per_channel_arg(
     const std::variant<ttnn::Tensor, T>& arg,
@@ -180,6 +181,13 @@ std::variant<ttnn::Tensor, T> reshape_per_channel_arg(
     return reshape_per_channel_vector_args(*tensor_p, input_shape, axis.value(), out_dtype);
 }
 
+// Round before adding the zero-point: an odd zero-point changes which integer is even at a halfway boundary.
+auto round_to_even_activation() {
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
+    return std::array{EltwiseUnaryWithParam{UnaryOpType::ROUND, 0.0f}};
+}
+
 // Widen quantized input to f32 for the composite paths. int8 still routes through dequantize, but this
 // detour can use typecast now that it supports int8.
 ttnn::Tensor widen_quantized_input_to_f32(const ttnn::Tensor& input) {
@@ -189,25 +197,31 @@ ttnn::Tensor widen_quantized_input_to_f32(const ttnn::Tensor& input) {
     return ttnn::dequantize(input, 1.0f, 0, /*axis=*/std::nullopt, ttnn::DataType::FLOAT32, std::nullopt, std::nullopt);
 }
 
-// Narrow composite's fp result to the output dtype. int8 goes through quantize instead of typecast for
-// saturation since the QUANT kernel clamps to [-128, 127] while typecast wraps modulo 256 (callers here
-// pass unbounded floats).
-ttnn::Tensor narrow_composite_result(
-    const ttnn::Tensor& shifted,
+// Last step of the composite paths: add the float32 zero-point to the rounded float32 values and narrow the sum to the
+// output dtype. It saturates like the fused path: [0, 255] for uint8, [-128, 127] otherwise.
+ttnn::Tensor add_zero_point_and_narrow(
+    const ttnn::Tensor& rounded,
+    const ttnn::Tensor& zero_point_f32,
     ttnn::DataType c_dtype,
     const std::optional<ttnn::MemoryConfig>& memory_config,
-    std::optional<ttnn::Tensor> optional_output_tensor) {
-    if (c_dtype != ttnn::DataType::INT8) {
-        return ttnn::typecast(shifted, c_dtype, memory_config, optional_output_tensor);
+    const std::optional<ttnn::Tensor>& optional_output_tensor) {
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
+    constexpr ttsl::Span<const EltwiseUnaryWithParam> none{};
+    if (c_dtype == ttnn::DataType::INT32) {
+        // The sum is a whole number, so the add can clamp it and convert it to int32 in the same pass.
+        const std::array saturate{EltwiseUnaryWithParam{UnaryOpType::CLAMP_TSS, {-128.0f, 127.0f}}};
+        return ttnn::add(rounded, zero_point_f32, c_dtype, memory_config, optional_output_tensor, saturate, none, none);
     }
+    // The add has no 8-bit output for float inputs: the QUANT kernel with scale 1 and zero-point 0 narrows the sum.
     return ttnn::quantize(
-        shifted,
+        ttnn::add(rounded, zero_point_f32, std::nullopt, std::nullopt, std::nullopt, none, none, none),
         1.0f,
         0,
         /*axis=*/std::nullopt,
-        ttnn::DataType::INT8,
+        c_dtype,
         memory_config,
-        std::move(optional_output_tensor));
+        optional_output_tensor);
 }
 
 }  // anonymous namespace
@@ -235,8 +249,7 @@ Tensor quantize(
         is_supported_quantized_dtype(c_dtype),
         "Quantize only supports int32, int8 or uint8 outputs for now, got {}",
         c_dtype);
-    // per-channel path narrows with ttnn::typecast(float, int8/uint8), which wraps
-    // mod 256 instead of saturating, so reject it here.
+    // Per-channel int8/uint8 output is not wired up or tested yet, so reject it here.
     TT_FATAL(
         !(axis.has_value() && is_narrow_quantized_dtype(c_dtype)),
         "Per-channel (axis) quantize does not support int8/uint8 output yet; use int32 output or per-tensor quantize");
@@ -266,9 +279,14 @@ Tensor quantize(
     // one; the dispatch below then serves both. In particular a per-channel scale rides operand B
     // of the QUANT LLK exactly like a scalar-tensor scale does, with binary_ng broadcasting it, so
     // a per-channel call with a scalar zero-point gets the same single fused pass instead of the
-    // slower divide+add composite.
+    // composite path that rounds the scaled input before adding the tensor zero-point.
     const auto scale_arg = reshape_per_channel_arg(scale, input_shape, axis, DataType::FLOAT32);
-    const auto zero_point_arg = reshape_per_channel_arg(zero_point, input_shape, axis, a_dtype);
+    const auto zero_point_arg = reshape_per_channel_arg(zero_point, input_shape, axis, DataType::FLOAT32);
+
+    // The composite paths round x / scale to nearest even before adding the zero-point, like the fused QUANT
+    // kernel and torch do (see round_to_even_activation). They compute in float32 for a bfloat16 input too, as the
+    // kernel does: a bfloat16 reciprocal or sum is off by enough to change the rounded result.
+    const auto round_to_even = round_to_even_activation();
 
     return std::visit(
         ttsl::overloaded{
@@ -309,46 +327,26 @@ Tensor quantize(
                     post_activation,
                     std::nullopt);
             },
-            [&](const float scale, const Tensor& zero_point) {
-                const Tensor input_scaled =
-                    ttnn::divide(input_a, scale, std::nullopt, std::nullopt, std::nullopt, none, none, none);
-                return narrow_composite_result(
-                    ttnn::add(
-                        input_scaled,
-                        zero_point.dtype() == a_dtype ? zero_point : ttnn::typecast(zero_point, a_dtype),
-                        a_dtype,
-                        std::nullopt,
-                        std::nullopt,
-                        none,
-                        none,
-                        none),
-                    c_dtype,
-                    memory_config,
-                    optional_output_tensor);
-            },
-            [&](const Tensor& scale, const Tensor& zero_point) {
-                const Tensor input_scaled = ttnn::divide(
-                    input_a,
-                    scale.dtype() == a_dtype ? scale : ttnn::typecast(scale, a_dtype),
-                    a_dtype,
-                    std::nullopt,
-                    std::nullopt,
-                    none,
-                    none,
-                    none);
-                return narrow_composite_result(
-                    ttnn::add(
-                        input_scaled,
-                        zero_point.dtype() == a_dtype ? zero_point : ttnn::typecast(zero_point, a_dtype),
-                        a_dtype,
-                        std::nullopt,
-                        std::nullopt,
-                        none,
-                        none,
-                        none),
-                    c_dtype,
-                    memory_config,
-                    optional_output_tensor);
+            [&](const auto& scale, const Tensor& zero_point) {
+                const Tensor zero_point_f32 = zero_point.dtype() == DataType::FLOAT32
+                                                  ? zero_point
+                                                  : ttnn::typecast(zero_point, DataType::FLOAT32);
+                // Multiply by the reciprocal of the scale like the fused path does. It is always a float32 tensor (one
+                // element for a float scale): binary_ng would narrow a scalar operand to the input's dtype.
+                const Tensor scale_recip = [&]() -> Tensor {
+                    if constexpr (std::is_same_v<std::decay_t<decltype(scale)>, float>) {
+                        // A tiled template of the output's dtype keeps the fill on the device: a trace capture rejects
+                        // a write from the host.
+                        return ttnn::full_like(ttnn::to_layout(zero_point_f32, Layout::TILE), 1.0f / scale);
+                    } else {
+                        return ttnn::reciprocal(
+                            scale.dtype() == DataType::FLOAT32 ? scale : ttnn::typecast(scale, DataType::FLOAT32));
+                    }
+                }();
+                const Tensor input_scaled = ttnn::multiply(
+                    input_a, scale_recip, DataType::FLOAT32, std::nullopt, std::nullopt, round_to_even, none, none);
+                return add_zero_point_and_narrow(
+                    input_scaled, zero_point_f32, c_dtype, memory_config, optional_output_tensor);
             }},
         scale_arg,
         zero_point_arg);
@@ -400,8 +398,9 @@ Tensor requantize(
     const Tensor* out_scale_p = std::get_if<Tensor>(&out_scale);
     const Tensor* out_zero_point_p = std::get_if<Tensor>(&out_zero_point);
 
-    // Use the fused per-channel tensor path when axis is provided AND all params are tensors.
-    // Mixed scalar/tensor cases will fall through to composite fallback.
+    // When axis is provided and all parameters are tensors, reshape the per-channel
+    // parameters for broadcasting and compute requantization directly in float32.
+    // Mixed scalar/tensor cases fall back to dequantize followed by quantize.
     // NOTE: Benchmarks show this path is not faster; it's selected
     //       for simpler shape handling (explicit per-channel expansion).
     const bool all_params_are_tensors = in_scale_p && in_zero_point_p && out_scale_p && out_zero_point_p;
@@ -450,24 +449,22 @@ Tensor requantize(
 
         const Tensor scale_recip_full =
             ttnn::divide(in_scale_full, out_scale_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
-        const Tensor in_zero_point_scaled_full = ttnn::multiply(
-            in_zero_point_full, scale_recip_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
-        const Tensor zero_point_full = ttnn::subtract(
-            out_zero_point_full, in_zero_point_scaled_full, std::nullopt, std::nullopt, std::nullopt, none, none, none);
 
-        const Tensor input_scaled = ttnn::multiply(
+        // round((q - z_in) * s_in / s_out) + z_out, like the fused REQUANT kernel.
+        const auto round_to_even = round_to_even_activation();
+        const Tensor input_centered = ttnn::subtract(
             widen_quantized_input_to_f32(input_tensor),
-            scale_recip_full,
+            in_zero_point_full,
             std::nullopt,
             std::nullopt,
             std::nullopt,
             none,
             none,
             none);
-        return ttnn::typecast(
-            ttnn::add(
-                input_scaled, zero_point_full, std::nullopt, memory_config, optional_output_tensor, none, none, none),
-            c_dtype);
+        const Tensor input_scaled = ttnn::multiply(
+            input_centered, scale_recip_full, std::nullopt, std::nullopt, std::nullopt, round_to_even, none, none);
+        return add_zero_point_and_narrow(
+            input_scaled, out_zero_point_full, c_dtype, memory_config, optional_output_tensor);
     }
 
     return std::visit(
@@ -512,8 +509,9 @@ Tensor requantize(
                 const std::optional<int> dequant_axis = has_tensor_in_scale ? axis : std::nullopt;
                 const std::optional<int> quant_axis = has_tensor_out_scale ? axis : std::nullopt;
 
+                // Dequantize to float32: a bfloat16 intermediate can move a value across a rounding boundary.
                 const Tensor dequantized = dequantize(
-                    input_tensor, in_scale, in_zero_point, dequant_axis, std::nullopt, std::nullopt, std::nullopt);
+                    input_tensor, in_scale, in_zero_point, dequant_axis, DataType::FLOAT32, std::nullopt, std::nullopt);
                 return quantize(
                     dequantized, out_scale, out_zero_point, quant_axis, c_dtype, memory_config, optional_output_tensor);
             }},
