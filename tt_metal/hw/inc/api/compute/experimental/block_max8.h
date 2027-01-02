@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
-#if !defined(ARCH_BLACKHOLE)
-#error "experimental/block_max8.h is supported on Blackhole only"
+#if !defined(ARCH_BLACKHOLE) && !defined(ARCH_WORMHOLE)
+#error "experimental/block_max8.h is supported on Blackhole and Wormhole only"
 #else
 
 #include "api/compute/common.h"
@@ -18,7 +18,7 @@
 namespace ckernel {
 
 /**
- * @brief Initialize Blackhole BF16 group-of-eight max pooling on the math thread.
+ * @brief Initialize BF16 group-of-eight max pooling on the math thread.
  *
  * Call before block_max8. The SFPU reads DST directly and needs no unpack
  * operation. The caller owns DST acquire/commit/wait/release and CB publication.
@@ -54,8 +54,9 @@ ALWI void block_max8_fpu_init() { MATH((llk_math_block_max8_fpu_init<DST_ACCUM_M
  * @brief FPU (GMPOOL) variant of block_max8, with the same arguments and result layout.
  *
  * Unlike block_max8, this also runs on the unpack thread: it queues SrcA cleared to
- * negative infinity and SrcB cleared to 1.0, which this call consumes on the math
- * thread. The math thread must consume any earlier unpacked operand first, as
+ * negative infinity and SrcB with 1.0 in row 0 (cleared to 1.0 on Blackhole; written
+ * by the math thread on Wormhole), which this call consumes on the math thread.
+ * The math thread must consume any earlier unpacked operand first, as
  * copy_tile does. A block whose maximum is -0.0 or a denormal returns +0.0, because
  * GMPOOL flushes inputs with a zero exponent.
  * Use BF16 DST with SyncHalf or SyncFull throughout the call; runtime FP32

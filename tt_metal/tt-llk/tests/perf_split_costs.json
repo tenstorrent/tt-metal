@@ -1,5 +1,7 @@
 {
  "wormhole": {
+  "perf_block_max8": 16.9,
+  "perf_block_max8_phases": 0.2,
   "perf_eltwise_bcast_col_custom": 2.3,
   "perf_eltwise_binary": 34.0,
   "perf_eltwise_binary_broadcast": 73.6,

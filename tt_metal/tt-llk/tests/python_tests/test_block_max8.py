@@ -11,9 +11,9 @@ from tt_llk_harness import (
     DestAccumulation,
     DestSync,
     StimuliConfig,
-    blackhole_only,
     input_output_formats,
     params,
+    skip_for_quasar,
     tilize_block,
 )
 
@@ -184,7 +184,7 @@ def _run_block_max8(
         ), "Another DST tile changed"
 
 
-@blackhole_only
+@skip_for_quasar
 @pytest.mark.parametrize("dest_sync, dst_index", DST_CASES)
 @pytest.mark.parametrize("valid", VALID_COUNTS)
 @pytest.mark.parametrize("pattern", PATTERNS)
@@ -200,7 +200,7 @@ def test_block_max8(dest_sync, dst_index, valid, pattern):
     )
 
 
-@blackhole_only
+@skip_for_quasar
 @pytest.mark.parametrize("dest_sync, dst_index", DST_CASES)
 @pytest.mark.parametrize("valid", VALID_COUNTS)
 @pytest.mark.parametrize("pattern", PATTERNS + ["denormal"])
@@ -221,7 +221,7 @@ def test_block_max8_fpu(dest_sync, dst_index, valid, pattern, fpu_calls):
     )
 
 
-@blackhole_only
+@skip_for_quasar
 @pytest.mark.parametrize("dest_sync, dst_index", OUT_OF_PLACE_DST_CASES)
 @pytest.mark.parametrize("pattern", ["random", "winners", "fractional"])
 @pytest.mark.parametrize("fpu_calls", [1, 3])
