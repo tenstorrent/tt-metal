@@ -985,3 +985,156 @@ def test_div_block_float_unaligned_width_variants(device, b_shape, input_dtype, 
         output = a
 
     assert torch.all((ttnn.to_torch(output) - expected).abs() <= block_float_tolerance(expected, 7))
+
+
+@pytest.mark.parametrize(
+    "value, input_val",
+    [
+        (5.0, 5.0),
+        (10.0, 10.0),
+        (28.0, 28.0),
+        (100.0, 100.0),
+        (-15.0, -15.0),
+        (28.0, 14.0),
+        (1000.0, 5.0),
+    ],
+)
+@pytest.mark.parametrize("round_mode", ["floor", "trunc"])
+@pytest.mark.parametrize("dtype", [ttnn.DataType.FLOAT32, ttnn.DataType.BFLOAT16])
+def test_rdiv_exactly_divisible(device, value, input_val, round_mode, dtype):
+    torch_dtype = torch.float32 if dtype == ttnn.DataType.FLOAT32 else torch.bfloat16
+    input_torch = torch.tensor([[input_val]], dtype=torch_dtype)
+    input_tt = ttnn.from_torch(input_torch, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+
+    output_tt = ttnn.rdiv(input_tt, value=value, round_mode=round_mode)
+    output_torch = ttnn.to_torch(output_tt)
+    expected = torch.tensor([[value / input_val]], dtype=torch_dtype)
+
+    if dtype == ttnn.DataType.FLOAT32 or abs(value / input_val) < 100:
+        assert torch.equal(output_torch, expected)
+    else:
+        assert_with_ulp(expected_result=expected, actual_result=output_torch, ulp_threshold=1)
+
+
+RDIV_FULL_RANGES = [
+    (-1000.0, 1000.0),
+    (-1e5, 1e5),
+    (-1e10, 1e10),
+    (-1e-5, 1e-5),
+    (-1e-10, 1e-10),
+    (0.001, 100.0),
+    (-100.0, -0.001),
+    (1e-35, 1e-30),
+    (1e30, 1e35),
+]
+
+
+@pytest.mark.parametrize("round_mode", [None, "floor", "trunc"])
+@pytest.mark.parametrize("scalar_val", [1.0, 5.0, 28.0, 100.0, -15.0, 0.125, 1e4])
+def test_rdiv_fp32_full_range(device, round_mode, scalar_val):
+    torch.manual_seed(42)
+    test_shape = torch.Size([1, 2, 32, 128])
+    torch_input = create_full_range_tensor(test_shape, torch.float32, RDIV_FULL_RANGES)
+
+    torch_input = torch.where(torch_input == 0, torch.tensor(1.0, dtype=torch.float32), torch_input)
+
+    input_tt = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.DataType.FLOAT32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    if round_mode is None:
+        torch_golden = scalar_val / torch_input
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val)
+    elif round_mode == "floor":
+        torch_golden = torch.div(
+            torch.full_like(torch_input, scalar_val),
+            torch_input,
+            rounding_mode="floor",
+        )
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val, round_mode="floor")
+    elif round_mode == "trunc":
+        torch_golden = torch.div(
+            torch.full_like(torch_input, scalar_val),
+            torch_input,
+            rounding_mode="trunc",
+        )
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val, round_mode="trunc")
+
+    output_torch = ttnn.to_torch(output_tt)
+    assert_with_ulp(
+        expected_result=torch_golden,
+        actual_result=output_torch,
+        ulp_threshold=1,
+        allow_nonfinite=True,
+    )
+
+
+@pytest.mark.parametrize("round_mode", [None, "floor", "trunc"])
+@pytest.mark.parametrize("scalar_val", [24.0, -24.0])
+def test_rdiv_exact_integer_multiples(device, round_mode, scalar_val):
+    ks = [-6, -4, -3, -2, -1, 1, 2, 3, 4, 6]
+    base_inputs = torch.tensor([scalar_val / k for k in ks], dtype=torch.float32)
+    repeats = (128 // len(base_inputs)) + 1
+    torch_input = base_inputs.repeat(1, 2, 32, repeats)[:, :, :32, :128]
+
+    input_tt = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.DataType.FLOAT32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    if round_mode is None:
+        torch_golden = scalar_val / torch_input
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val)
+    elif round_mode == "floor":
+        torch_golden = torch.div(
+            torch.full_like(torch_input, scalar_val),
+            torch_input,
+            rounding_mode="floor",
+        )
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val, round_mode="floor")
+    else:
+        torch_golden = torch.div(
+            torch.full_like(torch_input, scalar_val),
+            torch_input,
+            rounding_mode="trunc",
+        )
+        output_tt = ttnn.rdiv(input_tt, value=scalar_val, round_mode="trunc")
+
+    output_torch = ttnn.to_torch(output_tt)
+    assert_with_ulp(
+        expected_result=torch_golden,
+        actual_result=output_torch,
+        ulp_threshold=1,
+        allow_nonfinite=True,
+    )
+
+
+def test_rdiv_trunc_just_below_integer(device):
+    just_above_one = torch.nextafter(
+        torch.tensor(1.0, dtype=torch.float32),
+        torch.tensor(2.0, dtype=torch.float32),
+    )
+    torch_input = just_above_one.repeat(1, 1, 32, 32)
+    input_tt = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.DataType.FLOAT32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+
+    torch_golden = torch.div(
+        torch.full_like(torch_input, 3.0),
+        torch_input,
+        rounding_mode="trunc",
+    )
+    output_tt = ttnn.rdiv(input_tt, value=3.0, round_mode="trunc")
+    output_torch = ttnn.to_torch(output_tt)
+    assert torch.equal(output_torch, torch_golden)
