@@ -17,11 +17,11 @@ excludeAgent: "cloud-agent"
 
 ### 🟡 IMPORTANT — strong preference to fix
 
-- **Missing `@pytest.mark` annotations**: tests requiring specific hardware (`requires_mesh_topology`, `requires_grid_size`) or long runtime (`timeout`) without appropriate marks
+- **Missing `@pytest.mark` annotations**: tests requiring specific hardware (`requires_grid_size`; some model tests, e.g. DeepSeek-V3, also use an unregistered `requires_mesh_topology`) or long runtime (`timeout`) without appropriate marks
 - **Bare `assert` without message**: `assert x == y` gives no diagnostic context on failure — prefer `assert x == y, f"expected {y}, got {x}"`
 - **Broad exception handling**: `except Exception` or bare `except:` that swallows device errors
 - **Torch-to-ttnn conversion without validation**: missing shape/dtype checks before `ttnn.from_torch()`
-- **Test parametrize explosion**: `@pytest.mark.parametrize` with >100 combinations without `@pytest.mark.nightly` gating
+- **Test parametrize explosion**: `@pytest.mark.parametrize` with >100 combinations without gating the test into a nightly/slow pipeline (`@pytest.mark.slow` or placement in the nightly pipeline YAML)
 
 ### 🟢 SUGGESTION — nice to have
 
@@ -44,10 +44,10 @@ excludeAgent: "cloud-agent"
 
 ## Pytest Conventions
 
-- Tests requiring Tenstorrent hardware must use the appropriate fixture (`device`, `mesh_device`) or mark (`@pytest.mark.requires_mesh_topology`)
+- Tests requiring Tenstorrent hardware must use the appropriate fixture (`device`, `mesh_device`) or a registered mark (e.g. `@pytest.mark.requires_grid_size`)
 - Use `@pytest.fixture` with appropriate scope (`function` for stateful, `session` for expensive one-time setup)
 - Prefer `@pytest.mark.parametrize` over manual for-loops inside tests
-- Nightly-only or slow tests must carry `@pytest.mark.nightly` or `@pytest.mark.timeout(N)`
+- Nightly-only or slow tests must be gated by placement in a nightly pipeline YAML, or carry `@pytest.mark.slow` or `@pytest.mark.timeout(N)`
 - Tests must not depend on execution order — each test should be independently runnable
 
 ## Tensor & Device Patterns
