@@ -100,3 +100,17 @@ def test_moreh_abs_pow_rejects_smaller_output(device, expect_error):
     out = ttnn.from_torch(torch.zeros(1, 1, 32, 512), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "must match the input shape"):
         ttnn.moreh_abs_pow(x, 2, output=out)
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize(
+    "p",
+    [4294967296.0, float("inf"), float("-inf"), float("nan")],
+    ids=["p_2_pow_32", "inf", "minus_inf", "nan"],
+)
+def test_moreh_abs_pow_rejects_p_out_of_uint32_range(p, device, expect_error):
+    # The kernels take the integer part of p as a uint32 exponent. 2^32 used to give 1.0 for
+    # 0.5^p on x86_64 hosts and 0.0 on aarch64 hosts; it must raise on every host.
+    x = ttnn.from_torch(torch.full((32, 32), 0.5), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "p must be finite with"):
+        ttnn.moreh_abs_pow(x, p)
