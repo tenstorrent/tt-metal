@@ -453,6 +453,7 @@ def test_pack_untilize_quasar(
     is_perf=False,
     perf_report=None,
     narrow_row=False,
+    block_ct_dim=None,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -504,9 +505,8 @@ def test_pack_untilize_quasar(
             generate_input_dim(
                 input_dimensions,
                 input_dimensions,
-                block_ct_dim=pack_untilize_block_ct_dim(
-                    full_ct_dim, dest_acc, dest_sync
-                ),
+                block_ct_dim=block_ct_dim
+                or pack_untilize_block_ct_dim(full_ct_dim, dest_acc, dest_sync),
                 tile_dimensions=tile_dimensions,
             ),
             DEST_SYNC(dest_sync),
@@ -720,4 +720,46 @@ def test_pack_untilize_narrow_row_quasar(
         [PerfRunType.L1_TO_L1],
         1,
         narrow_row=True,
+    )
+
+
+# Single-column blocks of a wider tensor: the 16x16 and 32x16 strided MOP folds its L1 row-group step into PACR_STRIDE
+# only when 4 * FULL_CT_DIM is a power of two <= 128 (FULL_CT_DIM 2, 32 fold; 3 and 64 take the start/end-op path),
+# and each block after the first packs at a nonzero tile column offset. Narrow rows never fold: they rerun the MOP per
+# face row.
+PACK_UNTILIZE_SINGLE_COLUMN_BLOCK_COMBINATIONS = [
+    (
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        DestSync.Half,
+        [2 * tile_dims[0], full_ct_dim * tile_dims[1]],
+        tile_dims,
+        narrow_row,
+    )
+    for tile_dims in [(16, 16), (32, 16)]
+    for full_ct_dim in [2, 3, 32, 64]
+    for narrow_row in [False, True]
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        PACK_UNTILIZE_FLAT_NAMES + ("narrow_row",),
+        PACK_UNTILIZE_SINGLE_COLUMN_BLOCK_COMBINATIONS,
+    ),
+)
+def test_pack_untilize_single_column_blocks_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions, narrow_row
+):
+    test_pack_untilize_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        narrow_row=narrow_row,
+        block_ct_dim=1,
     )
