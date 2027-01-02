@@ -4,11 +4,18 @@
 
 #include <gmock/gmock.h>
 #include <tt_stl/reflection.hpp>
+#include <array>
 #include <map>
+#include <optional>
+#include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <variant>
+#include <vector>
 
 // Define test types in a DIFFERENT namespace to avoid ADL finding the operators
 // This is the scenario that triggers the ordering issue
@@ -162,6 +169,84 @@ TEST(ReflectionTest, CPU_FromJsonMapRoundTrip) {
         std::is_same_v<decltype(restored), const std::map<std::string, int>>,
         "from_json for std::map must return std::map");
     EXPECT_EQ(restored, original);
+}
+
+struct OptionalConfig {
+    std::optional<int> block_size = 32;
+};
+
+struct NestedConfig {
+    OptionalConfig config;
+};
+
+TEST(ReflectionTest, CPU_FromJsonUsesOptionalDefault) {
+    const auto config = ttsl::json::from_json<OptionalConfig>(nlohmann::json::object());
+    EXPECT_EQ(config.block_size, 32);
+}
+
+TEST(ReflectionTest, CPU_FromJsonNamesMissingAttribute) {
+    EXPECT_THAT(
+        [] { (void)ttsl::json::from_json<NestedConfig>(nlohmann::json::object()); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("config: [json.exception.out_of_range.403]")));
+}
+
+TEST(ReflectionTest, CPU_FromJsonNamesNestedAttribute) {
+    const nlohmann::json malformed = {{"config", {{"block_size", "large"}}}};
+    EXPECT_THAT(
+        [&] { (void)ttsl::json::from_json<NestedConfig>(malformed); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("config: block_size: [json.exception.type_error.302]")));
+}
+
+TEST(ReflectionTest, CPU_FromJsonVariantRejectsNonObjectValue) {
+    using Config = std::variant<OptionalConfig, int>;
+    const nlohmann::json malformed = {{"index", 0}, {"value", 5}};
+    EXPECT_THAT(
+        [&] { (void)ttsl::json::from_json<Config>(malformed); },
+        ::testing::ThrowsMessage<std::runtime_error>(
+            ::testing::HasSubstr("block_size: [json.exception.type_error.304]")));
+}
+
+TEST(ReflectionTest, CPU_FromJsonVariantRejectsMissingKeys) {
+    using Config = std::variant<OptionalConfig, int>;
+    const nlohmann::json missing_index = {{"value", 5}};
+    const nlohmann::json missing_value = {{"index", 0}};
+    EXPECT_THROW((void)ttsl::json::from_json<Config>(missing_index), nlohmann::json::out_of_range);
+    EXPECT_THROW((void)ttsl::json::from_json<Config>(missing_value), nlohmann::json::out_of_range);
+}
+
+template <typename T>
+class JsonListTest : public ::testing::Test {};
+
+using JsonListTypes = ::testing::
+    Types<std::vector<int>, std::set<int>, ttsl::SmallVector<int, 2>, std::array<int, 2>, std::tuple<int, int>>;
+TYPED_TEST_SUITE(JsonListTest, JsonListTypes);
+
+TYPED_TEST(JsonListTest, CPU_FromJsonRejectsNonArrays) {
+    const nlohmann::json scalar = 5;
+    const nlohmann::json object = {{"first", 1}, {"second", 2}};
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(scalar), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(object), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(nullptr), std::runtime_error);
+}
+
+TYPED_TEST(JsonListTest, CPU_FromJsonAcceptsArrays) {
+    const auto input = nlohmann::json::array({1, 2});
+    EXPECT_EQ(ttsl::json::to_json(ttsl::json::from_json<TypeParam>(input)), input);
+}
+
+template <typename T>
+class FixedJsonListTest : public ::testing::Test {};
+
+using FixedJsonListTypes = ::testing::Types<std::array<int, 2>, std::tuple<int, int>>;
+TYPED_TEST_SUITE(FixedJsonListTest, FixedJsonListTypes);
+
+TYPED_TEST(FixedJsonListTest, CPU_FromJsonRequiresExactLength) {
+    const auto short_array = nlohmann::json::array({1});
+    const auto long_array = nlohmann::json::array({1, 2, 3});
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(short_array), std::runtime_error);
+    EXPECT_THROW((void)ttsl::json::from_json<TypeParam>(long_array), std::runtime_error);
 }
 
 }  // namespace
