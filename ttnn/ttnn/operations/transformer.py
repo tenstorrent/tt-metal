@@ -88,9 +88,57 @@ ttnn.attach_golden_function(
     golden_function=_golden_function,
 )
 
+
+def _preprocess_experimental_split_qkv_golden_inputs(function_args, function_kwargs):
+    input_tensor = function_args[0] if function_args else function_kwargs["input_tensor"]
+    golden_args, golden_kwargs = ttnn.decorators.default_preprocess_golden_function_inputs(
+        function_args, function_kwargs
+    )
+    if isinstance(input_tensor, ttnn.Tensor):
+        padded_shape = input_tensor.padded_shape
+        if input_tensor.is_sharded():
+            shard_width = input_tensor.memory_config().shard_spec.shape[-1]
+            golden_kwargs["_ttnn_qkv_width_shards"] = padded_shape[-1] // shard_width
+        if tuple(input_tensor.shape) != tuple(padded_shape):
+            golden_kwargs["_ttnn_qkv_padded_input"] = ttnn.decorators.to_torch_for_comparison(
+                input_tensor.reshape(padded_shape)
+            )
+    return golden_args, golden_kwargs
+
+
+def _split_query_key_value_and_split_heads_experimental_golden(
+    input_tensor,
+    compute_with_storage_grid_size,
+    *,
+    num_heads=16,
+    _ttnn_qkv_width_shards=1,
+    _ttnn_qkv_padded_input=None,
+    **_,
+):
+    if _ttnn_qkv_padded_input is not None:
+        # Keep the incoming golden's logical values and borrow only the device input's padding.
+        logical_region = tuple(slice(extent) for extent in input_tensor.shape)
+        padded_input = _ttnn_qkv_padded_input.to(input_tensor.dtype).clone()
+        padded_input[logical_region] = input_tensor
+        input_tensor = padded_input
+    batch_size, _, sequence_size, hidden_size = input_tensor.shape
+    head_size = hidden_size // (3 * num_heads)
+    # Each width shard stores Q, K, and V for its own subset of heads.
+    grouped = input_tensor.reshape(
+        batch_size, sequence_size, _ttnn_qkv_width_shards, 3, num_heads // _ttnn_qkv_width_shards, head_size
+    )
+    query, key, value = (part.flatten(2, 3) for part in grouped.unbind(dim=3))
+    return (
+        query.permute(0, 2, 1, 3).contiguous(),
+        key.permute(0, 2, 3, 1).contiguous(),
+        value.permute(0, 2, 1, 3).contiguous(),
+    )
+
+
 ttnn.attach_golden_function(
     ttnn.experimental.split_query_key_value_and_split_heads,
-    golden_function=_golden_function,
+    golden_function=_split_query_key_value_and_split_heads_experimental_golden,
+    preprocess_golden_function_inputs=_preprocess_experimental_split_qkv_golden_inputs,
 )
 
 
