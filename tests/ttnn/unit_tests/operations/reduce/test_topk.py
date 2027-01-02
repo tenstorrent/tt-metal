@@ -895,7 +895,7 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 
 
 # ---------------------------------------------------------------------------
-# Large-k Blackhole routing: ttnn.topk with bf16, dim=-1, largest=True,
+# Large-k Blackhole routing: ttnn.topk with bf16, any dim, largest=True,
 # stable=False and 64 < k <= 2048 is routed at the composite level through
 # ttnn.experimental.topk_large_indices (fused untilize+clamp to lowest-finite
 # bf16 — the private topk_route_prep device op, exercised by EVERY routed
@@ -915,24 +915,26 @@ def test_topk_multicore_values_beyond_first_tile_row(num_rows, largest, device):
 from tt_py_test_utils_common.utility_functions import is_blackhole
 
 
-def run_topk_large_k_routed_test(N, C, H, W, k, device):
+def run_topk_large_k_routed_test(N, C, H, W, k, device, dim=-1):
     torch.manual_seed(2005)
     shape = [N, C, H, W]
+    reduced = shape[dim]
     torch_input = torch.randn(shape, dtype=torch.bfloat16) * 0.9
     ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
 
-    pyt_values, _ = torch.topk(torch_input, k, dim=-1, largest=True, sorted=True)
+    pyt_values, _ = torch.topk(torch_input, k, dim=dim, largest=True, sorted=True)
 
-    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=-1, largest=True, sorted=True)
+    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=dim, largest=True, sorted=True)
 
     # Index dtype contract must match the stock device op: UINT16 iff the
     # tile-padded width fits 16 bits -- every width up to and including 65536,
     # whose largest index is 65535 -- else UINT32.
-    padded_w = 32 * ((W + 31) // 32)
+    padded_w = 32 * ((reduced + 31) // 32)
     uint16_expected = padded_w <= UINT16_MAX + 1
     assert ttnn_indices.dtype == (ttnn.uint16 if uint16_expected else ttnn.uint32)
 
-    desired_shape = [N, C, H, k]
+    desired_shape = list(shape)
+    desired_shape[dim] = k
     assert list(ttnn_values.shape) == desired_shape
     assert list(ttnn_indices.shape) == desired_shape
 
@@ -945,11 +947,69 @@ def run_topk_large_k_routed_test(N, C, H, W, k, device):
 
     # Indices: value-based validation (tie order is unspecified).
     assert torch_indices.min() >= 0
-    assert torch_indices.max() < W
-    gathered = torch.gather(torch_input, -1, torch_indices)
+    assert torch_indices.max() < reduced
+    gathered = torch.gather(torch_input, dim, torch_indices)
     assert_equal(gathered, torch_values)
-    for row_indices in torch_indices.reshape(-1, k):
+    for row_indices in torch_indices.movedim(dim, -1).reshape(-1, k):
         assert row_indices.unique().numel() == k
+
+
+def ran_large_indices(captured) -> bool:
+    # The device op surfaces as TopkLargeIndices*/topk_large_indices
+    # depending on node type; normalize before matching.
+    return "largeindices" in str(captured).lower().replace("_", "")
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="routing predicate is Blackhole-only")
+@pytest.mark.parametrize(
+    "shape, dim, k, routed",
+    (
+        ((1, 1, 25281, 1), 2, 50, True),  # OFT heatmap column, 25281 - non-pow2
+        ((1, 1, 25281, 1), 2, 1, True),  # k=1
+        ((1, 1, 25281, 1), 2, 500, True),  # k > 64
+        ((1, 1, 25281, 64), -2, 50, True),  # 64 columns, negative dim
+        ((1, 25281, 1, 32), 1, 50, True),  # dim 1
+        ((25281, 1, 1, 32), 0, 50, True),  # dim 0
+        ((1, 1, 4096, 1), 2, 50, True),  # 4096 - pow2, 1 tile row: routed like dim=-1
+        ((1, 1, 4096, 64), 2, 64, True),  # 4096 - pow2, 2 tile rows
+        ((1, 1, 4096, 1), 2, 100, True),  # 100 - non-multiple of 16: slice before the transpose back
+        ((1, 1, 1024, 1), 2, 100, True),  # k > 64 below the 4096 floor
+        ((1, 1, 65536, 1), 2, 100, True),  # 65536 - last UINT16 index width
+        ((1, 1, 524288, 1), 2, 200, True),  # PDL heatmap column, 2^19 - UINT32 indices
+        ((1, 1, 3000, 1), 2, 50, False),  # 3000 - below the 4096 floor
+        ((1, 1, 2048, 1), 2, 50, False),  # 2048 - below the floor
+        ((1, 1, 8192, 1), 2, 50, False),  # 8192 - pow2, stock multi-core
+        ((1, 1, 8192, 32), 2, 32, False),  # 8192 - pow2, 32 columns
+    ),
+)
+def test_topk_non_last_dim(shape, dim, k, routed, device):
+    # A non-last dim is transposed to last and routed by the same rules as dim=-1 (#34962).
+    run_topk_large_k_routed_test(*shape, k, device, dim=dim)
+
+    torch_input = torch.randn(shape, dtype=torch.bfloat16)
+    ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
+    ttnn.graph.begin_graph_capture()
+    ttnn.topk(ttnn_input, k, dim=dim, largest=True, sorted=True)
+    assert ran_large_indices(ttnn.graph.end_graph_capture()) == routed
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="routing predicate is Blackhole-only")
+@pytest.mark.parametrize(
+    "input_memory_config, memory_config",
+    ((ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG), (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG)),
+    ids=("dram_to_l1", "l1_to_dram"),
+)
+def test_topk_non_last_dim_memory_config(input_memory_config, memory_config, device):
+    # A routed non-last-dim call places both outputs in memory_config, as a dim=-1 call does.
+    torch.manual_seed(0)
+    torch_input = torch.randn(1, 1, 25281, 1, dtype=torch.bfloat16)  # OFT heatmap column
+    ttnn_input = ttnn.from_torch(
+        torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device, memory_config=input_memory_config
+    )
+    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, 50, dim=2, largest=True, sorted=True, memory_config=memory_config)
+    assert ttnn_values.memory_config().buffer_type == memory_config.buffer_type
+    assert ttnn_indices.memory_config().buffer_type == memory_config.buffer_type
+    assert_equal(torch.topk(torch_input, 50, dim=2, largest=True, sorted=True).values, ttnn.to_torch(ttnn_values))
 
 
 @pytest.mark.skipif(
@@ -1023,32 +1083,45 @@ def test_topk_large_k_routed_single_row(device):
 @pytest.mark.skipif(
     not is_blackhole(), reason="large-k routing is Blackhole-only; stock single-core takes minutes at these shapes"
 )
-@pytest.mark.parametrize("W", (UINT16_MAX + 1, W_NEEDS_UINT32), ids=("w65536_u16", "w65568_u32"))
-def test_topk_large_k_routed_neginf_lanes(W, device):
-    # Rows whose top-k contains exact -inf: the routed path clamps the op's
-    # input to the lowest finite bf16 (the op then sees no -inf and stamps a
-    # REAL source position for every lane — its 0xFFFFFFFF sentinel never
-    # fires) and gathers values from the ORIGINAL tensor, so -inf values are
-    # bit-exact and -inf lanes carry real positions (stock/torch parity).
-    # W is tile-aligned, so every returned index must be a real
-    # in-range column.
+@pytest.mark.parametrize(
+    "shape, dim",
+    (
+        ((1, 1, 32, UINT16_MAX + 1), -1),
+        ((1, 1, 32, W_NEEDS_UINT32), -1),
+        ((1, 1, UINT16_MAX + 2, 3), 2),  # 65537 rows on dim 2: UINT32 indices, 31 -inf pad rows
+        ((1, 1, 4096, 1), 2),  # 4096 rows on dim 2, the PR #70028 review's column
+    ),
+    ids=("w65536_u16", "w65568_u32", "h65537_dim2", "h4096_dim2"),
+)
+def test_topk_large_k_routed_neginf_lanes(shape, dim, device):
+    # Rows whose top-k contains exact -inf: the routed path halves the op's
+    # input and floors it at the lowest finite bf16 (the op then sees no -inf
+    # and stamps a REAL source position for every lane — its 0xFFFFFFFF
+    # sentinel never fires) and gathers values from the ORIGINAL tensor, so
+    # -inf values are bit-exact and -inf lanes carry real positions
+    # (stock/torch parity). Every returned index must be a real in-range
+    # position, never a pad slot.
     torch.manual_seed(2005)
     # At W=65536 the indices are UINT16 and the largest real index is 65535, so no lane may come
     # back as a 16-bit sentinel; W=65568 covers the 32-bit path.
+    W = shape[dim]
     k, finite_count = 512, 100
-    torch_input = torch.full((1, 1, 32, W), -float("inf"), dtype=torch.bfloat16)
-    finite = (torch.randn(1, 1, 32, finite_count) * 0.9).to(torch.bfloat16)
-    torch_input[..., :finite_count] = finite
+    torch_input = torch.full(shape, -float("inf"), dtype=torch.bfloat16)
+    finite = torch_input.narrow(dim, 0, finite_count)
+    finite.copy_((torch.randn(finite.shape) * 0.9).to(torch.bfloat16))
+    # The lowest finite bf16, among the -inf lanes, must still rank above all of them.
+    for position in (W // 2, W - 1):
+        torch_input.narrow(dim, position, 1).fill_(torch.finfo(torch.bfloat16).min)
 
     ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
-    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=-1, largest=True, sorted=True)
+    ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=dim, largest=True, sorted=True)
     assert ttnn_indices.dtype == (ttnn.uint16 if W <= UINT16_MAX + 1 else ttnn.uint32)
 
     torch_values = ttnn.to_torch(ttnn_values)
     torch_indices = ttnn.to_torch(ttnn_indices, dtype=torch.int32).to(torch.int64) & (
         0xFFFF if W <= UINT16_MAX + 1 else 0xFFFFFFFF
     )
-    pyt_values, _ = torch.topk(torch_input, k, dim=-1, largest=True, sorted=True)
+    pyt_values, _ = torch.topk(torch_input, k, dim=dim, largest=True, sorted=True)
 
     # Values match torch exactly, including the -inf tail.
     assert_equal(torch_values, pyt_values)
@@ -1057,12 +1130,13 @@ def test_topk_large_k_routed_neginf_lanes(W, device):
     # self-consistent indices -- no sentinel anywhere.
     assert torch_indices.min() >= 0
     assert torch_indices.max() < W
-    gathered = torch.gather(torch_input, -1, torch_indices)
+    gathered = torch.gather(torch_input, dim, torch_indices)
     assert_equal(gathered, torch_values)
-    for row_indices in torch_indices.reshape(-1, k):
+    for row_indices in torch_indices.movedim(dim, -1).reshape(-1, k):
         assert row_indices.unique().numel() == k
-    # The finite lanes specifically must point into the finite prefix.
-    assert torch_indices[..., :finite_count].max() < finite_count
+    # The finite lanes must point into the finite prefix, then at the two lowest finite values.
+    assert torch_indices.narrow(dim, 0, finite_count).max() < finite_count
+    assert torch_indices.narrow(dim, finite_count, 2).unique().tolist() == [W // 2, W - 1]
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="fallback-path guards mirror the Blackhole routing predicate")
@@ -1125,11 +1199,6 @@ def test_topk_large_k_routing_engages(device):
     torch.manual_seed(2005)
     torch_input = torch.randn(1, 1, 32, 8192, dtype=torch.bfloat16) * 0.9
     ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
-
-    def ran_large_indices(captured) -> bool:
-        # The device op surfaces as TopkLargeIndices*/topk_large_indices
-        # depending on node type; normalize before matching.
-        return "largeindices" in str(captured).lower().replace("_", "")
 
     # Routed shape (k=96 > 64): topk_large_indices must appear in the trace.
     ttnn.graph.begin_graph_capture()
