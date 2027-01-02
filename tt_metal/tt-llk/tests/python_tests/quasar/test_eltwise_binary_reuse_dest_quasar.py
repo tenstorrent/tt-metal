@@ -13,6 +13,7 @@ from helpers.constraints import (
 )
 from helpers.data_format_inference import infer_unpack_out
 from helpers.format_config import DataFormat, InputOutputFormat
+from helpers.golden_cache import through_cache
 from helpers.golden_generator.heavyweight.mismatch import describe_mismatch
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
@@ -47,7 +48,6 @@ from helpers.stimuli_generator import DistributionKind, StimuliSpec, generate_st
 from helpers.test_config import (
     BootMode,
     should_compute_direct_golden,
-    skip_if_direct_golden_unsupported,
 )
 from helpers.test_variant_parameters import (
     DEST_SYNC,
@@ -297,8 +297,6 @@ def test_eltwise_binary_reuse_dest_quasar(
     # golden fails on the assert instead of a NameError.
     golden_tensor = None
     unnarrowed_tensor = None
-    if not is_perf:
-        skip_if_direct_golden_unsupported("the heavyweight reuse_dest golden")
     if not is_perf and should_compute_direct_golden():
         generate_golden = get_golden(
             EltwiseBinaryReuseDestSpec(mathop, math_fidelity, reuse_dest_type), QUASAR
@@ -332,15 +330,19 @@ def test_eltwise_binary_reuse_dest_quasar(
             num_faces=num_faces,
             face_r_dim=face_r_dim,
         )
-        golden_tensor = generate_golden.run(
-            [stimuli_A, stimuli_B],
-            formats.input_format,
-            formats.output_format,
-            # Keep the golden's Dest as it stood before the pack, to show the
-            # expected intermediate value beside a packed-output mismatch.
-            dest_out=golden_dest,
-            **golden_kwargs,
-        )
+
+        def run_golden(images):
+            return generate_golden.run(
+                images,
+                formats.input_format,
+                formats.output_format,
+                # Keep the golden's Dest as it stood before the pack, to show the
+                # expected intermediate value beside a packed-output mismatch.
+                dest_out=golden_dest,
+                **golden_kwargs,
+            )
+
+        golden_tensor = through_cache(lambda: run_golden([stimuli_A, stimuli_B]))
         if require_narrowing:
             # The same chain with the Dest-to-SrcA step passing Dest through unrounded: what a Dest operand that skipped the move's narrowing would give.
             unnarrowed_golden = copy.copy(generate_golden)
@@ -445,9 +447,15 @@ def test_eltwise_binary_reuse_dest_quasar(
             f"only {gap.float().mean().item():.3f} of the datums differ from the chain that keeps Dest unrounded, so the Dest-to-SrcA narrowing did not "
             f"happen (need {NARROWING_MIN_FRACTION})"
         )
-    assert passed_test(
+    passed = passed_test(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
-    ), describe_mismatch(
+    )
+    if not passed and not golden_dest:
+        # A golden loaded by --use-stimuli comes without its Dest and chain.
+        # Rerun it on the cached images the device ran, for the report only.
+        stimuli = test_config_kwargs["variant_stimuli"]
+        run_golden([stimuli.buffer_A, stimuli.buffer_B])
+    assert passed, describe_mismatch(
         golden_tensor,
         res_tensor,
         context=(
