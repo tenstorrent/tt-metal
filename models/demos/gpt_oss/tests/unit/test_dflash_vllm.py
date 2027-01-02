@@ -80,13 +80,24 @@ def _stub_modules():
 
 
 MODS = ("models.demos.gpt_oss.tt.dflash.vllm", "models.demos.gpt_oss.tt.dflash.vllm_batched")
+# vllm_batched's settings and mixin modules (vllm_batched_*.py): imported afresh with it, on the stubs
+BATCHED_PARTS = tuple(
+    f"{MODS[1]}_{p}" for p in ("config", "build", "b1", "rounds", "steps", "lookup", "prefill", "swr")
+)
+
+
+def _reimport_batched():
+    """vllm_batched imported again with its parts, so their settings are read again."""
+    for m in (MODS[1],) + BATCHED_PARTS:
+        sys.modules.pop(m, None)
+    return importlib.import_module(MODS[1])
 
 
 @pytest.fixture
 def dflash(monkeypatch):
     for name, mod in _stub_modules().items():
         monkeypatch.setitem(sys.modules, name, mod)
-    saved = {m: sys.modules.pop(m, None) for m in MODS}
+    saved = {m: sys.modules.pop(m, None) for m in MODS + BATCHED_PARTS}
     vllm = importlib.import_module(MODS[0])
     batched = importlib.import_module(MODS[1])
     yield vllm, batched
@@ -188,23 +199,31 @@ def _batched(dflash, rows_allocated=4):
     return m, batched
 
 
-def test_batched_has_no_sampled_ids_capability(dflash):
+def test_batched_has_sampled_ids_capability(dflash):
     _, batched = dflash
-    assert not batched.GptOssBatchedDFlashForCausalLM.model_capabilities.get("spec_ids_are_sampled", False)
+    # the rounds' verify ids are the device's draws (sampling on device is always on)
+    assert batched.GptOssBatchedDFlashForCausalLM.model_capabilities["spec_ids_are_sampled"] is True
 
 
-def test_batched_sampled_row_runs_the_plain_decode(dflash, monkeypatch):
-    m, batched = _batched(dflash)
-    monkeypatch.setattr(m, "_round", lambda rows: pytest.fail("no round on a step with a sampled row"))
-    p = dflash[0].RetainedProposal(5, 10, list(range(K)), list(range(K + 1)))
-    m._props[0] = p
-    sampling = types.SimpleNamespace(temperature=[0.0, 0.8])
-    out = m.decode_forward(tokens=torch.tensor([[5], [6]]), start_pos=torch.tensor([10, 20]), sampling_params=sampling)
-    assert m.calls == ["plain"] and out.tolist() == [99, 99]
-    assert m._props[0] is None, "the plain decode moved every row past its proposal"
-    # vLLM offers that step's requests no drafts: no round at the proposal either
-    out = m.propose_draft_tokens(K, torch.tensor([[7], [8]]), torch.tensor([[11], [21]]), torch.tensor([1, 1]))
-    assert int(out.num_valid.sum()) == 0
+def test_batched_sample_rounds_answer_a_sampled_row(dflash, monkeypatch):
+    """SAMPLE: the rounds draw a temperature row's tokens; a penalty still runs the plain decode."""
+    vllm, batched = dflash
+    batched = _reimport_batched()
+    m, _ = _batched((vllm, batched))
+    monkeypatch.setattr(
+        m,
+        "_round",
+        lambda rows: {u: vllm.RetainedProposal(t, p, [0] * K, [t + 1] * (K + 1)) for u, (t, p) in rows.items()},
+    )
+    sampling = types.SimpleNamespace(temperature=[0.0, 0.8], top_k=[1, 32], top_p=[1.0, 0.9], seed=[None, 7])
+    step = dict(reload_inputs=False, reload_sampling_params=False, reset_sampling_state=False)
+    out = m.decode_forward(tokens=torch.tensor([[5], [6]]), start_pos=torch.tensor([10, 20]), sampling_params=sampling,
+                           **step)  # fmt: skip
+    assert out.tolist() == [6, 7] and "plain" not in m.calls
+    sampling.repetition_penalty = [1.0, 1.1]
+    out = m.decode_forward(tokens=torch.tensor([[6], [7]]), start_pos=torch.tensor([11, 21]), sampling_params=sampling,
+                           **step)  # fmt: skip
+    assert m.calls[-1] == "plain" and out.tolist() == [99, 99]
 
 
 def test_batched_greedy_step_keeps_the_sampler_current(dflash, monkeypatch):
@@ -236,13 +255,18 @@ def test_batched_allocated_drafts_uses_vllm_block_size(dflash):
     assert m._allocated_drafts(0, 32) == -1
 
 
-def test_batched_requires_the_batch_32_model(dflash):
-    """The rounds verify on the batched dense-decode model, which only a batch-32 build has."""
-    _, batched = dflash
-    plan = batched.GptOssBatchedDFlashForCausalLM.spec_plan
-    assert plan(None, batched.USERS, K).accepted
-    for seqs in (1, 2, 8, 31, 64):
-        assert not plan(None, seqs, K).accepted, seqs
+def test_batched_builds_the_batch_32_model(dflash, monkeypatch):
+    """The rounds verify on the batched dense-decode model, which only a batch-32 build has: the class builds it for any
+    --max-num-seqs it serves (2 .. the widest lane; one sequence is GptOssDFlashForCausalLM's)."""
+    vllm, batched = dflash
+    cls = batched.GptOssBatchedDFlashForCausalLM
+    monkeypatch.setattr(vllm.GptOssDFlashForCausalLM, "initialize_vllm_model",
+                        classmethod(lambda c, hf, mesh, max_batch_size, *a, **k: max_batch_size), raising=False)  # fmt: skip
+    for seqs in (2, 8, 16, batched.USERS):
+        assert cls.spec_plan(None, seqs, K).accepted, seqs
+        assert cls.initialize_vllm_model(None, None, seqs) == batched.USERS, seqs
+    for seqs in (1, batched.MAX_USERS + 1, 64):
+        assert not cls.spec_plan(None, seqs, K).accepted, seqs
 
 
 def test_batched_page_table_covers_a_round_at_the_last_position(dflash, expect_error):

@@ -53,6 +53,40 @@ void kernel_main() {
     constexpr auto dest_layout = split_acc ? CustomMmDestLayout::DefaultSplitAcc : CustomMmDestLayout::Default;
     custom_mm_block_init<transpose, dest_layout>(cb_in0, cb_w, cb_out);
 
+#ifdef ROW_HALVES
+    // 16 token rows (DFLASH_B1_LOOK16) as ROW_HALVES = 2 [8, 32] in0 halves (custom_mm in0 tiles are at most 8 rows):
+    // half h's kt tiles at in0 tiles [h kt, (h + 1) kt); each weight column is unpacked once per half and its two
+    // [8, 32] output tiles are packed back to back (rows 0-7, then rows 8-15).
+    static_assert(ROW_HALVES == 2, "two 8-row halves");
+    cb_wait_front(cb_in0, ROW_HALVES * kt);
+    for (uint32_t c = 0; c < cols; ++c) {
+        tile_regs_acquire();
+        cb_wait_front(cb_w, kt);
+#ifdef W_FP32_FOLD
+        custom_mm_block<dest_layout, false>(cb_in0, cb_w, 0, 0, 0, kt);
+        custom_mm_block<dest_layout, false>(cb_in0, cb_w, kt, 0, 1, kt);
+        cb_pop_front(cb_w, kt);
+        binop_with_scalar_tile_init();
+        fold_rows(0);
+        fold_rows(1);
+#else
+        custom_mm_block<dest_layout>(cb_in0, cb_w, 0, 0, 0, kt);
+        custom_mm_block<dest_layout>(cb_in0, cb_w, kt, 0, 1, kt);
+        cb_pop_front(cb_w, kt);
+#endif
+        tile_regs_commit();
+        cb_reserve_back(cb_out, ROW_HALVES);
+        tile_regs_wait();
+        pack_tile(0, cb_out);
+        pack_tile(1, cb_out);
+        tile_regs_release();
+        cb_push_back(cb_out, ROW_HALVES);
+#ifdef W_FP32_FOLD
+        custom_mm_block_init_short<transpose, dest_layout>(cb_in0, cb_w, cb_out);  // after the SFPU
+#endif
+    }
+    cb_pop_front(cb_in0, ROW_HALVES * kt);
+#else
     cb_wait_front(cb_in0, kt);
     for (uint32_t c = 0; c < cols; ++c) {
         tile_regs_acquire();
@@ -77,5 +111,6 @@ void kernel_main() {
 #endif
     }
     cb_pop_front(cb_in0, kt);
+#endif
     custom_mm_block_uninit<dest_layout>(cb_out);
 }

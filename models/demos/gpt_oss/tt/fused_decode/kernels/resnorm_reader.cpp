@@ -19,15 +19,61 @@
 // shard cores (2 per word)]
 // RN_BIAS: cb_b: the bias's NB tiles (0, nb NB + j) of a [32, hidden] tensor (every row the bias).
 // compile-time args: [cb_y, cb_r, cb_g, cb_sc, cb_all, NB, GX, cb_w, cb_lb, cb_lall, cb_b, accessors (g, (w, lb), (b))]
+//
+// RN_ARRN (dflash/batched.py _TPAllReduceResNorm: the TP all-reduce fused in, resnorm_compute.cpp RN_ARRN): the
+// all-reduce output's read replaced by
+//   cb_in:   this device's partial, the NB tiles (m, nb NB + j) of the [rows, hidden] partial sum (o_proj / MoE down
+//            output, any tile layout: TensorAccessor, x_page bytes per page), first (the compute packs them to BF8 for
+//            the fabric senders);
+//   cb_recv: the 3 peer devices' BF8 partials of the same tiles (RECV_TILES = 3 NB tiles, backed by the persistent
+//            receive buffer: the senders of the peers write it over the fabric), pushed once the receive semaphore (a
+//            global semaphore, one per receive buffer) reaches EXPECTED (one increment per peer); the semaphore is
+//            reset to 0 before the push (no peer can send into this buffer again before this program ends: see
+//            _TPAllReduceResNorm).
+// cb_y is not read here: the compute writes the 4-device sum into it. Everything else as above (cb_r,
+// cb_g, cb_sc, RN_BIAS cb_b, RN_ROUTER cb_w / cb_lb, the exchange waits on program semaphores 0 / 1). One row tile per
+// core (RN_MPC unsupported).
+//
+// defines (absent by default): ARRN_RN_XFACES (DFLASH_ARRN_RN_XCH=faces / mcast): the row's cores send only faces 0
+// and 2 of their partial square-sum tile (columns 0 .. 15; the packer zeroed every column but 0, resnorm_writer.cpp); faces 1 and 3 of every cb_all slot
+// are zeroed here (local reads of MEM_ZEROS, disjoint from the peers' writes), so the tiles the compute reduces are
+// the same bytes as before.
+//
+// common runtime args: [x_addr, g_addr, (RN_ROUTER: w_addr, lb_addr), (RN_BIAS: b_addr), recv_sem_addr]
+// compile-time args: [cb_y, cb_r, cb_g, cb_sc, cb_all, NB, GX, cb_w, cb_lb, cb_lall, cb_b, cb_in, cb_recv, NT, x_page,
+// RECV_TILES, EXPECTED, accessors (x, g, (w, lb), (b))]
+
 
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
 
+#ifdef RN_ARRN
+#ifdef RN_MPC
+#error "RN_ARRN: one row tile per core (rows <= 256)"
+#endif
+#ifdef RN_YPARTS
+#error "RN_ARRN: no all-reduce output parts"
+#endif
+#else
+#ifdef ARRN_RN_XFACES
+#error "ARRN_RN_XFACES: RN_ARRN only"
+#endif
+#ifndef RN_ARW
+#define RN_ARW 1
+#endif
+#endif
+
 void kernel_main() {
+#ifdef RN_ARRN
+    const uint32_t x_addr = get_common_arg_val<uint32_t>(0);
+#else
     const uint32_t y_addr = get_common_arg_val<uint32_t>(0);
+#endif
     const uint32_t g_addr = get_common_arg_val<uint32_t>(1);
+#ifndef RN_ARRN
     constexpr uint32_t cb_y = get_compile_time_arg_val(0);
+#endif
     constexpr uint32_t cb_r = get_compile_time_arg_val(1);
     constexpr uint32_t cb_g = get_compile_time_arg_val(2);
     constexpr uint32_t cb_sc = get_compile_time_arg_val(3);
@@ -38,7 +84,18 @@ void kernel_main() {
     constexpr uint32_t cb_lb = get_compile_time_arg_val(8);
     constexpr uint32_t cb_lall = get_compile_time_arg_val(9);
     constexpr uint32_t cb_b = get_compile_time_arg_val(10);
+#ifdef RN_ARRN
+    constexpr uint32_t cb_in = get_compile_time_arg_val(11);
+    constexpr uint32_t cb_recv = get_compile_time_arg_val(12);
+    constexpr uint32_t NT = get_compile_time_arg_val(13);
+    constexpr uint32_t x_page = get_compile_time_arg_val(14);
+    constexpr uint32_t RECV_TILES = get_compile_time_arg_val(15);
+    constexpr uint32_t EXPECTED = get_compile_time_arg_val(16);
+    constexpr auto x_args = TensorAccessorArgs<17>();
+    constexpr auto g_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
+#else
     constexpr auto g_args = TensorAccessorArgs<11>();
+#endif
 #ifdef RN_ROUTER
     constexpr auto w_args = TensorAccessorArgs<g_args.next_compile_time_args_offset()>();
     constexpr auto lb_args = TensorAccessorArgs<w_args.next_compile_time_args_offset()>();
@@ -48,7 +105,12 @@ void kernel_main() {
     constexpr uint32_t b_off = g_args.next_compile_time_args_offset();
     constexpr uint32_t b_arg = 2;
 #endif
-#ifdef RN_BIAS
+#if defined(RN_BIAS) && defined(RN_ARRN)
+    constexpr auto b_args = TensorAccessorArgs<b_off>();
+    constexpr uint32_t sem_arg = b_arg + 1;
+#elif defined(RN_ARRN)
+    constexpr uint32_t sem_arg = b_arg;
+#elif defined(RN_BIAS)
     constexpr auto b_args = TensorAccessorArgs<b_off>();
     constexpr uint32_t noc_arg = b_arg + 1;
 #else
@@ -57,6 +119,20 @@ void kernel_main() {
     constexpr uint32_t tile = 2048;
 
     const uint32_t nb = get_absolute_logical_x(), m = get_absolute_logical_y();
+#ifdef RN_ARRN
+    // this device's partial first: the fabric send waits on it
+    {
+        const auto s_x = TensorAccessor(x_args, x_addr, x_page);
+        cb_reserve_back(cb_in, NB);
+        const uint32_t xl1 = get_write_ptr(cb_in);
+        for (uint32_t j = 0; j < NB; ++j) {
+            noc_async_read(s_x.get_noc_addr(m * NT + nb * NB + j), xl1 + j * x_page, x_page);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_in, NB);
+    }
+
+#endif
     const auto s_g = TensorAccessor(g_args, g_addr, tile);
 
 #ifndef RN_MPC
@@ -81,6 +157,21 @@ void kernel_main() {
     for (uint32_t z = 0; z < tile; z += MEM_ZEROS_SIZE) {
         noc_async_read(zeros, sc + z, MEM_ZEROS_SIZE);
     }
+#ifdef ARRN_RN_XFACES
+    {
+        // (cb_all is reserved / pushed below, after the exchange; its slots' faces 1 and 3 zeroed now: the barrier below
+        // covers these reads)
+        static_assert(1024 % MEM_ZEROS_SIZE == 0, "ARRN_RN_XFACES: MEM_ZEROS_SIZE");
+        const uint32_t all = get_write_ptr(cb_all);
+        for (uint32_t k = 0; k < GX; ++k) {
+            for (uint32_t f = 1; f < 4; f += 2) {
+                for (uint32_t z = 0; z < 1024; z += MEM_ZEROS_SIZE) {
+                    noc_async_read(zeros, all + k * 4096 + f * 1024 + z, MEM_ZEROS_SIZE);
+                }
+            }
+        }
+    }
+#endif
     noc_async_read_barrier();
     volatile tt_l1_ptr uint16_t* s16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sc);
     for (uint32_t f = 0; f < 4; ++f) {
@@ -123,6 +214,36 @@ void kernel_main() {
     }
 #endif
 
+#ifdef RN_ARRN
+    // the peers' partials: EXPECTED increments of the receive semaphore (one per peer device, fused into its last
+    // packet to this core, after its data), then reset for this buffer's next use (two boundaries later)
+    {
+        volatile tt_l1_ptr uint32_t* rsem =
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_common_arg_val<uint32_t>(sem_arg));
+        noc_semaphore_wait_min(rsem, EXPECTED);
+        noc_semaphore_set(rsem, 0);
+        cb_reserve_back(cb_recv, RECV_TILES);
+        cb_push_back(cb_recv, RECV_TILES);
+    }
+
+    // the row tile's partial square sums (every core of the row writes slot its x and increments semaphore 0)
+    volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
+    cb_reserve_back(cb_all, GX);
+    while (*sem < GX) {
+        invalidate_l1_cache();
+    }
+    cb_push_back(cb_all, GX);
+#ifdef RN_ROUTER
+    if (nb == 0) {  // the row tile's partial logits
+        volatile tt_l1_ptr uint32_t* sem1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+        cb_reserve_back(cb_lall, GX);
+        while (*sem1 < GX) {
+            invalidate_l1_cache();
+        }
+        cb_push_back(cb_lall, GX);
+    }
+#endif
+#else
     volatile tt_l1_ptr uint32_t* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
 #ifdef RN_ROUTER
     volatile tt_l1_ptr uint32_t* sem1 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
@@ -131,19 +252,24 @@ void kernel_main() {
         const uint32_t rt = m * RN_MPC + mi;
         // the all-reduce output's NB tiles of row tile rt (RN_YPARTS: the output in parts of RN_YPART_RT row tiles,
         // part p > 0's address at common arg RN_YPART_ARG + p - 1)
+        // (RN_ARW column tiles per width shard: tile (rt, c) on shard core c / RN_ARW, at row-major tile index
+        // rt RN_ARW + c % RN_ARW of the shard)
 #ifdef RN_YPARTS
         const uint32_t yp = rt / RN_YPART_RT;
-        const uint32_t y_row =
-            (yp == 0 ? y_addr : get_common_arg_val<uint32_t>(RN_YPART_ARG + yp - 1)) + (rt % RN_YPART_RT) * tile;
+        const uint32_t y_base = yp == 0 ? y_addr : get_common_arg_val<uint32_t>(RN_YPART_ARG + yp - 1);
+        const uint32_t y_rt = rt % RN_YPART_RT;
 #else
-        const uint32_t y_row = y_addr + rt * tile;
+        const uint32_t y_base = y_addr;
+        const uint32_t y_rt = rt;
 #endif
         cb_reserve_back(cb_y, NB);
         const uint32_t yl1 = get_write_ptr(cb_y);
         for (uint32_t j = 0; j < NB; ++j) {
             const uint32_t c = nb * NB + j;
-            const uint32_t w = get_common_arg_val<uint32_t>(noc_arg + c / 2) >> (16 * (c % 2));
-            noc_async_read(get_noc_addr((w >> 8) & 0xFF, w & 0xFF, y_row), yl1 + j * tile, tile);
+            const uint32_t sc = c / RN_ARW;
+            const uint32_t w = get_common_arg_val<uint32_t>(noc_arg + sc / 2) >> (16 * (sc % 2));
+            const uint32_t y_tile = y_base + (y_rt * RN_ARW + c % RN_ARW) * tile;
+            noc_async_read(get_noc_addr((w >> 8) & 0xFF, w & 0xFF, y_tile), yl1 + j * tile, tile);
         }
         noc_async_read_barrier();
         cb_push_back(cb_y, NB);
@@ -164,4 +290,5 @@ void kernel_main() {
         }
 #endif
     }
+#endif
 }

@@ -30,6 +30,7 @@ from loguru import logger
 import ttnn
 from models.common.sampling.generator import SamplingGenerator
 from models.common.sampling.tt_sampling import TTSampling
+from models.demos.gpt_oss.tt.topo import hops as _hops
 
 from ..weight_source import dense_rounded_tag
 from .boundary import KERNEL_DIR
@@ -453,7 +454,7 @@ class _ExchangeCall:
             sender = ttnn.KernelDescriptor(
                 kernel_source=str(KERNEL_DIR / "boundary_sender.cpp"),
                 core_ranges=ex.cores,
-                compile_time_args=[ex.payload, ex.payload, ex.fwd_hops, ex.bwd_hops, 1, ex.SEND_SEM, 0, 1, 1, 0, 0],
+                compile_time_args=[ex.payload, ex.payload, *_hops(ex.ring, coord[1]), 1, ex.SEND_SEM, 0, 1, 1, 0, 0],
                 runtime_args=srt,
                 config=ttnn.DataMovementConfigDescriptor(
                     processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_1
@@ -462,7 +463,7 @@ class _ExchangeCall:
             program.kernels = list(program.kernels) + [merger, sender]
             src = mesh.get_fabric_node_id(coord)
             fabric_args = []
-            for step, hops in ((1, ex.fwd_hops), (-1, ex.bwd_hops)):
+            for step, hops in zip((1, -1), _hops(ex.ring, coord[1])):
                 fabric_args.append(1 if hops > 0 else 0)
                 if hops > 0:
                     dst = ttnn.MeshCoordinate(coord[0], (coord[1] + step) % ex.ring)

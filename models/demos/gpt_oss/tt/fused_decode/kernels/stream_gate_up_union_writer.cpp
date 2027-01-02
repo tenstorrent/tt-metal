@@ -13,6 +13,11 @@
 // 4. Output tile (slot i, pair p) -> tile (act_tile0 + p) of slot i of the activation buffer (slot page: the expert's
 //    [rows, I_pad] activation as [rows, 32] tiles back to back, the down stream's in0 segment).
 //
+// ROW_HALVES = 2 (rows 16, DFLASH_B1_LOOK16): x goes to two in0 CBs of [8, 32] tiles (cb_x rows 0-7, UNION_X2_CB rows
+// 8-15, from the boundary's [16, 32] row tiles); two scale tiles per expert (cb_sc tile 2 i + h: half h's rows); compute
+// packs two [8, 32] tiles per pair, written back to back as the act page [rows 0-7 | rows 8-15] (1024 bytes, read by
+// kernels/stream_down_union_writer.cpp in the same layout).
+//
 // runtime args: [x_addr, act_addr, act_tile0, weights_addr, union_addr, ident_addr]
 
 #include <stdint.h>
@@ -83,9 +88,37 @@ void kernel_main() {
     noc_async_read(s_id.get_noc_addr(0), get_write_ptr(cb_id), ident_bytes);
     cb_reserve_back(cb_x, kx + 1);
     const uint32_t x_l1 = get_write_ptr(cb_x);
+#ifdef ROW_HALVES
+    static_assert(ROW_HALVES == 2 && rows == 16, "two [8, 32] halves");
+    constexpr uint32_t htile = 512, hface = 256;
+    cb_reserve_back(UNION_X2_CB, kx + 1);
+    const uint32_t x2_l1 = get_write_ptr(UNION_X2_CB);
+#endif
     // Fused MoE program (dflash/moe_fused.py): x once the boundary packed it (program semaphore 0), the union and
     // weights once the router wrote them (semaphore 1).
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0)), BND_WAIT_N);
+#ifdef ROW_HALVES
+    // [16, 32] row tile j (face f, row r at f 512 + r 32) -> [8, 16] face halves (h, f) of in0 tile j of half h
+    for (uint32_t j = 0; j < kx; ++j) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            for (uint32_t f = 0; f < 2; ++f) {
+                const uint32_t b = j * tiny_bytes + f * 512 + h * hface;
+                noc_async_read(
+                    s_x.get_noc_addr(b / 2048, b % 2048), (h ? x2_l1 : x_l1) + j * htile + f * hface, hface);
+            }
+        }
+    }
+    for (uint32_t h = 0; h < 2; ++h) {
+        volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>((h ? x2_l1 : x_l1) + kx * htile);
+        for (uint32_t i = 0; i < 32 * 8; ++i) {
+#if defined(UNION_SPLIT) || defined(W_TRANSPOSED)
+            ones[i] = i % 16 == 0 ? 0x3F80 : 0;  // the bias terms at K = 0 and 16: column 0 of both faces
+#else
+            ones[i] = (i < 16 * 8 && i % 16 < nbias) ? 0x3F80 : 0;  // BF16 1.0
+#endif
+        }
+    }
+#else
     for (uint32_t p = 0; p * 2048 < kx * tiny_bytes; ++p) {  // page by page: x may be sharded over the helpers
         const uint32_t n = kx * tiny_bytes - p * 2048 < 2048 ? kx * tiny_bytes - p * 2048 : 2048;
         noc_async_read(s_x.get_noc_addr(p), x_l1 + p * 2048, n);
@@ -100,6 +133,7 @@ void kernel_main() {
         ones[i] = (i < 16 * rows && i % 16 < nbias) ? 0x3F80 : 0;  // BF16 1.0
 #endif
     }
+#endif
 #ifndef MOE_NO_ROUTER
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1)), 1);
 #endif
@@ -110,6 +144,9 @@ void kernel_main() {
     noc_async_read_barrier();
     invalidate_l1_cache();
     cb_push_back(cb_x, kx + 1);
+#ifdef ROW_HALVES
+    cb_push_back(UNION_X2_CB, kx + 1);
+#endif
     cb_push_back(cb_id, 1);
 
     volatile tt_l1_ptr uint16_t* uni = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr);
@@ -167,6 +204,26 @@ void kernel_main() {
     invalidate_l1_cache();
 #endif
     volatile tt_l1_ptr uint16_t* w = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(scr + 128);
+#ifdef ROW_HALVES
+    // two [8, 32] scale tiles per expert: tile 2 i + h, row r' = w[8 h + r'][order[i]] in all 32 entries
+    cb_reserve_back(cb_sc, 2 * num_sel);
+    const uint32_t sc_l1 = get_write_ptr(cb_sc);
+    auto scale_tile = [&](uint32_t i) {
+        for (uint32_t h = 0; h < 2; ++h) {
+            volatile tt_l1_ptr uint32_t* t =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sc_l1 + (2 * i + h) * htile);
+            for (uint32_t r = 0; r < 8; ++r) {
+                const uint32_t v = w[(8 * h + r) * 32 + order[i]];
+                const uint32_t pair = v | (v << 16);
+                for (uint32_t q = 0; q < 8; ++q) {
+                    t[r * 8 + q] = pair;                 // face 0, row r
+                    t[(hface + r * 32) / 4 + q] = pair;  // face 1, row r
+                }
+            }
+        }
+        cb_push_back(cb_sc, 2);
+    };
+#else
     cb_reserve_back(cb_sc, num_sel);
     const uint32_t sc_l1 = get_write_ptr(cb_sc);
     // scale tile i: row r = w[r][order[i]] in all 32 entries; built one expert ahead of compute (below)
@@ -182,6 +239,7 @@ void kernel_main() {
         }
         cb_push_back(cb_sc, 1);
     };
+#endif
     if (num_sel > 0) {
         scale_tile(0);
     }
@@ -191,11 +249,19 @@ void kernel_main() {
             scale_tile(e + 1);  // while compute works on expert e
         }
         for (uint32_t p = 0; p < pairs; ++p) {
+#ifdef ROW_HALVES
+            cb_wait_front(cb_act, 2);  // [rows 0-7 | rows 8-15], back to back (cb_act: an even page count)
+            const uint32_t src = get_read_ptr(cb_act);
+            noc_async_write(src, s_act.get_noc_addr(order[e] * slot_tiles + act_tile0 + p), tiny_bytes);
+            noc_async_writes_flushed();
+            cb_pop_front(cb_act, 2);
+#else
             cb_wait_front(cb_act, 1);
             const uint32_t src = get_read_ptr(cb_act);
             noc_async_write(src, s_act.get_noc_addr(order[e] * slot_tiles + act_tile0 + p), tiny_bytes);
             noc_async_writes_flushed();
             cb_pop_front(cb_act, 1);
+#endif
         }
         // slot e's columns of this core are in DRAM: count them in the router core's counter e (runtime args 6..8:
         // counters address, router noc x, y); the down cores start on slot e once every gate|up core has.

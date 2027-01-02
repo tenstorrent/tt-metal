@@ -40,6 +40,9 @@ import torch
 
 import ttnn
 from models.demos.gpt_oss.settings import setting
+from models.demos.gpt_oss.tt.topo import LINE as _LINE
+from models.demos.gpt_oss.tt.topo import hops as _hops
+from models.demos.gpt_oss.tt.topo import ring_topology as _ring_topology
 
 from .config import DECODE_BOUNDARY_CCL, DECODE_BOUNDARY_LINKS, decode_boundary_early_sum, residual_memory_config
 
@@ -139,6 +142,28 @@ class PendingBoundary:
         return self.residual_out, self.x
 
 
+def shared_helper_slots(mesh_device, hidden, helpers, ring, pages_per_helper, sites=("attn", "moe")):
+    """(DFLASH_B1_LOOK16) receive-slot tensors for boundaries that share them (DecodeBoundary slot_tensors): per site,
+    ring x pages_per_helper zero pages on each helper."""
+    cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(*h), ttnn.CoreCoord(*h)) for h in helpers])
+    cfg = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(cores, (TILE, ring * pages_per_helper * TILE), ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    return {
+        name: ttnn.from_torch(
+            torch.zeros(flat_shape(hidden, len(helpers) * ring * pages_per_helper)),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=cfg,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+        )
+        for name in sites
+    }
+
+
 class DecodeBoundary:
     """All-reduce of the flat partial sums + residual add + RMSNorm (see module doc).
 
@@ -157,13 +182,17 @@ class DecodeBoundary:
         rows=1,
         links=None,
         helpers=None,
+        slot_tensors=None,
     ):
         """rows > 1: `rows` tokens per call (multi-row decode, e.g. the DFlash verify block): every flat buffer holds
         `rows` flat vectors back to back and the RMSNorm runs per vector.
         helpers (rows > 1, fabric): logical cores that split the boundary's work by page range (kernels/bnd_mc_*.cpp):
         the sender delivers page range h of every partial to helper h (one fabric packet each), the residual and the
         normed output stay sharded over the helpers, they share the RMSNorm statistic and notify the consumers
-        themselves (one increment per helper)."""
+        themselves (one increment per helper).
+        slot_tensors (helpers; DFLASH_B1_LOOK16): {site: receive-slot tensor} shared with another boundary that never
+        runs at the same time (the 8- and 16-row verify passes: the same ring x 6 pages per helper; a tensor over the
+        larger helper set serves both, the receive CB is limited to this boundary's helpers)."""
         assert ccl in ("fabric", "ttnn"), ccl
         self.rows = rows
         self.links = links or DECODE_BOUNDARY_LINKS  # fabric links of the producer-fused send (sending_program)
@@ -247,7 +276,13 @@ class DecodeBoundary:
                 (h.x, h.y) for h in self.helpers
             ], "helpers in row-major order (shard order)"
             self.mc_config = self._helper_config(self.PH)
+            self.shared_slots = slot_tensors is not None
             for name in sites:  # receive slots on the helpers: [slot][PH pages] each, zero (pad pages stay zero)
+                if slot_tensors is not None:
+                    t = slot_tensors[name]
+                    assert t.memory_config().shard_spec.shape[1] == self.ring * self.PH * TILE, "shared slot shard"
+                    self.sites[name] = (t, self.sites[name][1])
+                    continue
                 self.sites[name] = (
                     ttnn.from_torch(
                         torch.zeros(flat_shape(hidden, self.ring * self.all_pad)),
@@ -344,9 +379,9 @@ class DecodeBoundary:
         return ttnn.KernelDescriptor(
             kernel_source=str(KERNEL_DIR / "boundary_sender.cpp"),
             core_ranges=self.cores,
-            compile_time_args=[self.payload, self.chunk, self.fwd_hops, self.bwd_hops, producers, sem_id]
+            compile_time_args=[self.payload, self.chunk, *_hops(self.ring, coord[self.cluster_axis]), producers, sem_id]
             + [link, links, 1 if link == 0 else 0, 1 if self.mc else 0]
-            + [1 if self.mc and self.fwd_hops == self.bwd_hops + 1 else 0],
+            + [1 if self.mc and not _LINE and self.fwd_hops == self.bwd_hops + 1 else 0],
             runtime_args=rt,
             config=ttnn.DataMovementConfigDescriptor(
                 processor=(ttnn.DataMovementProcessor.RISCV_0, ttnn.DataMovementProcessor.RISCV_1)[link],
@@ -359,7 +394,8 @@ class DecodeBoundary:
         program.kernels = list(program.kernels) + [sender]
         src = self.mesh_device.get_fabric_node_id(coord)
         fabric_args = []
-        for step, hops in ((1, self.fwd_hops), (-1, self.bwd_hops)):
+        fh_, bh_ = _hops(self.ring, coord[self.cluster_axis])
+        for step, hops in ((1, fh_), (-1, bh_)):
             fabric_args.append(1 if hops > 0 else 0)
             if hops > 0:
                 fabric_args += ttnn.setup_fabric_connection(
@@ -448,7 +484,12 @@ class DecodeBoundary:
             cb(cb_xchg, Hn * 4096, f32),
         ]
         if slots:
-            cbs.append(cb(cb_recv, slots * PH * PAGE, tensor=recv))
+            rcb = cb(cb_recv, slots * PH * PAGE, tensor=recv)
+            if getattr(
+                self, "shared_slots", False
+            ):  # (a shared slot tensor may span more helpers than this boundary's)
+                rcb.core_ranges = hc
+            cbs.append(rcb)
         reader_ct = [cb_res, cb_recv, cb_gamma, cb_scaler, PH, slots, slots, res_mode, self.hidden * 2]
         reader_ct += [self.rows, cb_p, cb_xchg, Hn, self.XCHG_SEM]
         reader_ct += ttnn.TensorAccessorArgs(gamma).get_compile_time_args()
@@ -515,7 +556,7 @@ class DecodeBoundary:
                 multi_device_global_semaphore=ar_sem,
                 memory_config=self.memory_config,
                 dtype=ttnn.bfloat16,
-                topology=ttnn.Topology.Ring,
+                topology=_ring_topology(),
                 num_links=1,
             )
             partial = None

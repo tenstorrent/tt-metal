@@ -16,9 +16,20 @@ from ..fused_decode.stream import BFP8_TILE_BYTES, NBIAS, TILE
 
 
 class LMRescore:
-    def __init__(self, mesh_device, rows, K, n1, hidden):
+    def __init__(self, mesh_device, rows, K, n1, hidden, select=False):
         """n1: stage-1 cores (lists). The BF8 weights are the padded stream of dflash/lm_head.py padded_lm_head with
-        round_robin (column tile n on bank n % banks: the random column reads spread over the banks)."""
+        round_robin (column tile n on bank n % banks: the random column reads spread over the banks).
+        select (the sampled verify, dflash/verify.py): stage 1 already streamed the BF8 head, so its keys are the
+        logits: only the per-row merge of the stage-1 lists into the device's K best (kernels/lm_rescore_reader.cpp
+        RS_SELECT, one core per row), no rescore; any K."""
+        self.select = select
+        if select:
+            assert rows <= 8
+            self.mesh, self.M, self.K, self.n1 = mesh_device, rows, K, n1
+            self.kx, self.col_bytes = hidden // TILE, 0
+            self.core_list = [ttnn.CoreCoord(0, r) for r in range(rows)]
+            self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, rows - 1))])
+            return
         self.mesh, self.M, self.K, self.n1 = mesh_device, rows, K, n1
         self.kx = hidden // TILE
         self.kt = self.kx + 1
@@ -32,6 +43,9 @@ class LMRescore:
         self.cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(K - 1, rows - 1))])
 
     def __call__(self, lists1, x, w8, lists2):
+        if self.select:
+            self._select(lists1, lists2)
+            return
         M, K = self.M, self.K
         cb_x, cb_w, cb_tab, cb_scr, cb_out = 0, 1, 2, 3, 16
         rows_tile = ttnn.TileDescriptor(ttnn.Tile([M, TILE]))
@@ -93,3 +107,32 @@ class LMRescore:
         sems = [ttnn.SemaphoreDescriptor(i, ttnn.CoreType.WORKER, self.cores, 0) for i in (0, 1)]
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         ttnn.generic_op([lists1, x, w8, lists2], program)
+
+    def _select(self, lists1, lists2):
+        M, K = self.M, self.K
+        cb_scr = 3
+        cbs = [
+            ttnn.CBDescriptor(
+                total_size=self.n1 * K * 8,
+                core_ranges=self.cores,
+                format_descriptors=[
+                    ttnn.CBFormatDescriptor(buffer_index=cb_scr, data_format=ttnn.uint32, page_size=self.n1 * K * 8)
+                ],
+            )
+        ]
+        # (the rescore reader's compile-time layout: [cb_x, cb_w, cb_tab, cb_scr, n1, K, rows, kx, col_bytes, nbias])
+        ct = [0, 1, 2, cb_scr, self.n1, K, M, self.kx, 0, NBIAS]
+        for t in (lists1, lists2):
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        rt = ttnn.RuntimeArgs()
+        for r, c in enumerate(self.core_list):
+            rt[c.x][c.y] = [lists1.buffer_address(), lists2.buffer_address(), r]
+        k = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "lm_rescore_reader.cpp"),
+            core_ranges=self.cores,
+            compile_time_args=ct,
+            runtime_args=rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.NOC_0),
+            defines=[("RS_SELECT", "1")],
+        )
+        ttnn.generic_op([lists1, lists2], ttnn.ProgramDescriptor(kernels=[k], semaphores=[], cbs=cbs))

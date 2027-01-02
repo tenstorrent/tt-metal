@@ -1,0 +1,211 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Prefill helpers: PRE_BOOT, the drafter's target-layer taps (the slice taps, the SEL window
+gather, batched-prefill taps) and the drafter's prompt context."""
+
+import torch
+from loguru import logger
+
+import ttnn
+
+from .vllm import DRAFT_WINDOW, TAP_DEFER, K, _gather_tap
+from .vllm_batched_config import SAMPLE, USERS
+
+
+class _PrefillMixin:
+    """GptOssBatchedDFlashForCausalLM (vllm_batched.py) methods: prefill taps, pre-boot, contexts."""
+
+    def _pre_boot(self, out, slots, prompt_lens, pt):
+        if len(slots) != 1 or pt is None or self._b1 is None or self._b1.round_trace is None:
+            return
+        s_, n_ = int(slots[0]), int(prompt_lens[0])
+        if s_ >= USERS:
+            return
+        if self._ahead is not None:
+            if set(self._ahead["rows"]) <= {s_}:
+                self._drop_ahead("preboot")  # (the previous request's rounds)
+            else:
+                return
+        if any(self._props[x] is not None and not self._props[x].consumed for x in range(USERS) if x != s_):
+            return
+        t = out[0] if isinstance(out, (tuple, list)) else out
+        if not isinstance(t, torch.Tensor):
+            return
+        if SAMPLE and t.is_floating_point():
+            # (SAMPLE) vLLM's host sampler draws a sampled request's first token from these logits: its argmax
+            # is no anchor for the pre-boot round
+            sp_ = (getattr(self, "_samp", None) or [(0, 0.0, 1, 1.0)] * USERS)[s_]
+            if not (sp_[1] <= 0.0 or sp_[2] == 1):
+                self._bstats["pre_boot_samp_skip"] = self._bstats.get("pre_boot_samp_skip", 0) + 1
+                return
+        tok = int(t.reshape(-1)[0]) if not t.is_floating_point() else int(t.reshape(-1, t.shape[-1])[0].argmax())
+        w = min(pt.shape[-1], self._dflash_pt_width)
+        self._pt[s_].zero_()
+        self._pt[s_, :w] = pt[0, :w].int()
+        if self._allocated_drafts(s_, n_) < K:
+            return
+        pr = self._round({s_: (tok, n_)})[s_]
+        self._props[s_] = pr
+        self._withheld[s_] = True  # (the first decode step commits only the target's first argmax)
+        self._queue_next({s_: pr}, int(self.model_args[0].max_seq_len))
+        self._withheld[s_] = False
+        self._fresh.discard(s_)
+        self._bstats["pre_boot"] = self._bstats.get("pre_boot", 0) + 1
+        if self._bstats["pre_boot"] <= 3:
+            logger.info(
+                f"gpt-oss batched DFlash: pre-boot slot {s_} prompt {n_} first token {tok} ({type(t).__name__} "
+                f"{tuple(t.shape)} {t.dtype}), ahead {self._ahead is not None}"
+            )
+
+    def _traced(self):
+        return any(lane.traces is not None for lane in self._lanes.values())
+
+    def _tap_hook(self, tap, L, t, rows_split, batched):
+        if tap is not None:
+            tap(L, t, rows_split)
+        if self._sel_users:
+            self._tap_sel(L, t, rows_split, batched)
+
+    def _tap_sel(self, L, t, rows_split, batched):
+        """SEL: rows first .. first + DRAFT_WINDOW + a block of each long prompt from target layer L's output t, gathered
+        by index on each device (rows a device does not hold are zeroed by a mask), then combined across the devices
+        (rows_split: all-gather + adds of fixed slices; a TP-sharded hidden: all-gather of the hidden) into
+        [1, 1, R, hidden] BF16, added into the prompt's accumulator (a chunked prefill calls this once per chunk)."""
+        hidden = self._dflash.capture.hidden
+        mesh = self._dflash.mesh
+        ndev = len(ttnn.get_device_tensors(t))
+        R = DRAFT_WINDOW + int(self._dflash.draft.block_size)
+        S_d, W = int(t.shape[-2]), int(t.shape[-1])
+        if batched:  # (one call: device d holds positions d * S / TP onward of each prompt, stacked by prompt)
+            off, S_l = 0, (self._sel_S // ndev if rows_split else self._sel_S)
+        else:
+            off, S_l = self._sel_off[L], S_d
+            self._sel_off[L] = off + S_d * (ndev if rows_split else 1)
+        for key, b, first in self._sel_users:
+            ck = (key, off, rows_split, S_d)
+            if ck not in self._sel_idx:
+                g = torch.arange(first, first + R)
+                idx = torch.zeros(ndev, R, dtype=torch.int32)
+                msk = torch.zeros(ndev, 1, R, 1)
+                for d in range(ndev):
+                    j = g - (off + (d * S_l if rows_split else 0))
+                    ok = (j >= 0) & (j < S_l)
+                    idx[d] = torch.where(ok, b * S_l + j, b * S_l).int()
+                    msk[d, 0, :, 0] = ok.float()
+                self._sel_idx[ck] = None if not msk.any() else (
+                    ttnn.from_torch(idx, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)),
+                    ttnn.from_torch(msk, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh,
+                                    mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0)),
+                )  # fmt: skip
+            got = self._sel_idx[ck]
+            if got is None:
+                continue
+            it, mt = got
+            e = ttnn.embedding(it, t, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+            e2 = ttnn.reshape(e, [1, 1, R, W])
+            y = ttnn.multiply(e2, mt)
+            e2.deallocate(True)
+            e.deallocate(True)
+            if rows_split:
+                g = ttnn.all_gather(y, dim=2, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+                y.deallocate(True)
+                y = ttnn.slice(g, [0, 0, 0, 0], [1, 1, R, W])
+                for d in range(1, ndev):
+                    p = ttnn.slice(g, [0, 0, d * R, 0], [1, 1, (d + 1) * R, W])
+                    y2 = ttnn.add(y, p)
+                    p.deallocate(True)
+                    y.deallocate(True)
+                    y = y2
+                g.deallocate(True)
+            elif W != hidden:
+                g = ttnn.all_gather(y, dim=3, cluster_axis=1, num_links=1, topology=ttnn.Topology.Linear,
+                                    memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+                y.deallocate(True)
+                y = g
+            acc = self._sel_acc[key]
+            if L in acc:
+                s2 = ttnn.add(acc[L], y)
+                acc[L].deallocate(True)
+                y.deallocate(True)
+                y = s2
+            acc[L] = y
+
+    def _sel_features(self, key):
+        """[1, 1, R, len(layers) * hidden] BF16 of prompt `key`'s gathered window (SEL); None if a layer was missed."""
+        acc = self._sel_acc.pop(key, {})
+        if any(L not in acc for L in self._tap_layers):
+            for x in acc.values():
+                x.deallocate(True)
+            return None
+        parts = [acc[L] for L in self._tap_layers]
+        f = parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=-1)
+        if len(parts) > 1:
+            for x in parts:
+                x.deallocate(True)
+        return f
+
+    def _tap_multi(self, L, t, rows_split=False):
+        """Target layer L's output in a batched prefill forward: each prompt's rows within its [lo, hi) positions, on
+        the host (per prompt: dflash/vllm.py _tap on its rows). rows_split: device d holds positions d * S / TP onward
+        of every prompt, stacked by device row ([B * S / TP] rows); else every device holds all B * S rows."""
+        hidden = self._dflash.capture.hidden
+        ndev = len(ttnn.get_device_tensors(t))
+        for key, b, lo, hi, S in self._tap_users:
+            pieces = self._tap_pieces[key].setdefault(L, [])
+            if rows_split:
+                S_l = S // ndev
+                base = b * S_l
+                ranges = {d: (max(lo - d * S_l, 0), min(hi - d * S_l, S_l)) for d in range(ndev)}
+            else:
+                S_l, base = S, b * S
+                ranges = dict.fromkeys(range(ndev), (max(lo, 0), min(hi, S)))
+            ranges = {d: x for d, x in ranges.items() if x[0] < x[1]}
+            if not ranges:
+                continue
+            a32 = (min(a for a, _ in ranges.values()) // 32) * 32
+            b32 = min(-(-max(e for _, e in ranges.values()) // 32) * 32, S_l)
+            if TAP_DEFER:  # (gathered on the device; the features are built there too)
+                pieces.extend(
+                    _gather_tap(
+                        t,
+                        ranges,
+                        a32,
+                        b32,
+                        rows_split,
+                        hidden,
+                        (lambda d, S_l=S_l: d * S_l) if rows_split else (lambda d: 0),
+                        row_off=base,
+                    )
+                )
+                continue
+            whole = (base + a32, base + b32) == (0, t.shape[2])
+            part = t if whole else ttnn.slice(t, [0, 0, base + a32, 0], [1, 1, base + b32, t.shape[-1]],
+                                              memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
+            host = [ttnn.to_torch(x) for x in ttnn.get_device_tensors(part)]
+            if not whole:
+                part.deallocate(True)
+            if rows_split:
+                for d, (x, y) in ranges.items():
+                    pieces.append((d * S_l + x, host[d][0, 0, x - a32 : y - a32].float()))
+            else:
+                h = torch.cat(host, dim=-1) if t.shape[-1] != hidden else host[0]
+                x, y = next(iter(ranges.values()))
+                pieces.append((x, h[0, 0, x - a32 : y - a32].float()))
+
+    def _add_context(self, slot, L, lo, feats):
+        """The drafter's prompt context of the request at `slot` from its target features of positions [lo, L)."""
+        r = self._dflash
+        if isinstance(feats, torch.Tensor):  # (host-built: padded to whole blocks and uploaded)
+            bs = int(r.draft.block_size)
+            rows = -(-feats.shape[0] // bs) * bs
+            f = torch.zeros(1, 1, rows, feats.shape[1])
+            f[0, 0, : feats.shape[0]] = feats
+            dev = ttnn.from_torch(f, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=r.mesh,
+                                  mesh_mapper=ttnn.ReplicateTensorToMesh(r.mesh))  # fmt: skip
+        else:
+            dev = feats
+        r.draft.add_prompt_context(dev, user=self._spare if slot is None else self._phys[slot], n=L, start=lo)
+        dev.deallocate(True)

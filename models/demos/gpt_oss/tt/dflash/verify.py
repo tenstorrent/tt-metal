@@ -57,14 +57,35 @@ BOUNDARY_HELPERS = 4  # the multi-core boundary's helper cores (grid row 2: no s
 BOUNDARY_LINKS = 2  # one fabric sender per link (4093 -> 4067 us verify pass at ISL 256)
 OPROJ_READERS = 3  # o_proj readers per bank (5.020 -> 4.997 ms round at ISL 256 vs 2)
 DOWN_READERS = 3
-BA_SLICES = 24  # block attention slices per (kv head, tile group), capped by the free cores
+BA_SLICES = 26  # block attention slices per (kv head, tile group), capped by the free cores
 # block attention leaves (1..3, 1) free: leaders whose K / V reads starved for 100+ us in some layers at ISL 128K
 # (block attention 228 -> 340-385 us there; 233 us flat without them, 23 slices instead of 24)
 BA_EXCLUDE = [(1, 1), (2, 1), (3, 1)]
 LM_READERS = 2  # the BF8 head's padded layout (the rescore reads it)
-LM_PRESCREEN = 8  # each row's best candidates per stage-1 core
+# SAMPLE: temperature / top-k / top-p DFlash (dflash/argmax.py sample, kernels/argmax_merge.cpp SAMPLE): the
+# merge draws every verify row's token from the devices' candidates, each device's exact top SAMPLE_K per row (the
+# sampled verify's LM head streams the BF8 head, not the BFP4 prescreen: see FusedVerify), so the draw's top
+# min(top_k, 32) of the 4 x 32 is the row's global top min(top_k, 32) whatever the vocabulary shards hold
+SAMPLE = True
+# SAMPLE_LEV (with SAMPLE): the drafter merge draws its drafts from the drafter's candidates and the verify merge
+# accepts them with min(1, p / q) (Leviathan; dflash/argmax.py lev). SAMPLE_LEV_N: each device's drafter candidates
+# per row
+SAMPLE_LEV = SAMPLE
+SAMPLE_LEV_N = 8
+# TREE (with SAMPLE_LEV, the 4-row batch-1 drafter round, vllm_batched_config.B1_V4): a gated 2-candidate tree in
+# the 4 verify rows [last, a, a2, b] when the drafter's top weight at depth 1 is below 0.9 (exact multi-draft
+# speculative sampling; kernels/argmax_merge.cpp TREE_DRAFT / TREE_VERIFY, row_attn_reader.cpp RA_TREE, ba_reader.cpp
+# BA_SPEC_TREE, stream_linear_writer.cpp QKV_TREE, kv_move.cpp). Greedy rounds never draft a tree (q one-hot).
+TREE = SAMPLE_LEV
+LM_PRESCREEN = 12 if SAMPLE else 8  # each row's best candidates per BFP4 stage-1 core (the greedy verify, the drafter)
+SAMPLE_K = 32  # (SAMPLE, <= 8 rows) each device's candidates per row: argmax.py MAX_SAMPLE_TOP_K
 LM_PRESCREEN_READERS = 3  # the BFP4 stage-1 head's readers per bank
 QKV_WAIT_SEM = 3  # the QKV writers -> the attention cores (Q and the block's K / V rows written)
+
+
+def _ba_perm(cores):
+    """The block attention's cores in column-major order."""
+    return sorted(cores, key=lambda c: (c.x, c.y))
 
 
 def _native_stream(dtype):
@@ -94,9 +115,24 @@ def _split_ranks(dtype):
 
 
 class FusedVerify:
-    def __init__(self, model, page_table, kv_cache, rows=8, capture_layers=(1, 6, 11, 16, 21)):
+    def __init__(
+        self,
+        model,
+        page_table,
+        kv_cache,
+        rows=8,
+        capture_layers=(1, 6, 11, 16, 21),
+        users=1,
+        share=None,
+        alias=None,
+    ):
         """model: the fused-decode gpt-oss Model (one user); page_table: its [1, blocks] INT32 page table (torch);
-        kv_cache: per layer [k_cache, v_cache]."""
+        kv_cache: per layer [k_cache, v_cache]. users = 2 (rows = 8): two users side by side, rows 0-3 user 0's block
+        [last, d1 .. d3] and rows 4-7 user 1's, each with its own positions and page-table rows (set_users).
+        share: another FusedVerify of the same rows whose weight copies (balanced down streams, LM heads), boundary
+        partial and DecodeBoundary this one reads (r1x)."""
+        assert users in (1, 2) and (users == 1 or rows == 8), "two users of 4 rows"
+        self.U = users
         self.model = model
         mesh = self.mesh = model.mesh_device
         cfg = model.hf_config
@@ -109,15 +145,21 @@ class FusedVerify:
         tp = mesh.shape[1]
         self.nq, self.nkv, self.hd = attn0.num_heads // tp, attn0.num_kv_heads // tp, attn0.head_dim
         q_cols, k_cols = self.nq * self.hd // TILE, self.nkv * self.hd // TILE
-        self.boundary = DecodeBoundary(
-            mesh,
-            H,
-            cfg.rms_norm_eps,
-            cluster_axis=1,
-            rows=M,
-            links=BOUNDARY_LINKS,
-            ccl="fabric",
-            helpers=[(x, 2) for x in range(BOUNDARY_HELPERS)],
+        # (r1x) share: another FusedVerify of the same rows whose DecodeBoundary (its ~147 KB of resident L1 per core:
+        # fabric / exchange buffers) this one reuses; the two never run at once (one command queue)
+        self.boundary = (
+            share.boundary
+            if share is not None and share.M == M
+            else DecodeBoundary(
+                mesh,
+                H,
+                cfg.rms_norm_eps,
+                cluster_axis=1,
+                rows=M,
+                links=BOUNDARY_LINKS,
+                ccl="fabric",
+                helpers=[(x, 2) for x in range(BOUNDARY_HELPERS)],
+            )
         )
         b = self.boundary
         self.gamma_in = [b.flat_gamma(L.input_layernorm) for L in self.layers]
@@ -172,7 +214,7 @@ class FusedVerify:
         window = max(L.self_attn.config.sliding_window or 0 for L in self.layers)
         free = [
             (x0, y0)
-            for y0 in range(grid.y - 1)
+            for y0 in range(grid.y - 1 if M * self.nkv <= 16 else grid.y - (M * self.nkv) // 8 + 1)
             for x0 in range(grid.x - 7)
             if not any((x0 + i % 8, y0 + i // 8) in taken for i in range(M * self.nkv))
         ]
@@ -184,13 +226,24 @@ class FusedVerify:
             self.hd,
             kv_cache[0][0].shape[2],
             max_chunks=-(-window // TILE) + 1,
-            cores_start=(0, 5) if (0, 5) in free else free[0],
+            cores_start=(0, 5) if (0, 5) in free else (free[0] if free else (0, 0)),
+            core_list=None if free else free_cores(mesh, taken, M * self.nkv),
+            user_rows=M // users,
         )
         # full-attention layers: block attention
         full = [i for i, L in enumerate(self.layers) if not L.self_attn.config.sliding_window]
         ba_taken = taken | set(BA_EXCLUDE)
-        per_slice = BlockAttention.cores_needed(self.nkv, M, 1)
+        per_slice = BlockAttention.cores_needed(self.nkv, M, 1, False)
         S = min(BA_SLICES, (grid.x * grid.y - len(ba_taken)) // per_slice)
+        # the batch-1 4-row verify's block attention on 32 slices, capped by the free cores
+        b1att = M == 4 and users == 1
+        if b1att:
+            S = min(32, (grid.x * grid.y - len(ba_taken)) // per_slice)
+        from loguru import logger as _lg
+
+        _lg.info(
+            f"verify block attention: {S} slices, {len(ba_taken)} cores taken of {grid.x * grid.y}, M {M}"
+        )
         self.block_attn = BlockAttention(
             mesh,
             M,
@@ -198,9 +251,16 @@ class FusedVerify:
             self.nkv,
             self.hd,
             kv_cache[full[0]][0].shape[2],
-            free_cores(mesh, ba_taken, BlockAttention.cores_needed(self.nkv, M, S)),
+            _ba_perm(free_cores(mesh, ba_taken, BlockAttention.cores_needed(self.nkv, M, S, False))),
             S,
+            tt_users=users == 2,
         )
+        if b1att:
+            # the pipelined fixed-reference loop with G = 4 chunks per group, 2 groups in flight: fewer K / V bytes in
+            # flight per core spread the DRAM service over the cores, the pipelined loop hides the exps behind P . V
+            self.block_attn.b1att = dict(G=4, cap=2)
+            _lg.info(f"verify block attention: b1att {self.block_attn.b1att}, {S} slices")
+        _lg.info(f"verify block attention cores: {[(c.x, c.y) for c in self.block_attn.core_list]}")
         # the MoE's down weights in the balanced layout (experts/weights.py load_decode_down_bal: one more copy per
         # layer, ~57 MB per device)
         self.down_bal, bal_plan = {}, None
@@ -237,7 +297,9 @@ class FusedVerify:
                     f"top-k streams with k > 1 (gate|up {dw.gate_up_dtype}, down {dw.down_dtype})"
                 )
             self.w_transposed[li], self.w_split[li] = native[0], split[0]
-            if split[0]:
+            if share is not None:  # (r1x share: the same balanced down weights, one DRAM copy)
+                self.down_bal[li], plan = share.down_bal[li], share._bal_plan
+            elif split[0]:
                 self.down_bal[li], plan = load_decode_down_bal_split(
                     mesh, e.config, e.mesh_config, e.decode_weights, e.tensor_cache_path
                 )
@@ -247,6 +309,7 @@ class FusedVerify:
                 )
             assert bal_plan is None or plan == bal_plan, "every layer's balanced down plan is the same"
             bal_plan = plan
+        self._bal_plan = self.bal_plan = bal_plan
         self.moe_fused = MoEFused(
             mesh,
             b,
@@ -262,27 +325,58 @@ class FusedVerify:
             down_bal_plan=bal_plan,
         )
         # LM head, two stages: the BFP4 head keeps each row's LM_PRESCREEN best columns per core; the device's best
-        # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads)
+        # per row are rescored with the BF8 weights (laid out round-robin over the banks for the rescore's reads).
+        # The sampled verify (SAMPLE, <= 8 rows: exact top-k draws) streams the BF8 head itself instead (the
+        # same round-robin weights, the same logits as the rescore's) keeping each row's SAMPLE_K best per core; the
+        # device's SAMPLE_K best per row (LMRescore select) go to the merge. A BFP4 prescreen cannot guarantee a
+        # device's true top 32: a column ranked below its prescreen cut can still rank in the BF8 top 32.
         term = model.decode_terminal
         self.vd = term.vd
         cache_dir = os.environ.get("TT_CACHE_PATH")
-        self.lm_w8, lm_n = padded_lm_head(mesh, term, LM_READERS, cache_dir, round_robin=True)
-        self.lm_weights, n4 = padded_lm_head(mesh, term, LM_PRESCREEN_READERS, cache_dir, dtype=ttnn.bfloat4_b)
+        if share is not None:  # (r1x share: the same padded LM head weights)
+            self.lm_w8, lm_n, self.lm_weights, n4 = share.lm_w8, share._lm_n, share.lm_weights, share.lm_n4
+        else:
+            self.lm_w8, lm_n = padded_lm_head(mesh, term, LM_READERS, cache_dir, round_robin=True)
+            self.lm_weights, n4 = padded_lm_head(mesh, term, LM_PRESCREEN_READERS, cache_dir, dtype=ttnn.bfloat4_b)
+        self._lm_n = lm_n
         # both streams keep the vocab's column order (only the padding past vd differs): same column indices
         assert n4 >= self.vd and lm_n >= self.vd
         self.lm_n4 = n4
-        self.lm_head = LinearStream(
-            mesh,
-            H // TILE,
-            n4,
-            ttnn.bfloat4_b,
-            readers=LM_PRESCREEN_READERS,
-            out_mode=6,
-            prefetch_cols=LM_HEAD_STREAM_PREFETCH,
-            rows=M,
-            out_page_bytes=8 * LM_PRESCREEN,  # the top-K lists: one page per (core, row)
-        )
-        self.rescore = LMRescore(mesh, M, LM_PRESCREEN, len(self.lm_head.assignments), H)
+        self.lm_n = lm_n
+        self.lm_exact = SAMPLE and M <= 8  # (the sample merge's verifies: ArgmaxGather sample below)
+        self.lm_k = SAMPLE_K if self.lm_exact else LM_PRESCREEN
+        if self.lm_exact:
+            banks = mesh.dram_grid_size().x
+            self.lm_head = LinearStream(
+                mesh,
+                H // TILE,
+                lm_n,
+                ttnn.bfloat8_b,
+                readers=LM_READERS,
+                out_mode=6,
+                prefetch_cols=LM_HEAD_STREAM_PREFETCH,
+                rows=M,
+                out_page_bytes=8 * self.lm_k,
+            )
+            # (stream_linear_writer.cpp LM_RR_C: slot n of the round-robin layout is column tile (n % C) banks + n / C)
+            self.lm_defines = [("LM_TOPK", str(self.lm_k)), ("LM_RR_C", str(lm_n // TILE // banks)),
+                               ("LM_RR_B", str(banks))]  # fmt: skip
+            self.lm_head_w = self.lm_w8
+        else:
+            self.lm_head = LinearStream(
+                mesh,
+                H // TILE,
+                n4,
+                ttnn.bfloat4_b,
+                readers=LM_PRESCREEN_READERS,
+                out_mode=6,
+                prefetch_cols=LM_HEAD_STREAM_PREFETCH,
+                rows=M,
+                out_page_bytes=8 * LM_PRESCREEN,  # the top-K lists: one page per (core, row)
+            )
+            self.lm_defines = [("LM_TOPK", str(LM_PRESCREEN))]
+            self.lm_head_w = self.lm_weights
+        self.rescore = LMRescore(mesh, M, self.lm_k, len(self.lm_head.assignments), H, select=self.lm_exact)
 
         rep = ttnn.ReplicateTensorToMesh(mesh)
         dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
@@ -296,18 +390,24 @@ class FusedVerify:
             mesh_mapper=rep,
         )
         self.pages = rowtile_pages(H, M)
-        self.partial = ttnn.from_torch(
-            torch.zeros(flat_shape(H, self.pages)),
-            dtype=ttnn.bfloat16,
-            layout=ttnn.TILE_LAYOUT,
-            device=mesh,
-            memory_config=flat_memory_config(mesh, H, self.pages),
-            mesh_mapper=rep,
+        # (r1x share: the residual scratch, 46 KB on the boundary core, the lowest resident buffer there)
+        self.partial_pages = self.pages
+        self.partial = (
+            share.partial
+            if share is not None
+            else ttnn.from_torch(
+                torch.zeros(flat_shape(H, self.partial_pages)),
+                dtype=ttnn.bfloat16,
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+                memory_config=flat_memory_config(mesh, H, self.partial_pages),
+                mesh_mapper=rep,
+            )
         )
         self.union, self.weights = union_buffers(mesh, M)
         self.act = act_buffer(mesh, inter_pad, M)
         self.lists1 = ttnn.from_torch(  # the BFP4 stage's per-core top-K lists
-            torch.zeros(len(self.lm_head.assignments) * M, LM_PRESCREEN * 2, dtype=torch.int32),
+            torch.zeros(len(self.lm_head.assignments) * M, self.lm_k * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -315,7 +415,7 @@ class FusedVerify:
             mesh_mapper=rep,
         )
         self.lists = ttnn.from_torch(
-            torch.zeros(1, LM_PRESCREEN * M * 2, dtype=torch.int32),
+            torch.zeros(1, self.lm_k * M * 2, dtype=torch.int32),
             dtype=ttnn.uint32,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
@@ -339,11 +439,35 @@ class FusedVerify:
         self.page_table = ttnn.from_torch(
             pt.repeat(M, 1), dtype=ttnn.int32, device=mesh, memory_config=dram, mesh_mapper=rep
         )
+        # (SWR: the sliding-window layers' ring page table, rewritten per request by the vLLM class)
+        self.swa_page_table = ttnn.from_torch(torch.zeros_like(pt).repeat(M, 1), dtype=ttnn.int32, device=mesh,
+                                              memory_config=dram, mesh_mapper=rep)  # fmt: skip
+        if alias is not None:  # (img_b1k B1_V4) the 8-row verify's positions and page tables ([>= M] rows, row r
+            # read by row r): the 4-row verify reads their first 4 rows, so no table / position writes of its own
+            assert alias.M >= M and alias.U == 1
+            self.pos, self.page_table, self.swa_page_table = alias.pos, alias.page_table, alias.swa_page_table
+            self.tokens = (
+                alias.tokens
+            )  # (the drafter's argmax merge writes [last, 7 drafts] there; rows 0 .. M - 1 read)
         self.rot = rope_rotation_tiles(mesh)
         self.cos_table, self.sin_table = model.rope_setup.cos_matrix, model.rope_setup.sin_matrix
         # the on-device merge of the rescored lists (dflash/argmax.py): result = [block tokens, 8 target argmaxes]
         # (UINT32 [1, 2 M], read by read_result)
-        self.argmax_gather = ArgmaxGather(mesh, M, LM_PRESCREEN, self.vd, kind=1)
+        # (TREE) the 4-row batch-1 verify of drafter rounds (an alias of the 8-row one's positions / tokens)
+        self.tree = TREE and M == 4 and users == 1 and alias is not None
+        self.argmax_gather = ArgmaxGather(
+            mesh,
+            M,
+            self.lm_k,
+            self.vd,
+            kind=1,
+            sample=SAMPLE and M <= 8,
+            lev=SAMPLE_LEV and M <= 8,
+            tree=self.tree,
+        )
+        if self.tree:
+            self.row_attn.tree = True
+            self.block_attn.spec_tree = True
         self.result = ttnn.from_torch(
             torch.zeros(1, 2 * M, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -360,16 +484,30 @@ class FusedVerify:
         split[d] = [s, e) of the layer-major 5 x hidden features (whole [M, 32] tiles, one L1 copy per layer)."""
         self.ctx_buffer = (buf, split)
 
-    def set_accept(self, mask_id, inputs):
+    def set_accept(self, mask_id, inputs, draft_rows=None):
         """inputs = [verify positions, drafter tokens, positions, RoPE rows, attention bound, context positions, context
         RoPE rows]: the argmax merge computes each round's acceptance and writes the next round's inputs on device
         (dflash/argmax.py ACCEPT)."""
-        self.accept = (mask_id, inputs)
+        self.accept = (mask_id, inputs) if draft_rows is None or draft_rows == self.M else (mask_id, inputs, draft_rows)
 
     def read_result(self):
         """Host: (block tokens, target argmaxes) from device 0's result buffer."""
         r = ttnn.to_torch(ttnn.get_device_tensors(self.result)[0]).reshape(-1).long().tolist()
         return r[: self.M], r[self.M :]
+
+    def set_users(self, page_tables, starts, tokens):
+        """Two-user rounds (host inputs): page_tables[u] user u's [blocks] page table, starts[u] its first row's position,
+        tokens the M block tokens (user u's at rows 4 u .. 4 u + 3)."""
+        R = self.M // self.U
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        pt = torch.stack([page_tables[r // R].reshape(-1).int() for r in range(self.M)])
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pt, dtype=ttnn.int32, mesh_mapper=rep), self.page_table)
+        pos = torch.tensor([starts[r // R] + r % R for r in range(self.M)], dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(pos, dtype=ttnn.int32, mesh_mapper=rep), self.pos)
+        tok = torch.tensor([tokens], dtype=torch.int32)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(tok, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=rep), self.tokens
+        )
 
     def set_positions(self, start):
         """The first round's row positions start .. start + M - 1 (later rounds: written on device)."""
@@ -383,36 +521,54 @@ class FusedVerify:
     def forward(self):
         """The verify pass on the current inputs: the argmax merge writes [block, target argmaxes] into self.result and
         the next round's inputs; the captured layer outputs go to the drafter's context buffer."""
-        assert self.ctx_buffer is not None and self.accept is not None, "set_context_buffer / set_accept first"
+        assert (
+            getattr(self, "standalone", False)
+            or self.U > 1
+            or (self.M == 4 and self.ctx_buffer is not None)
+            or (self.ctx_buffer is not None and self.accept is not None)
+        ), "set_context_buffer / set_accept"
+        # (two users, for now: host-set tokens / positions, no drafter context capture and no device acceptance)
         M, b = self.M, self.boundary
         ba = self.block_attn
         emb = ttnn.embedding(
             self.tokens, self.model.embedding_weight, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.L1_MEMORY_CONFIG
         )
-        emb = ttnn.reshape(emb, (1, 1, M, self.H))
+        nt = int(self.tokens.shape[-1])
+        emb = ttnn.reshape(emb, (1, 1, nt, self.H))
+        if nt != M:  # (B1_V4: the 8-row verify's token input, rows 0 .. M - 1)
+            emb = ttnn.slice(emb, [0, 0, 0, 0], [1, 1, M, self.H], memory_config=ttnn.L1_MEMORY_CONFIG)
         pending = PendingBoundary(b, emb, self.gamma_in[0], entry=True)
         for i, layer in enumerate(self.layers):
             attn = layer.self_attn
             k_cache, v_cache = self.kv_cache[i]
-            rk = QKVRopeCache.rows(
-                self.rot, self.cos_table, self.sin_table, self.pos, self.page_table, k_cache, v_cache
-            )
             sliding = bool(attn.config.sliding_window)
+            ptl = self.swa_page_table if sliding else self.page_table
+            rk = QKVRopeCache.rows(
+                self.rot, self.cos_table, self.sin_table, self.pos, ptl, k_cache, v_cache, users=self.U
+            )
             wait = (QKV_WAIT_SEM, len(self.qkv.assignments))
+            _tq = [("QKV_TREE", "1")] if self.tree else None  # (TREE: row 3's RoPE position from its slot)
             if sliding:  # row attention fused into the QKV program
                 kern, cbs, io = self.row_attn.parts(
                     self.q,
                     k_cache,
                     v_cache,
                     self.pos,
-                    self.page_table,
+                    ptl,
                     attn.weights.decode_sinks,
                     attn.config.scaling,
                     window=attn.config.sliding_window,
                     wait=wait,
                 )
                 fuse = (kern, cbs, io, self.row_attn.noc_cores(), QKV_WAIT_SEM, [])
-                self.qkv(pending, attn.weights.wqkv_stream, (self.q, self.q, self.q), rope_kv=rk, fuse=fuse)
+                self.qkv(
+                    pending,
+                    attn.weights.wqkv_stream,
+                    (self.q, self.q, self.q),
+                    rope_kv=rk,
+                    fuse=fuse,
+                    extra_defines=_tq,
+                )
                 sdpa = self.row_attn.out
             else:  # block attention fused into the QKV program (Q in its packed layout)
                 kern, cbs, io = ba.parts(
@@ -426,12 +582,20 @@ class FusedVerify:
                     wait=wait,
                 )
                 fuse = (kern, cbs, io, ba.notify_order(), QKV_WAIT_SEM, ba.semaphores())
-                self.qkv(pending, attn.weights.wqkv_stream, (ba.q, ba.q, ba.q), rope_kv=rk, spec_tt=ba.Tt, fuse=fuse)
+                self.qkv(
+                    pending,
+                    attn.weights.wqkv_stream,
+                    (ba.q, ba.q, ba.q),
+                    rope_kv=rk,
+                    spec_tt=ba.Tt,
+                    fuse=fuse,
+                    extra_defines=_tq,
+                )
                 sdpa = ba.out
             res = pending.residual_out
             pending.x.deallocate(True)
             pending.residual.deallocate(True)
-            if i - 1 in self.capture_layers:  # layer i - 1's output = this layer's input residual
+            if i - 1 in self.capture_layers and self.ctx_buffer is not None:  # layer i - 1's output = layer i's input
                 self._capture(i - 1, res)
             # (the attention outputs are persistent: reused by every layer)
             self.o_proj(
@@ -461,17 +625,106 @@ class FusedVerify:
             pending.x.deallocate(True)
             gamma = self.gamma_final if i + 1 == len(self.layers) else self.gamma_in[i + 1]
             pending = PendingBoundary(b, res, gamma, self.partial, "moe", sent=True)
-        self.lm_head(pending, self.lm_weights, self.lists1, extra_defines=[("LM_TOPK", str(LM_PRESCREEN))])
+        self.lm_head(pending, self.lm_head_w, self.lists1, extra_defines=self.lm_defines)
         self.rescore(self.lists1, pending.x, self.lm_w8, self.lists)
         self.argmax_gather(self.lists, self.tokens, self.result, accept=self.accept)
         pending.x.deallocate(True)
         pending.residual.deallocate(True)
         pending.residual_out.deallocate(True)
+        if self.tree:
+            self.kv_move()
+
+    def kv_move(self):
+        """(TREE) after the merge: when the tree's second candidate b was accepted, every layer's K / V row of b
+        moves from slot p + 3 to p + 1 (kernels/kv_move.cpp; the merge's record argmax_gather.tree_mv; a no-op
+        otherwise). Layers spread over KV_MOVE_CORES cores (one 32-row tile per (layer, K / V, kv head, head tile))."""
+        mesh = self.model.mesh_device
+        rec = self.argmax_gather.tree_mv
+        n = len(self.layers)
+        ncores = min(n, 8)
+        cores = [ttnn.CoreCoord(x, 7) for x in range(ncores)]
+        k0, v0 = self.kv_cache[0]
+        kv_tile = {ttnn.bfloat8_b: 1088, ttnn.bfloat16: 2048}[k0.dtype]
+        nkv, block = k0.shape[1], k0.shape[2]
+        pt_full, pt_swa = self.page_table, self.swa_page_table
+        ct = [nkv, block, kv_tile, pt_full.shape[-1] * 4]
+        for t in (rec, k0, pt_full):
+            ct += ttnn.TensorAccessorArgs(t).get_compile_time_args()
+        rt = ttnn.RuntimeArgs()
+        for c, core in enumerate(cores):
+            mine = list(range(c, n, ncores))
+            args = [rec.buffer_address(), pt_full.buffer_address(), pt_swa.buffer_address(), len(mine)]
+            for i in mine:
+                kc, vc = self.kv_cache[i]
+                # (SWR: the sliding layers' ring caches have fewer blocks; tiles are addressed by block id)
+                assert kc.dtype == k0.dtype and tuple(kc.shape)[1:] == tuple(k0.shape)[1:], (i, kc.shape, k0.shape)
+                sliding = bool(self.layers[i].self_attn.config.sliding_window)
+                args += [kc.buffer_address(), vc.buffer_address(), 1 if sliding else 0]
+            rt[core.x][core.y] = args
+        crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(KERNEL_DIR / "kv_move.cpp"),
+            core_ranges=crs,
+            compile_time_args=ct,
+            runtime_args=rt,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0),
+        )
+        cb = ttnn.CBDescriptor(
+            total_size=192 + 8 * kv_tile,
+            core_ranges=crs,
+            format_descriptors=[
+                ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=192 + 8 * kv_tile)
+            ],
+        )
+        io = [rec, pt_full, pt_swa] + [t for kv in self.kv_cache for t in kv]
+        ttnn.generic_op(io, ttnn.ProgramDescriptor(kernels=[kernel], semaphores=[], cbs=[cb]))
+
+    def _capture4(self, L, res):
+        """(B1_V4) _capture of a 4-row verify into the drafter's 8-row context tiles: per [4, 32] row tile
+        (256 B: faces of [4, 16], 128 B each), face f to byte 256 f of the [8, 32] tile (kernels/l1_copy_rows.cpp)."""
+        buf, split = self.ctx_buffer
+        slot = self.capture_layers.index(L)
+        b, kt = self.boundary, self.H // TILE
+        tb, tbd, ch = 256, 512, 128
+        lo, hi = slot * kt, (slot + 1) * kt
+        mesh_program = ttnn.MeshProgramDescriptor()
+        for coord in b.coords:
+            s_, e = split[coord[1]]
+            a, z = max(lo, s_), min(hi, e)
+            n = max(0, z - a)
+            rt = ttnn.RuntimeArgs()
+            shard = b.PH * 2048
+            src0, src1 = (a - lo) * tb, (a - lo) * tb + n * tb
+            for h, c in enumerate(b.helpers):
+                u, v = max(src0, h * shard), min(src1, (h + 1) * shard)
+                assert (u - src0) % ch == 0 and (v - u) % ch == 0
+                rt[c.x][c.y] = [
+                    res.buffer_address() + (u - h * shard) if v > u else 0,
+                    buf.buffer_address() + (a - s_) * tbd + (u - src0) * 2 if v > u else 0,
+                    max(0, v - u) // ch,
+                    ch,
+                    2 * ch,
+                ]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KERNEL_DIR / "l1_copy_rows.cpp"),
+                core_ranges=b.helper_cores,
+                compile_time_args=[1 if buf.memory_config().buffer_type == ttnn.BufferType.DRAM else 0],
+                runtime_args=rt,
+                config=ttnn.DataMovementConfigDescriptor(
+                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.NOC_0
+                ),
+            )
+            mesh_program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
+                kernels=[kernel], semaphores=[], cbs=[]
+            )
+        ttnn.generic_op([res, buf], mesh_program)
 
     def _capture(self, L, res):
         """Layer L's output rows (row-tile residual, sharded over the boundary helpers) -> this device's slice of the
         drafter's context buffer (kernels/l1_copy.cpp on the helpers)."""
         buf, split = self.ctx_buffer
+        if self.M == 4:
+            return self._capture4(L, res)
         slot = self.capture_layers.index(L)
         b, kt = self.boundary, self.H // TILE
         tb = self.M * 64

@@ -505,7 +505,9 @@ class _BankStreamOp:
         compute_rt=None,
         defines=None,
         reader=None,
+        full_sync=False,
     ):
+        """full_sync: full-sync DST (8 FP32 tiles, no math / pack overlap; the 16-row union kernels' two halves)."""
         dm = ttnn.DataMovementConfigDescriptor
         kernels = [
             ttnn.KernelDescriptor(
@@ -530,10 +532,19 @@ class _BankStreamOp:
                 compile_time_args=compute_ct,
                 runtime_args=compute_rt if compute_rt is not None else [],
                 defines=defines or [],
-                config=ttnn.ComputeConfigDescriptor(
-                    math_fidelity=ttnn.MathFidelity.LoFi,
-                    fp32_dest_acc_en=True,
-                    math_approx_mode=False,
+                config=(
+                    ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.LoFi,
+                        fp32_dest_acc_en=True,
+                        math_approx_mode=False,
+                        dst_full_sync_en=True,
+                    )
+                    if full_sync
+                    else ttnn.ComputeConfigDescriptor(
+                        math_fidelity=ttnn.MathFidelity.LoFi,
+                        fp32_dest_acc_en=True,
+                        math_approx_mode=False,
+                    )
                 ),
             ),
         ]
@@ -849,7 +860,8 @@ class LinearStream(_BankStreamOp):
         self.prefetch_cols = prefetch_cols
         self.rows = rows
         self.gather_split = gather_split and self.x_pages > 0 and rows > 1 and len(self.assignments) > 1
-        assert rows in (1, 2, 4, 8), "custom_mm in0 tiles are [1, 2, 4 or 8] x 32"
+        # rows = 16: two [8, 32] halves per K tile (kernels/stream_linear_writer.cpp ROW_HALVES)
+        assert rows in (1, 2, 4, 8, 16), "custom_mm in0 tiles are [1, 2, 4 or 8] x 32"
         assert out_mode != 6 or rows > 1, "out_mode 6 (per-row argmax) is the multi-row LM head"
         self.weight_dtype = weight_dtype
         self.tile_bytes = TILE_BYTES[weight_dtype]
@@ -911,6 +923,8 @@ class LinearStream(_BankStreamOp):
             outs = (out,) * 3
         cb_x, cb_w, cb_scr, cb_stage, cb_out = 0, 1, 3, 4, 16
         M = self.rows
+        if M == 16:  # ROW_HALVES: cb_x / cb_out hold [8, 32] tiles, two per K tile / output column
+            assert exchange is None and self.out_mode in (3, 4, 5, 6), "16 rows: out_mode 3 to 6"
         stage = self.x_pages * M if x.memory_config().buffer_type == ttnn.BufferType.DRAM else 0
         if spec_tt and self.x_pages and stage:  # the packed source: (heads / 8) kv heads x spec_tt row-tiles
             stage = (self.kx // self.x_pages // 8) * spec_tt * self.x_pages
@@ -923,14 +937,28 @@ class LinearStream(_BankStreamOp):
             # Large columns (the LM head's ~97 KB): cap the ring at what L1 holds.
             w_cols = min(w_cols, max(3, self.prefetch_cols))
         cbs = [
-            self._cb(cb_x, ttnn.bfloat16, TINY_BYTES * M, self.kt, tiny=True, rows=M),
+            (
+                self._cb(cb_x, ttnn.bfloat16, TINY_BYTES * 8, 2 * self.kt, tiny=True, rows=8)
+                if M == 16
+                else self._cb(cb_x, ttnn.bfloat16, TINY_BYTES * M, self.kt, tiny=True, rows=M)
+            ),
             self._cb(cb_w, self.weight_dtype, self.tile_bytes, w_cols * self.kt),
             # router scratch (multi-row: union ids, [M, 32] weights, one logit row, top-k stage)
-            self._cb(cb_scr, ttnn.bfloat16, 64 if M == 1 else 128 + 64 * M + 128 + 64 * M, 1),
+            self._cb(
+                cb_scr,
+                ttnn.bfloat16,
+                64
+                if M == 1
+                else 128 + 64 * M + 128 + 64 * M,
+                1,
+            ),
         ]
         if stage:
             cbs.append(self._cb(cb_stage, ttnn.bfloat16, 2048, stage))
-        cbs.append(self._cb(cb_out, ttnn.bfloat16, TINY_BYTES * M, 4, tiny=True, rows=M))
+        if M == 16:
+            cbs.append(self._cb(cb_out, ttnn.bfloat16, TINY_BYTES * 8, 8, tiny=True, rows=8))
+        else:
+            cbs.append(self._cb(cb_out, ttnn.bfloat16, TINY_BYTES * M, 4, tiny=True, rows=M))
         cb_y, cb_rot, cb_cs, cb_kv = 5, 6, 7, 12
         order = None
         if rope_kv is not None:
@@ -938,13 +966,22 @@ class LinearStream(_BankStreamOp):
             assert (M > 1) == rope_kv.rows_mode, "multi-row QKV takes QKVRopeCache.rows (cos / sin tables)"
             order = qkv_column_order(self.n_tiles, self.heads[0], self.banks)
             # scratch + this core's cache tiles (multi-row: 3 scratch pages, up to two tiles per K / V column)
-            kv_pages = 1 + self.cols if M == 1 else 3 + 2 * self.cols
-            cbs += [
-                self._cb(cb_y, ttnn.bfloat16, TINY_BYTES * M, 2, tiny=True, rows=M),
-                self._cb(cb_rot, ttnn.bfloat8_b, BFP8_TILE_BYTES, 2),
-                self._cb(cb_cs, ttnn.bfloat16, TINY_BYTES * M, 2 * self.head_tiles, tiny=True, rows=M),
-                self._cb(cb_kv, ttnn.bfloat8_b, BFP8_TILE_BYTES, kv_pages),  # K / V cache pages
-            ]
+            kv_pages = 1 + self.cols if M == 1 else 3 + 2 * rope_kv.users * self.cols
+            if M == 16:  # ROW_HALVES: [8, 32] tiles, two per column (cb_y) / per cos-sin tile (cb_cs); 5 scratch pages
+                kv_pages = 5 + 2 * rope_kv.users * self.cols
+                cbs += [
+                    self._cb(cb_y, ttnn.bfloat16, TINY_BYTES * 8, 4, tiny=True, rows=8),
+                    self._cb(cb_rot, ttnn.bfloat8_b, BFP8_TILE_BYTES, 2),
+                    self._cb(cb_cs, ttnn.bfloat16, TINY_BYTES * 8, 4 * self.head_tiles, tiny=True, rows=8),
+                    self._cb(cb_kv, ttnn.bfloat8_b, BFP8_TILE_BYTES, kv_pages),
+                ]
+            else:
+                cbs += [
+                    self._cb(cb_y, ttnn.bfloat16, TINY_BYTES * M, 2, tiny=True, rows=M),
+                    self._cb(cb_rot, ttnn.bfloat8_b, BFP8_TILE_BYTES, 2),
+                    self._cb(cb_cs, ttnn.bfloat16, TINY_BYTES * M, 2 * self.head_tiles, tiny=True, rows=M),
+                    self._cb(cb_kv, ttnn.bfloat8_b, BFP8_TILE_BYTES, kv_pages),  # K / V cache pages
+                ]
         reader_rt, writer_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
         gs_noc = []
         if self.gather_split:
@@ -995,8 +1032,13 @@ class LinearStream(_BankStreamOp):
             for core, bank, r, vc in self.assignments:
                 compute_rt[core.x][core.y] = self._slot_columns(bank, r, order)
             defines = [("QKV_ROPE_KV", "1")] + ([("QKV_ROPE_EXACT_LITE", "1")] if qkv_rope_exact_lite() else [])
+            if rope_kv.users > 1:  # users side by side, each with its own page-table row (QKVRopeCache.rows users)
+                assert rope_kv.paged and M % rope_kv.users == 0
+                defines += [("KV_USERS", str(rope_kv.users)), ("KV_PT_ROW", str(rope_kv.pt_row_bytes))]
         if M > 1:
             defines = (defines or []) + [("ROWS", str(M))]
+        if M == 16:
+            defines = defines + [("ROW_HALVES", "2")]
         if self.gather_split:
             defines = (defines or []) + [("X_GATHER_SPLIT", "1")]
         b_ = pending.boundary if pending is not None else None
@@ -1099,6 +1141,7 @@ class QKVRopeCache:
 
     def __init__(self, rot, cos, sin, pos, page_table, k_cache, v_cache):
         self.rows_mode = False
+        self.users = 1
         self.paged = page_table is not None
         self.num_kv_heads, self.block_size = k_cache.shape[1], k_cache.shape[2]
         # Unpaged: the page-table accessor slot holds the position tensor (never read).
@@ -1114,12 +1157,17 @@ class QKVRopeCache:
         return [t.buffer_address() for t in self.io]
 
     @classmethod
-    def rows(cls, rot, cos_table, sin_table, pos, page_table, k_cache, v_cache):
+    def rows(cls, rot, cos_table, sin_table, pos, page_table, k_cache, v_cache, users=1):
         """Multi-row QKV (LinearStream rows = M, one user, DFlash verify): pos is the [M] INT32 position tensor of the
         rows (consecutive); cos_table / sin_table the row-major [.., positions, head_dim] BF16 RoPE tables (one page per
-        position, RotarySetup.cos_matrix / sin_matrix)."""
+        position, RotarySetup.cos_matrix / sin_matrix). users > 1: the rows are users side by side (row r is user
+        r // (M / users)'s), each user's rows consecutive, and row u of page_table is user u's (DFlash two-user
+        verify)."""
         obj = cls(rot, cos_table, sin_table, pos, page_table, k_cache, v_cache)
         obj.rows_mode = True
+        obj.users = users
+        if users > 1:
+            obj.pt_row_bytes = page_table.shape[-1] * 4
         return obj
 
 
