@@ -858,6 +858,12 @@ def _flatten_sparse_token_weights_ttnn(token_weights: ttnn.Tensor) -> ttnn.Tenso
     token_weights = ttnn.to_memory_config(token_weights, ttnn.DRAM_MEMORY_CONFIG)
     if token_weights.layout != ttnn.TILE_LAYOUT:
         token_weights = ttnn.to_layout(token_weights, ttnn.TILE_LAYOUT)
+    # In [B, 1, S, 1] each token weight has its own block-float exponent. A block-float reshape to
+    # [B, S] re-quantizes 16 tokens under one shared exponent, which drops bits from every weight
+    # below its block's maximum and makes the result depend on the block-float rounding mode.
+    # bfloat8_b -> bfloat16 is exact, and the scatter that follows works in bfloat16 anyway.
+    if token_weights.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        token_weights = ttnn.typecast(token_weights, ttnn.bfloat16)
     shape = token_weights.shape
     if len(shape) == 4:
         batch_size, heads, seq_len, width = map(int, shape)
