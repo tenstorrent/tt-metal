@@ -548,7 +548,7 @@ def test_kv_cache_spec_declares_k_speculative_blocks(hf_config, expect_error):
 
     def config(k):
         cfg = _vcfg(hf_config, k=k)
-        cfg.cache_config = SimpleNamespace(block_size=64, mamba_block_size=None, mamba_cache_mode="align")
+        cfg.cache_config = SimpleNamespace(block_size=64, mamba_block_size=None, enable_prefix_caching=True)
         return cfg
 
     def speculative_blocks(cls, cfg):

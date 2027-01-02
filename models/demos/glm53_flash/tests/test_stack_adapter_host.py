@@ -456,13 +456,12 @@ def test_kv_cache_spec_and_budget(monkeypatch):
     """worker.py:737-785 / 630-652: the token budget and the one latent-page spec; the block size must be 64."""
     spec_calls = []
 
-    class FullAttentionSpec:
-        def __init__(self, **kw):
-            spec_calls.append(kw)
+    def full_attention_layer(**kw):
+        spec_calls.append(kw)
 
-    for name in ("vllm", "vllm.v1", "vllm.v1.kv_cache_interface"):
+    for name in ("vllm_tt_plugin", "vllm_tt_plugin.kv_cache_layers"):
         monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
-    sys.modules["vllm.v1.kv_cache_interface"].FullAttentionSpec = FullAttentionSpec
+    sys.modules["vllm_tt_plugin.kv_cache_layers"].full_attention_layer = full_attention_layer
     assert GLM53StackForCausalLM.get_max_tokens_all_users(max_model_len=SEQ, max_num_seqs=B) == B * SEQ
     with expect_error(ValueError, "needs max_model_len"):
         GLM53StackForCausalLM.get_max_tokens_all_users(max_model_len=SEQ)

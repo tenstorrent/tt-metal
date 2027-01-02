@@ -1847,7 +1847,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
         between groups is the spec — block_size stays uniform.
         """
         from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer, sliding_window_layer
 
         model_config = vllm_config.model_config
         cache_config = vllm_config.cache_config
@@ -1919,7 +1919,7 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                     # form their own kv_cache_group(s) and only allocate the
                     # bounded window on device (memory-efficient; see the class
                     # docstring for the single-request ISL-cap tradeoff).
-                    spec_per_layer[name] = SlidingWindowSpec(
+                    spec_per_layer[name] = sliding_window_layer(
                         block_size=block_size,
                         num_kv_heads=sliding_kv_heads_per_dev,
                         head_size=sliding_head_dim,
@@ -1934,14 +1934,14 @@ class Gemma4ForCausalLM(ChunkedPrefillPageTableGuardMixin, HybridAttentionForCau
                     # full ``num_blocks``; when bounded_sliding is on,
                     # allocate_kv_cache_per_layer shrinks the physical sliding
                     # buffers and remaps page tables (demo parity).
-                    spec_per_layer[name] = FullAttentionSpec(
+                    spec_per_layer[name] = full_attention_layer(
                         block_size=block_size,
                         num_kv_heads=sliding_kv_heads_per_dev,
                         head_size=sliding_head_dim,
                         dtype=dtype,
                     )
             elif lt == "full_attention":
-                spec_per_layer[name] = FullAttentionSpec(
+                spec_per_layer[name] = full_attention_layer(
                     block_size=block_size,
                     num_kv_heads=full_kv_heads_per_dev,
                     head_size=full_spec_head_size,

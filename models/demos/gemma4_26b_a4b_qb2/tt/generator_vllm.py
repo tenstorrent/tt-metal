@@ -73,7 +73,7 @@ class Gemma4ForCausalLM:
 
     @classmethod
     def get_kv_cache_spec(cls, vllm_config):
-        from vllm.v1.kv_cache_interface import FullAttentionSpec, SlidingWindowSpec
+        from vllm_tt_plugin.kv_cache_layers import full_attention_layer, sliding_window_layer
 
         config = vllm_config.model_config.hf_config
         config = getattr(config, "text_config", config)
@@ -101,9 +101,9 @@ class Gemma4ForCausalLM:
                 page_size_padded=page_size_padded,
             )
             spec = (
-                SlidingWindowSpec(**common, sliding_window=config.sliding_window)
+                sliding_window_layer(**common, sliding_window=config.sliding_window)
                 if sliding
-                else FullAttentionSpec(**common)
+                else full_attention_layer(**common)
             )
             result[f"model.layers.{index}.self_attn"] = spec
         return result
