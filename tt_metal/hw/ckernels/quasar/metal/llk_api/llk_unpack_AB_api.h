@@ -66,7 +66,8 @@ inline void llk_unpack_AB_init(
             "unpack_AB: MX operands support 32x32 and 16x16 tiles only");
         _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
-        _llk_unpack_binary_broadcast_operands_init_<BType>(bfd_a, bfd_b, tensor_shape_a, 1);
+        _llk_unpack_binary_broadcast_operands_init_<BType>(
+            bfd_a, bfd_b, tensor_shape_a, 1, static_cast<DataFormat>(unpack_src_format[operandB_id]));
     }
 }
 

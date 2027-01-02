@@ -44,7 +44,7 @@ __attribute__((noinline)) void llk_unpack_AB_init(
             ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, DESC_A.shape, 1 /*num_tiles*/);
     } else {
         _llk_unpack_binary_broadcast_operands_init_<BType>(
-            ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, DESC_A.shape, 1 /*num_tiles*/);
+            ckernel::trisc::BFD_ID_UNP0, ckernel::trisc::BFD_ID_UNP1, DESC_A.shape, 1 /*num_tiles*/, DESC_B.format);
     }
     qd::tdma_guard_set_base<qd::UNP0>(l1_base_a);
     qd::tdma_guard_set_base<qd::UNP1>(l1_base_b);
