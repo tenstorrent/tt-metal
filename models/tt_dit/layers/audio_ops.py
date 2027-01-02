@@ -656,18 +656,28 @@ def _make_kaiser_sinc_kernel_1d(cutoff: float, half_width: float, kernel_size: i
     return filter_.float().reshape(kernel_size)
 
 
-def _replicate_pad_t(x_BTC: ttnn.Tensor, pad_left: int, pad_right: int, mesh_device: ttnn.MeshDevice) -> ttnn.Tensor:
-    """Replicate-pad along the T axis for a ``(B, T, C)`` ROW_MAJOR tensor."""
+def _replicate_pad_t(
+    x_BTC: ttnn.Tensor, pad_left: int, pad_right: int, mesh_device: ttnn.MeshDevice, samples_per_row: int = 1
+) -> ttnn.Tensor:
+    """Replicate-pad along the T axis for a ``(B, T, C)`` ROW_MAJOR tensor.
+
+    A time-packed row holds ``samples_per_row`` samples of ``C // samples_per_row`` channels; pad rows then repeat the
+    edge sample, not the edge row.
+    """
     if pad_left == 0 and pad_right == 0:
         return x_BTC
     B, T, C = x_BTC.shape
     pieces = []
     if pad_left > 0:
-        first = ttnn.slice(x_BTC, [0, 0, 0], [B, 1, C])
+        first = ttnn.slice(x_BTC, [0, 0, 0], [B, 1, C // samples_per_row])
+        if samples_per_row > 1:
+            first = ttnn.concat([first] * samples_per_row, dim=2)
         pieces.extend([first] * pad_left)
     pieces.append(x_BTC)
     if pad_right > 0:
-        last = ttnn.slice(x_BTC, [0, T - 1, 0], [B, T, C])
+        last = ttnn.slice(x_BTC, [0, T - 1, C - C // samples_per_row], [B, T, C])
+        if samples_per_row > 1:
+            last = ttnn.concat([last] * samples_per_row, dim=2)
         pieces.extend([last] * pad_right)
     return ttnn.concat(pieces, dim=1)
 
@@ -1090,6 +1100,7 @@ class Conv1dViaConv3d(Module):
         self.same_pad = same_pad
         self.eff_k = eff_k
         self.halo_padding_mode = "zeros"
+        self.samples_per_row = 1  # > 1 for time-packed rows
 
         self._alloc_weight_bias()
 
@@ -1172,6 +1183,7 @@ class Conv1dViaConv3d(Module):
         # Channel-TP: gather C_in to full, then column-parallel emits this chip's C_out slice.
         x_BTC = gather_channel_to_full(self.ccl_manager, x_BTC, self.parallel_config)
         weight, weight_lo, bias, conv_config, out_channels = self._conv_args()
+        padding = self.internal_padding
 
         if self.parallel_config is not None and self.parallel_config.factor > 1:
             x_BTC = _t_neighbor_pad(
@@ -1191,6 +1203,9 @@ class Conv1dViaConv3d(Module):
                 device=self.mesh_device,
             )
             x_BTC = ttnn.concat([zero_pad, x_BTC], dim=1)
+        elif self.halo_padding_mode == "replicate" and padding[0] > 0:
+            x_BTC = _replicate_pad_t(x_BTC, padding[0], padding[0], self.mesh_device, self.samples_per_row)
+            padding = (0, 0, 0)
 
         x_5d = ttnn.reshape(x_BTC, (x_BTC.shape[0], x_BTC.shape[1], 1, 1, x_BTC.shape[2]))
 
@@ -1204,7 +1219,7 @@ class Conv1dViaConv3d(Module):
             output_channels=out_channels,
             kernel_size=self.kernel_size,
             stride=self.stride,
-            padding=self.internal_padding,
+            padding=padding,
             dilation=(self.dilation, 1, 1),
             padding_mode="zeros",
             dtype=self.dtype,
