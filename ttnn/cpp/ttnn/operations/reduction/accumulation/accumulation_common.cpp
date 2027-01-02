@@ -5,6 +5,7 @@
 #include "accumulation_common.hpp"
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
+#include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/tensor/layout/tensor_layout.hpp"
@@ -118,6 +119,19 @@ Tensor accumulation_invoke(
     if (optional_out.has_value()) {
         validate_output_tensor(input_tensor, *optional_out);
         ttnn::prim::validate_reduce_op_default_tile(*optional_out, op_name, "the output");
+    }
+
+    // The scan takes its extents from the padded shape, so whole padding tiles past the logical one would shift it.
+    if (data_movement::has_non_default_tile_padding(input_tensor)) {
+        return accumulation_invoke(
+            data_movement::with_default_tile_padding(input_tensor),
+            dim,
+            dtype,
+            std::move(optional_out),
+            reverse_order,
+            memory_config,
+            op,
+            disable_compensation);
     }
 
     if (input_tensor.logical_volume() == 0) {

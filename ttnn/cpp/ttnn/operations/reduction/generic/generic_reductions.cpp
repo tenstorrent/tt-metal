@@ -428,6 +428,18 @@ static Tensor std_var_impl(
     float scalar,
     bool correction,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    // As in reduce(): whole padding tiles past the logical shape would count as data.
+    if (data_movement::has_non_default_tile_padding(input_tensor_arg)) {
+        return std_var_impl<reduce_type>(
+            data_movement::with_default_tile_padding(input_tensor_arg, sub_core_grids),
+            dim_arg,
+            keepdim,
+            memory_config_arg,
+            compute_kernel_config,
+            scalar,
+            correction,
+            sub_core_grids);
+    }
     ttsl::SmallVector<int> dim = reduction_common::generate_reduce_dim(input_tensor_arg, dim_arg);
     // Std/Var never pre-reduce non-H/W dims, so there is nothing for adjust_shape to compensate for.
     const ttsl::SmallVector<int> non_height_width_dims{};
@@ -643,6 +655,20 @@ Tensor reduce(
     bool fast_and_approximate_mode,
     const std::optional<Layout>& output_layout) {
     ttnn::prim::validate_reduce_op_default_tile(input_tensor_arg, reduce_op_name<reduce_type>(), "the input");
+    // The reduce kernels walk the padded tile grid and only the last tile's own padding is masked, so whole padding
+    // tiles past the logical shape would be reduced as data.
+    if (data_movement::has_non_default_tile_padding(input_tensor_arg)) {
+        return reduce<reduce_type>(
+            data_movement::with_default_tile_padding(input_tensor_arg, sub_core_grids),
+            dim_arg,
+            keepdim,
+            memory_config_arg,
+            compute_kernel_config,
+            scalar,
+            sub_core_grids,
+            fast_and_approximate_mode,
+            output_layout);
+    }
     // ttnn.mean does not support integer inputs. Remove once integer AVG is implemented.
     if constexpr (reduce_type == reduction_common::ReduceType::Mean) {
         const auto dt = input_tensor_arg.dtype();

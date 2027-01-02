@@ -109,4 +109,12 @@ ttnn::Tensor zero_volume_reduce(
         memory_config);
 }
 
+// The input an N/C reduction (fast_reduce_nc, prod) has to run on instead of `input` when that has whole padding tiles
+// past its logical shape, or nullopt when it can run on `input`. An `output` whose data covers the padded H and W keeps
+// them, as data: the reduction then covers every padded tile of a plane. Padding in the outer dims always goes.
+std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor* output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
+
 }  // namespace reduction_common

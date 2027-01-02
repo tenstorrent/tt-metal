@@ -7,6 +7,7 @@
 #include "ttnn/operations/data_movement/transpose/transpose.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/experimental/reshape/view.hpp"
 
 namespace reduction_common {
 
@@ -81,6 +82,47 @@ ttsl::SmallVector<int> generate_reduce_dim(
             dim[i]);
     }
     return dim;
+}
+
+namespace {
+
+// Whether the data of an N/C reduction's `output` goes past the input's in H or W and takes up the input's padding
+// there, which then counts as data. Padding in the output's outer dims makes no difference.
+bool output_data_covers_hw_padding(const ttnn::Tensor& output, const ttnn::Tensor& input) {
+    const auto& padded = input.padded_shape();
+    const auto& logical = input.logical_shape();
+    const auto& output_padded = output.padded_shape();
+    const auto& output_logical = output.logical_shape();
+    if (logical.rank() < 2 || output_logical.rank() < 2) {
+        return false;
+    }
+    const auto& tile = input.tensor_spec().tile();
+    return (output_logical[-1] > logical[-1] || output_logical[-2] > logical[-2]) && output_padded[-1] == padded[-1] &&
+           output_padded[-2] == padded[-2] && output_padded[-1] - output_logical[-1] < tile.get_width() &&
+           output_padded[-2] - output_logical[-2] < tile.get_height();
+}
+
+}  // namespace
+
+std::optional<ttnn::Tensor> rebuild_nc_reduction_input(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor* output,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    namespace dm = ttnn::operations::data_movement;
+    if (!dm::has_non_default_tile_padding(input)) {
+        return std::nullopt;
+    }
+    if (output == nullptr || !output_data_covers_hw_padding(*output, input)) {
+        return dm::with_default_tile_padding(input, sub_core_grids);
+    }
+    // The output's own data covers the padded H and W, so the input's does too: view the padding as data, or a fill of
+    // the last tile's padding would use the logical shape's tile grid. Padding in an outer dim is still not data.
+    const auto& padded = input.padded_shape();
+    ttnn::Shape target = input.logical_shape();
+    target[-1] = padded[-1];
+    target[-2] = padded[-2];
+    // The view comes first, so that removing the outer padding keeps the values of the H and W padding.
+    return dm::with_default_tile_padding(ttnn::experimental::view(input, target, padded), sub_core_grids);
 }
 
 }  // namespace reduction_common
