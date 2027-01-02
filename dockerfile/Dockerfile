@@ -134,7 +134,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Auto-detect Python version from Ubuntu version if not explicitly provided
 RUN DETECTED_PYTHON_VERSION="${PYTHON_VERSION}"; \
     if [ -z "${DETECTED_PYTHON_VERSION}" ]; then \
-    if [ "${UBUNTU_VERSION}" = "24.04" ]; then \
+    if [ "${UBUNTU_VERSION}" = "24.04" ] || [ "${UBUNTU_VERSION}" = "26.04" ]; then \
     DETECTED_PYTHON_VERSION="3.12"; \
     else \
     DETECTED_PYTHON_VERSION="3.10"; \
@@ -260,9 +260,12 @@ ARG TT_METAL_INFRA_DIR=/opt/tt_metal_infra
 
 # Install tt-smi from GitHub releases and make it executable for all users
 # (notably the default non-root container user). Verify the installed version
-# matches TT_SMI_VERSION in the same command.
-RUN curl -fsSL -o /usr/local/bin/tt-smi \
-    "https://github.com/tenstorrent/tt-smi/releases/download/v${TT_SMI_VERSION}/tt-smi-${TT_SMI_VERSION}-ubuntu-${UBUNTU_VERSION}" && \
+# matches TT_SMI_VERSION in the same command. tt-smi publishes no 26.04 binary;
+# the 24.04 one runs there because glibc is backward compatible.
+RUN TT_SMI_UBUNTU="${UBUNTU_VERSION}"; \
+    if [ "${UBUNTU_VERSION}" = "26.04" ]; then TT_SMI_UBUNTU="24.04"; fi; \
+    curl -fsSL -o /usr/local/bin/tt-smi \
+    "https://github.com/tenstorrent/tt-smi/releases/download/v${TT_SMI_VERSION}/tt-smi-${TT_SMI_VERSION}-ubuntu-${TT_SMI_UBUNTU}" && \
     chmod a+rx /usr/local/bin/tt-smi && \
     tt-smi --version | grep -q "${TT_SMI_VERSION}"
 
@@ -336,11 +339,11 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # gdb is kept as RUN --mount (not converted to COPY --link) because the source is
-# chosen conditionally on UBUNTU_VERSION (tool image on 22.04, apt gdb on 24.04),
+# chosen conditionally on UBUNTU_VERSION (tool image on 22.04, apt gdb on 24.04 and later),
 # which a single COPY --link cannot express. gdb is a small binary, so its
 # contribution to registry cache bloat is low; the venv layers are the offenders.
 RUN --mount=from=gdb-layer,source=/install,target=/gdb-staging \
-    if [ "$UBUNTU_VERSION" != "24.04" ]; then \
+    if [ "$UBUNTU_VERSION" = "22.04" ]; then \
         cp -a /gdb-staging/* /usr/local/; \
     else \
         apt-get update && apt-get install -y --no-install-recommends gdb && \

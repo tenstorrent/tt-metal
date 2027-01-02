@@ -175,6 +175,9 @@ git clone https://github.com/tenstorrent/tt-metal.git --recurse-submodules
 
 #### Step 2. Build the Library:
 
+> [!NOTE]
+> On Ubuntu 26.04, do [Step 3](#step-3-virtual-environment-setup) first. The system Python on 26.04 is 3.14, but the virtual environment uses Python 3.12, and the Python bindings work only with the Python version they were built for. If `./python_env` exists, `build_metal.sh` builds for it. If you set up the environment after the build, run `./build_metal.sh` again.
+
 You have two options for building the library:
 
 **Option A: Using the Build Script (Recommended)**

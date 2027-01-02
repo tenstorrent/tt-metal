@@ -58,7 +58,7 @@ variable "UBUNTU_VERSION" {
 }
 
 variable "PYTHON_VERSION" {
-  # Must match UBUNTU_VERSION: 22.04 -> 3.10, 24.04 -> 3.12
+  # Must match UBUNTU_VERSION: 22.04 -> 3.10, 24.04 and 26.04 -> 3.12
   default = "3.10"
 }
 
