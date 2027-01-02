@@ -85,7 +85,8 @@ FORCE_INLINE void reduce_block(
                     return;
                 }
                 binop_with_scalar_tile_init();
-                mul_unary_tile(dst_idx, post_mul_scaler_bits);
+                mul_unary_tile(
+                    dst_idx, post_mul_scaler_bits, compute_kernel_lib::reduce_output_vector_mode<REDUCE_DIM>);
             }
 #else
             compute_kernel_lib::NoOp{}
