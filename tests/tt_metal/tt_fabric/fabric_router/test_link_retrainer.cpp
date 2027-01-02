@@ -256,6 +256,166 @@ TEST(FactoryLinkRetrain, NothingMissingMeansNoRetrain) {
     EXPECT_TRUE(retrainer.retrains.empty());
 }
 
+// Retrains what the filter keeps, and is done once the filter keeps nothing, missing cables or not.
+TEST(FactoryLinkRetrain, OnlyTheCablesTheFilterKeepsAreRetrained) {
+    FakeLinkRetrainer retrainer([](int) { return live({}); });
+    auto descriptor = std::make_unique<PhysicalSystemDescriptor>(live({}));
+    const MissingCableFilter keep_cross_host = [](const std::vector<MissingCable>& cables,
+                                                  const PhysicalSystemDescriptor&) {
+        std::vector<MissingCable> kept;
+        for (const auto& cable : cables) {
+            if (cable.first == end("host-a", 1, 2)) {
+                kept.push_back(cable);
+            }
+        }
+        return kept;
+    };
+
+    const auto result = retrain_missing_factory_cables(retrainer, world(), factory(), descriptor, 2, keep_cross_host);
+
+    EXPECT_EQ(result.rounds, 2u);
+    EXPECT_EQ(result.missing_before.size(), 2u);
+    ASSERT_EQ(result.needed_before.size(), 1u);
+    EXPECT_EQ(result.needed_before[0].second, end("host-b", 0, 3));
+    EXPECT_EQ(result.missing_after.size(), 2u);
+    EXPECT_EQ(result.needed_after, result.needed_before);
+    for (const auto& endpoints : retrainer.retrains) {
+        ASSERT_EQ(endpoints.size(), 1u);
+        EXPECT_EQ(endpoints[0].chip_id, 11);
+        EXPECT_EQ(endpoints[0].channel, 2u);
+    }
+}
+
+TEST(FactoryLinkRetrain, AFilterThatKeepsNothingMeansNoRetrain) {
+    FakeLinkRetrainer retrainer([](int) { return live({}); });
+    auto descriptor = std::make_unique<PhysicalSystemDescriptor>(live({}));
+    const MissingCableFilter none = [](const std::vector<MissingCable>&, const PhysicalSystemDescriptor&) {
+        return std::vector<MissingCable>{};
+    };
+
+    const auto result = retrain_missing_factory_cables(retrainer, world(), factory(), descriptor, 3, none);
+
+    EXPECT_EQ(result.rounds, 0u);
+    EXPECT_TRUE(retrainer.retrains.empty());
+    EXPECT_EQ(result.missing_after.size(), 2u);
+    EXPECT_TRUE(result.needed_after.empty());
+}
+
+// The filter sees each round's rediscovery: one cable coming back can cover the need both were retrained for.
+TEST(FactoryLinkRetrain, TheFilterIsAskedAgainAfterEveryRound) {
+    FakeLinkRetrainer retrainer([](int) { return live({local_cable(kLiveBase)}); });
+    auto descriptor = std::make_unique<PhysicalSystemDescriptor>(live({}));
+    std::vector<std::size_t> seen;
+    const MissingCableFilter need_one_of_two =
+        [&seen](const std::vector<MissingCable>& cables, const PhysicalSystemDescriptor&) {
+            seen.push_back(cables.size());
+            return cables.size() == 2 ? cables : std::vector<MissingCable>{};
+        };
+
+    const auto result = retrain_missing_factory_cables(retrainer, world(), factory(), descriptor, 5, need_one_of_two);
+
+    EXPECT_EQ(result.rounds, 1u);
+    EXPECT_EQ(seen, (std::vector<std::size_t>{2, 1}));
+    EXPECT_EQ(result.missing_after.size(), 1u);
+    EXPECT_TRUE(result.needed_after.empty());
+}
+
+// LinkHealth records for missing_cables_on_short_edges, on the three-chip fixture's addresses.
+struct LinkEnd {
+    std::string host;
+    uint32_t loc = 0;
+    uint8_t chan = 0;
+    FabricNodeId node{MeshId{0}, 0};
+};
+
+experimental::LinkInfo link_record(const LinkEnd& src, const LinkEnd& dst, RoutingDirection direction) {
+    experimental::LinkInfo record;
+    record.logical_resolved = true;
+    record.src_node = src.node;
+    record.dst_node = dst.node;
+    record.src_chan = src.chan;
+    record.dst_chan = dst.chan;
+    record.src_direction = direction;
+    record.scope =
+        src.node.mesh_id == dst.node.mesh_id ? experimental::LinkScope::IntraMesh : experimental::LinkScope::InterMesh;
+    record.src_cluster_id = src.host;
+    record.src_tray = TrayID{1};
+    record.src_loc = ASICLocation{src.loc};
+    record.dst_cluster_id = dst.host;
+    record.dst_tray = TrayID{1};
+    record.dst_loc = ASICLocation{dst.loc};
+    return record;
+}
+
+MissingCable cable(const LinkEnd& a, const LinkEnd& b) {
+    return MissingCable{end(a.host, a.loc, a.chan), end(b.host, b.loc, b.chan)};
+}
+
+const FabricNodeId kNode0{MeshId{0}, 0};
+const FabricNodeId kNode1{MeshId{0}, 1};
+const FabricNodeId kOtherMeshNode{MeshId{1}, 0};
+
+// The count split files the lowest channel on a short direction as downed and its sibling as unused. Both
+// are worth retraining; a cable in another direction of the same chip is not.
+TEST(FactoryLinkRetrain, EveryMissingCableOnAShortDirectionIsKept) {
+    const LinkEnd a0{"host-a", 0, 0, kNode0};
+    const LinkEnd b0{"host-a", 1, 0, kNode1};
+    const LinkEnd a1{"host-a", 0, 1, kNode0};
+    const LinkEnd b1{"host-a", 1, 1, kNode1};
+    const LinkEnd a2{"host-a", 0, 2, kNode0};
+    const LinkEnd b2{"host-a", 1, 2, kNode1};
+    const std::vector<experimental::LinkInfo> downed{
+        link_record(a0, b0, RoutingDirection::E), link_record(b0, a0, RoutingDirection::W)};
+    const std::vector<experimental::LinkInfo> unused{
+        link_record(a1, b1, RoutingDirection::E),
+        link_record(b1, a1, RoutingDirection::W),
+        link_record(a2, b2, RoutingDirection::N),
+        link_record(b2, a2, RoutingDirection::S)};
+
+    const auto kept = missing_cables_on_short_edges({cable(a0, b0), cable(a1, b1), cable(a2, b2)}, downed, unused);
+
+    EXPECT_EQ(kept, (std::vector<MissingCable>{cable(a0, b0), cable(a1, b1)}));
+}
+
+// The mesh pair is unordered: a downed record from either mesh makes the boundary short.
+TEST(FactoryLinkRetrain, EveryMissingCableOnAShortMeshPairIsKept) {
+    const LinkEnd a8{"host-a", 0, 8, kNode0};
+    const LinkEnd c8{"host-b", 0, 8, kOtherMeshNode};
+    const LinkEnd a9{"host-a", 0, 9, kNode0};
+    const LinkEnd c9{"host-b", 0, 9, kOtherMeshNode};
+    const std::vector<experimental::LinkInfo> downed{link_record(c8, a8, RoutingDirection::NONE)};
+    const std::vector<experimental::LinkInfo> unused{link_record(a9, c9, RoutingDirection::NONE)};
+
+    const auto kept = missing_cables_on_short_edges({cable(a8, c8), cable(a9, c9)}, downed, unused);
+
+    EXPECT_EQ(kept, (std::vector<MissingCable>{cable(a8, c8), cable(a9, c9)}));
+}
+
+// Nothing short, nothing kept. A record the solve never placed has no edge to be short on.
+TEST(FactoryLinkRetrain, UnusedCablesOffShortEdgesAreNotKept) {
+    const LinkEnd a0{"host-a", 0, 0, kNode0};
+    const LinkEnd b0{"host-a", 1, 0, kNode1};
+    auto unresolved = link_record(a0, b0, RoutingDirection::E);
+    unresolved.logical_resolved = false;
+    unresolved.scope = experimental::LinkScope::Unknown;
+
+    EXPECT_TRUE(missing_cables_on_short_edges({cable(a0, b0)}, {}, {unresolved}).empty());
+}
+
+// Only cables the caller passed come back: a downed cable that is not retrainable stays out.
+TEST(FactoryLinkRetrain, ShortEdgesKeepOnlyTheCablesPassedIn) {
+    const LinkEnd a0{"host-a", 0, 0, kNode0};
+    const LinkEnd b0{"host-a", 1, 0, kNode1};
+    const LinkEnd a1{"host-a", 0, 1, kNode0};
+    const LinkEnd b1{"host-a", 1, 1, kNode1};
+    const std::vector<experimental::LinkInfo> downed{link_record(a0, b0, RoutingDirection::E)};
+    const std::vector<experimental::LinkInfo> unused{link_record(a1, b1, RoutingDirection::E)};
+
+    const auto kept = missing_cables_on_short_edges({cable(a1, b1)}, downed, unused);
+
+    EXPECT_EQ(kept, (std::vector<MissingCable>{cable(a1, b1)}));
+}
+
 TEST(FactoryLinkRetrain, ReportListsEveryEndInTheValidationToolFormat) {
     const auto descriptor = live({cross_host_cable(kLiveBase)});
     const auto missing = retrainable_missing_cables(factory(), descriptor);
