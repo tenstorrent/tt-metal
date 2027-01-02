@@ -133,7 +133,8 @@ class TtResnetBlock2D(LightweightModule):
         hidden_states = input_tensor
 
         mem_cfg = ttnn.DRAM_MEMORY_CONFIG
-        if self.groupnorm_memory_config_1 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG:
+        sharded_groupnorm = self.groupnorm_memory_config_1 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
+        if sharded_groupnorm:
             mem_cfg = ttnn.create_sharded_memory_config(
                 shape=hidden_states.shape,
                 core_grid=self.groupnorm_config_1["core_grid"],
@@ -141,12 +142,21 @@ class TtResnetBlock2D(LightweightModule):
                 orientation=ttnn.ShardOrientation.ROW_MAJOR,
             )
 
-            # This is an optimization to avoid unaligned DRAM/L1 sharded transfer
-            if C == 320 or C == 960:
-                hidden_states = ttnn.to_memory_config(hidden_states, ttnn.L1_MEMORY_CONFIG)
-            hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
-
-        hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
+        if (
+            sharded_groupnorm
+            and not self.is_refiner
+            and hidden_states.layout == ttnn.TILE_LAYOUT
+            and hidden_states.shape == hidden_states.padded_shape
+            and not hidden_states.is_sharded()
+        ):
+            hidden_states = ttnn.untilize(hidden_states, memory_config=mem_cfg)
+        else:
+            if sharded_groupnorm:
+                # Avoid an unaligned DRAM-to-L1 row-major shard transfer.
+                if C in (320, 960):
+                    hidden_states = ttnn.to_memory_config(hidden_states, ttnn.L1_MEMORY_CONFIG)
+                hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
+            hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
 
         if is_blackhole() and "up_blocks.2.resnets.0" in self.module_path:
             hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
@@ -208,16 +218,26 @@ class TtResnetBlock2D(LightweightModule):
         # Keep this add here: changing its placement has shown a performance impact.
         hidden_states = ttnn.add_(hidden_states, temb)
 
-        if self.groupnorm_memory_config_2 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG:
+        sharded_groupnorm = self.groupnorm_memory_config_2 == ttnn.L1_BLOCK_SHARDED_MEMORY_CONFIG
+        if sharded_groupnorm:
             mem_cfg = ttnn.create_sharded_memory_config(
                 shape=hidden_states.shape,
                 core_grid=self.groupnorm_config_2["core_grid"],
                 strategy=ttnn.ShardStrategy.BLOCK,
                 orientation=ttnn.ShardOrientation.ROW_MAJOR,
             )
-            hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
 
-        hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
+        if (
+            sharded_groupnorm
+            and not self.is_refiner
+            and hidden_states.layout == ttnn.TILE_LAYOUT
+            and hidden_states.shape == hidden_states.padded_shape
+        ):
+            hidden_states = ttnn.untilize(hidden_states, memory_config=mem_cfg)
+        else:
+            if sharded_groupnorm:
+                hidden_states = ttnn.to_layout(hidden_states, ttnn.ROW_MAJOR_LAYOUT)
+            hidden_states = ttnn.to_memory_config(hidden_states, mem_cfg)
 
         if "up_blocks.2" in self.module_path:
             hidden_states = ttnn.move(hidden_states)
