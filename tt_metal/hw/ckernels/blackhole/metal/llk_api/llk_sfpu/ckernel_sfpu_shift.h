@@ -5,7 +5,6 @@
 #pragma once
 
 #include <cstdint>
-#include <type_traits>
 
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
@@ -14,29 +13,34 @@
 namespace ckernel {
 namespace sfpu {
 
-// The sfpi DataLayout whose load/store format byte matches the InstrModLoadStore the caller asked
-// for: UINT16 (6) is sfpi's U16, INT32 (4) is sfpi's I32. On Blackhole INT32_2S_COMP loads the same
-// raw bits as INT32 -- the sign-magnitude conversion its name implies has no effect there (see
-// _add_int_) -- so it maps to I32 as well. Mapping it to SM32 instead would make sfpi wrap every
-// load and store in a sign-magnitude conversion.
-template <InstrModLoadStore INSTRUCTION_MODE>
-inline constexpr sfpi::DataLayout shift_layout() {
-    return (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? sfpi::DataLayout::U16 : sfpi::DataLayout::I32;
+// The load/store format of a row. UINT16 moves the 16-bit Dest view. INT32 moves the raw 32 bits, and so does
+// INT32_2S_COMP on Blackhole -- the sign-magnitude conversion its name implies has no effect there (see
+// _add_int_) -- so both use INT32, as does a SIGN_MAGNITUDE_FORMAT request.
+template <InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
+inline constexpr InstrModLoadStore shift_load_store_mode =
+    (!SIGN_MAGNITUDE_FORMAT && INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? InstrModLoadStore::UINT16
+                                                                              : InstrModLoadStore::INT32;
+
+// A tile is 64 Dest rows of the address a raw SFPLOAD / SFPSTORE takes.
+constexpr std::uint32_t shift_tile_offset(const std::uint32_t dst_index) { return (dst_index * 32) << 1; }
+
+// The rows below are raw instructions on three registers. Every one of them writes its result in the cycle it
+// executes, so no instruction waits for the one before it. The row is recorded while its first copy executes and
+// replayed for the other rows; the store advances Dest through ADDR_MOD_6 (dest += 2), which the hw configure sets.
+namespace shift_reg {
+constexpr std::uint32_t value = p_sfpu::LREG0;   // the shifted operand, then the result
+constexpr std::uint32_t amount = p_sfpu::LREG1;  // the shift amount
+constexpr std::uint32_t range = p_sfpu::LREG2;   // amount >> 5, then the mask made of it
+}  // namespace shift_reg
+
+// range = (0 <= amount < 32) ? all ones : 0, without touching the lane flags.
+// A shift amount is in range exactly when it has no bit set outside [0, 32), which covers the negative amounts
+// too: amount >> 5 (logical) is zero for those and positive for every other amount, so the comparison with zero
+// sees no negative value.
+sfpi_inline void shift_amount_in_range_mask() {
+    TTI_SFPSHFT((-5) & 0xFFF, shift_reg::amount, shift_reg::range, 5);  // range = amount >> 5
+    TTI_SFPLE(0, p_sfpu::LCONST_0, shift_reg::range, 8);  // SFPLE_MOD1_SET_VD: range = (range <= 0) ? -1 : 0
 }
-
-// The in-register value type the layout can load and store: U16 holds unsigned lanes, I32 holds
-// signed (2's-complement) lanes.
-template <sfpi::DataLayout LAYOUT>
-using shift_vtype = std::conditional_t<LAYOUT == sfpi::DataLayout::U16, sfpi::vUInt, sfpi::vInt>;
-
-// sfpi walks Dest in units of SFP_DESTREG_STRIDE, so a tile is 32 rows here rather than the 64
-// rows a raw TT_SFPLOAD dest-row immediate counts.
-constexpr std::uint32_t dst_tile_size_sfpi = 32;
-
-// A shift amount is in range exactly when it has no bit set outside [0, 32), which covers the
-// negative amounts too. Testing the mask costs one SFPAND against a loop-invariant register,
-// where `shift < 0 || shift >= 32` costs an SFPSETCC/SFPIADD/SFPCOMPC triple.
-constexpr int shift_out_of_range_mask = ~31;
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
 inline void calculate_binary_left_shift(
@@ -44,28 +48,65 @@ inline void calculate_binary_left_shift(
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
-    constexpr InstrModLoadStore sfpload_instr_mod =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
+    constexpr InstrModLoadStore mod0 = shift_load_store_mode<INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT>;
+    const std::uint32_t offset0 = shift_tile_offset(dst_index_in0);
+    const std::uint32_t offset1 = shift_tile_offset(dst_index_in1);
+    const std::uint32_t offset2 = shift_tile_offset(dst_index_out);
 
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
+    constexpr std::uint32_t row_len = 7;
+    load_replay_buf<Exec>(0, row_len, [offset0, offset1, offset2] {
+        TT_SFPLOAD(shift_reg::value, mod0, ADDR_MOD_7, offset0);
+        TT_SFPLOAD(shift_reg::amount, mod0, ADDR_MOD_7, offset1);
 
         // A positive shift amount shifts left.
-        sfpi::vUInt result = sfpi::shft(sfpi::as<sfpi::vUInt>(a), shift, sfpi::ShiftMode::Logical);
+        TTI_SFPSHFT(0, shift_reg::amount, shift_reg::value, 0);
 
         // A shift amount outside [0, 32) produces 0.
-        v_if((shift & out_of_range) != 0) { result = 0; }
-        v_endif;
+        shift_amount_in_range_mask();
+        TTI_SFPAND(shift_reg::value, shift_reg::range, shift_reg::value, 1);  // value &= range
 
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
+        TT_SFPSTORE(shift_reg::value, mod0, ADDR_MOD_6, offset2);
+    });
+#pragma GCC unroll 8
+    for (int d = 1; d < ITERATIONS; d++) {
+        TTI_REPLAY(0, row_len, 0, 0);
+    }
+}
+
+// The row of the two right shifts that produce 0 for a shift amount outside [0, 32). SHIFT_MOD1 is 2 for the
+// arithmetic shift (Blackhole's SFPSHFT fills the vacated high bits from the sign bit in that mode, so a negative
+// operand needs no hand-rolled mask of 1's) and 0 for the logical one.
+template <int ITERATIONS, InstrModLoadStore MOD0, std::uint32_t SHIFT_MOD1>
+inline void calculate_zeroing_right_shift(
+    const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    const std::uint32_t offset0 = shift_tile_offset(dst_index_in0);
+    const std::uint32_t offset1 = shift_tile_offset(dst_index_in1);
+    const std::uint32_t offset2 = shift_tile_offset(dst_index_out);
+
+    constexpr std::uint32_t row_len = 8;
+    load_replay_buf<Exec>(0, row_len, [offset0, offset1, offset2] {
+        TT_SFPLOAD(shift_reg::value, MOD0, ADDR_MOD_7, offset0);
+        TT_SFPLOAD(shift_reg::amount, MOD0, ADDR_MOD_7, offset1);
+
+        // A shift amount outside [0, 32) produces 0, not the -1 an unbounded arithmetic shift of a negative
+        // operand would give. Zeroing the operand rather than the result keeps the single shift below correct for
+        // those lanes.
+        shift_amount_in_range_mask();
+        TTI_SFPAND(shift_reg::value, shift_reg::range, shift_reg::value, 1);  // value &= range
+
+        // A negative amount shifts right.
+        TTI_SFPIADD(
+            0,
+            p_sfpu::LCONST_0,
+            shift_reg::amount,
+            sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(0, shift_reg::amount, shift_reg::value, SHIFT_MOD1);
+
+        TT_SFPSTORE(shift_reg::value, MOD0, ADDR_MOD_6, offset2);
+    });
+#pragma GCC unroll 8
+    for (int d = 1; d < ITERATIONS; d++) {
+        TTI_REPLAY(0, row_len, 0, 0);
     }
 }
 
@@ -75,33 +116,10 @@ inline void calculate_binary_right_shift(
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
-    constexpr InstrModLoadStore sfpload_instr_mod =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
-
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vInt value = sfpi::as<sfpi::vInt>(a);
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
-
-        // A shift amount outside [0, 32) produces 0, not the -1 an unbounded arithmetic shift of a
-        // negative operand would give. Zeroing the operand rather than the result keeps the single
-        // shift below correct for those lanes and lets the negation happen in place.
-        v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif;
-
-        // Blackhole's SFPSHFT fills the vacated high bits from the sign bit in arithmetic mode, so
-        // a negative operand needs no hand-rolled mask of 1's. A negative amount shifts right.
-        sfpi::vInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Arithmetic);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
-    }
+    calculate_zeroing_right_shift<
+        ITERATIONS,
+        shift_load_store_mode<INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT>,
+        2 /* arithmetic */>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
@@ -110,32 +128,10 @@ inline void calculate_logical_right_shift(
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
-    constexpr InstrModLoadStore sfpload_instr_mod =
-        SIGN_MAGNITUDE_FORMAT ? InstrModLoadStore::INT32_2S_COMP : INSTRUCTION_MODE;
-    constexpr sfpi::DataLayout layout = shift_layout<sfpload_instr_mod>();
-    using vType = shift_vtype<layout>;
-
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
-
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        vType a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi].mode<layout>();
-        vType s = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi].mode<layout>();
-        sfpi::vUInt value = sfpi::as<sfpi::vUInt>(a);
-        sfpi::vInt shift = sfpi::as<sfpi::vInt>(s);
-
-        // A shift amount outside [0, 32) produces 0. Zeroing the operand rather than the result
-        // keeps the single shift below correct for those lanes and lets the negation happen in
-        // place.
-        v_if((shift & out_of_range) != 0) { value = 0; }
-        v_endif;
-
-        // A negative amount shifts right.
-        sfpi::vUInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Logical);
-
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = sfpi::as<vType>(result);
-        sfpi::dst_reg++;
-    }
+    calculate_zeroing_right_shift<
+        ITERATIONS,
+        shift_load_store_mode<INSTRUCTION_MODE, SIGN_MAGNITUDE_FORMAT>,
+        0 /* logical */>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore INSTRUCTION_MODE, bool SIGN_MAGNITUDE_FORMAT>
@@ -145,20 +141,34 @@ inline void calculate_clamped_logical_right_shift(
         INSTRUCTION_MODE == InstrModLoadStore::INT32,
         "Clamped logical right shift is only used for UInt32 operands in INT32 mode.");
 
-    const sfpi::vInt out_of_range = shift_out_of_range_mask;
+    const std::uint32_t offset0 = shift_tile_offset(dst_index_in0);
+    const std::uint32_t offset1 = shift_tile_offset(dst_index_in1);
+    const std::uint32_t offset2 = shift_tile_offset(dst_index_out);
 
+    constexpr std::uint32_t row_len = 9;
+    load_replay_buf<Exec>(0, row_len, [offset0, offset1, offset2] {
+        TT_SFPLOAD(shift_reg::value, InstrModLoadStore::INT32, ADDR_MOD_7, offset0);
+        TT_SFPLOAD(shift_reg::amount, InstrModLoadStore::INT32, ADDR_MOD_7, offset1);
+
+        // A shift amount outside [0, 32) shifts by 31. amount >> 5 (logical) is non-zero exactly for those.
+        TTI_SFPSHFT((-5) & 0xFFF, shift_reg::amount, shift_reg::range, 5);
+        TTI_SFPSETCC(0, shift_reg::range, 0, sfpi::SFPSETCC_MOD1_LREG_NE0);
+        TTI_SFPLOADI(shift_reg::amount, sfpi::SFPLOADI_MOD0_USHORT, 31);
+        TTI_SFPENCC(3, 0, 0, 10);
+
+        // A negative amount shifts right.
+        TTI_SFPIADD(
+            0,
+            p_sfpu::LCONST_0,
+            shift_reg::amount,
+            sfpi::SFPIADD_MOD1_ARG_2SCOMP_LREG_DST | sfpi::SFPIADD_MOD1_CC_NONE);
+        TTI_SFPSHFT(0, shift_reg::amount, shift_reg::value, 0);
+
+        TT_SFPSTORE(shift_reg::value, InstrModLoadStore::INT32, ADDR_MOD_6, offset2);
+    });
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vInt shift = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-        sfpi::vUInt value = sfpi::as<sfpi::vUInt>(a);
-
-        v_if((shift & out_of_range) != 0) { shift = 31; }
-        v_endif;
-
-        sfpi::vUInt result = sfpi::shft(value, -shift, sfpi::ShiftMode::Logical);
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = sfpi::as<sfpi::vInt>(result);
-        sfpi::dst_reg++;
+    for (int d = 1; d < ITERATIONS; d++) {
+        TTI_REPLAY(0, row_len, 0, 0);
     }
 }
 
