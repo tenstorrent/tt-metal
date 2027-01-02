@@ -33,9 +33,12 @@ are read, so routers along a cross-grid route do not report.
 ## Capture (metal)
 
 ```bash
-export TT_METAL_PROFILE_ROUTER_COUNTERS=on          # all ports, 16 VCs summed per port
-export TT_METAL_PROFILE_ROUTER_COUNTERS=0x30002     # both BH ports, VC 1 only
-export TT_METAL_PROFILE_ROUTER_COUNTERS=0x1030012   # both ports, VC 1 and VC 4 kept apart
+# on: all ports, 16 VCs summed per port
+# 0x30002: both BH ports, VC 1 only
+# 0x1030012: both ports, VC 1 and VC 4 kept apart
+python -m tracy -r -m --profiler-capture-router-counters=on "pytest path/to/test.py"
+# a program that runs without tracy
+TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILE_ROUTER_COUNTERS=on ./build/<your_app>
 ```
 
 - Mask bits: 0-15 VCs, 16-23 ports (Blackhole output ports 1 and 2; Quasar

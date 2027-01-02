@@ -60,9 +60,9 @@ Sources of truth on main (if a flag or name here disagrees, the files win):
 | Family | What it counts | Arches | Metal capture | LLK capture | Reference |
 |---|---|---|---|---|---|
 | Tensix banks | engine busy cycles, thread stalls and waits, L1 port requests and grants, per core | WH, BH, QSR (QSR: no L1 bank, one `l1_client` event per NEO) | `python -m tracy --profiler-capture-perf-counters=...` or `TT_METAL_PROFILE_PERF_COUNTERS` | `--perf --perf-counters`, `LLK_PERF_L1_MUX_GROUP` | [tensix](references/tensix.md) |
-| RISC-V PMC | cycles, instructions retired and two programmable events of one RISC-V core | BH, QSR | `TT_METAL_PROFILE_RISCV_PMC` (+ `_DM` on QSR) | `--perf-riscv-pmc` (TRISCs, per zone) | [riscv-pmc](references/riscv-pmc.md) |
-| NoC interface (NIU) | requests and data words the tile issued and served, atomics, per NoC | WH, BH, QSR | `TT_METAL_PROFILE_NOC_COUNTERS` | `--perf-noc-counters` (WH, BH) | [noc](references/noc.md) |
-| NoC router | packets per router port and virtual channel | BH; QSR with a warning | `TT_METAL_PROFILE_ROUTER_COUNTERS` | `--perf-router-counters` (BH) | [router](references/router.md) |
+| RISC-V PMC | cycles, instructions retired and two programmable events of one RISC-V core | BH, QSR | `python -m tracy --profiler-capture-riscv-pmc=...` (+ `--profiler-capture-riscv-pmc-dm=...` on QSR), or `TT_METAL_PROFILE_RISCV_PMC` (+ `_DM`) without tracy | `--perf-riscv-pmc` (TRISCs, per zone) | [riscv-pmc](references/riscv-pmc.md) |
+| NoC interface (NIU) | requests and data words the tile issued and served, atomics, per NoC | WH, BH, QSR | `python -m tracy --profiler-capture-noc-counters=...`, or `TT_METAL_PROFILE_NOC_COUNTERS` without tracy | `--perf-noc-counters` (WH, BH) | [noc](references/noc.md) |
+| NoC router | packets per router port and virtual channel | BH; QSR with a warning | `python -m tracy --profiler-capture-router-counters=...`, or `TT_METAL_PROFILE_ROUTER_COUNTERS` without tracy | `--perf-router-counters` (BH) | [router](references/router.md) |
 | NoC event trace | every NoC call a kernel issues; tt-npe turns it into link utilisation and congestion | needs tt-npe | `python -m tracy -r --collect-noc-traces` | none | [noc](references/noc.md) |
 | DRAM tile | data words each DRAM channel tile served, per program | WH, BH | `TT_METAL_PROFILE_DRAM_COUNTERS` (slow dispatch) | none | [dram](references/dram.md) |
 | Ethernet link | queue words, packets, resends, drops; firmware bytes, CRC, codewords, retrains | WH, BH | `TT_METAL_PROFILE_ETH_COUNTERS` | none | [ethernet](references/ethernet.md) |
@@ -80,9 +80,9 @@ Sources of truth on main (if a flag or name here disagrees, the files win):
 | Is L1 contended, and by which port? | Tensix L1 group, or `l1_client` on QSR | one group per run | L1 contention index, backpressure per port, NoC vs compute balance |
 | Is a core waiting on a CB or a barrier? | profiler zones | `DeviceZoneScopedN` around the wait; ops report CB columns | zone time; the Tensix counters cannot see it |
 | Is a TRISC held back by the Tensix? | RISC-V PMC | `0x10000000,0xA0000000` | `riscv_mem_stall_per_tti_push_ratio` (`MEM_STALL_ANY` per `MEM_INS_BUF_WRITE`), IPC |
-| How many NoC bytes did a core move, in how many requests? | NIU | `TT_METAL_PROFILE_NOC_COUNTERS=3` | `noc_bytes_in`, `noc_bytes_out`, bytes per request |
+| How many NoC bytes did a core move, in how many requests? | NIU | `--profiler-capture-noc-counters=3` | `noc_bytes_in`, `noc_bytes_out`, bytes per request |
 | How busy are the NoC links? | event trace + tt-npe | `--collect-noc-traces` | `NOC UTIL (%)`, `NPE CONG IMPACT (%)` |
-| Which port and channel did traffic leave on? | router | `TT_METAL_PROFILE_ROUTER_COUNTERS=on` | `router_out_count` per port |
+| Which port and channel did traffic leave on? | router | `--profiler-capture-router-counters=on` | `router_out_count` per port |
 | How many DRAM bytes did a program move? | DRAM tile | slow dispatch + `TT_METAL_PROFILE_DRAM_COUNTERS=1` | bytes per program and channel, over device time |
 | Is an Ethernet link moving data, dropping, retraining? | Ethernet | `TT_METAL_PROFILE_ETH_COUNTERS=1` | wire bytes, resends, drops, CRC, codewords |
 | Which op in a model is slow? | profiler | `python -m tracy -r -m "pytest ..."` | `DEVICE KERNEL DURATION` vs `PM IDEAL` |

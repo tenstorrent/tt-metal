@@ -52,8 +52,10 @@ Two related tools:
 ## Capture (metal)
 
 ```bash
-export TT_METAL_PROFILE_NOC_COUNTERS=3      # 1 master, 2 slave, 4 atomic; "on" = master + slave
-python -m tracy -r -m "pytest path/to/test.py"
+# 1 master, 2 slave, 4 atomic; "on" = master + slave
+python -m tracy -r -m --profiler-capture-noc-counters=3 "pytest path/to/test.py"
+# a program that runs without tracy
+TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILE_NOC_COUNTERS=3 ./build/<your_app>
 ```
 
 - Values above 7 are refused. The option turns the device profiler on. The mask

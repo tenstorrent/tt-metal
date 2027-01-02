@@ -187,10 +187,6 @@ def apply_counter_captures(options):
     if conflict is not None:
         names = ", ".join(c.option for c in requested)
         raise ValueError(f"{names} cannot be combined with {conflict}")
-    # The inner --no-capture-tool run inherits what the outer one checked.
-    if options.noCapture and all(os.environ.get(c.env_var) == text for c, text in requested.items()):
-        return
-
     for capture in COUNTER_CAPTURES:
         os.environ.pop(capture.env_var, None)  # the option's value replaces it, and architecture detection runs without
     arch = None if list(requested) == [NOC_COUNTERS] else detect_device_arch()

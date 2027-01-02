@@ -114,6 +114,14 @@ def test_option_that_cannot_apply_stops_before_the_workload(run_tracy, capsys, a
     assert message in " ".join(capsys.readouterr().err.split())
 
 
+def test_matching_variable_does_not_skip_the_checks(run_tracy, capsys):
+    """A direct --no-capture-tool run is checked as well, also when the variable already holds the option's value."""
+    with pytest.raises(SystemExit) as stop:  # allow-pytest.raises
+        run_tracy("wormhole_b0", "--no-capture-tool", f"{NOC}=0", env={"TT_METAL_PROFILE_NOC_COUNTERS": "0"})
+    assert stop.value.code == 2
+    assert f"{NOC}=0: expected on or a mask" in " ".join(capsys.readouterr().err.split())
+
+
 @pytest.mark.parametrize("env_var", ["TT_METAL_STREAMING_PROFILER", "TT_METAL_TRACE_PROFILER"])
 def test_profiler_chosen_by_environment_is_refused_too(run_tracy, capsys, env_var):
     with pytest.raises(SystemExit):  # allow-pytest.raises

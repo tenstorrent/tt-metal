@@ -64,7 +64,7 @@ LLK level:
 
 ## 4. NoC and DRAM bandwidth
 
-- NoC per core: `TT_METAL_PROFILE_NOC_COUNTERS=3`; `noc_bytes_in` and
+- NoC per core: `--profiler-capture-noc-counters=3`; `noc_bytes_in` and
   `noc_bytes_out` per launch in `noc_counters_report.csv`; divide by the
   launch device time for bytes per second ([noc.md](noc.md)).
 - NoC per op: `--collect-noc-traces`, then `NOC UTIL (%)`,
