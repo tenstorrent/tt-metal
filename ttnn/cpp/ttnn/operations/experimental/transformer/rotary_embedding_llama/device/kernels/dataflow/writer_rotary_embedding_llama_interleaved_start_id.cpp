@@ -52,18 +52,33 @@ void kernel_main() {
     }
 #endif
 
+    // Rotated rows (Wt tiles each) leave block_rows at a time under one write barrier.
+#ifdef ROWS_PER_BLOCK
+    constexpr uint32_t block_rows = ROWS_PER_BLOCK;
+#else
+    constexpr uint32_t block_rows = 1;
+#endif
+    const uint32_t rotary_seq_t_end = seq_t_end < rotary_Ht ? seq_t_end : rotary_Ht;
+    const uint32_t my_rotary_seq_tiles = seq_t_start < rotary_seq_t_end ? rotary_seq_t_end - seq_t_start : 0;
+    const uint32_t total_rows = (head_end - head_start) * my_rotary_seq_tiles;
+
     for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
+        uint32_t row = 0;
+        uint32_t block_size = 0;
+        uint32_t block_left = 0;
+        CoreLocalMem<volatile uint32_t> out_read = zero_stage.local_mem();
         for (uint32_t head_num = head_start; head_num < head_end; ++head_num) {
             for (uint32_t seq_tile = seq_t_start; seq_tile < seq_t_end; ++seq_tile) {
                 uint32_t output_curr_idx = batch_id * n_heads * Ht * Wt + head_num * Ht * Wt + seq_tile * Wt;
                 const bool write_rotary_output = seq_tile < rotary_Ht;
-                if (write_rotary_output) {
-                    dfb_out.wait_front(Wt);
+                if (write_rotary_output && block_left == 0) {
+                    block_size = total_rows - row < block_rows ? total_rows - row : block_rows;
+                    block_left = block_size;
+                    dfb_out.wait_front(block_size * Wt);
+                    out_read = CoreLocalMem<volatile uint32_t>(dfb_out.get_read_ptr());
                 }
 
-                CoreLocalMem<volatile uint32_t> l1_read = write_rotary_output
-                                                              ? CoreLocalMem<volatile uint32_t>(dfb_out.get_read_ptr())
-                                                              : zero_stage.local_mem();
+                CoreLocalMem<volatile uint32_t> l1_read = write_rotary_output ? out_read : zero_stage.local_mem();
                 const uint32_t l1_read_stride = write_rotary_output ? tile_bytes : zero_tile_bytes;
                 const uint32_t write_bytes = write_rotary_output ? tile_bytes : zero_tile_bytes;
                 for (uint32_t j = 0; j < Wt; j++) {
@@ -71,10 +86,16 @@ void kernel_main() {
                     l1_read += l1_read_stride / sizeof(uint32_t);
                     output_curr_idx++;
                 }
-                noc.async_write_barrier();
 
-                if (write_rotary_output) {
-                    dfb_out.pop_front(Wt);
+                if (!write_rotary_output) {
+                    noc.async_write_barrier();
+                    continue;
+                }
+                out_read = l1_read;
+                ++row;
+                if (--block_left == 0) {
+                    noc.async_write_barrier();
+                    dfb_out.pop_front(block_size * Wt);
                 }
             }
         }

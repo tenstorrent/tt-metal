@@ -31,6 +31,7 @@ void kernel_main() {
 
     constexpr auto Wt = get_arg(args::Wt);
     constexpr auto Ht = get_arg(args::Ht);  // How many rows (tiles) in n_heads dimension
+#ifndef ARCH_QUASAR
     constexpr auto bulk_block_input = [](auto dfb_id) {
         return ckl::input(
             dfb_id,
@@ -50,19 +51,24 @@ void kernel_main() {
     constexpr auto bulk_output = [](auto dfb_id) {
         return ckl::output(dfb_id, ckl::ReservePolicy::None, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled);
     };
+#endif
 
     DataflowBuffer in_dfb_obj(dfb::input);
     DataflowBuffer cos_dfb_obj(dfb::cos);
     DataflowBuffer sin_dfb_obj(dfb::sin);
     DataflowBuffer trans_mat_dfb_obj(dfb::trans_mat);
     DataflowBuffer rotated_in_interm_dfb_obj(dfb::rotated_interm);
+#ifndef ARCH_QUASAR
     DataflowBuffer cos_interm_dfb_obj(dfb::cos_interm);
     DataflowBuffer sin_interm_dfb_obj(dfb::sin_interm);
+#endif
     DataflowBuffer out_dfb_obj(dfb::out);
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::input, dfb::trans_mat, dfb::out);
+#ifndef ARCH_QUASAR  // Quasar re-inits each pass below (its inits bake in the operand buffers)
     matmul_init(dfb::input, dfb::trans_mat);
     compute_kernel_hw_startup(dfb::rotated_interm, dfb::sin, dfb::sin_interm);  // General Init for all binary ops
+#endif
 
     // Get the trans_mat. The resident/borrowed shard is already in L1; this kernel advances the DFB
     // (reserve_back/push_back) to signal it available, then consumes it. On Quasar a push with no
@@ -86,11 +92,17 @@ void kernel_main() {
 #endif
     sin_dfb_obj.push_back(Wt);
     cos_dfb_obj.push_back(Wt);
+#ifdef ARCH_QUASAR
+    sin_dfb_obj.wait_front(Wt);
+    cos_dfb_obj.wait_front(Wt);
+#endif
 
     for (uint32_t ht = 0; ht < Ht; ht++) {  // Over n_heads_t dimension
         rotated_in_interm_dfb_obj.reserve_back(Wt);
+#ifndef ARCH_QUASAR
         sin_interm_dfb_obj.reserve_back(Wt);
         cos_interm_dfb_obj.reserve_back(Wt);
+#endif
         out_dfb_obj.reserve_back(Wt);
 
         // Get the input (resident shard; see the dummy_pack note above).
@@ -107,7 +119,7 @@ void kernel_main() {
         matmul_init(dfb::input, dfb::trans_mat);
 #ifdef ARCH_QUASAR
         // Quasar: the packer BFD must be programmed for the exact output DFB before pack_tile (quirk #1,
-        // re-init per DFB-id change). The last pack config was the binary-phase hw_startup (dfb::sin_interm),
+        // re-init per DFB-id change). The last pack config was dfb::out (hw_startup or the previous row),
         // so retarget it to rotated_interm here or pack_tile trips the pack re-init guard (llk_pack_tile_api.h).
         pack_init(dfb::rotated_interm);
 #endif
@@ -118,13 +130,29 @@ void kernel_main() {
         }
         REL();
         rotated_in_interm_dfb_obj.push_back(Wt);
-        mul_bcast_rows_init(dfb::rotated_interm, dfb::sin);
 #ifdef ARCH_QUASAR
-        // Quasar (quirk #1, re-init per DFB-id change): this InitReconfigOwner::Caller chain emits no setup,
-        // so the caller owns the pack BFD. The packer was last programmed for rotated_interm (pack_init above),
-        // so retarget it to sin_interm or the chain's PackTile trips the pack re-init guard (llk_pack_tile_api.h).
-        pack_init(dfb::sin_interm);
-#endif
+        // Quasar: out = x * cos + rotated * sin in one DST acquire: a row-broadcast multiply, then a row-broadcast
+        // multiply that accumulates into DST, so neither product goes through an intermediate buffer.
+        rotated_in_interm_dfb_obj.wait_front(Wt);
+        mul_bcast_rows_init(dfb::input, dfb::cos);
+        pack_init(dfb::out);
+        ACQ();
+        for (uint32_t j = 0; j < Wt; ++j) {
+            mul_tiles_bcast_rows(dfb::input, dfb::cos, j, j, j);
+        }
+        mul_bcast_rows_init(dfb::rotated_interm, dfb::sin, true /*acc_to_dest*/);
+        for (uint32_t j = 0; j < Wt; ++j) {
+            mul_tiles_bcast_rows(dfb::rotated_interm, dfb::sin, j, j, j);
+        }
+        for (uint32_t j = 0; j < Wt; ++j) {
+            pack_tile(j, dfb::out, j);
+        }
+        REL();
+        rotated_in_interm_dfb_obj.pop_front(Wt);
+        in_dfb_obj.pop_front(Wt);
+        out_dfb_obj.push_back(Wt);
+#else
+        mul_bcast_rows_init(dfb::rotated_interm, dfb::sin);
         // sin_interim = rotated * sin
         ckl::eltwise_chain<ckl::InitReconfigOwner::Caller>(
             ckl::IterationShape::tiles(Wt).block_size(/*block_size=*/Wt),
@@ -134,14 +162,6 @@ void kernel_main() {
                 ckl::input(held_block_input(dfb::sin), ckl::BroadcastDim::Row)>{rotated_in_interm_dfb_obj, sin_dfb_obj},
             ckl::PackTile<bulk_output(dfb::sin_interm)>{sin_interm_dfb_obj});
 
-#ifdef ARCH_QUASAR
-        // Quasar (quirk #1): another InitReconfigOwner::Caller chain, but with DIFFERENT operands (input, cos)
-        // than the sin chain (rotated_interm, sin). WH/BH reuse the one op-level init above (operands are just
-        // execute args); Quasar bakes the operand BFDs into the init, so re-init BOTH the unpack side (input,
-        // cos -> llk_unpack_AB_api.h reinit guard) and the pack side (cos_interm) for this chain.
-        mul_bcast_rows_init(dfb::input, dfb::cos);
-        pack_init(dfb::cos_interm);
-#endif
         // cos_interim = x * cos
         ckl::eltwise_chain<ckl::InitReconfigOwner::Caller>(
             ckl::IterationShape::tiles(Wt).block_size(/*block_size=*/Wt),
@@ -156,18 +176,13 @@ void kernel_main() {
                 ckl::input(held_block_input(dfb::cos), ckl::BroadcastDim::Row)>{in_dfb_obj, cos_dfb_obj},
             ckl::PackTile<bulk_output(dfb::cos_interm)>{cos_interm_dfb_obj});
 
-#ifdef ARCH_QUASAR
-        // Quasar (quirk #1): ckl::add uses the default InitReconfigOwner::Chain, so it re-inits the UNPACK
-        // side (add_init for cos_interm/sin_interm) itself -- but the chain does reconfig, not pack_init,
-        // so it does NOT re-program the pack BFD. Retarget the packer to `out` before its PackTile.
-        pack_init(dfb::out);
-#endif
         // out = cos_interim + sin_interim
         ckl::add<bulk_block_input(dfb::cos_interm), bulk_block_input(dfb::sin_interm), bulk_output(dfb::out)>(
             ckl::IterationShape::tiles(Wt).block_size(/*block_size=*/Wt),
             cos_interm_dfb_obj,
             sin_interm_dfb_obj,
             out_dfb_obj);
+#endif
         // The output is the borrowed output shard and this kernel is its only producer and consumer (self-loop):
         // pop each block once it is written so the buffer is left balanced. dummy_unpack orders the pop after
         // the wait on Quasar (nothing unpacks this buffer).

@@ -17,6 +17,10 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 
+#if defined(ROWS_PER_BLOCK) && ROW_MAJOR_OUTPUT
+#error "the ROWS_PER_BLOCK path does not untilize"
+#endif
+
 namespace ckl = compute_kernel_lib;
 
 ALWI void ACQ() {
@@ -43,14 +47,17 @@ void kernel_main() {
     constexpr auto sin_dfb = dfb::sin;
     constexpr auto trans_mat_dfb = dfb::trans_mat;
 
+#ifndef ROWS_PER_BLOCK
     constexpr auto rotated_in_interm_dfb = dfb::rotated_interm;
     constexpr auto cos_interm_dfb = dfb::cos_interm;
     constexpr auto sin_interm_dfb = dfb::sin_interm;
+#endif
     constexpr auto out_dfb = dfb::out;
     constexpr auto Wt = get_arg(args::Wt);
     // Indexed RoPE supplies a per-core runtime head count; other callers keep a compile-time count.
     const auto n_heads = get_arg(args::n_heads);
     constexpr auto rotary_Ht = get_arg(args::rotary_Ht);
+#ifndef ROWS_PER_BLOCK
     constexpr auto bulk_block_input = [](auto dfb_id) {
         return ckl::input(
             dfb_id,
@@ -71,14 +78,17 @@ void kernel_main() {
             ckl::DataFormatReconfig::Disabled,
             RELOAD_IMPL == 0 ? ckl::TileAddressing::Offset : ckl::TileAddressing::Direct);
     };
+#endif
 
     DataflowBuffer in_dfb_obj(in_dfb);
     DataflowBuffer cos_dfb_obj(cos_dfb);
     DataflowBuffer sin_dfb_obj(sin_dfb);
     DataflowBuffer trans_mat_dfb_obj(trans_mat_dfb);
+#ifndef ROWS_PER_BLOCK
     DataflowBuffer rotated_in_interm_dfb_obj(rotated_in_interm_dfb);
     DataflowBuffer cos_interm_dfb_obj(cos_interm_dfb);
     DataflowBuffer sin_interm_dfb_obj(sin_interm_dfb);
+#endif
     DataflowBuffer out_dfb_obj(out_dfb);
 #if ROW_MAJOR_OUTPUT
     // Row-major output (indexed RoPE with a concat prefix): each tile row leaves as one untilized block of the
@@ -97,13 +107,80 @@ void kernel_main() {
     const uint32_t my_cos_sin_tiles = my_rotary_seq_tiles * Wt;
 
     compute_kernel_hw_startup<SrcOrder::Reverse>(in_dfb, trans_mat_dfb, out_dfb);
+#ifndef ROWS_PER_BLOCK
     // Start from the state at the end of each iteration so same-format reconfigurations compile out.
     // TODO(#52395): compute_kernel_hw_startup is a call-once API and should be the kernel's first Tensix-engine call,
     // but here it follows another engine op (init_sfpu / a prior startup); see the issue.
     compute_kernel_hw_startup(cos_interm_dfb, sin_interm_dfb, out_dfb);
+#endif
 
     // Get the trans_mat
     trans_mat_dfb_obj.wait_front(onetile);
+
+#ifdef ROWS_PER_BLOCK
+    // Quasar: out = (x @ trans_mat) * sin + x * cos for ROWS_PER_BLOCK rows per DST acquire, one pack; rows run
+    // head-major like the reader.
+    static_assert(RELOAD_IMPL == 0 || ROWS_PER_BLOCK == 1, "the reload path's cos/sin buffers hold one block of rows");
+    pack_init(out_dfb);
+    for (uint32_t batch_id = batch_start; batch_id < batch_end; ++batch_id) {
+#if RELOAD_IMPL == 0
+        if (my_cos_sin_tiles > 0) {
+            sin_dfb_obj.wait_front(my_cos_sin_tiles);
+            cos_dfb_obj.wait_front(my_cos_sin_tiles);
+        }
+#endif
+        const uint32_t total_rows = n_heads * my_rotary_seq_tiles;
+        uint32_t seq_row = 0;  // sequence tile (from seq_t_start) of the block's first row
+        for (uint32_t row = 0; row < total_rows; row += ROWS_PER_BLOCK) {
+            const uint32_t n_rows = total_rows - row < ROWS_PER_BLOCK ? total_rows - row : ROWS_PER_BLOCK;
+            const uint32_t n_tiles = n_rows * Wt;
+            in_dfb_obj.wait_front(n_tiles);
+#if RELOAD_IMPL == 1
+            sin_dfb_obj.wait_front(n_tiles);
+            cos_dfb_obj.wait_front(n_tiles);
+#endif
+            out_dfb_obj.reserve_back(n_tiles);
+            matmul_init(in_dfb, trans_mat_dfb);
+            ACQ();
+            for (uint32_t t = 0; t < n_tiles; ++t) {
+                matmul_tiles(in_dfb, trans_mat_dfb, t, 0 /*in1_tile_index*/, t);
+            }
+            mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(sin_dfb);
+            for (uint32_t i = 0, s = seq_row; i < n_rows; ++i) {
+                const uint32_t sin_cos_tile = RELOAD_IMPL == 1 ? 0 : s * Wt;
+                for (uint32_t j = 0; j < Wt; ++j) {
+                    mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(
+                        sin_dfb, sin_cos_tile + j, i * Wt + j);
+                }
+                s = s + 1 == my_rotary_seq_tiles ? 0 : s + 1;
+            }
+            mul_init(in_dfb, cos_dfb, true /*acc_to_dest*/);
+            for (uint32_t i = 0; i < n_rows; ++i) {
+                const uint32_t sin_cos_tile = RELOAD_IMPL == 1 ? 0 : seq_row * Wt;
+                for (uint32_t j = 0; j < Wt; ++j) {
+                    mul_tiles(in_dfb, cos_dfb, i * Wt + j, sin_cos_tile + j, i * Wt + j);
+                }
+                seq_row = seq_row + 1 == my_rotary_seq_tiles ? 0 : seq_row + 1;
+            }
+            for (uint32_t t = 0; t < n_tiles; ++t) {
+                pack_tile(t, out_dfb, t);
+            }
+            REL();
+            out_dfb_obj.push_back(n_tiles);
+            in_dfb_obj.pop_front(n_tiles);
+#if RELOAD_IMPL == 1
+            sin_dfb_obj.pop_front(n_tiles);
+            cos_dfb_obj.pop_front(n_tiles);
+#endif
+        }
+#if RELOAD_IMPL == 0
+        if (my_cos_sin_tiles > 0) {
+            sin_dfb_obj.pop_front(my_cos_sin_tiles);
+            cos_dfb_obj.pop_front(my_cos_sin_tiles);
+        }
+#endif
+    }
+#else
 
     uint32_t in0_index = 0;
     uint32_t in1_index = 0;
@@ -235,6 +312,8 @@ void kernel_main() {
         }
 #endif
     }
+
+#endif
 
     // Done with the transformation matrix, so remove from CB
     trans_mat_dfb_obj.pop_front(onetile);
