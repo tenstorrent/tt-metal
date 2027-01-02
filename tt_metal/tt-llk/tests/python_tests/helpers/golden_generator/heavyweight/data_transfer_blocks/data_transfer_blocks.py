@@ -193,8 +193,12 @@ class DataTransferBlocks:
         edge_mask: Optional[PackEdgeMask] = None,
         stoch_rnd: StochasticRounding = StochasticRounding.No,
         geometry: Geometry = Geometry(),
+        l1_acc_onto: Optional[L1Buffer] = None,
     ) -> bytearray:
-        """Pack Dest into L1, the T2 half mirroring :meth:`l1_to_srcA`."""
+        """Pack Dest into L1, the T2 half mirroring :meth:`l1_to_srcA`.
+
+        `l1_acc_onto` is what L1 already holds, for L1 accumulation.
+        """
         return self.arch.pack.dest_to_l1(
             dest_values,
             l1_format,
@@ -204,6 +208,7 @@ class DataTransferBlocks:
             edge_mask=edge_mask,
             stoch_rnd=stoch_rnd,
             geometry=geometry,
+            l1_acc_onto=l1_acc_onto,
         )
 
     # ------------------------------------------------------------------

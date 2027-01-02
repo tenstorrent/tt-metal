@@ -110,7 +110,7 @@ form two rows and fewer form one.
 | `src_to_dest(values, dest_format, current=None, *, mov=False)` | Where a math result lands. |
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
-| `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, geometry=Geometry())` | The T2 pack, mirroring `l1_to_srcA`. |
+| `dest_to_l1(dest_values, l1_format, dest_format, *, relu_type, relu_threshold, edge_mask, stoch_rnd, geometry=Geometry(), l1_acc_onto=None)` | The T2 pack, mirroring `l1_to_srcA`. With `l1_acc_onto`, the L1 already there, each packed datum is added onto it. See [L1 accumulation](#l1-accumulation). |
 | `pack_to_l1` and `unpack_from_l1` | L1 access, format-checked against the architecture. |
 | `supports(l1_format)` and `supported_dest_formats` | What this architecture can read, and what it can hold in Dest. |
 | `chip_architecture` | Which chip these blocks model. The operations layer passes it to the harness's `effective_dest_acc` so the promotion follows the golden's architecture rather than the one the session targets. |
@@ -853,6 +853,15 @@ Dest → ReLU → round → edge mask → format convert → L1
 Rounding sits between ReLU and the mask in hardware, but the mask *replaces* a
 datum outright, so masking before the format conversion gives the same bytes.
 Two of the three are exactly modellable.
+
+### L1 accumulation
+
+With L1 accumulation on, the packer reads the datum L1 holds and writes back
+the sum. The new datum is converted to the L1 format first, as a plain pack
+would leave it, the two are added exactly, and the sum is rounded to nearest
+even in the L1 format. An integer sum saturates. On Quasar this is bit exact
+against all 144 variants of `test_pack_l1_acc_quasar`, which include a 32-bit
+Dest packed to Float16_b, where converting first changes the answer.
 
 ## `apply_relu(values, relu_type, threshold, threshold_format)`
 
