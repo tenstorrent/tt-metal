@@ -41,6 +41,7 @@ void kernel_main() {
     constexpr auto final_indices_stick_size = get_arg(args::final_indices_stick_size);
     // The host also supplies out_stick_size; this kernel does not read it.
     constexpr auto core_id = get_arg(args::core_id);
+    constexpr auto rand_digit_offset = get_arg(args::rand_digit_offset);
     constexpr auto ids_per_batch = get_arg(args::ids_per_batch);
     constexpr auto num_cores = get_arg(args::num_cores);
     // Local sort-index width must match the index buffer format / fp32 dest accumulation chosen by
@@ -127,9 +128,11 @@ void kernel_main() {
     // exact in FP32. This core has no FPU, and int/float conversions pull extra soft-float routines
     // into the kernel, which measurably slowed decode at W=256. A draw of exactly 256 (rand_tile's
     // range is inclusive) is clamped so it cannot carry into the next digit.
-    constexpr uint32_t RAND_DIGIT_0 = 0;
-    constexpr uint32_t RAND_DIGIT_1 = 1;
-    constexpr uint32_t RAND_DIGIT_2 = 2;
+    // With a seed on Wormhole and Blackhole, every core draws the same keyed tile, whose elements are independent, and each user
+    // reads its own three of them (rand_digit_offset = 3 * core_id) so that users draw independently.
+    constexpr uint32_t RAND_DIGIT_0 = rand_digit_offset;
+    constexpr uint32_t RAND_DIGIT_1 = rand_digit_offset + 1;
+    constexpr uint32_t RAND_DIGIT_2 = rand_digit_offset + 2;
     constexpr float RAND_DIGIT_MAX = 255.0f;
     constexpr float RAND_DIGIT_BASE = 256.0f;
     constexpr float RAND_GRID_SCALE = 1.0f / 16777216.0f;  // 2^-24

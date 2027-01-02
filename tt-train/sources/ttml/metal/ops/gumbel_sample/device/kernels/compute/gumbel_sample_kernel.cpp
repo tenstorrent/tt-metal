@@ -6,7 +6,7 @@
 //
 //     score = logits * (1 / temperature) + (-log(-log(U)))  [ - padding_mask ]
 //
-// rand_tile draws the uniforms, one SFPI sweep (gumbel_sfpu.h) fuses the rest, and the score tile
+// rand_keyed_tile draws the uniforms, one SFPI sweep (gumbel_sfpu.h) fuses the rest, and the score tile
 // goes straight to the writer's running argmax -- nothing [B, 1, tokens, V]-sized touches DRAM.
 
 #include <cstdint>
@@ -44,7 +44,7 @@ constexpr bool do_gumbel_noise = get_compile_time_arg_val(3) != 0;
 // -log(-log(U)) catastrophically), so a half-sync acquire window holds four fp32 tiles. Paths that
 // pair each score with an operand tile (noise: logits; greedy+mask: mask) batch two scores in
 // slots 0..1 with operands in 2..3; pure greedy uses all four slots as scores. Batching lets one
-// gumbel_score_tile_init cover the whole batch after its rand_tile draws (rand clobbers the const
+// gumbel_score_tile_init cover the whole batch after its rand_keyed_tile draws (rand clobbers the const
 // LREGs the score pass reads).
 constexpr bool use_operand_slots = do_gumbel_noise || do_logits_mask;
 constexpr uint32_t dst_batch = use_operand_slots ? 2U : 4U;
@@ -58,16 +58,12 @@ void kernel_main() {
     const uint32_t rand_from_bits = get_arg_val<uint32_t>(rt_idx++);
     const uint32_t rand_scale_bits = get_arg_val<uint32_t>(rt_idx++);
     const uint32_t inv_temperature_bits = get_arg_val<uint32_t>(rt_idx++);
-    const uint32_t rand_stream_id = get_arg_val<uint32_t>(rt_idx++);
+    // Global index of this core's first tile on this device's stream: tile t of the core draws the noise of key
+    // (seed, first_tile + t), so the noise depends on the seed and the tile's position, not on the work split.
+    const uint32_t first_tile = get_arg_val<uint32_t>(rt_idx++);
 
     compute_kernel_hw_startup(cb_logits, cb_scores);
     copy_init(cb_logits);
-
-    // One init per core: the LFSR advances monotonically across all rand_tile calls, and the
-    // (device, core) stream id keeps streams reproducible yet disjoint across cores and devices.
-    if constexpr (do_gumbel_noise) {
-        rand_tile_init(seed, rand_stream_id);
-    }
 
     // Reader, compute and writer derive `current` identically and stay in lockstep.
     for (uint32_t t = 0U; t < num_tiles; t += block_size) {
@@ -87,10 +83,12 @@ void kernel_main() {
                 tile_regs_acquire();
 
                 if constexpr (do_gumbel_noise) {
-                    // Pass 1: uniform draws, all up front and in tile order -- rand_tile owns the
-                    // mutable LREGs and a replay row, so nothing may interleave with it.
+                    // The previous batch's SFPU inits ran since the last draw.
+                    rand_keyed_tile_init();
+                    // Pass 1: uniform draws, all up front -- rand_keyed_tile owns the mutable LREGs and
+                    // replay slots, so nothing may interleave with it.
                     for (uint32_t i = 0U; i < batch; ++i) {
-                        rand_tile(score_base + i, rand_from_bits, rand_scale_bits);
+                        rand_keyed_tile(score_base + i, seed, first_tile + t + k + i, rand_from_bits, rand_scale_bits);
                     }
 
                     copy_init(cb_logits);
@@ -99,8 +97,8 @@ void kernel_main() {
                     }
 
                     // Pass 2: score = logits * (1/T) + (-log(-log(U))). The scaling applies to the
-                    // LOGITS, never the noise. The init must run after the batch's LAST rand_tile:
-                    // rand reprograms the const LREGs holding the log constants.
+                    // LOGITS, never the noise. The init must run after the batch's LAST rand_keyed_tile:
+                    // it reprograms the const LREGs holding the log constants.
                     gumbel_score_tile_init();
                     // The offset template arg is unsigned; a reversed layout would wrap out of bounds.
                     static_assert(operand_base > score_base, "logits tiles must sit above the noise tiles in DST");
