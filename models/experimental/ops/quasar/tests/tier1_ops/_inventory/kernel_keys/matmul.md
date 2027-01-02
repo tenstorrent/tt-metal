@@ -2,7 +2,7 @@
 
 Code: `matmul.py` (`OPS`, `kernel_key(record)`, `shrink(record, two_node=False)`; self-check: `python3 matmul.py`).
 Paths below are relative to `ttnn/cpp/ttnn/operations/`. Device model: Quasar tt-sim, 8x4 compute grid,
-**2 DRAM banks** (`tt_metal/soc_descriptors/quasar_32_arch.yaml`), L1 large enough that the auto picker's
+DRAM shards on **2 of the 4 DRAM banks** (`tt_metal/soc_descriptors/quasar_32_arch.yaml`), L1 large enough that the auto picker's
 per-core factor is always 16.
 
 Ops: `ttnn.matmul`, `ttnn.linear`, `ttnn.experimental.quasar.matmul`, `ttnn.experimental.quasar.linear`,

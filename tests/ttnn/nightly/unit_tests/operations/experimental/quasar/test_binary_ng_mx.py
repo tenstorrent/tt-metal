@@ -159,7 +159,7 @@ def _l1_height(shard_shape, cores):
 _MEMORY = {
     "dram": lambda device: ttnn.DRAM_MEMORY_CONFIG,
     "l1": lambda device: ttnn.L1_MEMORY_CONFIG,
-    # Two DRAM shards of 512 tiles, one per DRAM bank of the simulator.
+    # Two DRAM shards of 512 tiles, on the first two DRAM banks.
     "dram_width": lambda device: _dram_width(device, [32 * 32, 16 * 32]),
     # Shards of 33 tiles on two cores: 32 borrowed, and 1 through the tail rings. The second shard holds 32 real tiles.
     "l1_height_33": lambda device: _l1_height([33 * 32, 32], (0, 0, 0, 1)),

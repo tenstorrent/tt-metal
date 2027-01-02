@@ -11,6 +11,7 @@
 #include <tt_stl/assert.hpp>
 #include "tt_metal/impl/device/device_impl.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/context/metal_env_impl.hpp"
 
 namespace tt::tt_metal::experimental::Device {
 
@@ -119,6 +120,27 @@ CoreCoord worker_core_from_logical_core(
         "local devices.",
         mesh_coord);
     return mesh_device_impl.get_device(mesh_coord)->worker_core_from_logical_core(logical_core);
+}
+
+uint32_t num_dram_bank_endpoints(const distributed::MeshDevice& mesh_device) {
+    const auto& mesh_device_impl = mesh_device.impl();
+    const auto local_devices = mesh_device_impl.get_devices();
+    TT_FATAL(!local_devices.empty(), "num_dram_bank_endpoints: this mesh has no local devices.");
+    const auto& cluster = mesh_device_impl.metal_env().get_cluster();
+    const auto endpoints = [&](const IDevice* device) -> uint32_t {
+        return cluster.get_soc_desc(device->id()).get_dram_compute_grid_size().y;
+    };
+    const uint32_t num_endpoints = endpoints(local_devices.front());
+    for (const auto* device : local_devices) {
+        TT_FATAL(
+            endpoints(device) == num_endpoints,
+            "num_dram_bank_endpoints: device {} has {} endpoints per DRAM bank, device {} has {}.",
+            device->id(),
+            endpoints(device),
+            local_devices.front()->id(),
+            num_endpoints);
+    }
+    return num_endpoints;
 }
 
 }  // namespace tt::tt_metal::experimental::Device

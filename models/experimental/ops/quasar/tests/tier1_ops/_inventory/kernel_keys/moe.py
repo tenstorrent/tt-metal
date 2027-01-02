@@ -102,7 +102,7 @@ QUASAR_STATUS = {
     ),
     "ttnn.experimental.topk_router_gpt": (
         "Metal 2.0 host, but needs >= 8 DRAM-bank-aligned worker cores (topk_router_gpt_program_factory.cpp:99-106); "
-        "Quasar (tt-sim soc quasar_32_arch.yaml) has 2 DRAM channels -> TT_FATAL"
+        "Quasar (tt-sim soc quasar_32_arch.yaml) has 4 DRAM channels -> TT_FATAL"
     ),
     "ttnn.moe_routing_remap": _GEN1,
     "ttnn.dram_prefetcher": (
@@ -639,7 +639,7 @@ def _shrink_upkv(r):
     sc[-2] = 64
     _reshape(cache, sc)
     if _sharded(cache) and cache["mem"].get("shard"):
-        cache["mem"]["shard"]["grid"] = [[0, 0, 1, 0]]  # 2 DRAM banks (Quasar tt-sim has 2 DRAM channels)
+        cache["mem"]["shard"]["grid"] = [[0, 0, 1, 0]]  # 2 of Quasar tt-sim's 4 DRAM banks
     _set_single_mesh(r)
     _note(
         r,
