@@ -1418,6 +1418,12 @@ static Conv2dWeightsBiasPrepConfig setup_conv_prep_config(
         );
     }
 
+    if (is_dram_conv && !mm_conv) {
+        // Input slices reach the conv in row-major layout whatever the layout of the full input, and the input channel
+        // alignment, hence the weight block height, depends on that layout.
+        input_layout = Layout::ROW_MAJOR;
+    }
+
     auto opt_conv_op_block_config = get_opt_block_config(
         mm_conv,
         in_channels,
