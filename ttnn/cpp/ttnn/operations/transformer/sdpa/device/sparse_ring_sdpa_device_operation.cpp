@@ -232,9 +232,16 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         !args.scale.has_value() || (std::isfinite(*args.scale) && *args.scale > 0.0f),
         "SparseRingSDPA: scale must be finite and positive, got {}",
         args.scale.value_or(0.0f));
-    TT_FATAL(
-        !get_fp32_dest_acc_en(args.compute_kernel_config),
-        "SparseRingSDPA requires streaming compute; set fp32_dest_acc_en=false");
+    const bool fp32_dest_acc_en = get_fp32_dest_acc_en(args.compute_kernel_config);
+    if (fp32_dest_acc_en) {
+        TT_FATAL(
+            input_tensor_q.device()->arch() == tt::ARCH::BLACKHOLE,
+            "SparseRingSDPA supports fp32_dest_acc_en on Blackhole only");
+        // The fast exponential's range trick needs a 16-bit DEST.
+        TT_FATAL(
+            !args.program_config.exp_approx_mode.value_or(false),
+            "SparseRingSDPA with fp32_dest_acc_en uses the accurate exponential: leave exp_approx_mode unset or False");
+    }
     const uint32_t factor = args.mask_block_factor;
     TT_FATAL(
         factor == 1 || factor == 2 || factor == 4,
@@ -337,6 +344,17 @@ void SparseRingSDPADeviceOperation::validate_on_program_cache_miss(
         DH,
         k_shape[3],
         v_shape[3]);
+    // P@V runs in sub-blocks of min(head_dim tiles, DEST tiles / Q block tiles) columns.
+    const uint32_t DHt = DH / tt::constants::TILE_WIDTH;
+    const uint32_t dest_tiles =
+        (get_dst_full_sync_en(args.compute_kernel_config) ? 16u : 8u) / (fp32_dest_acc_en ? 2u : 1u);
+    const uint32_t pv_w = std::min<uint32_t>(DHt, dest_tiles / (block_size / tt::constants::TILE_HEIGHT));
+    TT_FATAL(
+        DHt % pv_w == 0,
+        "SparseRingSDPA: head_dim {} must be a multiple of {} tiles with this DEST mode (fp32_dest_acc_en={})",
+        DH,
+        pv_w,
+        fp32_dest_acc_en);
     TT_FATAL(
         k_shape[2] == v_shape[2],
         "K sequence length must be equal to V sequence length. Got K: {}, V: {}",
