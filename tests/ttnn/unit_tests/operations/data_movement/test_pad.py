@@ -8,7 +8,7 @@ import pytest
 import torch
 import math
 
-from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0, skip_for_blackhole
+from tt_py_test_utils_common.utility_functions import skip_for_wormhole_b0
 from tests.ttnn.unit_tests.operations.test_utils import (
     TILE_HEIGHT,
     TILE_WIDTH,
@@ -845,7 +845,6 @@ def test_pad_host_tensor(shape, padding):
     assert_tensors_equal(torch_output_tensor, ttnn.to_torch(output_tensor))
 
 
-@skip_for_blackhole("Fails on Blackhole. Issue #20698")
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32], ids=["bfloat16", "float32"])
 @pytest.mark.parametrize("use_multicore", [True, False], ids=["multicore", "singlecore"])
 @pytest.mark.parametrize("mem_config", [ttnn.DRAM_MEMORY_CONFIG])
