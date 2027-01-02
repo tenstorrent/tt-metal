@@ -65,7 +65,13 @@ from helpers.test_variant_parameters import (
     UNPACK_TRANS_WITHIN_FACE,
     VECTOR_MODE,
 )
-from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES, MAX_TILE_ELEMENTS
+from helpers.tile_constants import (
+    FACE_C_DIM,
+    MAX_FACE_ELEMENTS,
+    MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
+    MAX_TILE_ELEMENTS,
+)
 
 _SCALAR_VALUE = 2.0
 
@@ -1032,9 +1038,10 @@ def _where_packed(data_format, words):
     return np.where(magnitude < _BF16_SMALLEST_NORMAL, 0, words).astype(np.uint16)
 
 
-def _where_expected(data_format, tiles, cond, true, false):
+def _where_expected(data_format, tiles, cond, true, false, walked=True):
     """The result words of a call on Dest *tiles*: A, B and C are copied to the first three in order, so a tile named
-    twice holds the later copy."""
+    twice holds the later copy. Lanes outside *walked* keep the words of the operand on the result's tile.
+    """
     dest = {}
     for tile, words in zip(tiles[:3], (cond, true, false)):
         dest[tile] = words
@@ -1043,18 +1050,36 @@ def _where_expected(data_format, tiles, cond, true, false):
         dest[tiles[1]],
         dest[tiles[2]],
     )
+    if walked is not True:
+        selected = np.where(walked, selected, dest[tiles[3]])
     return _where_packed(data_format, selected)
 
 
-def _run_where_words(data_format, tiles, cond, true, false):
-    """Run where_tile once per tile on raw words (*cond*, *true*, *false*: one row of 1024 words per tile) and return
-    the result words as they come back to L1."""
+def _run_where_words(
+    data_format,
+    tiles,
+    cond,
+    true,
+    false,
+    vector_mode=VectorMode.RC,
+    iterations=_SFPU_ITERATIONS,
+):
+    """Run where_tile once per tile on raw words (*cond*, *true*, *false*: one row of 1024 words per tile) over the
+    shape *vector_mode* and *iterations* map to, and return the result words as they come back to L1.
+    """
     tile_count = cond.shape[0]
     dtype = _where_word_dtype(data_format)
     formats = input_output_formats([data_format], same=True)[0]
-    templates = _sfpu_ternary_compile_params(
-        MathOperation.SfpuWhere, _APPROX_MODE, tile_count, 1, MAX_NUM_FACES
-    ) + [DEST_SYNC()]
+    templates = [
+        (
+            ITERATIONS(iterations)
+            if isinstance(param, ITERATIONS)
+            else VECTOR_MODE(vector_mode) if isinstance(param, VECTOR_MODE) else param
+        )
+        for param in _sfpu_ternary_compile_params(
+            MathOperation.SfpuWhere, _APPROX_MODE, tile_count, 1, MAX_NUM_FACES
+        )
+    ] + [DEST_SYNC()]
     if tiles != _WHERE_IN_PLACE:
         templates.append(compile_only(SFPU_TERNARY_TILES(*tiles)))
 
@@ -1202,4 +1227,90 @@ def test_where_value_words(data_format, tiles, run):
     got = _run_where_words(data_format, tiles, cond, true, false)
     _assert_where_words(
         cond, true, false, got, _where_expected(data_format, tiles, cond, true, false)
+    )
+
+
+# The faces of each tile a vector mode walks.
+_WHERE_VECTOR_MODE_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
+}
+# Rows a face walk covers: whole bands of four, two vectors each.
+_WHERE_DEST_VECTOR_ROWS = 4
+_WHERE_VECTORS_PER_BAND = 2
+# (vector mode, iterations) pairs the shapes of the math coverage table come from: the whole tile, the vector modes'
+# faces, and one or two faces of 8 and 4 rows.
+_WHERE_SHAPES = {
+    "RC_8": (VectorMode.RC, 8),
+    "R_8": (VectorMode.R, 8),
+    "C_8": (VectorMode.C, 8),
+    "None_8": (VectorMode.None_, 8),
+    "R_4": (VectorMode.R, 4),
+    "R_2": (VectorMode.R, 2),
+    "None_4": (VectorMode.None_, 4),
+    "None_2": (VectorMode.None_, 2),
+}
+# Dest tiles of the partial-shape runs: the result goes to an operand's tile, so every lane outside the walk has a
+# known word to keep.
+_WHERE_SHAPE_TILES = {
+    "in_place": _WHERE_TILES["in_place"],
+    "on_true": _WHERE_TILES["on_true"],
+    "on_false": (0, 1, 2, 2),
+}
+_WHERE_SHAPE_TILE_COUNT = 4
+
+
+def _where_walked_lanes(vector_mode, iterations):
+    """The lanes of a tile, in L1 order, that the shape with_legacy_shape maps *vector_mode* and *iterations* to
+    covers."""
+    rows = _WHERE_DEST_VECTOR_ROWS * -(-iterations // _WHERE_VECTORS_PER_BAND)
+    lane = np.arange(MAX_TILE_ELEMENTS)
+    face = lane // MAX_FACE_ELEMENTS
+    row = (lane % MAX_FACE_ELEMENTS) // FACE_C_DIM
+    return np.isin(face, _WHERE_VECTOR_MODE_FACES[vector_mode]) & (row < rows)
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=_WHERE_WORD_FORMATS,
+    shape=list(_WHERE_SHAPES),
+    tiles=list(_WHERE_SHAPE_TILES),
+)
+def test_where_shapes(data_format, shape, tiles):
+    """Over the whole tile and part of it, the result written in place on the condition, on the true value or on the
+    false value: the condition words of test_where_condition_words against lane-varying values, and every lane
+    outside the walk keeps the word of the operand on the result's tile."""
+    vector_mode, iterations = _WHERE_SHAPES[shape]
+    tiles = _WHERE_SHAPE_TILES[tiles]
+    lanes = _WHERE_SHAPE_TILE_COUNT * MAX_TILE_ELEMENTS
+    words = _where_condition_words(data_format)
+    # Even lanes: for bf16 every 32nd word, all exponents of both signs, for 32-bit the edge words and the first random
+    # ones. Odd lanes: 0, so every region of every tile selects both values.
+    sampled = lanes // 2
+    words = (
+        words[:: words.size // sampled]
+        if data_format == DataFormat.Float16_b
+        else words[:sampled]
+    )
+    cond = np.zeros(lanes, dtype=words.dtype)
+    cond[::2] = words
+    if data_format == DataFormat.Float16_b:
+        true = _where_value_pattern(data_format, lanes, _BF16_ONE)
+        false = _where_value_pattern(data_format, lanes, _BF16_ONE | _BF16_SIGN)
+    else:
+        true = _where_value_pattern(data_format, lanes, _FP32_ONE)
+        false = _where_value_pattern(data_format, lanes, _FP32_ONE | _FP32_SIGN)
+    cond, true, false = (x.reshape(-1, MAX_TILE_ELEMENTS) for x in (cond, true, false))
+    got = _run_where_words(
+        data_format, tiles, cond, true, false, vector_mode, iterations
+    )
+    walked = _where_walked_lanes(vector_mode, iterations)
+    _assert_where_words(
+        cond,
+        true,
+        false,
+        got,
+        _where_expected(data_format, tiles, cond, true, false, walked),
     )
