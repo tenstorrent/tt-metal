@@ -408,6 +408,15 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
         const auto& geo = operation_attributes.paged_cache_geometry;
         if (geo.active()) {
             TT_FATAL(!use_mla, "PagedCacheGeometryOverride is not supported with multi-latent attention");
+        } else {
+            // The program walks each block as K's padded rows, so a block taller than one tile must be whole
+            // tiles; shorter blocks get a padding mask.
+            const uint32_t block_size = input_tensors.at(1).logical_shape()[2];
+            TT_FATAL(
+                block_size <= tt::constants::TILE_HEIGHT || block_size % tt::constants::TILE_HEIGHT == 0,
+                "Paged K/V block size ({}) must be at most TILE_HEIGHT ({}) or a multiple of it",
+                block_size,
+                tt::constants::TILE_HEIGHT);
         }
 
         if (use_mla) {
