@@ -50,8 +50,15 @@ Tensor typecast_on_device(
         typecast_input = ttnn::clone(input_tensor, std::nullopt, std::nullopt, std::nullopt, sub_core_grids);
         typecast_input = ttnn::fill_implicit_tile_padding(typecast_input, 0.0f, std::nullopt, sub_core_grids);
     }
+    // BFLOAT16 -> FLOAT32 must also preserve fp32 precision end-to-end: the lossy path
+    // collapses bf16 NaN bit-patterns to +/-inf on upcast, so isnan/isfinite/isinf, mixed-dtype
+    // compares (gt/lt/ge/le/eq/ne against fp32), and the round-trip cast back to bf16 all return
+    // non-NaN answers. Fixes the NaN-collapse half of #70749 and its ge/le/gt-flipped and
+    // round-trip siblings; the min/max NaN-propagation surface lives in the minimum/maximum
+    // kernels and is handled separately.
     const bool preserve_fp32_precision =
         (input_dtype == DataType::FLOAT32) or
+        (input_dtype == DataType::BFLOAT16 and output_dtype == DataType::FLOAT32) or
         (is_8_bit_int(output_dtype) and (input_dtype == DataType::BFLOAT16 or input_dtype == DataType::BFLOAT8_B or
                                          input_dtype == DataType::BFLOAT4_B)) or
         (input_dtype == DataType::UINT16 and is_8_bit_int(output_dtype)) or is_8_bit_int(input_dtype);
