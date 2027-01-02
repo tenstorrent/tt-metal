@@ -9,6 +9,7 @@
 #include "api/compute/transpose.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 
 template <uint32_t BatchSize = 1, typename DFBIn, typename DFBOut>
 FORCE_INLINE void transpose(uint32_t dfb_in_id, uint32_t dfb_out_id, DFBIn& dfb_in, DFBOut& dfb_out) {
@@ -45,7 +46,11 @@ void kernel_main() {
 
     constexpr uint32_t tile_size = get_arg(args::tile_size);
     constexpr uint32_t groups = get_arg(args::groups);
-    constexpr uint32_t MAX_BATCH_SIZE = get_arg(args::max_batch_size);
+    // A batch is transposed into Dest in one acquire, so it must fit the Dest section.
+    constexpr uint32_t requested_batch_size = get_arg(args::max_batch_size);
+    constexpr uint32_t MAX_BATCH_SIZE = requested_batch_size < compute_kernel_lib::DEST_AUTO_LIMIT
+                                            ? requested_batch_size
+                                            : compute_kernel_lib::DEST_AUTO_LIMIT;
 
     // input0 / input1 arrive from the reader; the transposed halves go back to it on the transpose
     // buffers, and the concatenated result comes back on concat to be transposed out for the writer.

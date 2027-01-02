@@ -1474,6 +1474,33 @@ def test_concat_dtype_int8_min_value_sharded_s2s_tiled(device, groups):
     assert torch.equal(got, ttnn.concat.golden_function(xs, 3, groups))
 
 
+# Rows wider than a half-sync Dest section: bfloat8_b above 8 tiles, 8-bit integers (32-bit Dest) above 4 tiles.
+@pytest.mark.parametrize(
+    "dtype, widths",
+    [
+        (ttnn.bfloat8_b, (160, 160)),
+        (ttnn.bfloat8_b, (256, 256)),
+        (ttnn.bfloat8_b, (288, 64)),
+        (ttnn.uint8, (128, 128)),
+        (ttnn.int8, (96, 64)),
+    ],
+)
+def test_height_sharded_width_concat_rows_wider_than_dest(device, dtype, widths):
+    shapes = [(1, 1, 128, width) for width in widths]
+    torch_inputs = [full_range_input(shape, dtype, seed=seed, nan=False) for seed, shape in enumerate(shapes)]
+    tt_inputs = [
+        ttnn.from_torch(
+            x, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=height_sharded_l1_config(shape, 2)
+        )
+        for x, shape in zip(torch_inputs, shapes)
+    ]
+    expected = torch.cat([ttnn.to_torch(t) for t in tt_inputs], dim=3)
+
+    out = ttnn.concat(tt_inputs, dim=3, memory_config=height_sharded_l1_config((1, 1, 128, sum(widths)), 2))
+
+    assert_equal(expected, ttnn.to_torch(out))
+
+
 @pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.concat))
 @pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.concat))
 def test_concat_docstring_supported_inputs(dtype, layout, buffer_type, device):
