@@ -1,0 +1,15 @@
+# Proposed lines for tt-metal's .github/CODEOWNERS (not active here; copy them there once the owners are agreed).
+# Replace each <...> with a GitHub team or user. Why: an agent that can edit the contract, the bindings or the
+# accepted findings can make any check pass, so a change to them needs a review by someone outside the
+# agent's loop. CI already prints every finding that accepted_findings.yaml hides.
+
+# The LLK contract and the list of findings accepted without a fix: LLK maintainers.
+tt_metal/tt-llk/tools/llk_contract/contract/                         <llk-maintainers>
+tt_metal/tt-llk/tools/llk_contract/contract/accepted_findings.yaml   <llk-maintainers> <contract-owner>
+
+# The hardware contract: architects who own the ISA documentation.
+tt_metal/tt-llk/tools/llk_contract/hw/                               <tensix-architects> <contract-owner>
+
+# The checks themselves.
+tt_metal/tt-llk/tools/llk_contract/tools/                            <contract-owner>
+.github/workflows/llk-contract-checks.yaml                           <contract-owner>

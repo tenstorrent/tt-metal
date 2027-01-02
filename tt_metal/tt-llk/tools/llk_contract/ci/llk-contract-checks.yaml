@@ -1,0 +1,58 @@
+name: "LLK contract - checks"
+
+# Checks the LLK contract (tt_metal/tt-llk/tools/llk_contract) against the code it describes: every field an entry
+# point ensures is written by the LLK functions bound to it and no other write is unmentioned (check-code), every
+# compute API function reaches the LLK function the contract names (check-api), and validate reports no finding
+# that contract/accepted_findings.yaml does not accept. The proofs run too and are printed, but do not gate: a
+# proof failure is a finding about the LLK, not a broken check. Python only: no build, no hardware.
+#
+# Copy this file to .github/workflows/llk-contract-checks.yaml.
+
+on:
+  workflow_dispatch:
+  workflow_call:
+  pull_request:
+    branches:
+      - "main"
+    paths:
+      - "tt_metal/tt-llk/tt_llk_blackhole/**"
+      - "tt_metal/hw/inc/api/compute/**"
+      - "tt_metal/hw/inc/internal/tt-1xx/blackhole/**"
+      - "tt_metal/hw/ckernels/blackhole/metal/**"
+      - "tt_metal/tt-llk/tools/llk_contract/**"
+      - ".github/workflows/llk-contract-checks.yaml"
+
+permissions:
+  contents: read
+
+jobs:
+  llk-contract-checks:
+    name: Check the LLK contract against the code
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tt_metal/tt-llk/tools/llk_contract
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
+        timeout-minutes: 10
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.11"
+      - name: Install PyYAML, jsonschema and Z3
+        run: python3 -m pip install --no-cache-dir pyyaml jsonschema z3-solver
+      - name: Hardware contract
+        run: python3 hw/tools/check_hw.py
+      - name: Validate (fails on a finding not in contract/accepted_findings.yaml)
+        run: python3 tools/contract_tool.py validate contract/llk_contract.yaml --accepted contract/accepted_findings.yaml
+      - name: Contract against the LLK code
+        run: python3 tools/contract_tool.py check-code contract/llk_contract.yaml "$GITHUB_WORKSPACE" --strict
+      - name: Contract against the compute API
+        run: |
+          python3 tools/compute_api_map.py "$GITHUB_WORKSPACE" --all --json "$RUNNER_TEMP/api_map.json" > /dev/null
+          python3 tools/contract_tool.py check-api contract/llk_contract.yaml "$RUNNER_TEMP/api_map.json" --strict
+      - name: Proofs (reported, not gating)
+        run: |
+          python3 tools/contract_z3.py prove contract/llk_contract.yaml | tail -1 || true
+          python3 tools/prove_hw.py contract/llk_contract.yaml | tail -1 || true

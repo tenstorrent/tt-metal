@@ -1,0 +1,308 @@
+validate: 0 errors, 305 findings
+  note     fast_tilize.init: changes math.Fp32_dest alone, an exception to INV-FP32: clears Fp32_dest alone so that MOVA2D treats DEST as 16-bit; between this init and its uninit Fp32_dest is 0 and SFPU_Fp32 keeps the kernel's value (llk_math_fast_tilize.h:37-43)
+  note     fast_tilize.uninit: changes math.Fp32_dest alone, an exception to INV-FP32: sets Fp32_dest back to 1 alone, which restores the invariant (llk_math_fast_tilize.h:89-98)
+  establish tilize.execute.requires:unpack.Num_faces[in0]: = srcA.tile.num_faces if is_8bit(srcA.format.l1); init ensures srcA.tile.num_faces if is_8bit(srcA.format.l1) else 1
+  establish tilize.execute.requires:unpack.Tile_x_dim[in0]: = 16 if is_8bit(srcA.format.l1); init ensures 16 if is_8bit(srcA.format.l1) else tile_datums(srcA.tile)
+  establish tilize.execute.requires:math.Zero_flag: = default_zero_flag(srcA.format.unpacked, srcB.format.unpacked) if not (kernel.unpack_to_dest and is_32bit_input(srcA.format.l1, srcA.format.unpacked)); configure ensures default_zero_flag(srcA.format.unpacked, srcB.format.unpacked)
+  establish fast_tilize.execute.requires:unpack.Out_data_format[in0]: = Float16_b if srcA.format.unpacked in (Float32, Tf32) else srcA.format.unpacked; init ensures Float16_b if srcA.format.unpacked in (Float32, Tf32)
+  establish fast_tilize.execute.requires:math.Fp32_dest: = 0; init ensures 0 if kernel.fp32_dest_acc
+  establish fast_tilize.execute.requires:pack.In_data_format: = Float16_b if kernel.fp32_dest_acc else (Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest); init ensures Float16_b if kernel.fp32_dest_acc
+  establish fast_tilize.execute.requires:pack.Dest_read_32b: = 0 if kernel.fp32_dest_acc else (1 if out.format.dest in (Int32, UInt32, Float32) else 0); init ensures 0 if kernel.fp32_dest_acc
+  establish copy.execute.requires:math.Zero_flag: = default_zero_flag(srcA.format.unpacked, srcB.format.unpacked) if not (kernel.unpack_to_dest and is_32bit_input(srcA.format.l1, srcA.format.unpacked)); configure ensures default_zero_flag(srcA.format.unpacked, srcB.format.unpacked)
+  establish reduce.execute.requires:math.Zero_flag: = default_zero_flag(srcA.format.unpacked, srcB.format.unpacked) if not (op.pool == max and op.dim == row); init ensures 1 if op.pool == max and op.dim == row else default_zero_flag(srcA.format.unpacked, srcB.format.unpacked)
+  establish pack_untilize.execute.requires:math.Zero_flag: = default_zero_flag(srcA.format.unpacked, srcB.format.unpacked) if not (kernel.unpack_to_dest and is_32bit_input(srcA.format.l1, srcA.format.unpacked)); configure ensures default_zero_flag(srcA.format.unpacked, srcB.format.unpacked)
+  restore   fast_tilize: init sets math.Dest_remap = 1 if op.remap (configure: 0); uninit leaves it
+  restore   fast_tilize: init sets math.Fp32_dest = 0 if kernel.fp32_dest_acc (configure: kernel.fp32_dest_acc); uninit ensures 1 if kernel.fp32_dest_acc
+  restore   fast_tilize: init sets pack.In_data_format = Float16_b if kernel.fp32_dest_acc (configure: Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest); uninit ensures (Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest) if kernel.fp32_dest_acc
+  restore   fast_tilize: init sets pack.Dest_read_32b = 0 if kernel.fp32_dest_acc (configure: 1 if kernel.fp32_dest_acc or out.format.dest in (Int32, UInt32, Float32) else 0); uninit ensures 1 if kernel.fp32_dest_acc
+  restore   fast_tilize: init sets pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if kernel.fp32_dest_acc and (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)) (configure: 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)); uninit ensures (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if kernel.fp32_dest_acc and (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8))
+  restore   fast_tilize: init sets pack.Fp8_exponent = is_fp8_e4m3(out.format.l1) if kernel.fp32_dest_acc (configure: is_fp8_e4m3(out.format.l1)); uninit ensures is_fp8_e4m3(out.format.l1) if kernel.fp32_dest_acc
+  restore   fast_tilize: init sets pack.Exp_threshold = exp_threshold(out.format.l1, kernel.fp32_dest_acc) if kernel.fp32_dest_acc (configure: exp_threshold(out.format.l1, kernel.fp32_dest_acc)); uninit ensures exp_threshold(out.format.l1, kernel.fp32_dest_acc) if kernel.fp32_dest_acc
+  restore   fast_tilize: init sets pack.Exp_threshold_en = (1 if out.format.l1 in (Bfp8, Bfp4, Bfp2) else 0) if kernel.fp32_dest_acc (configure: 1 if kernel.fp32_dest_acc and out.format.l1 in (Bfp8, Bfp4, Bfp2) else 0); uninit ensures (1 if out.format.l1 in (Bfp8, Bfp4, Bfp2) else 0) if kernel.fp32_dest_acc
+  restore   matmul: init sets unpack.Haloize_mode = op.transpose (configure: 0); uninit leaves it
+  restore   copy: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); no uninit
+  restore   unary_bcast: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); uninit leaves it
+  restore   binary_reuse_dest: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); no uninit
+  restore   reduce: init sets unpack.Haloize_mode = 1 if op.dim == row else 0 (configure: 0); uninit leaves it
+  restore   reduce_row_sum: init sets unpack.Haloize_mode = 1 (configure: 0); uninit leaves it
+  restore   transpose: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); no uninit
+  restore   transpose_32b: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); no uninit
+  restore   pack_untilize: init sets unpack.Haloize_mode = op.within_face_transpose (configure: 0); uninit leaves it
+  restore   pack_untilize: init sets math.Dest_remap = 1 (configure: 0); uninit leaves it
+  restore   pack_untilize: init sets pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)) (configure: 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)); uninit ensures (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8))
+  restore   pack_untilize_dest: init sets math.Dest_remap = 1 (configure: 0); no uninit
+  restore   pack_untilize_dest: init sets pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)) (configure: 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)); no uninit
+  restore   pack_untilize_dest: init sets pack.Zstride = 2 * out.tile.face_r_dim * 16 * datum_size(out.format.dest) (configure: packer_z_stride(out.format.dest, default)); no uninit
+  interfere fast_tilize -> tilize: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; tilize execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> tilize: fast_tilize leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if kernel.fp32_dest_acc and (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); tilize execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere fast_tilize -> tilize: fast_tilize leaves pack.In_data_format = (Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest) if kernel.fp32_dest_acc; tilize execute takes configure's Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest
+  interfere pack_untilize -> tilize: pack_untilize leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); tilize execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere pack_untilize_dest -> tilize: pack_untilize_dest leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); tilize execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere fast_tilize -> matmul: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; matmul execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> copy: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; copy execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> unary_bcast: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; unary_bcast execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> eltwise_binary: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; eltwise_binary execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> bcast_binary: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; bcast_binary execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> binary_reuse_dest: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; binary_reuse_dest execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> reduce: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; reduce execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> reduce_row_sum: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; reduce_row_sum execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> transpose: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; transpose execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> transpose_32b: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; transpose_32b execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> transpose_dest: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; transpose_dest execute takes configure's kernel.fp32_dest_acc
+  interfere fast_tilize -> pack: fast_tilize leaves math.Dest_remap = 1 if op.remap; pack execute takes configure's 0
+  interfere fast_tilize -> pack: fast_tilize leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if kernel.fp32_dest_acc and (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); pack execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere fast_tilize -> pack: fast_tilize leaves pack.In_data_format = (Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest) if kernel.fp32_dest_acc; pack execute takes configure's Float16 if out.format.l1 == Fp8_e4m3 else out.format.dest
+  interfere pack_untilize -> pack: pack_untilize leaves math.Dest_remap = 1; pack execute takes configure's 0
+  interfere pack_untilize -> pack: pack_untilize leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); pack execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere pack_untilize_dest -> pack: pack_untilize_dest leaves math.Dest_remap = 1; pack execute takes configure's 0
+  interfere pack_untilize_dest -> pack: pack_untilize_dest leaves pack.Exp_section_size = (0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)) if (is_bfp(out.format.l1) or out.format.l1 in (Lf8, Int8)); pack execute takes configure's 0 if out.format.l1 in (Lf8, Int8) else (1 if out.tile.partial_face else out.tile.num_faces)
+  interfere fast_tilize -> pack_untilize: fast_tilize leaves math.Fp32_dest = 1 if kernel.fp32_dest_acc; pack_untilize execute takes configure's kernel.fp32_dest_acc
+  between   fast_tilize.init | tilize: changes math.Addr_mod[s2], math.MOP, pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Out_strides, pack.Replay, pack.Ystride, pack.Zstride, unpack.MOP, unpack.Out_data_format[srcA], unpack.X_end, unpack.Zstride[srcA], which tilize execute takes from tilize init
+  between   fast_tilize.execute | tilize: changes pack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   fast_tilize.uninit | tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Zstride, which tilize execute takes from tilize init
+  between   matmul.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   copy.init | tilize: changes unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   unary_bcast.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   eltwise_binary.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   bcast_binary.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   binary_reuse_dest.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   reduce.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   reduce_row_sum.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   transpose.init | tilize: changes unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   transpose_32b.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   transpose_dest.init | tilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which tilize execute takes from tilize init
+  between   pack.init | tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Zstride, which tilize execute takes from tilize init
+  between   pack_untilize.init | tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.Replay, pack.X_end, pack.Zstride, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which tilize execute takes from tilize init
+  between   pack_untilize.uninit | tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Zstride, which tilize execute takes from tilize init
+  between   pack_untilize_dest.init | tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.Replay, pack.X_end, pack.Zstride, which tilize execute takes from tilize init
+  between   reconfig_pack.reconfigure | tilize: changes pack.Zstride, which tilize execute takes from tilize init
+  between   tilize.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.Replay, pack.Ystride, pack.Zstride, unpack.MOP, unpack.Num_faces[srcA], unpack.Tile_x_dim[srcA], unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   tilize.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   tilize.uninit | fast_tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.Ystride, pack.Zstride, unpack.Num_faces[srcA], unpack.Tile_x_dim[srcA], which fast_tilize execute takes from fast_tilize init
+  between   reconfig_srca.reconfigure | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   matmul.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   copy.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   copy.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   unary_bcast.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   unary_bcast.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   eltwise_binary.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   bcast_binary.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   binary_reuse_dest.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   binary_reuse_dest.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   reduce.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   reduce_row_sum.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   transpose.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   transpose.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   transpose_32b.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   transpose_32b.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   transpose_dest.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, which fast_tilize execute takes from fast_tilize init
+  between   pack.init | fast_tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.Ystride, pack.Zstride, which fast_tilize execute takes from fast_tilize init
+  between   pack_untilize.init | fast_tilize: changes math.Addr_mod[s2], math.MOP, pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Replay, pack.X_end, pack.Ystride, pack.Zstride, unpack.Haloize_mode, unpack.MOP, which fast_tilize execute takes from fast_tilize init
+  between   pack_untilize.execute | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   pack_untilize.uninit | fast_tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.Ystride, pack.Zstride, which fast_tilize execute takes from fast_tilize init
+  between   pack_untilize_dest.init | fast_tilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Replay, pack.X_end, pack.Ystride, pack.Zstride, which fast_tilize execute takes from fast_tilize init
+  between   reconfig_both.reconfigure | fast_tilize: changes unpack.Zstride[srcA], which fast_tilize execute takes from fast_tilize init
+  between   reconfig_pack.reconfigure | fast_tilize: changes pack.Ystride, pack.Zstride, which fast_tilize execute takes from fast_tilize init
+  between   reconfig_tile_shape_srca.reconfigure | fast_tilize: changes unpack.Num_faces[srcA], unpack.Tile_x_dim[srcA], which fast_tilize execute takes from fast_tilize init
+  between   tilize.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which matmul execute takes from matmul init
+  between   tilize.uninit | matmul: changes unpack.Haloize_mode, which matmul execute takes from matmul init
+  between   fast_tilize.init | matmul: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which matmul execute takes from matmul init
+  between   fast_tilize.execute | matmul: changes unpack.X_end, which matmul execute takes from matmul init
+  between   copy.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   unary_bcast.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   unary_bcast.execute | matmul: changes math.Zero_flag, which matmul execute takes from matmul init
+  between   eltwise_binary.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   bcast_binary.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   binary_reuse_dest.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   reduce.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.Addr_mod[s4], math.Addr_mod[s5], math.MOP, math.Replay, math.Zero_flag, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   reduce.execute | matmul: changes math.Zero_flag, which matmul execute takes from matmul init
+  between   reduce_row_sum.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   transpose.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   transpose_32b.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   transpose_32b.execute | matmul: changes math.Zero_flag, which matmul execute takes from matmul init
+  between   transpose_dest.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which matmul execute takes from matmul init
+  between   transpose_dest.execute | matmul: changes math.Zero_flag, which matmul execute takes from matmul init
+  between   pack_untilize.init | matmul: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which matmul execute takes from matmul init
+  between   tilize.init | copy: changes unpack.Haloize_mode, unpack.MOP, unpack.X_end, which copy execute takes from copy init
+  between   tilize.uninit | copy: changes unpack.Haloize_mode, which copy execute takes from copy init
+  between   fast_tilize.init | copy: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which copy execute takes from copy init
+  between   fast_tilize.execute | copy: changes unpack.X_end, which copy execute takes from copy init
+  between   matmul.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   unary_bcast.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   eltwise_binary.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   bcast_binary.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   binary_reuse_dest.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which copy execute takes from copy init
+  between   reduce.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   reduce_row_sum.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which copy execute takes from copy init
+  between   transpose_32b.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which copy execute takes from copy init
+  between   transpose_dest.init | copy: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which copy execute takes from copy init
+  between   tilize.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   tilize.uninit | unary_bcast: changes unpack.Haloize_mode, which unary_bcast execute takes from unary_bcast init
+  between   fast_tilize.init | unary_bcast: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   fast_tilize.execute | unary_bcast: changes unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   matmul.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   copy.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   eltwise_binary.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   bcast_binary.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   binary_reuse_dest.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   reduce.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   reduce_row_sum.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   transpose.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   transpose_32b.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   transpose_dest.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which unary_bcast execute takes from unary_bcast init
+  between   pack_untilize.init | unary_bcast: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which unary_bcast execute takes from unary_bcast init
+  between   tilize.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   fast_tilize.init | eltwise_binary: changes math.Addr_mod[s2], math.MOP, unpack.MOP, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   fast_tilize.execute | eltwise_binary: changes unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   matmul.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   copy.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   unary_bcast.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   unary_bcast.execute | eltwise_binary: changes math.Zero_flag, which eltwise_binary execute takes from eltwise_binary init
+  between   binary_reuse_dest.init | eltwise_binary: changes unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   reduce.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Zero_flag, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   reduce.execute | eltwise_binary: changes math.Zero_flag, which eltwise_binary execute takes from eltwise_binary init
+  between   reduce_row_sum.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   transpose.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   transpose_32b.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   transpose_32b.execute | eltwise_binary: changes math.Zero_flag, which eltwise_binary execute takes from eltwise_binary init
+  between   transpose_dest.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which eltwise_binary execute takes from eltwise_binary init
+  between   transpose_dest.execute | eltwise_binary: changes math.Zero_flag, which eltwise_binary execute takes from eltwise_binary init
+  between   pack_untilize.init | eltwise_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which eltwise_binary execute takes from eltwise_binary init
+  between   tilize.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   fast_tilize.init | bcast_binary: changes math.Addr_mod[s2], math.MOP, unpack.MOP, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   fast_tilize.execute | bcast_binary: changes unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   matmul.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   copy.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   unary_bcast.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   unary_bcast.execute | bcast_binary: changes math.Zero_flag, which bcast_binary execute takes from bcast_binary init
+  between   binary_reuse_dest.init | bcast_binary: changes unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   reduce.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Zero_flag, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   reduce.execute | bcast_binary: changes math.Zero_flag, which bcast_binary execute takes from bcast_binary init
+  between   reduce_row_sum.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   transpose.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   transpose_32b.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   transpose_32b.execute | bcast_binary: changes math.Zero_flag, which bcast_binary execute takes from bcast_binary init
+  between   transpose_dest.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which bcast_binary execute takes from bcast_binary init
+  between   transpose_dest.execute | bcast_binary: changes math.Zero_flag, which bcast_binary execute takes from bcast_binary init
+  between   pack_untilize.init | bcast_binary: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which bcast_binary execute takes from bcast_binary init
+  between   tilize.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   tilize.uninit | binary_reuse_dest: changes unpack.Haloize_mode, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   fast_tilize.init | binary_reuse_dest: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   fast_tilize.execute | binary_reuse_dest: changes unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   matmul.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   copy.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   unary_bcast.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   unary_bcast.execute | binary_reuse_dest: changes math.Zero_flag, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   eltwise_binary.init | binary_reuse_dest: changes unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   bcast_binary.init | binary_reuse_dest: changes unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   reduce.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Zero_flag, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   reduce.execute | binary_reuse_dest: changes math.Zero_flag, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   reduce_row_sum.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   transpose.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   transpose_32b.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   transpose_32b.execute | binary_reuse_dest: changes math.Zero_flag, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   transpose_dest.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   transpose_dest.execute | binary_reuse_dest: changes math.Zero_flag, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   pack_untilize.init | binary_reuse_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which binary_reuse_dest execute takes from binary_reuse_dest init
+  between   tilize.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which reduce execute takes from reduce init
+  between   tilize.uninit | reduce: changes unpack.Haloize_mode, which reduce execute takes from reduce init
+  between   fast_tilize.init | reduce: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which reduce execute takes from reduce init
+  between   fast_tilize.execute | reduce: changes unpack.X_end, which reduce execute takes from reduce init
+  between   matmul.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.Addr_mod[s4], math.Addr_mod[s5], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   copy.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   unary_bcast.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   eltwise_binary.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   bcast_binary.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   binary_reuse_dest.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   reduce_row_sum.init | reduce: changes math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, which reduce execute takes from reduce init
+  between   transpose.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   transpose_32b.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   transpose_dest.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which reduce execute takes from reduce init
+  between   pack_untilize.init | reduce: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce execute takes from reduce init
+  between   tilize.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   tilize.uninit | reduce_row_sum: changes unpack.Haloize_mode, which reduce_row_sum execute takes from reduce_row_sum init
+  between   fast_tilize.init | reduce_row_sum: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   fast_tilize.execute | reduce_row_sum: changes unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   matmul.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   copy.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   unary_bcast.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   unary_bcast.execute | reduce_row_sum: changes math.Zero_flag, which reduce_row_sum execute takes from reduce_row_sum init
+  between   eltwise_binary.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   bcast_binary.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   binary_reuse_dest.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   reduce.init | reduce_row_sum: changes math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, math.Zero_flag, unpack.Haloize_mode, which reduce_row_sum execute takes from reduce_row_sum init
+  between   reduce.execute | reduce_row_sum: changes math.Zero_flag, which reduce_row_sum execute takes from reduce_row_sum init
+  between   transpose.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   transpose_32b.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   transpose_32b.execute | reduce_row_sum: changes math.Zero_flag, which reduce_row_sum execute takes from reduce_row_sum init
+  between   transpose_dest.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which reduce_row_sum execute takes from reduce_row_sum init
+  between   transpose_dest.execute | reduce_row_sum: changes math.Zero_flag, which reduce_row_sum execute takes from reduce_row_sum init
+  between   pack_untilize.init | reduce_row_sum: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which reduce_row_sum execute takes from reduce_row_sum init
+  between   tilize.init | transpose: changes unpack.Haloize_mode, unpack.MOP, unpack.X_end, which transpose execute takes from transpose init
+  between   tilize.uninit | transpose: changes unpack.Haloize_mode, which transpose execute takes from transpose init
+  between   fast_tilize.init | transpose: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which transpose execute takes from transpose init
+  between   fast_tilize.execute | transpose: changes unpack.X_end, which transpose execute takes from transpose init
+  between   matmul.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   unary_bcast.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   eltwise_binary.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   bcast_binary.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   binary_reuse_dest.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose execute takes from transpose init
+  between   reduce.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   reduce_row_sum.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose execute takes from transpose init
+  between   transpose_32b.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose execute takes from transpose init
+  between   transpose_dest.init | transpose: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose execute takes from transpose init
+  between   tilize.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   tilize.uninit | transpose_32b: changes unpack.Haloize_mode, which transpose_32b execute takes from transpose_32b init
+  between   fast_tilize.init | transpose_32b: changes math.Addr_mod[s2], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   fast_tilize.execute | transpose_32b: changes unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   matmul.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   copy.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_32b execute takes from transpose_32b init
+  between   unary_bcast.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   eltwise_binary.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   bcast_binary.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   binary_reuse_dest.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_32b execute takes from transpose_32b init
+  between   reduce.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   reduce_row_sum.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which transpose_32b execute takes from transpose_32b init
+  between   transpose.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_32b execute takes from transpose_32b init
+  between   pack_untilize.init | transpose_32b: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_32b execute takes from transpose_32b init
+  between   tilize.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   fast_tilize.init | transpose_dest: changes math.Addr_mod[s2], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   matmul.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which transpose_dest execute takes from transpose_dest init
+  between   copy.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   unary_bcast.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   eltwise_binary.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   bcast_binary.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   binary_reuse_dest.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   reduce.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which transpose_dest execute takes from transpose_dest init
+  between   reduce_row_sum.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s1], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, math.Replay, which transpose_dest execute takes from transpose_dest init
+  between   transpose.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   pack_untilize.init | transpose_dest: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which transpose_dest execute takes from transpose_dest init
+  between   tilize.init | pack: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Zstride, which pack execute takes from pack init
+  between   fast_tilize.init | pack: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.Addr_mod[s2], pack.MOP, pack.Out_strides, pack.Ystride, pack.Zstride, which pack execute takes from pack init
+  between   fast_tilize.execute | pack: changes pack.MOP, which pack execute takes from pack init
+  between   pack_untilize.init | pack: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack execute takes from pack init
+  between   pack_untilize_dest.init | pack: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack execute takes from pack init
+  between   tilize.init | pack_untilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.Replay, pack.X_end, pack.Zstride, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   tilize.uninit | pack_untilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, unpack.Haloize_mode, which pack_untilize execute takes from pack_untilize init
+  between   fast_tilize.init | pack_untilize: changes math.Addr_mod[s2], math.Dest_remap, math.MOP, pack.Addr_mod[s0], pack.Addr_mod[s1], pack.In_data_format, pack.MOP, pack.Out_strides, pack.Replay, pack.X_end, pack.Ystride, pack.Zstride, unpack.Haloize_mode, unpack.MOP, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   fast_tilize.execute | pack_untilize: changes pack.MOP, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   fast_tilize.uninit | pack_untilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.In_data_format, pack.MOP, pack.X_end, pack.Zstride, which pack_untilize execute takes from pack_untilize init
+  between   matmul.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   unary_bcast.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   eltwise_binary.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   bcast_binary.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   binary_reuse_dest.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which pack_untilize execute takes from pack_untilize init
+  between   reduce.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   reduce_row_sum.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, unpack.Haloize_mode, unpack.MOP, unpack.Replay, unpack.X_end, which pack_untilize execute takes from pack_untilize init
+  between   transpose_32b.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which pack_untilize execute takes from pack_untilize init
+  between   transpose_dest.init | pack_untilize: changes math.Addr_mod[s0], math.Addr_mod[s2], math.Addr_mod[s3], math.MOP, which pack_untilize execute takes from pack_untilize init
+  between   pack.init | pack_untilize: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack_untilize execute takes from pack_untilize init
+  between   reconfig_pack.reconfigure | pack_untilize: changes pack.X_end, pack.Zstride, which pack_untilize execute takes from pack_untilize init
+  between   tilize.init | pack_untilize_dest: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.Replay, pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   tilize.uninit | pack_untilize_dest: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   fast_tilize.init | pack_untilize_dest: changes math.Dest_remap, pack.Addr_mod[s0], pack.Addr_mod[s1], pack.In_data_format, pack.MOP, pack.Out_strides, pack.Replay, pack.X_end, pack.Ystride, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   fast_tilize.execute | pack_untilize_dest: changes pack.MOP, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   fast_tilize.uninit | pack_untilize_dest: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.In_data_format, pack.MOP, pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   pack.init | pack_untilize_dest: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   pack_untilize.uninit | pack_untilize_dest: changes pack.Addr_mod[s0], pack.Addr_mod[s1], pack.MOP, pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init
+  between   reconfig_pack.reconfigure | pack_untilize_dest: changes pack.X_end, pack.Zstride, which pack_untilize_dest execute takes from pack_untilize_dest init

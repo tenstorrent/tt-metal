@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Finding 36, the case tested on silicon (13 Dec 2026): BF16 unpacks the whole tile at once, so the reconfig does not
+# matter. Expected: check-sequence meets every requirement; prove-sequence, which ranges over every format, reports
+# the one that fails for 8-bit inputs.
+kernel: {fp32_dest_acc: false, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float16_b, l1: Float16_b},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+calls:
+  - configure.hw_configure
+  - tilize.init
+  - reconfig_tile_shape_srca.reconfigure
+  - tilize.execute

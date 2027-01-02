@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Finding 36: a tile-shape reconfig between the tilize init and execute. On the 8-bit path the unpacker walks the faces
+# with the Z counter, so the face width the reconfig writes moves faces 1-3. Expected: Tile_x_dim not met.
+# Reproduced on silicon (13 Dec 2026, UInt8, FP32 DEST as Blackhole needs for UInt8): faces 1-3 of both tiles wrong,
+# each read at a Z step of 256 B instead of 16 B.
+kernel: {fp32_dest_acc: true, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: UInt8, unpacked: UInt8}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: UInt8, unpacked: UInt8}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Int32, l1: UInt8},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+calls:
+  - configure.hw_configure
+  - tilize.init
+  - reconfig_tile_shape_srca.reconfigure
+  - tilize.execute

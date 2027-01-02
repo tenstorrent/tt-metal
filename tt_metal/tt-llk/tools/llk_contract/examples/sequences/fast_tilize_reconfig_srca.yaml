@@ -1,0 +1,16 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
+# Finding 40: a data-format reconfig of unpacker A between the fast tilize init and execute. Expected: unpacker A's
+# Z stride not met (the reconfig writes the canonical stride back; fast tilize needs 256 bytes per 8 SrcA rows).
+# Not run on silicon.
+kernel: {fp32_dest_acc: false, fpu_srnd: false, pack_srnd: false, relu: 0, unpack_to_dest: false}
+operands:
+  srcA: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  srcB: {format: {l1: Float16_b, unpacked: Float16_b}, tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+  out:  {format: {dest: Float16_b, l1: Float16_b},     tile: {face_r_dim: 16, num_faces: 4, partial_face: false}}
+calls:
+  - configure.hw_configure
+  - fast_tilize.init:    {ct_dim: 8, remap: true}
+  - reconfig_srca.reconfigure
+  - fast_tilize.execute: {ct_dim: 8, remap: true}
