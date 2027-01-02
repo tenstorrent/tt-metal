@@ -37,6 +37,21 @@ line_params_8k_req_exact_devices = {**line_params_8k, "require_exact_physical_nu
 ring_params_req_exact_devices = {**ring_params, "require_exact_physical_num_devices": True}
 ring_params_4k_req_exact_devices = {**ring_params_4k, "require_exact_physical_num_devices": True}
 ring_params_8k_req_exact_devices = {**ring_params_8k, "require_exact_physical_num_devices": True}
+REQ_EXACT = {"require_exact_physical_num_devices": True}
+
+
+def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), marks=()):
+    try:
+        pipeline_config = pipeline.get_pipeline_config(mesh_shape, **(config or {}))
+    except ValueError as error:
+        skip = pytest.mark.skip(reason=str(error))
+        return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
+    device = device or {}
+    fixture_only = {key: value for key, value in device.items() if key in REQ_EXACT}
+    overrides = {key: value for key, value in device.items() if key not in REQ_EXACT}
+    device_params = {**pipeline.get_device_params(mesh_shape, **overrides), **fixture_only}
+    device_params = {key: value for key, value in device_params.items() if value is not None}
+    return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
 
 
 def is_global_rank_zero():

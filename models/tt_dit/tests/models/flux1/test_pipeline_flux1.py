@@ -12,26 +12,14 @@ import ttnn
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....models.transformers.transformer_flux1 import Flux1Checkpoint
-from ....parallel.config import DiTParallelConfig, EncoderParallelConfig, VAEParallelConfig
 from ....pipelines.events import profiler_event_callback
-from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline
+from ....utils.test import REQ_EXACT, preset_row
 
 
 @pytest.mark.parametrize(
     "no_prompt",
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
-)
-@pytest.mark.parametrize(
-    "device_params",
-    [
-        {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-            "require_exact_physical_num_devices": True,
-        }
-    ],
-    indirect=True,
 )
 @pytest.mark.parametrize(
     ("model_variant", "width", "height", "num_inference_steps"),
@@ -42,15 +30,17 @@ from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfi
     ids=["flux_schnell", "flux_dev"],
 )
 @pytest.mark.parametrize(
-    ("mesh_device", "sp", "tp", "encoder_tp", "vae_tp", "topology", "num_links", "mesh_test_id"),
+    "mesh_device, device_params, pipeline_config",
     [
-        pytest.param((1, 2), (1, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "1x2sp0tp1", id="1x2sp0tp1"),
-        pytest.param((2, 2), (2, 0), (2, 1), (2, 1), (2, 1), ttnn.Topology.Linear, 2, "2x2sp0tp1", id="2x2sp0tp1"),
-        pytest.param((2, 4), (2, 0), (4, 1), (4, 1), (4, 1), ttnn.Topology.Linear, 1, "2x4sp0tp1", id="2x4sp0tp1"),
-        pytest.param((4, 8), (4, 0), (8, 1), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp0tp1", id="4x8sp0tp1"),
-        pytest.param((4, 8), (8, 1), (4, 0), (4, 0), (4, 0), ttnn.Topology.Linear, 4, "4x8sp1tp0", id="4x8sp1tp0"),
+        preset_row(Flux1Pipeline, (1, 2), id="1x2sp0tp1", device=REQ_EXACT),
+        preset_row(Flux1Pipeline, (2, 2), id="2x2sp0tp1", device=REQ_EXACT),
+        preset_row(Flux1Pipeline, (2, 4), id="2x4sp0tp1", device=REQ_EXACT, config={"num_links": 1}),
+        preset_row(Flux1Pipeline, (4, 8), id="4x8sp0tp1", device=REQ_EXACT, config={"num_links": 4}),
+        preset_row(
+            Flux1Pipeline, (4, 8), id="4x8sp1tp0", device=REQ_EXACT, config={"sp": (8, 1), "tp": (4, 0), "num_links": 4}
+        ),
     ],
-    indirect=["mesh_device"],
+    indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
     ("enable_t5_text_encoder", "use_torch_t5_text_encoder", "use_torch_clip_text_encoder"),
@@ -80,19 +70,13 @@ def test_flux1_pipeline(
     width: int,
     height: int,
     num_inference_steps: int,
-    sp: tuple[int, int],
-    tp: tuple[int, int],
-    encoder_tp: tuple[int, int],
-    vae_tp: tuple[int, int],
-    topology: ttnn.Topology,
-    num_links: int,
+    pipeline_config: dict,
     no_prompt: bool,
     enable_t5_text_encoder: bool,
     use_torch_t5_text_encoder: bool,
     use_torch_clip_text_encoder: bool,
     model_location_generator,
     traced: bool,
-    mesh_test_id: str,
     use_cache: bool,
     is_ci_env: bool,
     monkeypatch: pytest.MonkeyPatch,
@@ -101,33 +85,20 @@ def test_flux1_pipeline(
     if is_ci_env and traced:
         pytest.skip("Skipping traced test in CI environment. Use Performance test for detailed timing analysis.")
 
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=sp, tp=tp)
-    encoder_parallel_config = EncoderParallelConfig.from_tuple(encoder_tp)
-    vae_parallel_config = VAEParallelConfig.from_tuple(vae_tp)
-
     logger.info(f"Mesh device shape: {mesh_device.shape}")
-    logger.info(f"Parallel config: {parallel_config}")
-    logger.info(f"Encoder parallel config: {encoder_parallel_config}")
-    logger.info(f"VAE parallel config: {vae_parallel_config}")
+    logger.info(f"Pipeline config: {pipeline_config}")
     logger.info(f"T5 enabled: {enable_t5_text_encoder}")
     logger.info(f"HF_HUB_OFFLINE: {os.environ.get('HF_HUB_OFFLINE', '<unset>')}")
 
-    pipeline = Flux1Pipeline(
-        device=mesh_device,
-        config=Flux1PipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            enable_t5_text_encoder=enable_t5_text_encoder,
-            use_torch_t5_text_encoder=use_torch_t5_text_encoder,
-            use_torch_clip_text_encoder=use_torch_clip_text_encoder,
-            num_links=num_links,
-            topology=topology,
-            width=width,
-            height=height,
-            checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
-        ),
+    pipeline = Flux1Pipeline.create_pipeline(
+        mesh_device=mesh_device,
+        enable_t5_text_encoder=enable_t5_text_encoder,
+        use_torch_t5_text_encoder=use_torch_t5_text_encoder,
+        use_torch_clip_text_encoder=use_torch_clip_text_encoder,
+        width=width,
+        height=height,
+        checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
+        pipeline_config=pipeline_config,
     )
 
     prompts = [
@@ -143,6 +114,8 @@ def test_flux1_pipeline(
         # "Futuristic Tokyo street market, vibrant signage, motion blur",
     ]
 
+    rows, cols = tuple(mesh_device.shape)
+    mesh_test_id = f"{rows}x{cols}sp{pipeline_config['sp'][1]}tp{pipeline_config['tp'][1]}"
     filename_prefix = f"flux_{model_variant}_{width}_{height}_{mesh_test_id}"
     if enable_t5_text_encoder:
         if use_torch_t5_text_encoder:
