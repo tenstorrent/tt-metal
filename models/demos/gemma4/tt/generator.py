@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import inspect
+import math
 import os
 import time
 from collections import defaultdict
@@ -213,6 +214,12 @@ GEMMA4_MAX_BATCHED_PREFILL_SEQ_LEN = MAX_BATCHED_PREFILL_SEQ_LEN
 # vLLM token-chunked continuations can land on unaligned start_pos (e.g. 48);
 # align down and re-prefill the prefix (Galaxy SDPA_CHUNK_ALIGN pattern).
 SDPA_CHUNK_ALIGN = 128
+
+
+def resume_alignment(block_sizes) -> int:
+    """Return the LCM of ``SDPA_CHUNK_ALIGN`` and every positive logical layer block size."""
+    positive = [int(bs) for bs in block_sizes if int(bs) > 0]
+    return math.lcm(SDPA_CHUNK_ALIGN, *positive) if positive else SDPA_CHUNK_ALIGN
 
 
 def align_num_cached_tokens_to_sdpa(num_cached_per_user: list[int]) -> list[int]:
@@ -951,6 +958,47 @@ class ChunkedPrefillPageTableGuardMixin:
             sizes.append(int(layer_paged_block_size(attn, cfg, kv_cache[i][0])))
         return min(sizes) if sizes else block_size
 
+    def _prefill_page_table_block_sizes(self, kv_cache, model_id=0):
+        """Per-layer tokens per page-table column, from the per-block invariant the attention's paged ops use
+        (the declared block size when the layer's view matches its buffer, the effective one for an HMA-shared
+        buffer or a cache with a different per-chip head count, doubled by ``KV_PAIR`` on pair-sharded global
+        layers)."""
+        from models.demos.gemma4.tt.kv_pair_shard import PAIR as KV_PAIR
+        from models.demos.gemma4.tt.kv_pair_shard import kv_pair_shard_enabled
+        from models.tt_transformers.tt.common import get_block_size
+
+        model = self.model[model_id]
+        layers = getattr(model, "layers", [])
+        # The plugin passes ``kv_caches`` nested per submesh ([dp][layer][k, v]);
+        # the generator-level callers pass one submesh's per-layer list.
+        if (
+            kv_cache
+            and len(kv_cache) != len(layers)
+            and isinstance(kv_cache[0], (list, tuple))
+            and len(kv_cache[0]) == len(layers)
+        ):
+            kv_cache = kv_cache[0]
+        try:
+            default = int(get_block_size(kv_cache))
+        except Exception:
+            return []
+        pair_layers = getattr(model, "_kv_pair_shard_layers", ()) if kv_pair_shard_enabled() else ()
+        sizes = []
+        for i, layer in enumerate(layers):
+            bs = default
+            attn = getattr(layer, "self_attn", None)
+            cfg = getattr(attn, "config", None)
+            if cfg is not None and i < len(kv_cache) and kv_cache[i] is not None:
+                try:
+                    bs = int(layer_paged_block_size(attn, cfg, kv_cache[i][0]))
+                except (AttributeError, TypeError):  # a cache object without a shape: keep the declared size
+                    bs = default
+                # a ValueError (a view the paged ops cannot address) propagates, as on the demo path
+            if i in pair_layers:
+                bs *= KV_PAIR  # GEMMA4_KV_PAIR_SHARD: a column is a logical block (PAIR device pages)
+            sizes.append(bs)
+        return sizes
+
     def _paged_prefill_block_size(self, kv_cache):
         # Base Generator hook: chunked-prefill page-table padding/slicing uses this so
         # it matches the HMA effective block_size instead of the declared shape.
@@ -1598,7 +1646,15 @@ class ChunkedPrefillPageTableGuardMixin:
             return None
         rows = int(last) - int(num_cached_tokens or 0) + 1
         chunk = int(self.model_args[model_id].max_prefill_chunk_size)
-        return plan_prefill_pieces(rows, int(tokens.shape[-1]), chunk, int(num_cached_tokens or 0))
+        layer_block_sizes = self._prefill_page_table_block_sizes(kv_cache, model_id=model_id)
+        min_piece_align = resume_alignment(layer_block_sizes)
+        return plan_prefill_pieces(
+            rows,
+            int(tokens.shape[-1]),
+            chunk,
+            int(num_cached_tokens or 0),
+            min_piece_align=min_piece_align,
+        )
 
     def _g4_prefill_in_pieces(self, tokens, pieces, page_table, kv_cache, num_cached_tokens, kwargs):
         """Run ``pieces`` (``plan_prefill_pieces``) as consecutive continuation calls of this method; only the last
