@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+from helpers.data_format_inference import effective_dest_acc
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
     DestAccumulation,
@@ -78,15 +79,15 @@ def run_pack_tiny_tile(
     torch_format = format_dict[formats.output_format]
     golden_tensor = src_A.to(torch_format)
 
-    dest_32bit = dest_acc == DestAccumulation.Yes or formats.input_format.is_32_bit()
-    max_tiles_in_dest = max_dest_tiles(dest_32bit)
-    if num_faces < 4:
-        max_tiles_in_dest *= 4 // num_faces
-    if dest_32bit:
-        # Measured: in a 32-bit DEST a block ending past tile slot 7 fails (PerTile and BlockContiguous
-        # alike), which the 4 // num_faces widening above would allow for single-face tiles.
-        max_tiles_in_dest = min(max_tiles_in_dest, 8)
-    max_tiles_in_dest -= dest_index
+    # The DEST width the kernel is built with: Float32 at dest_acc=No goes through SrcA into a 16-bit DEST.
+    dest_32bit = (
+        effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
+        == DestAccumulation.Yes
+    )
+    # The kernels sync DEST by halves (DstSync::SyncHalf) and give each tile a whole tile slot whatever its face
+    # count, so a block has to fit in one half's slots after dest_index; past them, the next block writes over tiles
+    # the packer is still packing.
+    max_tiles_in_dest = max_dest_tiles(dest_32bit) - dest_index
 
     # Largest block that fits the DEST section after dest_index and splits the tiles evenly.
     num_tiles_in_block = max(

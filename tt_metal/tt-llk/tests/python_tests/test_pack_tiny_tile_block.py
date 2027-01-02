@@ -58,7 +58,8 @@ PACK_TINY_TILE_BLOCK_DEST_INDEX_SWEEP = dict(
     ),
     dest_acc=get_valid_dest_accumulation_modes,
     tile_dims=_tile_dims_for_format,
-    num_tiles=[2, 4, 8],
+    # 6 tiles at dest_index 1 keep a 3-tile block inside a 32-bit DEST half, so the split runs there too.
+    num_tiles=[2, 4, 6, 8],
     dest_index=[1, 3],
     pack_block_method=[
         PackBlockMethod.BlockContiguous,
