@@ -72,12 +72,11 @@ inline __attribute__((always_inline)) void matmul_unpack_partial_face()
 }
 
 // One replay-buffer step of the streamed operand: unpack, then (unless kernel broadcast pins the tile) advance the base
-// address of configuration context Cntx by the tile size held in GPR TileSizeGpr.
-template <hal::unpack::Engine E, adc::Client C, std::uint32_t Unpacker, std::uint32_t Cntx, std::uint32_t TileSizeGpr, bool KernelBroadcast>
+// address of configuration context Cntx by the step held in scratch section Scratch (CFGSHIFTMASK).
+template <hal::unpack::Engine E, adc::Client C, std::uint32_t Unpacker, std::uint32_t Cntx, hal::cfg::ScratchSec Scratch, bool KernelBroadcast>
 inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool partial_face)
 {
-    namespace cfg  = hal::cfg;
-    namespace sync = hal::sync;
+    namespace cfg = hal::cfg;
 
     if (partial_face)
     {
@@ -90,27 +89,78 @@ inline __attribute__((always_inline)) void matmul_unpack_and_advance(const bool 
     if constexpr (KernelBroadcast)
     {
         hal::nop::thread();
-        hal::nop::thread();
-        hal::nop::thread();
-        hal::nop::thread();
     }
     else
     {
-        cfg::read<cfg::Access::TensixCfgUnit, cfg::Unpacker[Unpacker].Cntx[Cntx].Base, cfg::Sec::S0>(hal::gpr<p_gpr_unpack::TMP0>());
-        hal::scalar::add(hal::gpr<p_gpr_unpack::TMP0>(), hal::gpr<TileSizeGpr>(), hal::gpr<p_gpr_unpack::TMP0>());
-        sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
-        cfg::write<
-            cfg::Access::TensixCfgUnit,
-            cfg::Unpacker[Unpacker].Cntx[Cntx].Base,
-            cfg::Sec::S0,
-            cfg::GprTransferSize::Bits32,
-            cfg::WrcfgCompletion::Deferred>(hal::gpr<p_gpr_unpack::TMP0>());
+        cfg::add_scratch<cfg::Unpacker[Unpacker].Cntx[Cntx].Base, cfg::Sec::S0, Scratch, cfg::WrcfgCompletion::Deferred>();
     }
-    // Added to ensure WRCFG instruction has finished, since it takes 2 cycles.
+    // Lets the config write land before the next unpack reads the base.
     hal::nop::thread();
 }
 
 } // namespace hal_lib
+
+// Instruction counts of the step loads below, which _llk_unpack_AB_matmul_mop_config_ records in the replay buffer.
+// Each must equal the number of instructions its helper issues, or every MOP REPLAY window shifts.
+constexpr std::uint32_t MATMUL_SRCA_STEP_LOAD_LEN = 2;
+constexpr std::uint32_t MATMUL_SRCB_STEP_LOAD_LEN = 3;
+// The STALLWAIT(STALL_UNPACK, TRISC_CFG) recorded after the step load, ahead of the MOP body.
+constexpr std::uint32_t MATMUL_TRISC_CFG_STALL_LEN = 1;
+
+/**
+ * @brief Replay-buffer length of the sequence _llk_unpack_AB_matmul_ issues before each MOP: the streamed
+ * operand's step load (none under kernel broadcast of that operand) and the unpack stall on TRISC config writes.
+ *
+ * @tparam kernel_broadcast_a: Tile count to wrap operand A around for kernel broadcast (0 = disabled).
+ * @tparam kernel_broadcast_b: Tile count to wrap operand B around for kernel broadcast (0 = disabled).
+ * @tparam reuse_a: Whether operand A is reused and operand B (SrcA) streamed (ct_dim >= rt_dim).
+ */
+template <std::uint32_t kernel_broadcast_a, std::uint32_t kernel_broadcast_b, bool reuse_a>
+constexpr std::uint32_t _llk_unpack_AB_matmul_pre_mop_len_()
+{
+    if constexpr (reuse_a)
+    {
+        return (kernel_broadcast_b == 1 ? 0 : MATMUL_SRCA_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
+    }
+    else
+    {
+        return (kernel_broadcast_a == 1 ? 0 : MATMUL_SRCB_STEP_LOAD_LEN) + MATMUL_TRISC_CFG_STALL_LEN;
+    }
+}
+
+/**
+ * @brief Load the per-tile SrcA L1 step of the matmul unpack: SCRATCH_SEC0 = TILE_SIZE_A, stream-ordered.
+ *
+ * The matmul MOP advances the streamed SrcA base with CFGSHIFTMASK (base += SCRATCH_SEC0), so the step
+ * is taken from TILE_SIZE_A as it is when this runs. @ref _llk_unpack_AB_matmul_ replays this before each MOP.
+ * @note Must issue exactly MATMUL_SRCA_STEP_LOAD_LEN instructions.
+ */
+inline void _llk_unpack_AB_matmul_load_srca_step_()
+{
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_unpack::TILE_SIZE_A>());
+}
+
+/**
+ * @brief Load the per-tile SrcB L1 step of the matmul unpack: SCRATCH_SEC1 = TILE_SIZE_B * KT_DIM, stream-ordered.
+ *
+ * The matmul MOP advances the streamed SrcB base with CFGSHIFTMASK (base += SCRATCH_SEC1), so the step
+ * is taken from TILE_SIZE_B and KT_DIM as they are when this runs. @ref _llk_unpack_AB_matmul_ replays this
+ * before each MOP.
+ * @note Must issue exactly MATMUL_SRCB_STEP_LOAD_LEN instructions.
+ */
+inline void _llk_unpack_AB_matmul_load_srcb_step_()
+{
+    namespace cfg  = hal::cfg;
+    namespace sync = hal::sync;
+    hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
+    sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::ScalarIdle>();
+    cfg::write<cfg::Access::TensixCfgUnit, cfg::Scratch::val, cfg::Sec::S1, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
+        hal::gpr<p_gpr_unpack::TMP_LO>());
+}
 
 /**
  * @brief Set the SrcA address step used to stream matmul in1 columns.
@@ -153,10 +203,13 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     const bool unpB_partial_face = ckernel::matmul_unpack_face_by_face(in0_tensor_shape);
 
     const bool reuse_a                      = ct_dim >= rt_dim;
-    const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 18 : ((!reuse_a && unpB_partial_face) ? 18 : 12);
+    const std::uint32_t replay_buf_prog_len = (reuse_a && unpA_partial_face) ? 12 : ((!reuse_a && unpB_partial_face) ? 12 : 6);
     const std::uint32_t replay_buf_run_len  = replay_buf_prog_len / 2;
+    // The replay buffer starts with what _llk_unpack_AB_matmul_ replays before each MOP, then holds the MOP body.
+    const std::uint32_t pre_mop_len = reuse_a ? _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()
+                                              : _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>();
 
-    const hal::replay::BufferRange replay_range {0 /*start*/, replay_buf_prog_len};
+    const hal::replay::BufferRange replay_range {0 /*start*/, pre_mop_len + replay_buf_prog_len};
     if (reuse_a)
     {
         static_assert(kernel_broadcast_b <= 1, "kernel_broadcast>1 on matmul input 1 is not supported with reuse enabled");
@@ -165,43 +218,57 @@ inline void _llk_unpack_AB_matmul_mop_config_(
             replay_range,
             [unpA_partial_face]
             {
+                if constexpr (kernel_broadcast_b != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srca_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
+                hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
+
                 hal_lib::matmul_unpack_and_advance<
                     hal::unpack::Engine::Unpacker0,
                     hal_lib::adc::Client::Unpacker0,
                     0 /*Unpacker*/,
                     0 /*Cntx*/,
-                    p_gpr_unpack::TILE_SIZE_A,
+                    hal::cfg::ScratchSec::S0,
                     kernel_broadcast_b == 1>(unpA_partial_face);
                 hal_lib::matmul_unpack_and_advance<
                     hal::unpack::Engine::Unpacker0,
                     hal_lib::adc::Client::Unpacker0,
                     0 /*Unpacker*/,
                     1 /*Cntx*/,
-                    p_gpr_unpack::TILE_SIZE_A,
+                    hal::cfg::ScratchSec::S0,
                     kernel_broadcast_b == 1>(unpA_partial_face);
             });
     }
     else
     {
         static_assert(kernel_broadcast_a <= 1, "kernel_broadcast>1 on matmul input 0 is not supported with reuse enabled");
-        // Stream in0 (SrcB), stepping by the kt_dim-scaled tile size in TMP_LO (see _llk_unpack_AB_matmul_).
+        // Stream in0 (SrcB), stepping by the kt_dim-scaled tile size (see _llk_unpack_AB_matmul_load_srcb_step_).
         hal::replay::record(
             replay_range,
             [unpB_partial_face]
             {
+                if constexpr (kernel_broadcast_a != 1)
+                {
+                    _llk_unpack_AB_matmul_load_srcb_step_();
+                }
+                // Stall unpacker until pending CFG writes from Trisc have completed (MATMUL_TRISC_CFG_STALL_LEN instructions)
+                hal::sync::wait::stall<hal::sync::StallTarget::Unpack, hal::sync::StallCondition::RiscvAccessProcessed>();
+
                 hal_lib::matmul_unpack_and_advance<
                     hal::unpack::Engine::Unpacker1,
                     hal_lib::adc::Client::Unpacker1,
                     1 /*Unpacker*/,
                     0 /*Cntx*/,
-                    p_gpr_unpack::TMP_LO,
+                    hal::cfg::ScratchSec::S1,
                     kernel_broadcast_a == 1>(unpB_partial_face);
                 hal_lib::matmul_unpack_and_advance<
                     hal::unpack::Engine::Unpacker1,
                     hal_lib::adc::Client::Unpacker1,
                     1 /*Unpacker*/,
                     1 /*Cntx*/,
-                    p_gpr_unpack::TMP_LO,
+                    hal::cfg::ScratchSec::S1,
                     kernel_broadcast_a == 1>(unpB_partial_face);
             });
     }
@@ -210,9 +277,9 @@ inline void _llk_unpack_AB_matmul_mop_config_(
     // context-1 half when it is set. Production also stores 0 into the unused B, A1-A3 and SkipB slots; the HAL stores
     // only the slots the flags enable.
     hal::mop::program(hal::mop::foreach_mask_bit(
-        hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {0 /*start*/, replay_buf_run_len})), // runs when context is 0
+        hal::mop::if_clear(hal::replay::get_operation(hal::replay::BufferRange {pre_mop_len /*start*/, replay_buf_run_len})), // runs when context is 0
         hal::mop::otherwise(
-            hal::replay::get_operation(hal::replay::BufferRange {replay_buf_run_len /*start*/, replay_buf_run_len})))); // runs when context is 1
+            hal::replay::get_operation(hal::replay::BufferRange {pre_mop_len + replay_buf_run_len /*start*/, replay_buf_run_len})))); // runs when context is 1
 }
 
 /**
@@ -366,12 +433,6 @@ inline void _llk_unpack_AB_matmul_(
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
 
-    if (!reuse_a)
-    {
-        // In0 step = tile size * kt_dim
-        hal::scalar::multiply_low_u16(hal::gpr<p_gpr_unpack::TMP_LO>(), hal::gpr<p_gpr_unpack::KT_DIM>(), hal::gpr<p_gpr_unpack::TILE_SIZE_B>());
-    }
-
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
         std::uint32_t offset_address_a = tile_size_a * (tile_index_a + (reuse_a ? (t * kt_dim) : (0)));
@@ -396,8 +457,18 @@ inline void _llk_unpack_AB_matmul_(
 
         sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>(); // Trisc::SEMPOST for context acquire
 
-        // Stall unpacker until pending CFG writes from Trisc have completed
-        sync::wait::stall<sync::StallTarget::Unpack, sync::StallCondition::RiscvAccessProcessed>();
+        // Replay the streamed operand's SCRATCH_SEC step load and the unpack stall on the config writes above, both
+        // recorded by the init: the step comes from the tile sizes in effect now, so a SrcA/SrcB reconfig after the init
+        // and another op's use of the scratch register (8-bit tilize, custom_mm) are honored. Reloading it before every
+        // MOP, not only the first, measured faster on Blackhole for calls with more than one MOP.
+        if (reuse_a)
+        {
+            hal::replay::run<hal::replay::BufferRange {0 /*start*/, _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, true>()}>();
+        }
+        else
+        {
+            hal::replay::run<hal::replay::BufferRange {0 /*start*/, _llk_unpack_AB_matmul_pre_mop_len_<kernel_broadcast_a, kernel_broadcast_b, false>()}>();
+        }
 
         if (reuse_a)
         {
