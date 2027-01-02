@@ -11,6 +11,15 @@
 
 namespace ttnn::prim {
 
+bool is_page_compatible_row_major_output(const Tensor& input, int32_t dim, bool keepdim, const Tensor& output) {
+    const auto expected_shape = ttnn::Shape(get_output_shape(input, dim, keepdim));
+    const auto& actual_shape = output.logical_shape();
+    // The writer fills the output's pages in order, one per result row, so the output may not carry padding:
+    // padded rows between the logical ones would shift every row after them.
+    return output.padded_shape() == actual_shape && actual_shape.rank() > 0 &&
+           actual_shape.volume() == expected_shape.volume() && actual_shape[-1] == expected_shape[-1];
+}
+
 void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     ttnn::prim::validate_reduce_op_default_tile(tensor_args.input, "ArgMax", "the input");
@@ -29,9 +38,10 @@ void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
         "argmax_nc: only INTERLEAVED output memory layout is supported, got {}",
         args.output_mem_config.memory_layout());
 
+    const bool row_major = input.layout() == tt::tt_metal::Layout::ROW_MAJOR;
     TT_FATAL(
-        input.layout() == tt::tt_metal::Layout::TILE,
-        "argmax_nc: input must be in TILE layout, got {}",
+        row_major || input.layout() == tt::tt_metal::Layout::TILE,
+        "argmax_nc: input must be in TILE or ROW_MAJOR layout, got {}",
         input.layout());
 
     TT_FATAL(
@@ -42,13 +52,25 @@ void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input.padded_shape();
     const int32_t rank = static_cast<int32_t>(input_shape.rank());
     TT_FATAL(rank >= 2, "argmax_nc: input rank must be >= 2, got {}", rank);
+    // A ROW_MAJOR input is reduced row against row as it is stored, and the result is written with the logical
+    // extents, so padding (ttnn.untilize can keep a tile's) would be reduced as data. ttnn.argmax tilizes such an
+    // input first.
+    TT_FATAL(
+        !row_major || input_shape == input.logical_shape(),
+        "argmax_nc: a ROW_MAJOR input must not be padded (logical shape {}, padded shape {})",
+        input.logical_shape(),
+        input_shape);
 
     const int32_t normalized_dim = normalize_dim(args.dim, rank);
+    // A TILE input is reduced tile against tile, so the dim must lie outside the tile (non-HW). A
+    // ROW_MAJOR input is reduced row against row, so only the dim along the row is excluded.
+    const int32_t dim_end = row_major ? rank - 1 : rank - 2;
     TT_FATAL(
-        normalized_dim >= 0 && normalized_dim < rank - 2,
-        "argmax_nc: reduction dim (normalized={}) must be a non-HW dim, i.e. in [0, {}).",
+        normalized_dim >= 0 && normalized_dim < dim_end,
+        "argmax_nc: reduction dim (normalized={}) must be in [0, {}) for a {} input.",
         normalized_dim,
-        rank - 2);
+        dim_end,
+        input.layout());
 
     if (tensor_args.preallocated_output.has_value()) {
         const auto& out = tensor_args.preallocated_output.value();
@@ -57,9 +79,23 @@ void ArgMaxNCDeviceOperation::validate_on_program_cache_miss(
             "argmax_nc: preallocated output must be UINT32, got {}",
             out.dtype());
         TT_FATAL(
-            out.layout() == tt::tt_metal::Layout::TILE,
-            "argmax_nc: preallocated output must be TILE layout, got {}",
+            out.layout() == input.layout(),
+            "argmax_nc: preallocated output must have the input's layout {}, got {}",
+            input.layout(),
             out.layout());
+        if (row_major) {
+            TT_FATAL(
+                out.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED,
+                "argmax_nc: preallocated output must be INTERLEAVED, got {}",
+                out.memory_config().memory_layout());
+            // The writer fills the output page by page, so the pages must match; the rank need not.
+            TT_FATAL(
+                is_page_compatible_row_major_output(input, args.dim, args.keepdim, out),
+                "argmax_nc: preallocated output is not page-compatible with the reduction result! Got : {}, "
+                "expected: {} (or any shape with the same volume and last dimension)",
+                out.logical_shape(),
+                ttnn::Shape(get_output_shape(input, args.dim, args.keepdim)));
+        }
     }
 }
 
@@ -70,6 +106,17 @@ tt::tt_metal::TensorSpec ArgMaxNCDeviceOperation::compute_output_specs(
     }
 
     const auto& input = tensor_args.input;
+
+    // ROW_MAJOR input: the writer fills the rows of the final result, so this is the user-visible shape.
+    if (input.layout() == tt::tt_metal::Layout::ROW_MAJOR) {
+        return tt::tt_metal::TensorSpec(
+            ttnn::Shape(get_output_shape(input, args.dim, args.keepdim)),
+            tt::tt_metal::TensorLayout(
+                tt::tt_metal::DataType::UINT32,
+                tt::tt_metal::PageConfig(tt::tt_metal::Layout::ROW_MAJOR),
+                args.output_mem_config));
+    }
+
     const auto& input_shape = input.logical_shape();
     const int32_t rank = static_cast<int32_t>(input_shape.rank());
     const int32_t normalized_dim = normalize_dim(args.dim, rank);
@@ -101,6 +148,7 @@ Tensor ArgMaxNCDeviceOperation::create_output_tensors(
 Tensor argmax_nc(
     const Tensor& input,
     int32_t dim,
+    bool keepdim,
     const std::optional<Tensor>& preallocated_output,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const ttnn::DeviceComputeKernelConfig& compute_kernel_config,
@@ -109,6 +157,8 @@ Tensor argmax_nc(
 
     auto operation_attributes = OperationType::operation_attributes_t{
         .dim = dim,
+        // Not read for a TILE input; pinned so it cannot split the program cache there.
+        .keepdim = input.layout() == tt::tt_metal::Layout::ROW_MAJOR ? keepdim : true,
         .output_mem_config = output_mem_config,
         .compute_kernel_config = compute_kernel_config,
         .sub_core_grids = sub_core_grids,

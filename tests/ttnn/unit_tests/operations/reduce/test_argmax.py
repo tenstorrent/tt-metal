@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import math
 import threading
 from functools import partial
 from itertools import chain
@@ -268,6 +269,29 @@ def test_argmax_nc_preallocated_output(device):
     ttnn_out = ttnn.zeros(list(out_shape), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
     result = ttnn.argmax(ttnn_in, dim=1, keepdim=True, output_tensor=ttnn_out)
     assert_equal(ref, ttnn.to_torch(ttnn.from_device(result)).to(torch.int32))
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize(
+    "shape, dim, keepdim, out_shape",
+    [
+        ((40, 33), 0, False, (33,)),
+        ((40, 33), 0, False, (1, 33)),  # page-compatible: same volume and last dim, another rank
+        ((40, 64), 0, True, (1, 64)),
+        ((3, 40, 33), 1, False, (1, 3, 1, 33)),
+        ((3, 5, 40, 70), 1, True, (3, 1, 40, 70)),
+    ],
+)
+def test_argmax_nc_row_major_preallocated_output(device, shape, dim, keepdim, out_shape):
+    """ROW_MAJOR input off the last dim: the NC writer fills a page-compatible preallocated output in place."""
+    t = torch.randn(shape, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    ref = torch.argmax(t, dim=dim, keepdim=keepdim)
+    ttnn_in = ttnn.from_torch(t, device=device, layout=ttnn.ROW_MAJOR_LAYOUT)
+    ttnn_out = ttnn.zeros(list(out_shape), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    result = ttnn.argmax(ttnn_in, dim=dim, keepdim=keepdim, output_tensor=ttnn_out)
+    assert tuple(result.shape) == out_shape
+    assert_equal(ref.reshape(out_shape), ttnn.to_torch(ttnn.from_device(ttnn_out)).to(torch.int32))
+    assert_equal(ref.reshape(out_shape), ttnn.to_torch(ttnn.from_device(result)).to(torch.int32))
 
 
 @pytest.mark.merge_gate
@@ -588,6 +612,7 @@ def _from_bits(patterns, dtype):
     "layout, dim",
     [
         (ttnn.ROW_MAJOR_LAYOUT, -1),
+        (ttnn.ROW_MAJOR_LAYOUT, -2),
         (ttnn.TILE_LAYOUT, -1),
         (ttnn.TILE_LAYOUT, -2),
     ],
@@ -620,23 +645,53 @@ def test_argmax_nan_and_signed_zero_matches_torch(device, values, dtype, layout,
     assert_equal(torch.argmax(t, dim=dim), got.to(torch.int32))
 
 
+# Values along the reduced dim, one list per output element; "fill" (a large negative number) follows.
+NAN_PATH_COLUMNS = [
+    ["fill", "+inf", "+nan"],  # a NaN after a real +inf still wins
+    ["1.0", "-nan", "2.0"],  # a negative NaN is a NaN
+    ["fill", "+nan", "+inf"],  # a NaN before +inf
+    ["+nan", "-nan", "1.0"],  # the first NaN wins, whatever its sign
+    ["-nan", "+nan", "1.0"],
+    ["+inf", "-nan", "+nan"],
+    ["-0", "+0", "fill"],  # signed zeros tie, so the first wins
+    ["+0", "-0", "fill"],
+    ["fill", "fill", "+nan"],  # a NaN with no +inf before it
+]
+
+
 @pytest.mark.merge_gate
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
-@pytest.mark.parametrize("shape, dim", [((40, 33), -2), ((40, 64), -2), ((3, 40, 64), 0), ((2, 5, 32, 64), 1)])
+@pytest.mark.parametrize(
+    "shape, dim",
+    [((40, 33), -2), ((40, 64), -2), ((3, 40, 64), 0), ((5, 32, 64), 0), ((2, 5, 32, 64), 1), ((2, 3, 1100), 1)],
+)
 def test_argmax_nan_matches_torch_on_every_path(device, shape, dim, layout, dtype):
-    """A NaN wins and the first NaN wins, whichever path (NC or last-two-dims) the shape and layout pick."""
-    x = torch.rand(shape, generator=torch.Generator().manual_seed(0)).to(dtype)
-    xm = x.movedim(dim, 0)
-    col = lambda j: (0,) * (xm.dim() - 2) + (j,)  # output element [0, ..., 0, j]
-    xm[(1, *col(0))] = float("nan")
-    xm[(2, *col(1))] = float("nan")
-    xm[(1, *col(2))] = float("nan")
-    xm[(-1, *col(0))] = float("nan")  # a later NaN must not replace the first
+    """A NaN wins and the first NaN wins, whichever path (NC or last-two-dims) the shape and layout pick.
+
+    Built from exact bit patterns: on a path that loses the NaN (a bfloat16 NaN read through SrcA
+    arrives as an infinity of the same sign) the +inf, -nan and signed-zero columns give another index.
+    """
+    table = BF16_BITS if dtype == torch.bfloat16 else FP32_BITS
+    dim = dim % len(shape)
+    reduce_size = shape[dim]
+    rest = shape[:dim] + shape[dim + 1 :]
+
+    # [index along dim, output element]; random values in [0, 1) everywhere else.
+    xm = torch.rand((reduce_size, math.prod(rest)), generator=torch.Generator().manual_seed(0)).to(dtype)
+    num_outputs = xm.shape[1]
+    for j, column in enumerate(NAN_PATH_COLUMNS):
+        values = column + ["fill"] * (reduce_size - len(column))
+        # Once at the start of the output and once at its end (another tile, row and core).
+        for output in (j, num_outputs - 1 - j):
+            xm[:, output] = _from_bits([table[v] for v in values], dtype)
+    x = xm.reshape(reduce_size, *rest).movedim(0, dim).contiguous()
+
+    ref = torch.argmax(x, dim=dim)
+    assert ref.reshape(-1)[: len(NAN_PATH_COLUMNS)].tolist() == [2, 1, 1, 0, 0, 1, 0, 0, 2]
 
     ttnn_t = ttnn.from_torch(x, device=device, layout=layout)
     got = ttnn.to_torch(ttnn.from_device(ttnn.argmax(ttnn_t, dim=dim))).to(torch.int32)
-    ref = torch.argmax(x, dim=dim)
     assert_equal(ref, got.reshape(ref.shape))
 
 
