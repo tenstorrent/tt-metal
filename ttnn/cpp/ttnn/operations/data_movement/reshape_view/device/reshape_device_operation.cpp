@@ -28,6 +28,13 @@ void ReshapeViewDeviceOperation::validate_on_program_cache_miss(
             input_tensor_a.dtype() == DataType::FLOAT32 or input_tensor_a.dtype() == DataType::INT32 or
             input_tensor_a.dtype() == DataType::UINT8,
         "Can only work with bfloat16/float32 or int32/uint32/uint8 tensors");
+    // The tiled reshape kernels move datums by their position in a non-transposed tile.
+    const auto& tile = input_tensor_a.tensor_spec().tile();
+    TT_FATAL(
+        input_tensor_a.layout() != Layout::TILE ||
+            (!tile.get_transpose_within_face() && !tile.get_transpose_of_faces()),
+        "reshape: transposed tiles are only supported when the reshape is a view (the last two dims and their padding "
+        "unchanged)");
 }
 
 ReshapeViewDeviceOperation::spec_return_value_t ReshapeViewDeviceOperation::compute_output_specs(

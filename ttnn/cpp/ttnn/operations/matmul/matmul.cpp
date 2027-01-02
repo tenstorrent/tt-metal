@@ -503,6 +503,26 @@ static ttnn::Tensor bound_matmul(
     const auto kept_past_default_grid = [](const ttnn::Tensor& tensor) {
         return !can_rebuild_on_default_tile_grid(tensor) && has_tiles_past_default_grid(tensor);
     };
+    // The rebuild goes through untilize and tilize, which read and write a tile as if it were not transposed. Kept as
+    // it is, a transposed-tile operand would be read on the wrong tile grid. Either way the product would be wrong.
+    const auto check_not_transposed_past_default_grid = [](const ttnn::Tensor& tensor, const char* name) {
+        const auto& tile = tensor.tensor_spec().tile();
+        TT_FATAL(
+            !(tensor.layout() == Layout::TILE && (tile.get_transpose_within_face() || tile.get_transpose_of_faces()) &&
+              has_tiles_past_default_grid(tensor)),
+            "matmul: {} has transposed tiles and whole padding tiles past its logical shape (padded shape {}, logical "
+            "shape {}), which is not supported; give it the default padding",
+            name,
+            tensor.padded_shape(),
+            tensor.logical_shape());
+    };
+    if (!parameters.program_config.has_value()) {
+        check_not_transposed_past_default_grid(input_tensor_a, "input_tensor_a");
+        check_not_transposed_past_default_grid(input_tensor_b, "input_tensor_b");
+        if (bias.has_value()) {
+            check_not_transposed_past_default_grid(*bias, "bias");
+        }
+    }
     if (!parameters.program_config.has_value() && !kept_past_default_grid(input_tensor_a) &&
         !kept_past_default_grid(input_tensor_b) && !(bias.has_value() && kept_past_default_grid(*bias))) {
         const auto a = rebuilt_on_default_tile_grid(input_tensor_a, parameters.sub_device_id);

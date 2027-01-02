@@ -413,6 +413,13 @@ ttnn::Tensor reshape_tiled(
     bool explicit_memory_config,
     const bool skip_padding_fill,
     const bool pad_value_explicit) {
+    // The reshape kernels read a transposed tile as a plain one. Checked before the block-float typecasts below,
+    // which return default tiles.
+    const auto& input_tile = tensor.tensor_spec().tile();
+    TT_FATAL(
+        !input_tile.get_transpose_within_face() && !input_tile.get_transpose_of_faces(),
+        "reshape: transposed tiles are only supported when the reshape is a view (the last two dims and their "
+        "padding unchanged)");
     // fill_implicit_tile_padding takes float; integer pad is not bit-exact for all dtypes/values.
     const float fill_value = detail::pad_value_as_float(pad_value, tensor.dtype());
     // squeeze input tensor and requested shape to 3D
@@ -902,11 +909,13 @@ ttnn::Tensor reshape_dispatch(
     // for bfloat4_b) where a view would have read the wrong tiles, and its intermediates take the input's memory
     // config, so an L1 input briefly needs about twice its size in L1. A caller asking for a non-default output
     // padding manages the padding itself, so its request is left as it was.
-    // The rebuild's untilize and tilize take 32x32 tiles only, so a tensor of smaller tiles keeps the view.
+    // The rebuild's untilize and tilize take 32x32 non-transposed tiles only, so a tensor of smaller tiles keeps the
+    // view, and one of transposed tiles keeps it only where the view reads the right tiles.
     const auto& input_tile = tensor.tensor_spec().tile();
-    const bool default_tile =
+    const bool full_tile =
         input_tile.get_height() == tt::constants::TILE_HEIGHT && input_tile.get_width() == tt::constants::TILE_WIDTH;
-    if (layout == ttnn::TILE_LAYOUT && default_tile && !tensor.is_sharded() && !same_logical_and_padded) {
+    const bool transposed_tile = input_tile.get_transpose_within_face() || input_tile.get_transpose_of_faces();
+    if (layout == ttnn::TILE_LAYOUT && full_tile && !tensor.is_sharded() && !same_logical_and_padded) {
         // The padded shape a tensor of this layout gets by default. TensorLayout lays out ranks 0 and 1 as one
         // 2D tile row, which compute_padded_shape does not model.
         const auto default_tile_padded_shape = [&](const ttnn::Shape& shape) {
@@ -934,6 +943,20 @@ ttnn::Tensor reshape_dispatch(
         }
         const bool changes_volume = logical_shape.volume() != tensor_shape.volume();
         if (default_output_padding && tensor.padded_shape() != default_padded_shape && !regroups_leading_dims &&
+            !changes_volume && transposed_tile) {
+            // A view keeps the last two padded dims (PerformView), so it reads the right tiles only when the leading
+            // dims hold no padding and the last two dims don't change.
+            bool view_reads_right_tiles =
+                shape_last_dim == tensor_shape_last_dim && shape_second_last_dim == tensor_shape_second_last_dim;
+            for (int i = 0; view_reads_right_tiles && i < static_cast<int>(tensor_shape.rank()) - 2; ++i) {
+                view_reads_right_tiles = tensor.padded_shape()[i] == tensor_shape[i];
+            }
+            TT_FATAL(
+                view_reads_right_tiles,
+                "reshape: transposed tiles are only supported when the reshape is a view (the last two dims and their "
+                "padding unchanged, and no padding in the leading dims)");
+        } else if (
+            default_output_padding && tensor.padded_shape() != default_padded_shape && !regroups_leading_dims &&
             !changes_volume) {
             // tilize_with_val_padding takes neither bfloat4_b nor an 8-bit integer: bfloat4_b goes through bfloat16,
             // and an 8-bit integer through INT32, which holds every value exactly (Quasar's typecast has no UINT32
