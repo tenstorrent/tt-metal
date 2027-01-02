@@ -1163,6 +1163,7 @@ def make_gdn_module(weights) -> gdn_module.Qwen38TTNNGDN:
     module.collective_topology = "linear"
     for name in (
         "compute_config",
+        "norm_compute_config",
         "projection_compute_config",
         "in_proj_act_memory_config",
         "in_proj_program_config",
