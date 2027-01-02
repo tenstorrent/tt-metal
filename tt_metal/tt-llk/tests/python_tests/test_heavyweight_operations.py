@@ -50,6 +50,7 @@ from helpers.llk_params import (
     EltwiseBinaryReuseDestType,
     MathFidelity,
     MathOperation,
+    Transpose,
 )
 from helpers.tile_constants import MAX_TILE_ELEMENTS
 from helpers.tilize_untilize import tilize_block, untilize_block
@@ -1163,6 +1164,76 @@ def test_a_uint16_copy_keeps_every_bit_on_quasar():
     (image,) = golden.pack_stimuli([values], DataFormat.UInt16)
     out = golden.run(image, DataFormat.UInt16, DataFormat.UInt16)
     assert out.flatten().tolist() == values.tolist()
+
+
+def _tile_transposed(values):
+    """Each 32x32 tile of `values`, in face order, transposed as a matrix."""
+    return torch.cat([_tilize(_untilize(tile).T) for tile in values.reshape(-1, TILE)])
+
+
+def _within_faces_transposed(values):
+    """Each 16x16 face transposed, the faces left where they are."""
+    return values.reshape(-1, 16, 16).transpose(-1, -2).reshape(-1)
+
+
+@pytest.mark.parametrize("data_copy_type", [DataCopyType.A2D, DataCopyType.B2D])
+def test_a_transposed_copy_transposes_every_tile(data_copy_type):
+    values = torch.arange(2 * TILE, dtype=torch.float32)
+    golden = get_golden(DataCopySpec(data_copy_type, transpose=Transpose.Yes), QUASAR)
+    (image,) = golden.pack_stimuli([values], DataFormat.Float16_b)
+    out = golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
+    expected = _tile_transposed(values.to(torch.bfloat16).float())
+    assert torch.equal(out.flatten().float(), expected)
+
+
+def test_a_transposed_copy_refuses_to_unpack_straight_to_dest():
+    golden = get_golden(DataCopySpec(transpose=Transpose.Yes), QUASAR)
+    (image,) = golden.pack_stimuli([torch.ones(TILE)], DataFormat.Float32)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="only into a src register"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(image, DataFormat.Float32, DataFormat.Float32, dest_acc=True)
+
+
+@pytest.mark.parametrize(
+    "faces, transposed",
+    [(Transpose.No, _within_faces_transposed), (Transpose.Yes, _tile_transposed)],
+    ids=["within-faces", "whole-tile"],
+)
+def test_a_dest_transpose_swaps_faces_only_when_asked(faces, transposed):
+    values = torch.arange(2 * TILE, dtype=torch.float32)
+    golden = get_golden(
+        DataCopySpec(DataCopyType.A2D, transpose_dest_faces=faces), QUASAR
+    )
+    (image,) = golden.pack_stimuli([values], DataFormat.Float16_b)
+    out = golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b)
+    expected = transposed(values.to(torch.bfloat16).float())
+    assert torch.equal(out.flatten().float(), expected)
+
+
+def test_a_dest_transpose_keeps_every_bit_of_a_32_bit_dest():
+    """The kernel moves a 32-bit datum as two halves, so a value no src
+    register could hold survives the round trip."""
+    values = torch.arange(TILE, dtype=torch.int32) * 1000 - 500_000
+    golden = get_golden(DataCopySpec(transpose_dest_faces=Transpose.Yes), QUASAR)
+    (image,) = golden.pack_stimuli([values], DataFormat.Int32)
+    out = golden.run(image, DataFormat.Int32, DataFormat.Int32, dest_acc=True)
+    assert golden.last_chain.steps[0].name == "l1_to_dest(in0)"
+    expected = _tile_transposed(values.double()).to(torch.int64)
+    assert out.flatten().to(torch.int64).tolist() == expected.tolist()
+
+
+def test_a_dest_transpose_refuses_a_tile_smaller_than_32x32():
+    golden = get_golden(
+        DataCopySpec(DataCopyType.A2D, transpose_dest_faces=Transpose.No), QUASAR
+    )
+    (image,) = golden.pack_stimuli(
+        [torch.ones(2 * 16 * 16)], DataFormat.Float16_b, num_faces=2
+    )
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="full 32x32 tiles only"
+    ):  # allow-pytest.raises: host-only test
+        golden.run(image, DataFormat.Float16_b, DataFormat.Float16_b, num_faces=2)
 
 
 def test_a_second_operand_a_chain_never_reads_is_refused():

@@ -1,18 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-from typing import List
+from typing import List, Optional
 
 import pytest
 import torch
 from helpers.constraints import is_valid_quasar_dest_mode_conversion
-from helpers.data_format_inference import unpacks_to_dest
+from helpers.data_format_inference import infer_data_formats, unpacks_to_dest
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    DataCopyGolden,
-    TransposeGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    get_golden,
 )
 from helpers.llk_params import (
     DataCopyType,
@@ -36,6 +35,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DATA_COPY_TYPE,
     DEST_INDEX,
@@ -204,6 +207,20 @@ ALL_TRANSPOSE_DEST_COMBINATIONS = generate_qsr_transpose_dest_combinations(
 )
 
 
+def dest_format_for(
+    formats: FormatConfig, dest_acc: DestAccumulation, unpack_to_dest: bool
+) -> Optional[DataFormat]:
+    """The 16-bit Dest format the harness configures, or None for a 32-bit Dest."""
+    if dest_acc == DestAccumulation.Yes:
+        return None
+    return infer_data_formats(
+        input_format=formats.input_format,
+        output_format=formats.output_format,
+        is_fp32_dest_acc_en=dest_acc,
+        unpacking_to_dest=unpack_to_dest,
+    ).unpack_A_dst
+
+
 def run_transpose_dest(
     formats,
     dest_acc,
@@ -261,50 +278,39 @@ def run_transpose_dest(
         src_A = (torch.randn(n, dtype=torch.float32) * 10000.0).reshape_as(src_A)
         src_B = (torch.randn(n, dtype=torch.float32) * 10000.0).reshape_as(src_B)
 
-    # For MX output formats, defer the MX quantization until after the transpose.
-    # HW transposes inside Dest at math precision (bf16), then pack re-derives
-    # block exponents from the post-transpose layout. Quantizing inside
-    # DataCopyGolden locks in pre-transpose block exponents that don't follow
-    # elements through the 16x16 face transpose, producing wrong shared scales.
-    # This matters most for MX-input cases, where the input-dequant roundtrip
-    # increases per-block variance and amplifies the order-dependence.
-    is_mx_output = formats.output_format.is_mx_format()
-    intermediate_format = (
-        DataFormat.Float16_b if is_mx_output else formats.output_format
-    )
-
-    generate_datacopy_golden = get_golden_generator(DataCopyGolden)
-    datacopy_tensor = generate_datacopy_golden(
-        src_A,
-        intermediate_format,
-        num_faces=num_faces,
-        input_dimensions=input_dimensions,
-        input_format=formats.input_format,
-    )
-
-    t_matrix = get_golden_generator(TransposeGolden)
-    golden_tensor = t_matrix.transpose_within_faces_multi_tile(
-        datacopy_tensor,
-        intermediate_format,
-        num_tiles=tile_cnt_A,
-        untilize=False,
-        input_dimensions=input_dimensions,
-    )
-    if math_transpose_faces == Transpose.Yes:
-        golden_tensor = t_matrix.transpose_faces_multi_tile(
-            golden_tensor,
-            intermediate_format,
-            num_tiles=tile_cnt_A,
-            tilize=False,
-            input_dimensions=input_dimensions,
-        )
-
-    if is_mx_output:
-        golden_tensor = quantize_mx_tensor_chunked(
-            golden_tensor.to(torch.bfloat16), formats.output_format
-        )
-
     unpack_to_dest = unpacks_to_dest(formats.input_format, dest_acc)
+
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            DataCopySpec(
+                None if unpack_to_dest else data_copy_type,
+                transpose_dest_faces=math_transpose_faces,
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+        )
+        golden_tensor = golden.run(
+            stimuli_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            dest_format=dest_format_for(formats, dest_acc, unpack_to_dest),
+            num_faces=num_faces,
+            face_r_dim=face_r_dim,
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -341,9 +347,9 @@ def run_transpose_dest(
             DEST_INDEX(),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
