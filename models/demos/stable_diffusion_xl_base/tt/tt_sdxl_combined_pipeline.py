@@ -359,22 +359,28 @@ class TtSDXLCombinedPipeline:
         if isinstance(negative_prompts, list):
             negative_prompts = negative_prompts + [""] * needed_padding
 
-        if guidance_scale is not None and guidance_scale != self.config.guidance_scale:
+        guidance_scale = self.config.guidance_scale if guidance_scale is None else guidance_scale
+        if guidance_scale != self.base_pipeline.pipeline_config.guidance_scale:
             self.base_pipeline.set_guidance_scale(guidance_scale)
             if self.config.use_refiner:
                 self.refiner_pipeline.set_guidance_scale(guidance_scale)
 
-        if crop_coords_top_left is not None and crop_coords_top_left != self.config.crop_coords_top_left:
+        crop_coords_top_left = (
+            self.config.crop_coords_top_left if crop_coords_top_left is None else crop_coords_top_left
+        )
+        if crop_coords_top_left != self.base_pipeline.pipeline_config.crop_coords_top_left:
             self.base_pipeline.set_crop_coords_top_left(crop_coords_top_left)
             if self.config.use_refiner:
                 self.refiner_pipeline.set_crop_coords_top_left(crop_coords_top_left)
 
-        if guidance_rescale is not None and guidance_rescale != self.config.guidance_rescale:
+        guidance_rescale = self.config.guidance_rescale if guidance_rescale is None else guidance_rescale
+        if guidance_rescale != self.base_pipeline.pipeline_config.guidance_rescale:
             self.base_pipeline.set_guidance_rescale(guidance_rescale)
             if self.config.use_refiner:
                 self.refiner_pipeline.set_guidance_rescale(guidance_rescale)
 
-        if num_inference_steps is not None and num_inference_steps != self.config.num_inference_steps:
+        num_inference_steps = self.config.num_inference_steps if num_inference_steps is None else num_inference_steps
+        if num_inference_steps != self.base_pipeline.pipeline_config.num_inference_steps:
             self.base_pipeline.set_num_inference_steps(num_inference_steps)
 
             if self.config.use_refiner:
@@ -388,27 +394,6 @@ class TtSDXLCombinedPipeline:
         profiler.end("auto_compile_if_needed")
 
         profiler.start("combined_generation")
-
-        num_inference_steps = (
-            num_inference_steps if num_inference_steps is not None else self.config.num_inference_steps
-        )
-
-        split_idx = (
-            self._calculate_timestep_split(num_inference_steps, self.config.denoising_split)
-            if self.config.use_refiner
-            else num_inference_steps
-        )
-
-        # For refiner case, we need to mark that input tensors need regeneration since we updated the config
-        if (
-            self.config.use_refiner
-            and num_inference_steps is not None
-            and num_inference_steps != self.config.num_inference_steps
-        ):
-            logger.info(
-                f"Configuring pipelines: base will use {split_idx} steps, refiner will use {num_inference_steps - split_idx} steps from {num_inference_steps} total"
-            )
-            self.base_pipeline.generated_input_tensors = False
 
         # 1. Encode prompts using base pipeline
         logger.info("Encoding prompts...")
@@ -432,6 +417,8 @@ class TtSDXLCombinedPipeline:
 
         # 3. Run base pipeline with timesteps[0:split_idx]
         if self.config.use_refiner:
+            num_inference_steps = self.base_pipeline.num_inference_steps
+            split_idx = self._calculate_timestep_split(num_inference_steps, self.config.denoising_split)
             logger.info(
                 f"Denoising split: base will perform {split_idx}/{num_inference_steps} steps, "
                 f"refiner will perform {num_inference_steps - split_idx}/{num_inference_steps} steps"
