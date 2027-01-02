@@ -17,11 +17,14 @@ class TtnnSentenceBertEncoder:
         hidden_states: ttnn.Tensor,
         attention_mask: ttnn.Tensor,
         device=None,
+        *,
+        preserve_inputs=False,
     ):
         if attention_mask.is_sharded():
             attention_mask_interleaved = ttnn.sharded_to_interleaved(attention_mask, ttnn.L1_MEMORY_CONFIG)
             attention_mask_interleaved = ttnn.to_layout(attention_mask_interleaved, ttnn.TILE_LAYOUT)
-            ttnn.deallocate(attention_mask)
+            if not preserve_inputs:
+                ttnn.deallocate(attention_mask)
         else:
             attention_mask_interleaved = attention_mask
         for i in range(len(self.layers)):
