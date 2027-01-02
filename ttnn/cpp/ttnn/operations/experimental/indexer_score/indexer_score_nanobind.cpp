@@ -13,14 +13,22 @@
 namespace ttnn::operations::experimental::indexer_score::detail {
 
 void bind_indexer_score(nb::module_& mod) {
-    nb::class_<IndexerScoreProgramConfig>(mod, "IndexerScoreProgramConfig")
+    using PortPlacement = IndexerScoreProgramConfig::PortPlacement;
+    auto config = nb::class_<IndexerScoreProgramConfig>(mod, "IndexerScoreProgramConfig");
+    nb::enum_<PortPlacement>(config, "PortPlacement")
+        .value("AUTO", PortPlacement::Auto)
+        .value("ROW", PortPlacement::Row)
+        .value("COLUMN", PortPlacement::Column);
+    config
         .def(
-            nb::init<std::size_t, std::size_t>(),
+            nb::init<std::size_t, std::size_t, PortPlacement>(),
             nb::kw_only(),
             nb::arg("q_chunk_size") = 32,
-            nb::arg("k_chunk_size") = 256)
+            nb::arg("k_chunk_size") = 256,
+            nb::arg("port_placement") = PortPlacement::Auto)
         .def_rw("q_chunk_size", &IndexerScoreProgramConfig::q_chunk_size)
-        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size);
+        .def_rw("k_chunk_size", &IndexerScoreProgramConfig::k_chunk_size)
+        .def_rw("port_placement", &IndexerScoreProgramConfig::port_placement);
 
     ttnn::bind_function<"indexer_score_dsa", "ttnn.experimental.">(
         mod,
@@ -217,9 +225,15 @@ void bind_indexer_score(nb::module_& mod) {
         input) plus a pre-allocated ``k`` persistent buffer (the gather output). In indexed-cache mode,
         ``k_local`` may be a multi-slot ND-sharded cache and ``k`` is batch-1 scratch; only the selected slot
         and the complete block-cyclic slabs touched by ``kv_len`` are gathered. One program
-        co-schedules the ring_attention all-gather with the indexer compute so fabric transport overlaps
-        scoring; the reader gates each K band on ONLY the SP shards that band touches, so it scores already-
-        arrived shards while farther slabs are still in flight. DSA only -- there is no fused MSA variant.
+        scores each key band as its contributing shards arrive. On compatible 4x4 full meshes with two
+        links per hop, the gather stripes bands across the available cycles, using one worker per outgoing
+        link. ``program_config.port_placement`` accepts ``IndexerScoreProgramConfig.PortPlacement.ROW``
+        (Ethernet-facing row) or ``COLUMN`` (last column, rectangular scoring grid). These overrides
+        require a compatible multi-ring gather. ``AUTO`` uses the row when available and falls back
+        to the single-ring gather on unsupported layouts.
+        Placement is fixed for a captured program and independent of the valid prefix length.
+        Use distinct input buffers when building the program, including separate scalar tensors for
+        chunk start, slot and valid end even when their initial values coincide.
 
         Trace-safe capture: pass ``cache_batch_idx_tensor`` (a 1-element uint32 ROW_MAJOR DRAM tensor holding
         the USER id) instead of ``cache_batch_idx``, together with ``index_cache_num_layers`` /
@@ -244,17 +258,18 @@ void bind_indexer_score(nb::module_& mod) {
             k: [B, 1, T, D] bf16/bfp8_b/bfp4_b tiled PERSISTENT all-gather OUTPUT buffer, T = sp*sll. B must be 1
                 when cache_batch_idx is set; the gather fills remote SP shards in place
             weights: [B, 1, Sq, Hi] bf16 tiled learned per-head gates (scale pre-folded)
-            k_local: [B, 1, sll, D] bf16/bfp8_b/bfp4_b tiled, interleaved or ND-sharded DRAM -- this chip's SP
-                shard and the all-gather INPUT; sll = T/sp; must match k's dtype
-            ag_multi_device_global_semaphore: list of the all-gather's out-ready global semaphores; requires
-                >= 2 (the forward and backward ring directions)
+            k_local: [B, 1, sll, D] bf16/bfp8_b/bfp4_b tiled, interleaved (DRAM or L1) or ND-sharded
+                DRAM. This chip's SP shard is the gather input. sll = T/sp and the dtype must match k.
+            ag_multi_device_global_semaphore: two distinct global semaphores covering the gather workers.
+                Multi-ring workers use the first for startup and the second for arrivals. With AUTO,
+                semaphores covering only the single-ring workers select that path.
             cluster_axis: optional mesh axis that is the SP ring -- both the gather axis and the causality
-                axis. Pass 0 or 1 for the existing independent axis-ring mode. Explicit None selects one
-                direct-neighbor snake ring over the complete 2D mesh; tensor shards and causal ranks remain
-                in canonical row-major mesh order. The keyword is required even though its value is optional.
-            topology: ttnn.Topology -- ttnn.Topology.Linear (non-torus grid) or ttnn.Topology.Ring for an
-                axis ring. Complete-mesh mode requires ttnn.Topology.Ring.
-            num_links: int, fabric links for the gather (default 1)
+                axis. Pass 0 or 1 for independent axis rings, or None to gather over the full 2D mesh.
+                Full-mesh mode chooses multiple cycles when supported and a single snake otherwise.
+                Tensor ranks follow full_mesh_outer_axis regardless of the transport order.
+            topology: ttnn.Topology.Linear or ttnn.Topology.Ring for an axis gather. With cluster_axis=None,
+                the route follows the physical fabric and this argument is ignored.
+            num_links: int, fabric links per hop for the gather (default 1)
             ag_sub_device_id: optional ttnn.SubDeviceId scoping the AG worker cores (kept disjoint from the
                 compute grid so transport and compute cores do not collide)
             chunk_start_idx: optional int, rank 0's global query start; see indexer_score_dsa

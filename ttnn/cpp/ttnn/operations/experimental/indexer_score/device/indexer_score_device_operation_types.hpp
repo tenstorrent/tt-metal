@@ -5,7 +5,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
+#include <tuple>
 #include <vector>
 
 #include "ttnn/tensor/tensor.hpp"
@@ -22,26 +24,24 @@ namespace ttnn::operations::experimental::indexer_score {
 // Work-unit knobs (elements, tile-aligned; SDPAProgramConfig analogue).
 // One unit = q_chunk rows x k_chunk keys, all heads resident.
 struct IndexerScoreProgramConfig {
+    enum class PortPlacement : uint8_t { Auto, Row, Column };
+
     std::size_t q_chunk_size = 32;
     std::size_t k_chunk_size = 256;  // capped at T, or at one SP shard on the fused ring
+
+    // Multi-ring gather only. A fixed placement is part of the program cache key.
+    PortPlacement port_placement = PortPlacement::Auto;
 };
 
 // Shared type (sp, chunk_local) with sparse_sdpa / sparse_sdpa_msa — see block_cyclic_layout.hpp; the
 // indexer reader reads K in logical order via this invP (reader_indexer_score.cpp).
 using ttnn::prim::BlockCyclicLayout;
 
-// Ring-fused indexer: the op subsumes the SP all-gather. Instead of the caller pre-gathering K, it hands the
-// per-chip LOCAL K shard (tensor_args.k_local) as the all-gather INPUT and the full persistent buffer
-// (tensor_args.k) as the all-gather OUTPUT. In indexed mode k_local may be a multi-slot ND-sharded cache and k
-// is batch-1 scratch; only cache_batch_idx is gathered. The fused program factory co-schedules the all-gather
-// (the only Linear+fuse-capable AG) into the SAME program as the indexer compute, wiring a producer->consumer
-// semaphore handshake so the reader starts scoring once the gather lands. Scalar AG config only (tensors live in
-// tensor_args). Routing fields are hashed because they shape AG worker allocation and topology. Semaphore
-// addresses and other dispatch-time values are deliberately hash-excluded; the cache-hit override re-patches
-// the four AG worker kernels and the consumer kernels. ring_size / ring_index are DERIVED from the mesh +
-// coordinate (cluster_axis), not stored.
+// The gather and score share a program. Readers consume each band as its contributing shards arrive.
+// k_local may hold multiple cache slots. Only the selected slot is gathered into batch-1 scratch k.
+// Routing shapes the program cache key. Buffer and semaphore addresses are rebound on each dispatch.
 struct FusedRingConfig {
-    uint32_t num_links{1};  // fabric links for the gather
+    uint32_t num_links{1};  // links per hop, subject to physical availability
     ttnn::ccl::Topology topology{ttnn::ccl::Topology::Linear};
     std::vector<tt::tt_metal::GlobalSemaphore> ag_semaphore;  // the all-gather's own out-ready semaphores
     std::optional<tt::tt_metal::SubDeviceId> ag_sub_device_id{std::nullopt};
@@ -56,6 +56,12 @@ struct FusedRingConfig {
     uint32_t mesh_rows{0};
     uint32_t mesh_cols{0};
     std::optional<uint64_t> route_plan_hash;
+
+    bool multi_ring_candidate() const { return full_mesh && mesh_rows == 4 && mesh_cols == 4 && num_links == 2; }
+    bool semaphore_covers(uint32_t index, const tt::tt_metal::CoreRangeSet& cores) const {
+        return std::get<0>(ag_semaphore[index].attribute_values()).contains(cores);
+    }
+
     // NOTE: the all-gather concat dim is structurally fixed to seq (dim 2) -- the reader's block-cyclic
     // permutation assumes it -- so it is a named constant at the AG call site, not a configurable field. The AG
     // workers' grid offset is likewise computed by the factory (reserved-column math), not carried here.

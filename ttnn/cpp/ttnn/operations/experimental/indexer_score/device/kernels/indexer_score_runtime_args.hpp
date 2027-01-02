@@ -28,10 +28,15 @@ enum : uint32_t {
 namespace writer {
 // BlockMaxFrom: the valid length (tiles) from which the block maxima are written (block maxima output only).
 enum : uint32_t { Output, KvLength, ChunkStart, StraddleQ, StraddleJump, BlockMaxFrom, Count };
-}
+}  // namespace writer
 namespace compute {
 enum : uint32_t { KvLength, ChunkStart, StraddleQ, StraddleJump, BlockMaxFrom, Count };
 }
+namespace gather {
+// The two kernels share the prefix fields. Reader arguments continue with the slot, sender arguments with K receivers.
+enum : uint32_t { Scratch, Arrived, Started, ValidPages, Prefix, Receivers };
+enum : uint32_t { Local = Receivers, LocalOffset, Layers, Layer, Slot };
+}  // namespace gather
 }  // namespace indexer_common
 
 // The only per-core argument is the row-major core identity. Reader common

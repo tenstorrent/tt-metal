@@ -70,6 +70,7 @@ constexpr uint32_t block_max_row_bytes = get_named_compile_time_arg_val("block_m
 
 // Fused ring: K starts follow the ring's arrival order (runtime args) instead of the contiguous band split.
 constexpr bool fused_ring_enabled = get_named_compile_time_arg_val("fused_ring") != 0;
+constexpr uint32_t band_rings = get_named_compile_time_arg_val("band_rings");
 
 // Banded schedule: each core owns a (group-phase x band) rectangle. Its groups stream in group_phases phases
 // (group = row_group + phase * group_stride); each phase walks band_count k-bands, one QC x KC unit each.
@@ -162,18 +163,34 @@ template <bool BlockCyclic, uint32_t KeyStripeChunk, uint32_t KeyStripes, uint32
 struct ShardMajorWorkUnitSpan {
     uint32_t group = 0;
     uint32_t physical_tile_start = 0;
-    uint32_t tiles_per_shard = 0;
-    uint32_t key_stripe_capacity = 0;
+    static constexpr uint32_t tiles_per_shard = k_len_tiles / PhysicalSp;
+    static constexpr uint32_t key_stripe_capacity = k_len_tiles / KeyStripes;
     uint32_t valid_k_len_tiles = k_len_tiles;
 
-    void set(uint32_t g, uint32_t physical_start, uint32_t shard_tiles) {
-        group = g;
-        physical_tile_start = physical_start;
-        tiles_per_shard = shard_tiles;
-        if constexpr (BlockCyclic && KeyStripes != PhysicalSp) {
-            constexpr uint32_t key_stripe_split = KeyStripes / PhysicalSp;
-            key_stripe_capacity = tiles_per_shard / key_stripe_split;
+    // A block-cyclic gather rounds up to whole slabs. With TP-striped keys
+    // the physical shard contains several stripes, so it is gathered in full.
+    uint32_t gathered_shard_tiles() const {
+        if constexpr (BlockCyclic && KeyStripes == PhysicalSp) {
+            constexpr uint32_t slab = PhysicalSp * KeyStripeChunk;
+            return (valid_k_len_tiles + slab - 1) / slab * KeyStripeChunk;
         }
+        return tiles_per_shard;
+    }
+
+    indexer_ring_schedule::Iterator for_lane(uint32_t lane) const {
+        // Only schedule the populated bands on the multiple rings. All lanes
+        // include the last partial slab, then k_tiles() clips it per shard.
+        // Keep the full shard stride for physical addresses.
+        const uint32_t live_tiles = band_rings > 1 ? gathered_shard_tiles() : tiles_per_shard;
+        const uint32_t units = (live_tiles + k_tiles_per_unit - 1) / k_tiles_per_unit;
+        return {{PhysicalSp, units, tiles_per_shard, k_tiles_per_unit, schedule_blocks, schedule_cols}, lane};
+    }
+
+    template <uint32_t OrderBase>
+    bool next(uint32_t g, indexer_ring_schedule::Iterator& schedule) {
+        group = g;
+        return schedule.next<band_rings>(
+            [](uint32_t shard) { return get_common_arg_val<uint32_t>(OrderBase + shard); }, physical_tile_start);
     }
     void set_valid_k_len_tiles(uint32_t tiles) { valid_k_len_tiles = tiles; }
 
@@ -208,6 +225,19 @@ struct ShardMajorWorkUnitSpan {
 
     bool valid(uint32_t col) const { return col < capacity_tiles() && logical_tile(col) < valid_k_len_tiles; }
 
+    // Monotone units before the causal boundary or the end of the prefix
+    // are common. Check the last column first and only scan the boundary.
+    uint32_t prefix_before(uint32_t width, uint32_t end) const {
+        if (width && logical_tile(width - 1) < end) {
+            return width;
+        }
+        uint32_t n = 0;
+        while (n < width && logical_tile(n) < end) {
+            ++n;
+        }
+        return n;
+    }
+
     // Preserve the packed-prefix fast path when logical positions are monotonic (contiguous or SP-only).
     // TP-striped positions can reset at a stripe-capacity boundary; there, if any column is valid, read and
     // compute the whole in-capacity physical unit. Compute masks and writer suppresses each invalid column.
@@ -219,11 +249,7 @@ struct ShardMajorWorkUnitSpan {
             return left < capacity ? left : capacity;
         }
         if constexpr (KeyStripes == PhysicalSp) {
-            uint32_t valid_prefix = 0;
-            while (valid_prefix < capacity && valid(valid_prefix)) {
-                ++valid_prefix;
-            }
-            return valid_prefix;
+            return prefix_before(capacity, valid_k_len_tiles);
         }
         // Within one TP stripe logical positions increase monotonically. Only the first column of each
         // stripe segment can make an otherwise-empty unit active, so avoid scanning every KC column in
