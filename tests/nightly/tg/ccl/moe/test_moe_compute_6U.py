@@ -38,13 +38,6 @@ import pytest
 import random
 import torch
 
-# Force torch CPU ops to use all cores. bf16 matmul on CPU is single-thread on
-# some torch builds even with OMP_NUM_THREADS set; this is the runtime knob.
-# Required to keep compute_matmul_golden's fp32-cast fast path actually
-# parallel — without it, the golden compute can take ~30 s/layer on BH-LB
-# shape instead of ~33 ms.
-torch.set_num_threads(os.cpu_count() or 1)
-
 import ttnn
 from ttnn.operations.ccl import MoEActivationFunction
 
