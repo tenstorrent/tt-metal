@@ -5,7 +5,6 @@
 import pytest
 import ttnn
 import torch
-import math
 from loguru import logger
 
 
@@ -31,8 +30,7 @@ def test_group_norm(device):
 
     # Prepare TTNN input
     # Determine how to shard the input tensor - this example uses height sharding
-    # For interleaved (non-sharded) tensors, use ttnn.determine_expected_group_norm_dram_grid_size instead to determine the grid size.
-    sharded_mem_config, grid_size = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
+    sharded_mem_config, _ = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
         device=device,
         num_channels=C,
         num_groups=num_groups,
@@ -49,51 +47,16 @@ def test_group_norm(device):
         memory_config=sharded_mem_config,
     )
 
-    # To prepare the input tensors, we need to know how many cores split the channel dimension.
-    # For height sharding (as in this example) this is always 1; for block sharding it depends on the shard orientation.
-    num_cores_across_channel = ttnn.get_group_norm_cores_across_channel(
-        ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED,
-        grid_size,
-        ttnn.ShardOrientation.ROW_MAJOR,
-    )
-
-    # Create the input mask which helps each group select the correct elements of the input tensor
-    # In general, it will have dimensions of [1, num_groups, 32, 32*block_wt]
-
-    # In this example, C=64 and num_groups=2, so each group is 32 channels (i.e. one tile) wide
-    # As a result, the input_mask_tensor is a [1, 2, 32, 32] tensor where every value is 1
-
-    # If instead num_groups was 4, each group would be 16 channels (i.e. half a tile) wide
-    # As a result, the input_mask_tensor would be a [1, 4, 32, 32] tensor that selects either the first or second half of the tile
-    # e.g. The mask at [0][0][:][:] would be a 32x32 tensor where the left half is 1 and the right half is 0
-    # While [0][1][:][:] would be a 32x32 tensor where the left half is 0 and the right half is 1
-    input_mask_tensor = ttnn.create_group_norm_input_mask(
-        num_channel=C,
-        num_groups=num_groups,
-        num_cores_across_channel=num_cores_across_channel,
-        data_type=ttnn.bfloat8_b,
-    )
-    input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
-
-    # Prepare gamma and beta for TTNN. Currently these are just 1D tensors of size [C], which isn't compatible with tile based processing
-    # First they will zero padded if needed (does not apply to this example)
-    # Then reshaped to be [1, 1, tiles_per_core_total, 32], which in this case will be [1, 1, 2, 32]
-    gamma = ttnn.create_group_norm_weight_bias_rm(
-        input_tensor=torch_weight, num_channels=C, num_cores_x=num_cores_across_channel
-    )
-    beta = ttnn.create_group_norm_weight_bias_rm(
-        input_tensor=torch_bias, num_channels=C, num_cores_x=num_cores_across_channel
-    )
-
+    # gamma and beta are plain per-channel tensors of shape [1, 1, 1, C]
     gamma_t = ttnn.from_torch(
-        gamma,
+        torch_weight.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
     beta_t = ttnn.from_torch(
-        beta,
+        torch_bias.reshape(1, 1, 1, C),
         dtype=ttnn.DataType.BFLOAT16,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -104,11 +67,11 @@ def test_group_norm(device):
     output_tensor = ttnn.group_norm(
         input_tensor,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
+        epsilon=1e-12,
         weight=gamma_t,
         bias=beta_t,
+        inplace=True,
         memory_config=sharded_mem_config,
-        core_grid=grid_size,
     )
 
     output_tensor = ttnn.to_torch(output_tensor)
@@ -117,49 +80,24 @@ def test_group_norm(device):
     #
     # Base example with tilized input
     #
-    tile_size = 32
     N, C, H, W = 1, 480, 1, 64
-    grid_size = ttnn.CoreGrid(y=1, x=1)
-    num_out_blocks = 1
-
-    num_groups = 8  # This must be a multiple of grid_size.y (1 in this example)
+    num_groups = 8
 
     input_tensor_row_major = ttnn.rand(
         [N, 1, H * W, C], dtype=ttnn.DataType.BFLOAT16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
     input_tensor_tilized = ttnn.tilize_with_zero_padding(input_tensor_row_major, use_multicore=True)
 
-    # input mask
-    width_per_group = C // num_groups  # C must be a multiple of num_groups
-    max_tiles_group_can_span = 1 + math.ceil((width_per_group - 1) / tile_size)
-    input_mask_tensor = ttnn.zeros(
-        [1, num_groups, tile_size, max_tiles_group_can_span * tile_size],
-        dtype=ttnn.DataType.BFLOAT8_B,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-    )
+    gamma_beta = ttnn.rand([1, 1, 1, C], dtype=ttnn.DataType.BFLOAT16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
-    # gamma/beta
-    values_per_chunk = (
-        C // grid_size.y
-    )  # 480 / 1 = 480. Note that 480 is a multiple of 32, so no padding up to the next tile is needed.
-    values_per_chunk_per_tile = values_per_chunk // tile_size  # 480 / 32 = 15
-
-    gamma_beta = ttnn.rand(
-        [1, 1, values_per_chunk_per_tile, 32], dtype=ttnn.DataType.BFLOAT16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
-    )
-
-    # groupnorm
+    # groupnorm; the output keeps the input's TILE layout
     output_tensor = ttnn.group_norm(
         input_tensor_tilized,
         num_groups=num_groups,
-        input_mask=input_mask_tensor,
+        epsilon=1e-12,
         weight=gamma_beta,
         bias=gamma_beta,
-        output_layout=ttnn.TILE_LAYOUT,
-        core_grid=grid_size,
         inplace=False,
-        num_out_blocks=num_out_blocks,
     )
     logger.info(f"Group Norm result: {output_tensor}")
 

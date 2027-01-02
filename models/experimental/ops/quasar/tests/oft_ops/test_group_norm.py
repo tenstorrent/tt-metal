@@ -98,7 +98,8 @@ def _run_sharded(mesh, shape, groups, shard, rm, neg, grid):
     mask = ttnn.to_device(ttnn.create_group_norm_input_mask(c, groups, cores_across_channel, ttnn.bfloat16), mesh)
     nmask = None
     if neg:
-        nmask = ttnn.create_group_norm_input_negative_mask(c, groups, cores_across_channel, ttnn.bfloat16)
+        with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+            nmask = ttnn.create_group_norm_input_negative_mask(c, groups, cores_across_channel, ttnn.bfloat16)
         nmask = ttnn.to_device(nmask, mesh)
     gamma = U.to_tt(
         ttnn.create_group_norm_weight_bias_rm(weight, c, cores_across_channel), mesh, layout=ttnn.ROW_MAJOR_LAYOUT
@@ -174,9 +175,10 @@ def _run_dram(mesh, shape, groups, grid, num_out_blocks, pad_rows):
     bias = U.torch_rand((c,))
 
     tt_x = U.to_tt(x, mesh)  # DRAM interleaved bf16 TILE
-    [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
-        [weight, bias], c, groups, mesh, core_grid=core_grid, return_mask=True
-    )
+    with pytest.warns(FutureWarning, match="ttnn.dram_group_norm_params_from_torch"):
+        [gamma, beta], mask = ttnn.dram_group_norm_params_from_torch(
+            [weight, bias], c, groups, mesh, core_grid=core_grid, return_mask=True
+        )
     out = ttnn.group_norm(
         tt_x,
         num_groups=groups,

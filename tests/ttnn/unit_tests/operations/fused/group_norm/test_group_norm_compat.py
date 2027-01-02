@@ -12,6 +12,8 @@ ttnn.group_norm's compatibility with the previous (native) group_norm API.
   * the native helpers the op no longer needs are still there and return what they returned before.
 """
 
+import warnings
+
 import pytest
 import torch
 import ttnn
@@ -114,9 +116,10 @@ def test_native_call_matches_new_call(device, shape, num_groups, sharded):
     gamma, beta = _affine(device, C)
     cores_across_channel = 4 if sharded else 1
     input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, cores_across_channel), device)
-    negative_mask = ttnn.to_device(
-        ttnn.create_group_norm_input_negative_mask(C, num_groups, cores_across_channel), device
-    )
+    with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+        negative_mask = ttnn.to_device(
+            ttnn.create_group_norm_input_negative_mask(C, num_groups, cores_across_channel), device
+        )
 
     native_style = ttnn.group_norm(
         tt_x,
@@ -227,9 +230,10 @@ def test_packed_affine_sdxl_block_sharded(device):
     input_mask = ttnn.to_device(
         ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B), device
     )
-    negative_mask = ttnn.to_device(
-        ttnn.create_group_norm_input_negative_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B), device
-    )
+    with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+        negative_mask = ttnn.to_device(
+            ttnn.create_group_norm_input_negative_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B), device
+        )
     gamma_t = ttnn.from_torch(
         ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x),
         dtype=BF16,
@@ -277,9 +281,10 @@ def test_packed_affine_dram_params_from_torch(device):
     torch_bias = torch.rand((C,), dtype=torch.bfloat16)
     tt_x = create_ttnn_input_tensor(torch.randn(shape).to(torch.bfloat16), device, dtype=BF16, layout=TILE)
 
-    [gamma_t, beta_t], mask = ttnn.dram_group_norm_params_from_torch(
-        [torch_weight, torch_bias], C, num_groups, device, core_grid=core_grid, return_mask=True
-    )
+    with pytest.warns(FutureWarning, match="ttnn.dram_group_norm_params_from_torch"):
+        [gamma_t, beta_t], mask = ttnn.dram_group_norm_params_from_torch(
+            [torch_weight, torch_bias], C, num_groups, device, core_grid=core_grid, return_mask=True
+        )
     native_style = ttnn.group_norm(
         tt_x,
         num_groups=num_groups,
@@ -480,6 +485,79 @@ def test_inplace_left_out_sharded_rm_in_place_no_warning(device, capfd):
     assert out.memory_config() == mem
 
 
+# --- deprecated helpers -------------------------------------------------------------------------------------------
+
+
+def test_cores_across_channel():
+    grid = ttnn.CoreGrid(y=4, x=8)
+    layouts = ttnn.types.TensorMemoryLayout
+    with pytest.warns(FutureWarning, match="ttnn.get_group_norm_cores_across_channel"):
+        assert ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid) == 4
+    with pytest.warns(FutureWarning, match="ttnn.get_group_norm_cores_across_channel"):
+        assert (
+            ttnn.get_group_norm_cores_across_channel(layouts.BLOCK_SHARDED, grid, ttnn.ShardOrientation.ROW_MAJOR) == 8
+        )
+    with pytest.warns(FutureWarning, match="ttnn.get_group_norm_cores_across_channel"):
+        assert ttnn.get_group_norm_cores_across_channel(layouts.HEIGHT_SHARDED, grid) == 1
+    with pytest.warns(FutureWarning, match="ttnn.get_group_norm_cores_across_channel"):
+        assert ttnn.get_group_norm_cores_across_channel(layouts.INTERLEAVED, grid) == 32
+
+
+def test_virtual_columns_and_dram_grid():
+    from ttnn.operations.normalization import dram_group_norm_virtual_columns, _find_expected_dram_grid
+
+    # Largest nvc <= min(grid_x, G) with (C / nvc) % 32 == 0 and G % nvc == 0.
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 1280, 32) == 8
+    assert dram_group_norm_virtual_columns(ttnn.CoreGrid(y=8, x=8), 320, 32) == 2
+
+    def grid(*args):
+        g = _find_expected_dram_grid(*args)
+        return (g.x, g.y)
+
+    # One batch: Ht = 3 tiles, so y = 3. Two batches of 48 rows pad to 2 tiles each, so Ht = 4 and y = 4.
+    assert grid(8, 8, 1280, 32, 96, 1) == (8, 3)
+    assert grid(8, 8, 1280, 32, 96, 2) == (8, 4)
+    assert grid(8, 8, 1280, 32, 1024, 1) == (8, 8)
+
+
+def test_dram_grid_size_matches_finder(device):
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    compute_grid = device.compute_with_storage_grid_size()
+    got = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=1280, num_groups=32, input_nhw=1024
+    )
+    want = _find_expected_dram_grid(compute_grid.x, compute_grid.y, 1280, 32, 1024, 1)
+    assert (got.x, got.y) == (want.x, want.y)
+
+
+def test_dram_grid_helper_pads_each_batch():
+    """[8, 256, 28, 28], G = 32: each batch's 784 rows pad to 25 tiles, 200 in all; 8x7 does not divide them."""
+    from ttnn.operations.normalization import _find_expected_dram_grid
+
+    g = _find_expected_dram_grid(8, 8, 256, 32, 8 * 28 * 28, 8)
+    assert (g.x, g.y) == (8, 8)
+
+
+def test_dram_grid_from_helper_accepted(device):
+    torch.manual_seed(0)
+    N, C, HW, G = 8, 256, 28 * 28, 32
+    x = torch.rand((N, 1, HW, C), dtype=torch.bfloat16)
+    tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
+    grid = ttnn.determine_expected_group_norm_dram_grid_size(
+        device=device, num_channels=C, num_groups=G, input_nhw=N * HW, num_batches=N
+    )
+    out = ttnn.group_norm(tt_x, num_groups=G, epsilon=EPS, core_grid=grid, inplace=False)
+    check_output(
+        out,
+        torch_group_norm(x, G, eps=EPS),
+        shape=[N, 1, HW, C],
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
+
+
 @pytest.mark.parametrize("grid_x, grid_y", [(1, 1), (8, 8)], ids=["1_core", "8x8_cores"])
 @pytest.mark.parametrize("rows_per_core", [32, 64, 96])
 @pytest.mark.parametrize("fp32_dest_acc_en", [False, True], ids=["bf16_dest", "fp32_dest"])
@@ -504,7 +582,8 @@ def test_negative_mask_short_shards(device, grid_x, grid_y, rows_per_core, fp32_
     )
     tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
     input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, G, 1, ttnn.bfloat8_b), device)
-    negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, ttnn.bfloat8_b), device)
+    with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+        negative_mask = ttnn.to_device(ttnn.create_group_norm_input_negative_mask(C, G, 1, ttnn.bfloat8_b), device)
     compute_config = ttnn.init_device_compute_kernel_config(
         device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=fp32_dest_acc_en
     )
@@ -530,7 +609,8 @@ def test_negative_mask_short_shards(device, grid_x, grid_y, rows_per_core, fp32_
 def test_negative_mask_is_complement_of_input_mask():
     # C = 64, G = 4: 16 channels a group, two groups per tile, starting at column 0, 16, 0, 16.
     mask = ttnn.to_torch(ttnn.create_group_norm_input_mask(64, 4, 1))
-    negative = ttnn.to_torch(ttnn.create_group_norm_input_negative_mask(64, 4, 1))
+    with pytest.warns(FutureWarning, match="ttnn.create_group_norm_input_negative_mask"):
+        negative = ttnn.to_torch(ttnn.create_group_norm_input_negative_mask(64, 4, 1))
     assert tuple(mask.shape) == (1, 4, 32, 32)
     expected = torch.zeros((1, 4, 32, 32))
     for group, start in enumerate((0, 16, 0, 16)):
@@ -539,9 +619,124 @@ def test_negative_mask_is_complement_of_input_mask():
     assert torch.equal(negative.float(), 1 - expected)
 
 
+def test_deprecated_helpers_future_warning_error_stops_call(device, expect_error):
+    """Under -W error::FutureWarning, each deprecated helper fails before running."""
+    grid = ttnn.CoreGrid(y=4, x=8)
+    w = torch.ones(128, dtype=torch.bfloat16)
+    with pytest.warns(FutureWarning, match="ttnn.dram_group_norm_params_from_torch"):
+        ttnn.dram_group_norm_params_from_torch(w, 128, 32, device, core_grid=grid, return_mask=False)
+
+    calls = [
+        lambda: ttnn.create_group_norm_input_negative_mask(64, 4, 1),
+        lambda: ttnn.dram_group_norm_params_from_torch(w, 128, 32, device, core_grid=grid, return_mask=False),
+        lambda: ttnn.get_group_norm_cores_across_channel(ttnn.types.TensorMemoryLayout.BLOCK_SHARDED, grid),
+    ]
+    for fn in calls:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            with expect_error(FutureWarning, "deprecated"):
+                fn()
+
+
+@pytest.mark.parametrize(
+    "C, G, sharded",
+    [
+        (640, 32, True),  # 80 channels/core on 8 channel cores (not tile-aligned per shard)
+        (1280, 32, True),  # 160 channels/core on 8 channel cores (tile-aligned per shard)
+        (320, 32, False),  # DRAM interleaved with plain (1, 1, 1, C) ROW_MAJOR weights
+    ],
+    ids=["sharded_unaligned_shard_w", "sharded_aligned_shard_w", "dram_plain_weights"],
+)
+def test_native_rollback_accepts_plain_affine_and_omitted_masks(device, monkeypatch, C, G, sharded):
+    """Migrated plain-API callers (plain (1, 1, 1, C) ROW_MAJOR weights, no masks or core_grid) keep working when
+    TTNN_GROUP_NORM_IMPL=native is set for rollback."""
+    g = device.compute_with_storage_grid_size()
+    if sharded and (g.x < 8 or g.y < 4):
+        pytest.skip("needs at least an 8x4 grid")
+    torch.manual_seed(0)
+    HW = 128
+    x = torch.randn((1, 1, HW, C), dtype=torch.bfloat16)
+    gamma = torch.randn((1, 1, 1, C), dtype=torch.bfloat16)
+    beta = torch.randn((1, 1, 1, C), dtype=torch.bfloat16)
+    tt_gamma = ttnn.from_torch(gamma, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+    tt_beta = ttnn.from_torch(beta, dtype=BF16, layout=RM, device=device, memory_config=DRAM)
+    if sharded:
+        mem = shard_config(
+            (HW // 4, C // 8),
+            (8, 4),
+            ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+            layout=RM,
+            dtype=BF16,
+            device=device,
+        )
+        tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=RM, memory_config=mem)
+        expected_layout = RM
+    else:
+        mem = DRAM
+        tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE, memory_config=DRAM)
+        expected_layout = TILE
+
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+    out = ttnn.group_norm(
+        tt_x,
+        num_groups=G,
+        epsilon=EPS,
+        weight=tt_gamma,
+        bias=tt_beta,
+        memory_config=mem,
+        inplace=False,
+    )
+    expected = torch_group_norm(x, G, gamma=gamma, beta=beta, eps=EPS)
+    check_output(
+        out, expected, shape=[1, 1, HW, C], dtype=BF16, expected_layout=expected_layout, tolerance=TOLERANCES[BF16]
+    )
+
+
 def test_golden_takes_num_groups_positionally():
     """The binding takes num_groups positionally, and comparison mode forwards the call's arguments to the golden."""
     golden = ttnn.get_golden_function(ttnn.group_norm)
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, 64)
     assert torch.equal(golden(x, 4, epsilon=EPS), golden(x, num_groups=4, epsilon=EPS))
+
+
+def test_golden_affine_and_return_mean_rstd(device):
+    """Golden handles plain weights, deprecated padded packed weights, return_mean_rstd, and fallback postprocessing."""
+    golden = ttnn.get_golden_function(ttnn.group_norm)
+    fallback = ttnn.get_fallback_function(ttnn.group_norm)
+    torch.manual_seed(0)
+    # C = 640 over 8 channel cores -> 80 channels/core, padded to 96 -> K = 24 rows (768 > 640 elements).
+    N, HW, C, G = 2, 64, 640, 32
+    x = torch.randn(N, 1, HW, C)
+    w = torch.randn(1, 1, 1, C)
+    b = torch.randn(1, 1, 1, C)
+    plain = golden(x, G, epsilon=EPS, weight=w, bias=b)
+
+    packed_w = ttnn.create_group_norm_weight_bias_rm(w.reshape(-1), C, 8)
+    packed_b = ttnn.create_group_norm_weight_bias_rm(b.reshape(-1), C, 8)
+    mem = shard_config(
+        (32, 80),
+        (8, 4),
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        layout=RM,
+        dtype=BF16,
+        device=device,
+    )
+    unpacked = golden(x, G, epsilon=EPS, weight=packed_w, bias=packed_b, memory_config=mem)
+    assert torch.equal(unpacked, plain)
+
+    out, mean, rstd = golden(x, G, epsilon=EPS, weight=w, bias=b, return_mean_rstd=True)
+    assert torch.equal(out, plain)
+    assert tuple(mean.shape) == (1, 1, N, G)
+    assert tuple(rstd.shape) == (1, 1, N, G)
+
+    tt_x = create_ttnn_input_tensor(x.bfloat16(), device, dtype=BF16, layout=TILE)
+    fb_single = fallback(tt_x, G, epsilon=EPS)
+    assert isinstance(fb_single, ttnn.Tensor)
+    assert tuple(fb_single.shape) == (N, 1, HW, C)
+    fb_list = fallback(tt_x, G, epsilon=EPS, return_mean_rstd=True)
+    assert isinstance(fb_list, list) and len(fb_list) == 3
+    assert all(isinstance(t, ttnn.Tensor) for t in fb_list)
+    assert tuple(fb_list[0].shape) == (N, 1, HW, C)
+    assert tuple(fb_list[1].shape) == (1, 1, N, G)
+    assert tuple(fb_list[2].shape) == (1, 1, N, G)

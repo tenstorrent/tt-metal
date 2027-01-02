@@ -6,6 +6,7 @@
 from typing import Optional
 
 import ttnn
+from ttnn._deprecation import warn_deprecated
 from ttnn.operations.golden_common import golden_to_output_dtype
 
 from ttnn._ttnn.operations.normalization import (
@@ -375,11 +376,23 @@ def create_layer_norm_reciprocals(device: ttnn.Device, core_range_set: ttnn.Core
 # group norm helper function
 
 
+def _dram_group_norm_virtual_columns_impl(core_grid, num_channels, num_groups):
+    result = _compute_num_virtual_cols(core_grid.x, num_groups, num_channels)
+    assert result > 0, (
+        f"dram_group_norm_virtual_columns: could not find a valid num_virtual_cols for "
+        f"grid_x={core_grid.x}, num_channels={num_channels}, num_groups={num_groups}"
+    )
+    return result
+
+
 def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_groups, input_nhw, num_batches=1):
     """Determine a valid core grid for DRAM interleaved (non-sharded) group norm.
 
     Delegates to the C++ implementation which finds the largest grid (x then y)
     within the device compute grid that satisfies the DRAM group-norm constraints.
+
+    Legacy helper: ``ttnn.group_norm`` ignores ``core_grid``. Retained without a deprecation warning until
+    remaining in-repo model callers migrate to the plain API (#69654).
 
     Args:
         num_batches: Number of batches (N dimension). Used to ensure uniform
@@ -399,6 +412,10 @@ def create_group_norm_weight_bias_rm(input_tensor, num_channels, num_cores_x):
     - Splits channels into num_cores_x equal chunks
     - Pads each chunk to a multiple of 32 (tile width).
     - Returns a tensor reshaped to [1, 1, tiles_per_core_total, 32].
+
+    Deprecated for ttnn.group_norm, which takes plain (1, 1, 1, C) weight and bias and unpacks this layout with extra
+    device ops on every call. ttnn.experimental.dit_fused_distributed_groupnorm still reads this layout, so the helper
+    does not warn.
     """
     import torch
 
@@ -418,13 +435,11 @@ def dram_group_norm_virtual_columns(core_grid, num_channels, num_groups):
     """Choose number of virtual columns for DRAM params/mask generation.
 
     Delegates to the C++ implementation of compute_num_virtual_cols.
+
+    Legacy helper: ``ttnn.group_norm`` no longer takes per-core packed parameters or masks. Retained without a
+    deprecation warning until remaining in-repo model callers migrate to the plain API (#69654).
     """
-    result = _compute_num_virtual_cols(core_grid.x, num_groups, num_channels)
-    assert result > 0, (
-        f"dram_group_norm_virtual_columns: could not find a valid num_virtual_cols for "
-        f"grid_x={core_grid.x}, num_channels={num_channels}, num_groups={num_groups}"
-    )
-    return result
+    return _dram_group_norm_virtual_columns_impl(core_grid, num_channels, num_groups)
 
 
 def dram_group_norm_params_from_torch(
@@ -439,6 +454,11 @@ def dram_group_norm_params_from_torch(
 ):
     """
     Create group norm parameters from torch in row major layout. It currently supports sharding along 1 mesh dimension. Sharding along 2 dimensions to be added as needed.
+
+    .. deprecated:: 0.86
+        Pass plain ``(1, 1, 1, C)`` ``weight`` and ``bias`` tensors directly to ``ttnn.group_norm``;
+        packed parameters are unpacked on every call and ``input_mask`` is ignored.
+
     Args:
         torch_params: List[torch.Tensor] or torch.Tensor. This is weight and or bias for the affine transformation.
         channels_per_device: Number of channels per device if using multi-device else number of channels
@@ -456,6 +476,10 @@ def dram_group_norm_params_from_torch(
     """
     import torch
 
+    warn_deprecated(
+        "ttnn.dram_group_norm_params_from_torch",
+        "plain (1, 1, 1, C) weight and bias passed directly to ttnn.group_norm",
+    )
     assert core_grid or device, "Either core_grid or device must be provided to determine virtual columns"
     assert (
         channels_per_device % groups_per_device == 0
@@ -469,7 +493,7 @@ def dram_group_norm_params_from_torch(
 
     # Calculate number of virtual columns that will be used
     dev_core_grid = core_grid or device.core_grid
-    num_virtual_cols = dram_group_norm_virtual_columns(dev_core_grid, channels_per_device, groups_per_device)
+    num_virtual_cols = _dram_group_norm_virtual_columns_impl(dev_core_grid, channels_per_device, groups_per_device)
     tt_params = []
     torch_params_itr = [torch_params] if isinstance(torch_params, torch.Tensor) else torch_params
 
@@ -529,7 +553,14 @@ def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientat
     For BLOCK_SHARDED, the channel axis lives in grid.y (COL_MAJOR)
     or grid.x (ROW_MAJOR).  When *shard_orientation* is not supplied
     the legacy COL_MAJOR behaviour is assumed.
+
+    .. deprecated:: 0.86
+        ``ttnn.group_norm`` no longer takes per-core packed parameters or masks; call ``ttnn.group_norm`` directly.
     """
+    warn_deprecated(
+        "ttnn.get_group_norm_cores_across_channel",
+        "a ttnn.group_norm call without per-core packed parameters or masks",
+    )
     if memory_layout == ttnn.types.TensorMemoryLayout.BLOCK_SHARDED:
         if shard_orientation == ttnn.ShardOrientation.ROW_MAJOR:
             num_cores_across_channel = core_grid.x
@@ -543,39 +574,47 @@ def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientat
     return num_cores_across_channel
 
 
-def _golden_function(
-    input_tensor: ttnn.Tensor,
+def _golden_function_group_norm(
+    input_tensor,
     num_groups,
     *,
-    epsilon=1e-05,
+    epsilon=1e-12,
     weight=None,
     bias=None,
     memory_config=None,
     core_grid=None,
-    input_mask=None,
     return_mean_rstd=False,
-    **kwargs,
+    **_,
 ):
     import torch
 
     num_channels = input_tensor.shape[-1]
-    num_cores_across_channel = 1
-    if memory_config is not None and core_grid is not None:
-        # Affine parameters are packed per channel-splitting core, which only an explicit layout identifies.
-        shard_orientation = getattr(memory_config.shard_spec, "orientation", None) if memory_config.shard_spec else None
-        num_cores_across_channel = get_group_norm_cores_across_channel(
-            memory_config.memory_layout, core_grid, shard_orientation
-        )
 
-    def unpack(parameter):
-        # weight and bias are optional; an omitted parameter leaves the normalization unscaled or unshifted.
+    def flat(parameter):
         if parameter is None:
             return None
-        parameter = parameter.reshape((num_cores_across_channel, -1))
-        return parameter[:, : num_channels // num_cores_across_channel].flatten().float()
+        if parameter.numel() == num_channels:
+            return parameter.reshape(-1).float()
+        # Deprecated packed (1, 1, K, 32) layout with per-core 32-element padding.
+        num_cores_across_channel = 1
+        if memory_config is not None:
+            shard_spec = getattr(memory_config, "shard_spec", None)
+            if shard_spec is not None and shard_spec.shape[1] > 0 and num_channels % shard_spec.shape[1] == 0:
+                num_cores_across_channel = num_channels // shard_spec.shape[1]
+            elif core_grid is not None:
+                layout = memory_config.memory_layout
+                if layout == ttnn.types.TensorMemoryLayout.BLOCK_SHARDED:
+                    orientation = getattr(shard_spec, "orientation", None) if shard_spec else None
+                    num_cores_across_channel = (
+                        core_grid.x if orientation == ttnn.ShardOrientation.ROW_MAJOR else core_grid.y
+                    )
+                elif layout != ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED:
+                    num_cores_across_channel = core_grid.x * core_grid.y
+        unpacked = parameter.reshape(num_cores_across_channel, -1)
+        return unpacked[:, : num_channels // num_cores_across_channel].reshape(-1).float()
 
     input_tensor = input_tensor.permute(0, 3, 1, 2)
-    output = torch.nn.functional.group_norm(input_tensor.float(), num_groups, unpack(weight), unpack(bias), eps=epsilon)
+    output = torch.nn.functional.group_norm(input_tensor.float(), num_groups, flat(weight), flat(bias), eps=epsilon)
     output = output.permute(0, 2, 3, 1)
     if not return_mean_rstd:
         return output
@@ -587,18 +626,10 @@ def _golden_function(
     return [output, mean, rstd]
 
 
-def _postprocess_golden_function_outputs(output, args, kwargs):
-    input_tensor = args[0]
-    if kwargs.get("return_mean_rstd"):
-        return [ttnn.reshape(output[0], input_tensor.shape), *output[1:]]
-    output = ttnn.reshape(output, input_tensor.shape)
-    return output
-
-
 ttnn.attach_golden_function(
     ttnn.group_norm,
-    golden_function=_golden_function,
-    postprocess_golden_function_outputs=_postprocess_golden_function_outputs,
+    golden_function=_golden_function_group_norm,
 )
+
 
 __all__ = []

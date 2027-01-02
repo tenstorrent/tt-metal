@@ -5,44 +5,6 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 
 
-def get_DRAM_GN_config(module_path, idx):
-    core_y = 8
-    core_x = 8
-    if module_path is None:
-        num_out_blocks = 32
-    elif "encoder" == module_path:
-        num_out_blocks = -1  # BS VAE group norm
-    elif "mid_block" in module_path or "up_blocks.0" in module_path:
-        num_out_blocks = -1  # BS VAE group norm
-    elif "down_blocks.0" in module_path:
-        num_out_blocks = 32
-    elif "down_blocks.1" in module_path:
-        if "resnets.0" in module_path and idx == 1:
-            num_out_blocks = 8
-        else:
-            num_out_blocks = 12
-    elif "down_blocks.2" in module_path:
-        num_out_blocks = 4
-    elif "down_blocks.3" in module_path:
-        num_out_blocks = -1  # BS VAE group norm
-    else:
-        parts = module_path.split(".")
-        block_id = int(parts[parts.index("up_blocks") + 1])
-        resnet_id = int(parts[parts.index("resnets") + 1])
-
-        if block_id == 1:
-            num_out_blocks = 4
-        elif block_id == 2:
-            num_out_blocks = 12
-        else:
-            if idx == 1 and resnet_id == 0:
-                num_out_blocks = 48
-            else:
-                num_out_blocks = 32
-
-    return core_x, core_y, num_out_blocks
-
-
 def get_DRAM_conv_slice_config(module_path):
     if not is_blackhole():
         return None  # auto slicing
