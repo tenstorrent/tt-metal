@@ -23,6 +23,15 @@ namespace fabric_api = tt::tt_fabric::linear::experimental;
 
 using address_t = uint32_t;
 
+template <bool arrivals_in_cb, typename TensorAccessorT>
+uint64_t get_staging_shard_noc_addr(const TensorAccessorT& staging_acc, const uint32_t staging_shard_id) {
+    // if constexpr so the shard API is not instantiated when staging is interleaved.
+    if constexpr (arrivals_in_cb) {
+        return ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0);
+    } else {
+        return 0u;
+    }
+}
 // Direct (one-shot) reduce-scatter writer: owns the fabric, sends this core's tile range of local input
 // slice j to device j for every remote j, then writes the locally reduced output slice.
 //
@@ -92,8 +101,7 @@ void kernel_main() {
 
     const uint64_t arrival_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, arrival_sems[invocation & 1u], 0);
     // Aliased path: the mirror core's staging shard, the destination's reduce CB.
-    const uint64_t staging_shard_noc_addr =
-        arrivals_in_cb ? ShardView(staging_acc).get_noc_addr(staging_shard_id, 0, 0) : 0u;
+    const uint64_t staging_shard_noc_addr = get_staging_shard_noc_addr<arrivals_in_cb>(staging_acc, staging_shard_id);
 
     // 1D routing takes the distance straight from the packet header's hop count, so a header is ready to
     // send once set_state has stamped num_hops on it. A 2D fabric instead routes by DESTINATION NODE:
