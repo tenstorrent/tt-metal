@@ -11,9 +11,14 @@
 
 import pytest
 import torch
-from helpers.data_format_inference import dest_acc_for
+from helpers.data_format_inference import dest_acc_for, infer_data_formats
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import ReduceGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    FoldLayout,
+    ReduceSpec,
+    get_golden,
+)
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -29,6 +34,10 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -122,24 +131,48 @@ def test_reduce_block_max_runtime_quasar(
     # Scaler tile: 1.0 (identity for MAX pool), resident in F0.
     src_B = torch.full((tile_shape.total_tile_size(),), 1)
 
-    # Golden: row-max reduce of every tile, then MAX-accumulate across the block into one result tile
-    # (reduce_to_one=True) -- exactly what the block kernel produces, once per row.
-    generate_golden = get_golden_generator(ReduceGolden)
-    golden_tensor = torch.cat(
-        [
-            generate_golden(
-                row_input,
-                ReduceDimension.Row,
-                ReducePool.Max,
-                formats.output_format,
-                tile_cnt=block_ct_dim,
-                reduce_to_one=True,
-                tile_shape=tile_shape,
-                input_format=formats.input_format,
-            )
-            for row_input in row_inputs
-        ]
-    )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight reduce golden")
+    if not is_perf and should_compute_direct_golden():
+        # Row-max reduce of every tile, MAX-folded across the block into one
+        # result tile, once per row of blocks.
+        golden = get_golden(ReduceSpec(ReduceDimension.Row, ReducePool.Max), QUASAR)
+        num_faces = tile_shape.total_num_faces()
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        # The follow-on tile after the blocks is a plain datacopy, checked below.
+        reduce_tiles = total_rows * block_ct_dim
+        tile_bytes = len(stimuli_A) // (reduce_tiles + 1)
+        # A Float32 input does not name its 16-bit Dest family, so pass the one
+        # the harness configures.
+        dest_format = (
+            None
+            if dest_acc == DestAccumulation.Yes
+            else infer_data_formats(
+                formats.input_format, formats.output_format, dest_acc
+            ).unpack_A_dst
+        )
+        golden_tensor = golden.run(
+            [stimuli_A[: reduce_tiles * tile_bytes], stimuli_B],
+            formats.input_format,
+            formats.output_format,
+            dest_acc=dest_acc,
+            dest_format=dest_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            num_faces_r_dim=tile_shape.num_faces_r_dim,
+            layout=FoldLayout(block_ct_dim),
+        )
 
     test_config_kwargs = dict(
         test_name="sources/quasar/reduce_block_max_row_quasar_test.cpp",
@@ -161,9 +194,9 @@ def test_reduce_block_max_runtime_quasar(
             NUM_FACES(tile_shape.total_num_faces()),
         ],
         variant_stimuli=StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=block_ct_dim * total_rows + 1,

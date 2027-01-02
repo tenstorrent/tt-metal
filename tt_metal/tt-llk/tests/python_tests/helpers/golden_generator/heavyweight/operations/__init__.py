@@ -26,6 +26,7 @@ from .golden import FoldLayout, Golden, OpConfig, PackEffects
 from .pipelines.datacopy import DataCopyGolden
 from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
+from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
 from .specs import (
     OP_SPECS,
@@ -35,6 +36,7 @@ from .specs import (
     MatmulSpec,
     Op,
     OpSpec,
+    ReduceSpec,
 )
 
 __all__ = [
@@ -49,6 +51,7 @@ __all__ = [
     "EltwiseBinarySpec",
     "MatmulSpec",
     "OpSpec",
+    "ReduceSpec",
     "profile_for",
     "Chain",
     "DataCopyGolden",
@@ -58,6 +61,7 @@ __all__ = [
     "FoldLayout",
     "Golden",
     "In",
+    "ReduceGolden",
     "MatmulGolden",
     "MatmulLayout",
     "OpConfig",

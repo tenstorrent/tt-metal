@@ -123,7 +123,7 @@ expected = golden.run(
 What comes back is a tensor of **output-format values**, ready to compare
 against `res_from_L1`.
 
-### The four goldens available today
+### The five goldens available today
 
 Every call goes through `get_golden(spec, arch)`. The spec is a frozen
 dataclass naming the operation and its arguments, so a wrong or missing
@@ -135,10 +135,11 @@ argument fails where it is written:
 | `EltwiseBinarySpec` | `operation`, `math_fidelity`, and `broadcast` (defaults to `BroadcastType.None_`) |
 | `MatmulSpec` | `math_fidelity` |
 | `EltwiseBinaryReuseDestSpec` | `operation`, `math_fidelity`, `reuse_dest_type` |
+| `ReduceSpec` | `reduce_dim`, `pool_type`, `math_fidelity` (defaults to `LoFi`) and `tilize_ct_dim` (optional) |
 
 `arch` is `QUASAR`, `WORMHOLE` or `BLACKHOLE`. The first three run on all
-three. `Op.EltwiseBinaryReuseDest` has only been checked on Quasar and refuses
-another architecture rather than returning numbers nobody has compared against
+three. `Op.EltwiseBinaryReuseDest` and `Op.Reduce` have only been checked on
+Quasar and refuse another architecture rather than returning numbers nobody has compared against
 a device.
 All of them come from the same place, `heavyweight.operations`.
 
@@ -168,7 +169,7 @@ The tile grid is the op's own frozen dataclass, named by its `LAYOUT`:
 
 | op | `LAYOUT` | fields |
 |---|---|---|
-| `Op.DataCopy`, `Op.EltwiseBinary` | `FoldLayout` | `num_tiles_per_output` |
+| `Op.DataCopy`, `Op.EltwiseBinary`, `Op.Reduce` | `FoldLayout` | `num_tiles_per_output`. A reduce folds the data operand only, and its one scaler tile serves every output. |
 | `Op.EltwiseBinaryReuseDest` | `ReuseDestLayout` | `inner_dim`, `output_tiles_in_block` |
 | `Op.Matmul` | `MatmulLayout` | `rt_dim`, `ct_dim`, `kt_dim`: A is `rt_dim x kt_dim` tiles, B is `kt_dim x ct_dim`, both row-major over the tile grid as `tilize_block` lays them out |
 

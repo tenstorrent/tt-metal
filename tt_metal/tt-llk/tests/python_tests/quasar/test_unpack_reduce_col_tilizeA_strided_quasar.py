@@ -10,13 +10,12 @@ from helpers.constraints import (
     get_valid_data_format_conversions,
     get_valid_dest_accumulation_modes,
 )
+from helpers.data_format_inference import infer_data_formats
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    ReduceGapoolGolden,
-    ReduceGolden,
-    TilizeGolden,
-    get_golden_generator,
-    quantize_mx_tensor_chunked,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    ReduceSpec,
+    get_golden,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -40,7 +39,11 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import BootMode, StimuliMode, TestConfig
+from helpers.test_config import (
+    BootMode,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -59,8 +62,8 @@ from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 UNPACK_REDUCE_COL_TILIZEA_STRIDED_TILE_SIZES = SUPPORTED_TILE_SIZES
-# Tolerance against the Tf32 fidelity-phase model. tt-perfsim matches the model bit for bit, and a
-# kernel left at LoFi fails it on every Float32 Sum/Average row with a 32-bit dest.
+# Tolerance of the fidelity-phase check. A kernel left at LoFi fails it on every
+# Float32 Sum/Average row with a 32-bit dest.
 FIDELITY_PHASE_ATOL = 1e-3
 FIDELITY_PHASE_RTOL = 1e-3
 
@@ -308,33 +311,43 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
 
     src_B = generate_reduce_scaler(pool_type, tile_shape, tile_dimensions)
 
-    tilize_gen = get_golden_generator(TilizeGolden)
-
-    golden_src_A = src_A
-    input_fmt = formats.input_format
-
-    if formats.input_format.is_mx_format():
-        golden_src_A = quantize_mx_tensor_chunked(src_A, formats.input_format)
-        input_fmt = DataFormat.Float16_b
-
-    golden_A = tilize_gen(
-        golden_src_A,
-        input_dimensions,
-        formats.input_format,
-        num_faces=num_faces,
-        tile_dimensions=tile_dimensions,
-    )
-
+    stimuli_A, stimuli_B = src_A, src_B
+    golden_tensor = None
     if not is_perf:
-        reduce_gen = get_golden_generator(ReduceGolden)
-        golden_tensor = reduce_gen(
-            golden_A,
-            reduce_dim,
-            pool_type,
+        skip_if_direct_golden_unsupported("the heavyweight reduce golden")
+    if not is_perf and should_compute_direct_golden():
+        golden = get_golden(
+            ReduceSpec(
+                reduce_dim,
+                pool_type,
+                math_fidelity,
+                tilize_ct_dim=input_dimensions[1] // tile_shape.total_col_dim(),
+            ),
+            QUASAR,
+        )
+        stimuli_A, stimuli_B = golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = golden.run(
+            [stimuli_A, stimuli_B],
+            formats.input_format,
             formats.output_format,
-            tile_cnt_A,
-            tile_shape=tile_shape,
-            input_format=input_fmt,
+            dest_acc=dest_acc,
+            # A Float32 input does not name its own register family, so a
+            # 16-bit Dest needs the format the harness configured.
+            dest_format=(
+                None
+                if dest_acc == DestAccumulation.Yes
+                else infer_data_formats(
+                    formats.input_format, formats.output_format, dest_acc
+                ).unpack_A_dst
+            ),
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            num_faces_r_dim=tile_shape.num_faces_r_dim,
         )
 
     mathop = {
@@ -367,9 +380,9 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
             NUM_FACES(num_faces),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -408,29 +421,11 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
         golden_tensor, res_tensor, formats.output_format, tile_shape=tile_shape
     ), "Assert against golden failed"
 
-    # The exact golden cannot tell the fidelity phases ran; the Tf32 phase model can.
-    # Cached-stimuli runs replay only the exact golden, so they skip this check.
-    if TestConfig.STIMULI_MODE == StimuliMode.INLINE and runs_fidelity_phases(
-        math_fidelity, formats, dest_acc
-    ):
-        fidelity_golden = get_golden_generator(ReduceGapoolGolden)(
-            golden_A,
-            src_B,
-            DataFormat.Float32,
-            reduce_dim,
-            math_fidelity,
-            tile_cnt_A,
-            tile_shape=tile_shape,
-            input_format=formats.input_format,
-            dest_acc=dest_acc,
-        )
-        fidelity_golden = torch.where(
-            reduced_row_mask(tile_cnt_A, tile_shape),
-            fidelity_golden,
-            torch.zeros_like(fidelity_golden),
-        )
+    # The format tolerance cannot tell the fidelity phases ran, so check the
+    # phase model again at a tolerance that can.
+    if runs_fidelity_phases(math_fidelity, formats, dest_acc):
         assert passed_test(
-            fidelity_golden,
+            golden_tensor,
             res_tensor,
             formats.output_format,
             tile_shape=tile_shape,

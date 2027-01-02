@@ -7,11 +7,12 @@ import torch
 from helpers.constraints import get_valid_dest_accumulation_modes
 from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat
-from helpers.golden_generators import (
-    DataCopyGolden,
-    ReduceGapoolGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    ReduceSpec,
+    get_golden,
 )
+from helpers.golden_generators import DataCopyGolden, get_golden_generator
 from helpers.llk_params import (
     DestSync,
     MathFidelity,
@@ -27,7 +28,11 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     MATH_FIDELITY,
@@ -103,8 +108,13 @@ def test_semaphore_sync_quasar(
     unpack_to_dest = force_unpack_to_dest or unpacks_to_dest(
         formats.input_format, dest_acc
     )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    golden_tensor = None
     if unpack_to_dest:
         # UNPACK fills the borrowed bank. TRISC3 borrows it next and negates the values before PACK reads them.
+        # The heavyweight golden has no SFPU yet, so this branch keeps the old golden.
         generate_golden = get_golden_generator(DataCopyGolden)
         golden_tensor = generate_golden(
             -src_A,
@@ -116,17 +126,20 @@ def test_semaphore_sync_quasar(
             tile_shape=construct_tile_shape((32, 32)),
         )
     else:
-        generate_golden = get_golden_generator(ReduceGapoolGolden)
-        golden_tensor = generate_golden(
-            src_A,
-            src_B,
-            formats.output_format,
-            reduce_dim,
-            math_fidelity,
-            tile_cnt,
-            input_format=formats.input_format,
-            dest_acc=dest_acc,
-        )
+        skip_if_direct_golden_unsupported("the heavyweight reduce golden")
+        if should_compute_direct_golden():
+            golden = get_golden(
+                ReduceSpec(reduce_dim, pool_type, math_fidelity), QUASAR
+            )
+            stimuli_A, stimuli_B = golden.pack_stimuli(
+                [src_A, src_B], formats.input_format
+            )
+            golden_tensor = golden.run(
+                [stimuli_A, stimuli_B],
+                formats.input_format,
+                formats.output_format,
+                dest_acc=dest_acc,
+            )
 
     configuration = TestConfig(
         "sources/quasar/semaphore_sync_quasar_test.cpp",
@@ -144,9 +157,9 @@ def test_semaphore_sync_quasar(
             NUM_FACES(),
         ],
         variant_stimuli=StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt,
