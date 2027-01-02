@@ -1648,6 +1648,11 @@ inline hash_t hash_objects_with_default_seed(const Types&... args) noexcept {
 // hash: two argument packs produce the same string iff the hash traversal cannot distinguish
 // them. See detail::append_canonical.
 template <typename... Types>
+inline void append_canonical_key(std::string& out, const Types&... args) {
+    detail::append_canonical_all(out, args...);
+}
+
+template <typename... Types>
 inline std::string canonical_key(const Types&... args) {
     std::string out;
     detail::append_canonical_all(out, args...);

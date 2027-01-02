@@ -31,7 +31,7 @@ namespace tt::tt_metal::distributed {
 void EnqueueMeshWorkload(MeshCommandQueue& mesh_cq, MeshWorkload& mesh_workload, bool blocking) {
     // Short-circuit for inactive MeshDevices: skip compile/load/command generation,
     // but still forward to the queue so DummyMeshCommandQueue releases held workloads.
-    if (mesh_cq.device()->get_device_ids().empty()) {
+    if (!mesh_cq.device()->impl().has_local_devices()) {
         mesh_cq.enqueue_mesh_workload(mesh_workload, blocking);
         return;
     }

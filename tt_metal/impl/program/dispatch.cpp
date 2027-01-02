@@ -2946,10 +2946,15 @@ void update_program_dispatch_commands_impl(
 
     // Update prefetcher cache initialization
     if (cached_program_command_sequence.prefetcher_cache_used) {
-        // reserve space for cache command
-        uint32_t pcie_alignment = metal_ctx.hal().get_alignment(tt::tt_metal::HalMemType::HOST);
-        cached_program_command_sequence.program_binary_setup_prefetcher_cache_command =
-            HostMemDeviceCommand(metal_ctx, tt::align(sizeof(CQPrefetchCmd), pcie_alignment));
+        // Reuse the existing command buffer in place when already sized to avoid per-enqueue heap allocation.
+        const uint32_t pcie_alignment = metal_ctx.hal().get_alignment(tt::tt_metal::HalMemType::HOST);
+        const uint32_t setup_cmd_sizeB = tt::align(sizeof(CQPrefetchCmd), pcie_alignment);
+        auto& setup_cmd = cached_program_command_sequence.program_binary_setup_prefetcher_cache_command;
+        if (setup_cmd.size_bytes() == setup_cmd_sizeB && setup_cmd.data() != nullptr) {
+            setup_cmd.reset_in_place();
+        } else {
+            setup_cmd = HostMemDeviceCommand(metal_ctx, setup_cmd_sizeB);
+        }
 
         auto is_cached = dispatch_md.prefetcher_cache_info.is_cached;
         auto cache_offset = dispatch_md.prefetcher_cache_info.offset;
@@ -3143,10 +3148,15 @@ void update_traced_program_dispatch_commands(
 
     // Update prefetcher cache initialization
     if (dispatch_md.send_binary && cached_program_command_sequence.prefetcher_cache_used) {
-        // reserve space for cache command
-        uint32_t pcie_alignment = metal_ctx.hal().get_alignment(tt::tt_metal::HalMemType::HOST);
-        cached_program_command_sequence.program_binary_setup_prefetcher_cache_command =
-            HostMemDeviceCommand(metal_ctx, tt::align(sizeof(CQPrefetchCmd), pcie_alignment));
+        // Reuse the existing command buffer in place when already sized to avoid per-enqueue heap allocation.
+        const uint32_t pcie_alignment = metal_ctx.hal().get_alignment(tt::tt_metal::HalMemType::HOST);
+        const uint32_t setup_cmd_sizeB = tt::align(sizeof(CQPrefetchCmd), pcie_alignment);
+        auto& setup_cmd = cached_program_command_sequence.program_binary_setup_prefetcher_cache_command;
+        if (setup_cmd.size_bytes() == setup_cmd_sizeB && setup_cmd.data() != nullptr) {
+            setup_cmd.reset_in_place();
+        } else {
+            setup_cmd = HostMemDeviceCommand(metal_ctx, setup_cmd_sizeB);
+        }
 
         auto is_cached = dispatch_md.prefetcher_cache_info.is_cached;
         auto cache_offset = dispatch_md.prefetcher_cache_info.offset;

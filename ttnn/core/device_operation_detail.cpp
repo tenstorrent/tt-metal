@@ -49,6 +49,32 @@ std::pair<
 compute_output_placements_and_shape(const std::vector<std::reference_wrapper<const ttnn::Tensor>>& tensors) {
     TT_FATAL(!tensors.empty(), "Cannot compute output placements and shape with no tensors");
 
+    // Fast path: when every input tensor is fully replicated (all single-device ops and replicated multi-device ops),
+    // skip allocating temporary topology/sharded vectors and the shard-dimension hash map.
+    bool all_replicated = true;
+    for (const auto& tensor_ref : tensors) {
+        if (!is_fully_replicated(tensor_ref.get().tensor_topology())) {
+            all_replicated = false;
+            break;
+        }
+    }
+    if (all_replicated) {
+        const auto& first_shape = tensors.front().get().tensor_topology().distribution_shape();
+        const size_t max_rank = first_shape.dims();
+        ttsl::SmallVector<uint32_t> result_strides(max_rank, 1);
+        for (const auto& tensor_ref : tensors) {
+            const auto& dist_shape = tensor_ref.get().tensor_topology().distribution_shape();
+            if (dist_shape.dims() == max_rank) {
+                for (size_t i = 0; i < max_rank; ++i) {
+                    result_strides[i] = std::max(result_strides[i], dist_shape[i]);
+                }
+            }
+        }
+        ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement> result_placements(
+            max_rank, tt::tt_metal::distributed::MeshMapperConfig::Replicate{});
+        return {std::move(result_placements), tt::tt_metal::distributed::MeshShape(std::move(result_strides))};
+    }
+
     std::vector<std::reference_wrapper<const tt::tt_metal::TensorTopology>> topologies;
     topologies.reserve(tensors.size());
     for (const auto& tensor_ref : tensors) {

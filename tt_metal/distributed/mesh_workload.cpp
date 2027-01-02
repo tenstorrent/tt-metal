@@ -765,8 +765,8 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
     // first compile of a multi-program workload does enough to be worth parallelizing.
     if (programs_.size() == 1 || this->is_finalized()) {
         // Compile from main thread for homogeneous workloads
-        for (auto& [device_range, _] : programs_) {
-            this->compile_program(device_range, mesh_device);
+        for (auto& [_, program] : programs_) {
+            program.impl().compile_and_allocate(mesh_device, false);
         }
     } else {
         for (auto& [device_range, _] : programs_) {
@@ -823,11 +823,12 @@ void MeshWorkloadImpl::load_binaries(MeshCommandQueue& mesh_cq) {
     // time.
     auto* mesh_device = mesh_cq.device();
     if (!program_binary_status_.empty()) {
+        const auto it = program_binary_status_.find(mesh_device->id());
         TT_FATAL(
-            program_binary_status_.contains(mesh_device->id()),
+            it != program_binary_status_.end(),
             "Reusing MeshWorkloads across MeshDevices is currently not supported.");
         TT_FATAL(
-            program_binary_status_.at(mesh_device->id()) == ProgramBinaryStatus::Committed,
+            it->second == ProgramBinaryStatus::Committed,
             "Expected Program Binaries to be committed to DRAM.");
     } else {
         // Allocate kernel binary buffers of max size across all devices, to ensure we have lock step allocation.
@@ -939,8 +940,8 @@ std::shared_ptr<MeshBuffer> MeshWorkloadImpl::prepare_for_command_list(MeshComma
 }
 
 ProgramBinaryStatus MeshWorkloadImpl::get_program_binary_status(std::size_t mesh_id) const {
-    if (program_binary_status_.contains(mesh_id)) {
-        return program_binary_status_.at(mesh_id);
+    if (const auto it = program_binary_status_.find(mesh_id); it != program_binary_status_.end()) {
+        return it->second;
     }
     return ProgramBinaryStatus::NotSent;
 }

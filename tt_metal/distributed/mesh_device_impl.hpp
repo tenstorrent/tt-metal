@@ -529,6 +529,8 @@ public:
 
     DeviceIds get_device_ids() const;
 
+    bool has_local_devices() const noexcept { return !local_devices_.empty(); }
+
     size_t num_devices() const;
 
     // The following methods assume 2D mesh, and throw if the mesh is not 2D.
