@@ -682,9 +682,7 @@ class SFPU_UNARY_THRESHOLD(TemplateParameter):
 
     Same contract as :class:`SFPU_UNARY_SCALAR` -- emit the bit pattern rather than a
     decimal literal so the kernel and the torch golden agree exactly. Separate from
-    SFPU_UNARY_SCALAR so a driver can carry both at once, which
-    relu_min_lreg2_regression_test.cpp does: the scalar is its LREG2 poison and the
-    threshold is the value relu_min is supposed to clamp to.
+    SFPU_UNARY_SCALAR so a driver can carry both at once.
     """
 
     # Field name is deliberately not `value_bits`: test_perf_header_gate requires every
