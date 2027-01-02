@@ -9,7 +9,7 @@ import shutil
 import pickle
 from typing import Optional, Union, Callable
 
-from ttnn.dot_access import make_dot_access_dict
+from ttnn.dot_access import dot_access_delattr, dot_access_getattr, make_dot_access_dict
 
 from loguru import logger
 
@@ -76,8 +76,8 @@ class ParameterList(list):
 
 
 class ParameterDict(dict):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
     def __repr__(self):
         file = io.StringIO()
@@ -359,32 +359,32 @@ class ModuleArgs(dict):
 
 
 class Conv2dArgs(ModuleArgs):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
     def __repr__(self):
         return super().__repr__()
 
 
 class ConvTranspose2dArgs(ModuleArgs):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
     def __repr__(self):
         return super().__repr__()
 
 
 class MaxPool2dArgs(ModuleArgs):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
     def __repr__(self):
         return super().__repr__()
 
 
 class GroupNormArgs(ModuleArgs):
-    __getattr__ = dict.__getitem__
-    __delattr__ = dict.__delitem__
+    __getattr__ = dot_access_getattr
+    __delattr__ = dot_access_delattr
 
     def __repr__(self):
         return super().__repr__()
