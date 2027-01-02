@@ -138,7 +138,9 @@ uint32_t layout_fingerprint(const InterDomainPort& port) {
           control_offset(port, ControlBlock::Field::peer_marker),
           control_offset(port, ControlBlock::Field::marker),
           // a VC2 route spans the larger domain's grid: both ends size their headers alike
-          fabric_context(port).get_fabric_packet_header_size_bytes()}) {
+          fabric_context(port).get_fabric_packet_header_size_bytes(),
+          // a router's senders bump its own VC2 receiver's register on the peer too; it depends on the domain's VCs
+          size_t{layout_of(port).receivers[2].at(0).credit_register}}) {
         h = (h ^ static_cast<uint32_t>(v)) * 16777619u;
     }
     return h;
@@ -196,7 +198,8 @@ void connect_inter_domain(
         port.eth_chan);
     TT_FATAL(
         peer.layout_fingerprint == layout_fingerprint(port),
-        "inter-domain: {} eth channel {}: domain {}'s router L1 layout differs from this one's",
+        "inter-domain: {} eth channel {}: domain {}'s router L1 layout or VC2 receiver register differs from this "
+        "one's",
         port.node,
         port.eth_chan,
         peer.domain_id);
@@ -329,7 +332,7 @@ void append_inter_domain_connection_rt_args(
     const tt::tt_metal::CoreCoord& worker_core,
     std::vector<uint32_t>& rt_args) {
     const auto& control_plane = fabric_context(port).get_control_plane();
-    auto info = control_plane.get_router_connection_info(port.node, port.eth_chan, 0);
+    auto info = control_plane.get_worker_connection_info(port.node, port.eth_chan);
     info.edm_direction = control_plane.routing_direction_to_eth_direction(port.direction);
     const auto router = router_core(port);
 

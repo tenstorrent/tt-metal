@@ -14,10 +14,7 @@
 namespace tt::tt_fabric {
 
 StaticSizedChannelConnectionWriterAdapter::StaticSizedChannelConnectionWriterAdapter(
-    const FabricBuilderContext& builder_context,
-    FabricStaticSizedChannelsAllocator& /*allocator*/,
-    tt::tt_fabric::Topology topology,
-    eth_chan_directions my_direction) :
+    const FabricBuilderContext& builder_context, tt::tt_fabric::Topology topology, eth_chan_directions my_direction) :
     builder_context_(builder_context),
     is_2D_routing(topology == tt::tt_fabric::Topology::Mesh || topology == tt::tt_fabric::Topology::Torus),
     my_direction(my_direction) {}
@@ -26,7 +23,6 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
     const SenderWorkerAdapterSpec& adapter_spec,
     uint32_t inbound_vc_idx,
     uint32_t sender_channel_idx,
-    uint32_t sender_channel_vc_relative_idx,
     eth_chan_directions downstream_direction,
     tt::tt_metal::CoreCoord downstream_noc_xy,
     bool is_2D_routing) {
@@ -45,8 +41,6 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
         size_t compact_index = get_receiver_channel_compact_index(my_direction, downstream_direction);
         this->downstream_edms_connected_by_vc_mask.at(inbound_vc_idx) |= (1 << compact_index);
         this->downstream_sender_channel_ids.at(inbound_vc_idx).at(compact_index) = sender_channel_idx;
-        this->downstream_sender_vc_relative_channel_ids.at(inbound_vc_idx).at(compact_index) =
-            sender_channel_vc_relative_idx;
 
         // Store addresses indexed by [vc_idx][compact_index]
         // NOTE: For single-target turns, this works fine (one connection per compact_index)
@@ -59,7 +53,7 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
             adapter_spec.edm_worker_location_info_addr;
     } else {
         this->downstream_edms_connected_by_vc_mask.at(inbound_vc_idx) = 1;
-        this->downstream_sender_vc_relative_channel_ids.at(inbound_vc_idx).at(0) = sender_channel_vc_relative_idx;
+        this->downstream_sender_channel_ids.at(inbound_vc_idx).at(0) = sender_channel_idx;
 
         // For 1D, store at compact index 0
         this->downstream_edm_buffer_base_addresses.at(inbound_vc_idx).at(0) = adapter_spec.edm_buffer_base_addr;
@@ -69,18 +63,16 @@ void StaticSizedChannelConnectionWriterAdapter::add_downstream_connection(
             adapter_spec.edm_worker_location_info_addr;
     }
 
-    // The router keeps one downstream buffer count per VC (router_downstream.hpp, DownstreamTraits::num_slots): every
-    // sender channel this VC forwards into must have the same number of buffers.
-    const size_t vc_num_buffers = this->downstream_sender_channels_num_buffers.at(inbound_vc_idx);
+    // The router keeps one ring size per downstream entry (router_downstream.hpp, DownstreamTraits::num_slots): the
+    // downstream sender channel's own slot count, from that router's layout.
+    const size_t entry = is_2D_routing ? get_receiver_channel_compact_index(my_direction, downstream_direction) : 0;
+    this->downstream_ring_sizes.record(inbound_vc_idx, entry, adapter_spec.num_buffers_per_channel);
     TT_FATAL(
-        vc_num_buffers == 0 || vc_num_buffers == adapter_spec.num_buffers_per_channel,
-        "VC{} forwards into downstream sender channels of {} and {} buffers, but the router keeps one downstream buffer "
-        "count per VC: every forwarding channel of a VC must have the same number of buffers",
+        adapter_spec.free_slots_register.has_value(),
+        "VC{} downstream entry {}: the downstream names no register for its free slots",
         inbound_vc_idx,
-        vc_num_buffers,
-        adapter_spec.num_buffers_per_channel);
-    this->downstream_sender_channels_num_buffers.at(inbound_vc_idx) = adapter_spec.num_buffers_per_channel;
-    this->downstream_edms_connected_by_vc_set.insert(inbound_vc_idx);
+        entry);
+    this->downstream_free_slots_registers.at(inbound_vc_idx).at(entry) = adapter_spec.free_slots_register;
 }
 
 uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender_channel_ids(uint32_t vc_idx) const {
@@ -104,48 +96,6 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender
                                      << (compact_idx * sender_channel_id_width_bits);
     }
     return packed_sender_channel_ids;
-}
-
-uint32_t StaticSizedChannelConnectionWriterAdapter::get_packed_downstream_sender_fabric_positions(
-    uint32_t vc_idx, uint32_t vc_fabric_position_start) const {
-    constexpr size_t num_2d_entries = builder_config::num_downstream_edms_2d_vc1_wide;
-    static_assert(
-        num_2d_entries * downstream_sender_position_bits <= 32,
-        "Packed downstream sender positions must fit in one word");
-    static_assert(
-        builder_config::num_max_sender_channels <= (1u << downstream_sender_position_bits),
-        "A fabric sender position must fit in a packed field");
-
-    const size_t num_entries = this->is_2D_routing ? num_2d_entries : 1;
-    const uint32_t mask = this->downstream_edms_connected_by_vc_mask.at(vc_idx);
-    uint32_t packed_positions = 0;
-    for (size_t entry = 0; entry < num_entries; entry++) {
-        uint32_t vc_relative_channel = 0;
-        if ((mask & (1u << entry)) != 0) {
-            const auto connected_channel = this->downstream_sender_vc_relative_channel_ids.at(vc_idx).at(entry);
-            TT_FATAL(connected_channel.has_value(), "Missing downstream sender channel for downstream entry {}", entry);
-            vc_relative_channel = static_cast<uint32_t>(*connected_channel);
-        } else {
-            // No downstream router here: the router never forwards to this entry, but its kernel still names a
-            // register for it at compile time. Give it the channel the direction ranking assigns.
-            const auto downstream_direction = this->is_2D_routing
-                                                  ? builder::direction_from_compact_index(this->my_direction, entry)
-                                                  : this->my_direction;
-            vc_relative_channel = builder::get_downstream_sender_channel_for_vc(
-                this->is_2D_routing, vc_idx, this->my_direction, downstream_direction);
-        }
-        const uint32_t position = vc_fabric_position_start + vc_relative_channel;
-        TT_FATAL(
-            position < (1u << downstream_sender_position_bits),
-            "Downstream sender position {} (VC{} base {} + channel {}) does not fit in {} bits",
-            position,
-            vc_idx,
-            vc_fabric_position_start,
-            vc_relative_channel,
-            downstream_sender_position_bits);
-        packed_positions |= position << (entry * downstream_sender_position_bits);
-    }
-    return packed_positions;
 }
 
 void StaticSizedChannelConnectionWriterAdapter::add_local_tensix_connection(
@@ -332,21 +282,11 @@ uint32_t StaticSizedChannelConnectionWriterAdapter::encode_noc_ord_for_2d(
 
 void StaticSizedChannelConnectionWriterAdapter::emit_ct_args(
     std::unordered_map<std::string, uint32_t>& named_args) const {
-    // One per VC, up to MAX_NUM_RECEIVER_CHANNELS: the kernel reads them all (DOWNSTREAM_SENDER_NUM_BUFFERS_ARRAY)
-    for (size_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
-        named_args[fmt::format("VC{}_DOWNSTREAM_SENDER_NUM_BUFFERS", vc_idx)] =
-            static_cast<uint32_t>(this->downstream_sender_channels_num_buffers[vc_idx]);
-    }
-
-    // Validate that all connected VCs have non-zero buffer counts
-    // downstream_sender_channels_num_buffers is indexed by VC (receiver channel), not by sender channel
-    for (size_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
-        if (this->downstream_edms_connected_by_vc_set.contains(vc_idx)) {
-            TT_FATAL(
-                this->downstream_sender_channels_num_buffers[vc_idx] != 0,
-                "Downstream sender channels num buffers must be greater than 0 for vc_idx: {}",
-                vc_idx);
-        }
+    // One word per VC: the kernel reads DOWNSTREAM_VC0..2_SENDER_NUM_BUFFERS.
+    static_assert(builder_config::num_max_receiver_channels == 3, "the kernel reads three VCs' ring sizes");
+    for (uint32_t vc_idx = 0; vc_idx < builder_config::num_max_receiver_channels; vc_idx++) {
+        named_args[fmt::format("DOWNSTREAM_VC{}_SENDER_NUM_BUFFERS", vc_idx)] =
+            this->downstream_ring_sizes.packed(vc_idx);
     }
 }
 

@@ -26,12 +26,13 @@ struct LocalChannelAllocationNames {
     static constexpr std::string_view channel_suffix = "_ALLOC_ENTRY";
 };
 
-// The link peer's receiver channels, which this router's senders write into. No sender channels.
+// The link peer's receiver channels, which this router's senders write into, one per sender VC
+// (REMOTE_RECEIVER_VC_<v>_ALLOC_ENTRY: the "receiver channels" of this block are the sender VCs). No sender channels.
 struct RemoteChannelAllocationNames {
     static constexpr std::string_view num_entries = "REMOTE_ALLOC_NUM_ENTRIES";
     static constexpr std::string_view entry_prefix = "REMOTE_ALLOC_ENTRY_";
     static constexpr std::string_view sender_prefix = "REMOTE_SENDER_CH_";
-    static constexpr std::string_view receiver_prefix = "REMOTE_RECEIVER_CH_";
+    static constexpr std::string_view receiver_prefix = "REMOTE_RECEIVER_VC_";
     static constexpr std::string_view channel_suffix = "_ALLOC_ENTRY";
 };
 

@@ -34,7 +34,7 @@ namespace fabric_router::receiver {
 // chip, which carries on across connects and disconnects, so its arrivals are neither drained nor reset with the link.
 template <size_t RX>
 constexpr bool is_receive_relay_channel() {
-    return runs_receive_relay && RX == ReceiverChannel<kReceiveRelayKey>::rx;
+    return runs_receive_relay && RX == inter_domain_rx_queue_channel;
 }
 
 FORCE_INLINE void drain() {

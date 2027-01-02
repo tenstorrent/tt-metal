@@ -480,18 +480,19 @@ TEST(FabricGraphValidation, BubbleFlowControlNeedsRingEntries) {
 TEST(FabricGraphValidation, ChannelBuffersDontOverlap) {
     const auto [ports, g, rules] = lower(metal_mgd("single_bh_galaxy_torus_xy_graph_descriptor.textproto"), k2D);
     constexpr size_t stride = 4096;  // each channel's buffer starts here after the last; one slot per channel
-    const auto pg = lower_to_physical(lower_to_channels(g, Topology::Torus), [](const auto& sender_counts) {
-        RouterChannelLayout layout;
-        size_t next = 0;
-        for (size_t vc = 0; vc < sender_counts.size(); ++vc) {
-            for (size_t i = 0; i < sender_counts[vc]; ++i, next += stride) {
-                layout.senders[vc].push_back({.base_address = next, .num_slots = 1});
+    const auto pg =
+        lower_to_physical(lower_to_channels(g, Topology::Torus), [](const LogicalRouter&, const auto& sender_counts) {
+            RouterChannelLayout layout;
+            size_t next = 0;
+            for (size_t vc = 0; vc < sender_counts.size(); ++vc) {
+                for (size_t i = 0; i < sender_counts[vc]; ++i, next += stride) {
+                    layout.senders[vc].push_back({.base_address = next, .num_slots = 1});
+                }
+                layout.receivers[vc].push_back({.base_address = next, .num_slots = 1});
+                next += stride;
             }
-            layout.receivers[vc].push_back({.base_address = next, .num_slots = 1});
-            next += stride;
-        }
-        return layout;
-    });
+            return layout;
+        });
     EXPECT_TRUE(buffer_overlaps(pg, stride).empty());
     EXPECT_FALSE(buffer_overlaps(pg, stride + 1).empty());  // each slot spills into the next buffer
 }
@@ -828,7 +829,7 @@ constexpr uint32_t kSlotBytes = 4416;
 // Stand-in for the stock allocator: the router's senders by VC, then a receiver per VC, from the region start.
 ChannelAllocator fake_allocator(
     const std::vector<std::vector<uint32_t>>& sender_slots, const std::vector<uint32_t>& receiver_slots) {
-    return [=](const std::array<size_t, builder_config::MAX_NUM_VCS>& counts) {
+    return [=](const LogicalRouter&, const std::array<size_t, builder_config::MAX_NUM_VCS>& counts) {
         RouterChannelLayout layout;
         uint32_t addr = kRegionStart;
         for (size_t vc = 0; vc < sender_slots.size(); ++vc) {

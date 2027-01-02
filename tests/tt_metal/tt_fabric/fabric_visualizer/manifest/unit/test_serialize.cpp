@@ -146,6 +146,7 @@ TEST(ManifestSerialize, EmitsRouterChannelSlotsTsName) {
         "export interface RouterChannelSlots {\n"
         "    base_address: number;\n"
         "    num_slots: number;\n"
+        "    credit_register: number;\n"
         "}\n");
 }
 

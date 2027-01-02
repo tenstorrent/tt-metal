@@ -45,8 +45,8 @@ struct PhysicalGraph : ChannelGraph {
 };
 
 // The channel allocator's layout for a router with these sender counts.
-using ChannelAllocator =
-    std::function<RouterChannelLayout(const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_counts)>;
+using ChannelAllocator = std::function<RouterChannelLayout(
+    const LogicalRouter& router, const std::array<size_t, builder_config::MAX_NUM_VCS>& sender_counts)>;
 
 // Which chips this host lays out. Other hosts lay out theirs; the layout exchange carries what crosses.
 using IsLocal = std::function<bool(const FabricNodeId&)>;

@@ -917,7 +917,8 @@ tt::tt_fabric::SenderWorkerAdapterSpec FabricTensixDatamoverMuxBuilder::build_co
         config_->get_connection_info_address(channel_type, channel_id),       // edm_worker_location_info_addr
         config_->get_buffer_size_bytes(channel_type),                         // buffer_size_bytes
         config_->get_buffer_index_address(channel_type, channel_id),          // buffer_index_semaphore_id
-        tt::tt_fabric::eth_chan_directions::EAST                              // edm_direction
+        tt::tt_fabric::eth_chan_directions::EAST,                             // edm_direction
+        static_cast<uint32_t>(config_->get_channel_credits_stream_id(channel_type, channel_id))  // free_slots_register
     };
 }
 

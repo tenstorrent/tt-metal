@@ -70,5 +70,5 @@ flowchart TD
 
 ## Vetted Constraints
 
-- **Two distinct channel indexing spaces.** Router compile-time arguments index channels in two ways: **compact** (dense over this router's own channels) and **fabric position** (spaced over the fabric's maximum counts, used by the free-slots stream table). `SourceTable` entries declare which indexing scheme each argument uses so extraction and padding stay aligned.
+- **Two distinct channel indexing spaces.** Router compile-time arguments index channels in two ways: **compact** (dense over this router's own channels) and **fabric position** (spaced over the fabric's maximum counts, used by the stream-credit tables). `SourceTable` entries declare which indexing scheme each argument uses so extraction and padding stay aligned.
 - **Dense kernel RT-arg layout vs. logical edge numbering.** The kernel packs downstream runtime arguments densely in mask-bit order rather than by logical edge number. `parse_runtime_args` translates those dense entries into logical per-edge labels upfront so `SourceTable` and `describe_router` never deal with dense-vs-sparse indexing.

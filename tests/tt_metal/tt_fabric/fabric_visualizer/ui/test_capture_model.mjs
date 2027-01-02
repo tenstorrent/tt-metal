@@ -148,7 +148,7 @@ function makeRouterManifest({
         serviced_by_eriscs: [0],
         forwards_on_vc: [0, null, 1],
         ring_buffer: makeL1Def(0x5000, 2, 64, "LowLatencyPacketHeaderT<0>"),
-        peer_receiver_slots: [{ base_address: 0x5000, num_slots: 2 }],
+        peer_receiver_slots: [{ base_address: 0x5000, num_slots: 2, credit_register: 1 }],
         fields: [{
             intermesh_ingress: null,
             forward_noc: 0,
@@ -167,6 +167,7 @@ function makeRouterManifest({
         number: 0,
         downstream_channel: "M0/C0/E0/vcs/vc0/senders/ch0",
         through_tensix_mux: true,
+        landing_num_slots: 8,
         fields: [{
             free_slots: makeStreamRegDef(2, "downstream_free_slots"),
             teardown_sem: null,
@@ -189,7 +190,6 @@ function makeRouterManifest({
                     first_level_ack: true,
                     injection_min_free_slots: null,
                     forwarding_disabled: false,
-                    downstream_sender_num_slots: 8,
                     opens_downstream_connections: true,
                     downstream_edm_size: 8,
                 }],
@@ -203,7 +203,6 @@ function makeRouterManifest({
                     first_level_ack: false,
                     injection_min_free_slots: null,
                     forwarding_disabled: false,
-                    downstream_sender_num_slots: 8,
                     opens_downstream_connections: false,
                     downstream_edm_size: 0,
                 }],

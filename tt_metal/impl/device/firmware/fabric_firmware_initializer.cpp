@@ -528,7 +528,10 @@ void FabricFirmwareInitializer::for_each_device(
 }
 
 void FabricFirmwareInitializer::build_fabric_programs(
-    bool parallel, const std::function<void(size_t)>& on_compiled, bool compile) {
+    bool parallel,
+    const std::function<void(size_t)>& on_compiled,
+    bool compile,
+    const std::function<void()>& after_exchange) {
     // Each task writes only its own slot, and the vector is not resized while tasks are running.
     fabric_programs_.clear();
     fabric_programs_.resize(devices_.size());
@@ -549,6 +552,9 @@ void FabricFirmwareInitializer::build_fabric_programs(
     tt::tt_fabric::exchange_fabric_router_channel_layouts(descriptor_->env_impl(), phase1_error);
     if (!compile) {
         return;
+    }
+    if (after_exchange) {
+        after_exchange();
     }
     for_each_device(
         parallel,
@@ -612,14 +618,22 @@ void FabricFirmwareInitializer::configure_fabric(Device* dev, Program& fabric_pr
 void FabricFirmwareInitializer::compile_and_configure_fabric() {
     const bool configure = has_flag(descriptor_->fabric_manager(), tt_fabric::FabricManagerMode::INIT_FABRIC);
     size_t configured_count = 0;
+    std::function<void()> write_worker_connection_tables;
+    if (configure) {
+        write_worker_connection_tables = [this] { control_plane_.write_worker_connection_tables_to_all_chips(); };
+    }
     // Compiles run in parallel; configuring runs on this thread as each device's compile lands. Serial on purpose:
     // configuring in parallel hangs Galaxy.
-    build_fabric_programs(/*parallel=*/true, [&](size_t i) {
-        if (configure && fabric_programs_[i]) {
-            configure_fabric(devices_[i], *fabric_programs_[i]);
-            configured_count++;
-        }
-    });
+    build_fabric_programs(
+        /*parallel=*/true,
+        [&](size_t i) {
+            if (configure && fabric_programs_[i]) {
+                configure_fabric(devices_[i], *fabric_programs_[i]);
+                configured_count++;
+            }
+        },
+        /*compile=*/true,
+        /*after_exchange=*/write_worker_connection_tables);
     if (configure) {
         log_info(tt::LogMetal, "Fabric initialized on {} devices", configured_count);
     }

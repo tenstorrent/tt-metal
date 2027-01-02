@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -65,13 +66,12 @@ struct StreamRegAssignments {
     };
 };
 
-// Sender free slots: the fabric's sender channel ceiling (builder_config::get_max_sender_channel_count).
-
-// The total declared set size where VC2 doesn't forward: receivers + acked + completed + both VCs' downstream + sender
-// free + the two pinned entries + the two scratch entries. A forwarding VC2 adds its downstream and senders.
+// The total declared set size where VC2 doesn't forward: receivers + acked + completed + both VCs' downstream + the
+// two pinned entries + the two scratch entries. A forwarding VC2 adds its downstream. Senders' free slots are not among
+// them: a router names its own channels' registers from its layout (SENDER_CH_<c>_FREE_SLOTS_STREAM_ID).
 constexpr uint32_t num_stream_register_names = num_receiver_pkts_sent_names + num_pkts_acked_names +
                                                num_pkts_completed_names + 2 * num_downstream_free_slots_names_per_vc +
-                                               builder_config::num_max_sender_channels_without_vc2_forwarding + 2 + 2;
+                                               2 + 2;
 
 // ============================================================================
 // Requirement-driven stream-register assignment
@@ -135,6 +135,12 @@ struct StreamRequirements {
     CreditTransportPlan plan;
 };
 
+// The receiver channel of each VC, given which VCs have a receiver anywhere in the fabric (so both ends of a link
+// agree): VC0's is 0 and VC1's is 1, whether or not the lower VCs have one; VC2's is the next after VC1's, or 1 without
+// VC1.
+std::array<std::optional<uint32_t>, builder_config::MAX_NUM_VCS> receiver_channels_by_vc(
+    const std::array<bool, builder_config::MAX_NUM_VCS>& has_receiver);
+
 StreamRequirements stream_requirements(const StreamPlacementInputs& placement, const CreditTransportPlan& plan);
 
 // The assignment: which register serves each (role, vc, index), plus the ONE place the
@@ -146,6 +152,12 @@ class StreamAssignment {
 public:
     uint32_t id(StreamRole role, uint32_t vc, uint32_t index) const;  // fatals if not allocated
     bool has(StreamRole role, uint32_t vc, uint32_t index) const;
+
+    // The register that counts the free slots of a router's sender; k_unused_stream_id where the table has none for it.
+    // VC2's first sender is its worker, on the pinned register; its forwarding senders take the table's in order.
+    uint32_t sender_free_slots(uint32_t vc, uint32_t vc_index) const;
+    // The register that counts the packets a receiver channel was sent; k_unused_stream_id where the table has none.
+    uint32_t receiver_packets_received(uint32_t receiver_channel) const;
 
     // The full declared set as one ordered vector of (name, value) -- the host mirror of
     // fabric_erisc_router_ct_args.hpp's stream-register reads. Allocated entries carry their id;

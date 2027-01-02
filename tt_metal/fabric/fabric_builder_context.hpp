@@ -196,6 +196,7 @@ public:
         RouterChannelLayouts::LaunchHeader header,
         const RouterChannelLayouts::HeaderCheck& check) {
         router_channel_layouts_.exchange(context, header, check);
+        router_channel_layouts_.check_links(context);
     }
     const RouterChannelLayout& get_router_channel_layout(FabricNodeId node, chan_id_t eth_chan) const {
         return router_channel_layouts_.get(node, eth_chan);

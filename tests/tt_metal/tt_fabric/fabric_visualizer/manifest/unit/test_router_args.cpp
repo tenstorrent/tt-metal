@@ -196,7 +196,7 @@ KernelInputs make_runtime_args_inputs(RuntimeArgShape shape, std::vector<uint32_
         {"MAX_NUM_RECEIVER_CHANNELS", k_max_receiver_channels},
         {"NUM_DOWNSTREAM_SENDERS_VC0", shape.downstreams_vc0},
         {"NUM_DOWNSTREAM_SENDERS_VC1", 1},
-        {"ACTUAL_VC1_SENDER_CHANNELS", shape.has_vc1 ? 1 : 0},
+        {"VC1_DOWNSTREAM_BLOCK", shape.has_vc1 ? 1 : 0},
         {"UDM_MODE", shape.udm_mode ? 1 : 0},
     };
     for (uint32_t i = 0; i < shape.max_sender_channels; ++i) {
