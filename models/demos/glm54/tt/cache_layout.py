@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import torch
 
 TILE = 32
+NO_TOKEN = 0xFFFFFFFF  # ends the list of a row with fewer tokens
 
 
 @dataclass(frozen=True)
@@ -52,3 +53,27 @@ class CacheLayout:
         end = (start // self.chunk + 1) * self.chunk
         token = (end - 1) // (2 * self.chunk) * 2 * self.chunk + self.ring().order()
         return torch.where(token < end, token, token - 2 * self.chunk)
+
+    def used(self, start: int) -> int:
+        """Tokens of the cache that the chunk at ``start`` reads: the next power of two of chunks, so few shapes exist"""
+        chunks = start // self.chunk + 1
+        return min(self.max_seq, self.chunk * 2 ** (chunks - 1).bit_length())
+
+
+def prefill_picks(layout: CacheLayout, start: int, window: int, topk: int) -> tuple:
+    """The tokens that the rows of the chunk at ``start`` attend, as far as the host knows them. A token is a place in
+    [``used(start)`` tokens of the cache | the ring], each in the order of its tokens; ``NO_TOKEN`` fills the end of a row.
+
+    (the window of cycle 1 [chunk, window], early). ``early``: for the rows below ``topk``, which attend all tokens before
+    them, the lists of cycle 0 and of cycle 1; the other rows are empty. None if the chunk has no such row."""
+    if window > layout.chunk:
+        raise ValueError(f"the ring of two chunks of {layout.chunk} tokens does not hold a window of {window}")
+    row = torch.arange(start, start + layout.chunk)[:, None]
+    token = row - torch.arange(window)[None]
+    ring = torch.where(token >= 0, layout.used(start) + token % (2 * layout.chunk), NO_TOKEN)
+    if start >= topk:
+        return ring, None
+    every = torch.arange(topk)[None].expand(layout.chunk, -1)
+    every = torch.where(every <= row, every, NO_TOKEN)
+    early = every, torch.cat([every, ring], dim=1).sort(dim=1).values
+    return ring, tuple(torch.where(row < topk, lists, NO_TOKEN) for lists in early)

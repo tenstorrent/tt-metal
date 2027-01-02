@@ -15,7 +15,7 @@ import torch
 
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.ops import damp_gate_reference
 from models.demos.glm54.reference.checkpoint_layout import checkpoint_bytes, parameter_counts, text_tensors
-from models.demos.glm54.tt.cache_layout import CacheLayout
+from models.demos.glm54.tt.cache_layout import NO_TOKEN, CacheLayout, prefill_picks
 from models.demos.glm54.tt.config import GLM54Config
 from models.demos.glm54.tt.memory_plan import CHIPS, GIB, MemoryPlan, candidates
 
@@ -116,6 +116,27 @@ def test_cache_layout(chips, block, max_seq):
         for position in range(max(0, start - layout.chunk), start + layout.chunk, block // 2):
             chip, row = ring.place(position % ring.max_seq)
             assert tokens[chip * ring.rows + row] == position
+
+
+@pytest.mark.parametrize("chunk", [1024, 8192])
+def test_prefill_picks(chunk):
+    """The lists of a row: its window in the ring; below the top-k also all causal tokens, without and with that window"""
+    layout, window, topk = CacheLayout(32, 32768, chunk // 32), 128, 2048
+    used = {1024: [1024, 2048, 4096, 4096, 8192], 8192: [8192, 16384, 32768, 32768]}[chunk]
+    assert [layout.used(n * chunk) for n in range(len(used))] == used
+    filled = (
+        lambda picks, tokens: set(picks[: len(tokens)].tolist()) == tokens and (picks[len(tokens) :] == NO_TOKEN).all()
+    )
+    for start in (0, chunk, 2 * chunk):
+        (windows, early), ring = prefill_picks(layout, start, window, topk), layout.used(start)
+        assert (early is None) == (start >= topk)
+        for i in (0, 5, 127, 128, 1023, chunk - 1):
+            token = start + i
+            in_window = {ring + t % (2 * chunk) for t in range(max(0, token - window + 1), token + 1)}
+            assert filled(windows[i], in_window)
+            if early is not None:
+                causal = set(range(token + 1)) if token < topk else set()
+                assert filled(early[0][i], causal) and filled(early[1][i], causal and causal | in_window)
 
 
 def test_damp_gate_is_the_published_one():

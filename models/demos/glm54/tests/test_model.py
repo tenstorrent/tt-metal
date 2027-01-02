@@ -43,7 +43,8 @@ def compare(model: FunctionalModel, golden: dict[str, torch.Tensor], limit: floa
 
     def on_pass(p, x):
         _, pcc = comp_pcc(
-            golden["passes"][len(passes)].float(), ttnn.to_torch(ttnn.get_device_tensors(x)[0])[0, 0].float()
+            golden["passes"][len(passes)].float(),
+            ttnn.to_torch(ttnn.get_device_tensors(x)[0])[0, 0, : len(ids)].float(),
         )
         passes.append(pcc)
         logger.info(f"GLM54_MODEL pass {len(passes) - 1} layer {p.layer} cycle {p.cycle}: PCC {pcc}")
