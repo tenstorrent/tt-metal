@@ -26,6 +26,6 @@ std::vector<ttnn::Tensor> minimal_matmul_split(
     const std::optional<MemoryConfig>& memory_config = std::nullopt,
     std::optional<const DataType> dtype = std::nullopt,
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
-    bool fuse_swiglu = false);
+    prim::SwigluMode swiglu_mode = prim::SwigluMode::Off);
 
 }  // namespace ttnn::experimental

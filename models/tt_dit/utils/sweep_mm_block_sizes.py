@@ -1287,6 +1287,8 @@ def _build_op_runner(cfg, mesh_device, M, K, N, dtype, is_agmm, uc_cfg, core_gri
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
     )
 
+    swiglu_mode = ttnn.experimental.SwigluMode.Silu if fuse_swiglu else ttnn.experimental.SwigluMode.Off
+
     def run_op(m_blk, k_blk, n_blk, sb_h, sb_w, sync=True):
         cfg_obj = _matmul_config(m_blk, k_blk, n_blk, sb_h, sb_w)
         if use_matmul_split:
@@ -1299,7 +1301,7 @@ def _build_op_runner(cfg, mesh_device, M, K, N, dtype, is_agmm, uc_cfg, core_gri
                 fused_activation=fused_activation,
                 compute_kernel_config=compute_config,
                 config=cfg_obj,
-                fuse_swiglu=fuse_swiglu,
+                swiglu_mode=swiglu_mode,
             )
         else:
             ttnn.experimental.minimal_matmul(
@@ -1309,7 +1311,7 @@ def _build_op_runner(cfg, mesh_device, M, K, N, dtype, is_agmm, uc_cfg, core_gri
                 config=cfg_obj,
                 fused_activation=fused_activation,
                 compute_kernel_config=compute_config,
-                fuse_swiglu=fuse_swiglu,
+                swiglu_mode=swiglu_mode,
             )
         if sync:
             ttnn.synchronize_device(mesh_device)

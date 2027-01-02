@@ -4,9 +4,10 @@
 
 #pragma once
 
-// silu(gate) * up in one SFPU pass over a gate / up tile pair in DST, drivable from the MATH or the PACK thread
+// SwiGLU in one SFPU pass over a gate / up tile pair in DST, drivable from the MATH or the PACK thread
 // (minimal_matmul's fused SwiGLU runs it on the PACK thread, so it overlaps the math thread's next subblock). The
-// pattern follows ckernel_sfpu_clamped_silu_glu.h and moe_gpt's swiglu_sfpu.h, without their clamps / alpha / up + 1.
+// pattern follows ckernel_sfpu_clamped_silu_glu.h and moe_gpt's swiglu_sfpu.h.
+// oai (gpt-oss): g = min(gate, 7), u = clamp(up, -7, 7), g * sigmoid(1.702 * g) * (u + 1).
 //
 // The sigmoid depends on DST and the output format:
 // - fp32_dest_acc_en: silu_tile's accurate fp32 sigmoid (exp_accurate + 2 Newton steps).
@@ -41,25 +42,33 @@ sfpi_inline sfpi::vFloat swiglu_recip(sfpi::vFloat denominator) {
 #endif
 }
 
-template <bool is_fp32_dest_acc_en, bool block_float_output, int ITERATIONS = 8>
+constexpr float SWIGLU_OAI_ALPHA = 1.702f;
+constexpr float SWIGLU_OAI_LIMIT = 7.0f;
+
+template <bool is_fp32_dest_acc_en, bool block_float_output, bool oai, int ITERATIONS = 8>
 inline void calculate_minimal_matmul_swiglu(const uint gate_tile_idx, const uint up_tile_idx, const uint out_tile_idx) {
     constexpr uint dst_tile_size = 32;  // 32 rows per tile in SFPU addressing
+    constexpr float alpha = oai ? SWIGLU_OAI_ALPHA : 1.0f;
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat gate = sfpi::dst_reg[gate_tile_idx * dst_tile_size];
         sfpi::vFloat up = sfpi::dst_reg[up_tile_idx * dst_tile_size];
+        if constexpr (oai) {
+            gate = sfpi::min(gate, SWIGLU_OAI_LIMIT);
+            up = sfpi::clamp(up, -SWIGLU_OAI_LIMIT, SWIGLU_OAI_LIMIT) + 1.0f;
+        }
         sfpi::vFloat result;
         if constexpr (is_fp32_dest_acc_en) {
-            result = up * (gate * _sfpu_sigmoid_<true>(gate));
+            result = up * (gate * _sfpu_sigmoid_<true>(oai ? gate * alpha : gate));
         } else if constexpr (block_float_output) {
-            // xlog2 = -gate / ln2 + 127 (less the centring shift), clamped so the integer conversion cannot wrap: 0
-            // gives exp = 0 (sigmoid 1), 255 gives +inf (sigmoid 0).
-            sfpi::vFloat xlog2 = sfpi::clamp(gate * -1.4426950216293334961f + 126.9570f, 0.0f, 255.0f);
+            // xlog2 = -alpha * gate / ln2 + 127 (less the centring shift), clamped so the integer conversion cannot
+            // wrap: 0 gives exp = 0 (sigmoid 1), 255 gives +inf (sigmoid 0).
+            sfpi::vFloat xlog2 = sfpi::clamp(gate * (-1.4426950216293334961f * alpha) + 126.9570f, 0.0f, 255.0f);
             sfpi::vFloat exp_neg_gate = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
             result = up * (gate * swiglu_recip(1.0f + exp_neg_gate));
         } else {
-            sfpi::vFloat silu =
-                sfpi::convert<sfpi::vFloat16b>(gate * _sfpu_sigmoid_<false>(gate), sfpi::RoundMode::Nearest);
+            sfpi::vFloat silu = sfpi::convert<sfpi::vFloat16b>(
+                gate * _sfpu_sigmoid_<false>(oai ? gate * alpha : gate), sfpi::RoundMode::Nearest);
             result = sfpi::convert<sfpi::vFloat16b>(silu * up, sfpi::RoundMode::Nearest);
         }
         sfpi::dst_reg[out_tile_idx * dst_tile_size] = result;
@@ -82,13 +91,13 @@ inline void minimal_matmul_swiglu_tile_init() {
     llk_math_eltwise_binary_sfpu_init<SfpuType::unused>(ckernel::sfpu::minimal_matmul_swiglu_init);
 }
 
-template <bool block_float_output>
+template <bool block_float_output, bool oai>
 inline void minimal_matmul_swiglu_tile(uint32_t gate_tile, uint32_t up_tile, uint32_t out_tile) {
     SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
         calculate_minimal_matmul_swiglu,
-        (DST_ACCUM_MODE, block_float_output, 8 /* ITERATIONS */),
+        (DST_ACCUM_MODE, block_float_output, oai, 8 /* ITERATIONS */),
         gate_tile,
         up_tile,
         out_tile,
