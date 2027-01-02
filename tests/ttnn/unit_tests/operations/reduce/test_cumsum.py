@@ -131,7 +131,8 @@ def test_cumsum_with_preallocated_output(size, dim, dtypes, device):
     assert output_tensor.shape == (size)
     assert preallocated_output_tensor.shape == (size)
 
-    assert preallocated_output_tensor == output_tensor
+    # The result must have been written into the preallocated tensor.
+    assert torch.equal(ttnn.to_torch(preallocated_output_tensor, dtype=torch_dtype), torch_output)
 
     assert_cumsum_quality(expected_output, torch_output)
 
