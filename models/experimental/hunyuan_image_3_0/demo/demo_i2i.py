@@ -610,6 +610,13 @@ def _load_cond_images(proc, paths: list[str], *, infer_align: bool) -> tuple[lis
     return cond_list, pil_list
 
 
+def _save_output(proc, img, cond_list: list, path: str, *, infer_align: bool) -> None:
+    """Save the decoded image. With infer_align, an output in the cond image's resolution bucket takes its aspect."""
+    arr = (img[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype("uint8")
+    out = proc.postprocess_outputs([Image.fromarray(arr)], [cond_list], infer_align_image_size=infer_align)[0]
+    out.save(path)
+
+
 def _build_backbone(
     mesh_device,
     ccl,
@@ -1382,8 +1389,7 @@ def main():
         ttnn.close_mesh_device(mesh_device)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
-    arr = (img[0].permute(1, 2, 0).cpu().numpy() * 255).round().astype("uint8")
-    Image.fromarray(arr).save(args.out)
+    _save_output(proc, img, cond_list, args.out, infer_align=args.infer_align_image_size)
     print(f"[demo_i2i] saved -> {args.out}")
     t = _mark("7_save_png", t)
     e2e_seconds = time.time() - t_start
