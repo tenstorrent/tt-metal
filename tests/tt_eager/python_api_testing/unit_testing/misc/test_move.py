@@ -14,6 +14,7 @@ from models.common.utility_functions import (
     comp_pcc,
 )
 import torch
+from tests.ttnn.unit_tests.operations.data_movement.data_movement_test_utils import assert_exact, full_range_input
 
 
 def run_move_op(
@@ -223,8 +224,9 @@ def bit_pattern(tensor):
     return tensor.view(torch.int32) if tensor.dtype == torch.float32 else tensor.view(torch.int16)
 
 
-def move_with_strategy(tensor, mem_config):
-    """Runs ttnn.move and returns its output and the MoveOpParallelizationStrategy name it dispatched with."""
+def move_with_strategy(tensor, mem_config, dispatched=True):
+    """Runs ttnn.move and returns its output and the MoveOpParallelizationStrategy name it dispatched with, or None
+    when it returned without dispatching MoveDeviceOperation and `dispatched` is False."""
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
     output = ttnn.move(tensor, memory_config=mem_config)
     captured = ttnn.graph.end_graph_capture()
@@ -232,7 +234,8 @@ def move_with_strategy(tensor, mem_config):
         if node["node_type"] == "function_start" and node["params"].get("name") == "MoveDeviceOperation":
             match = re.search(r"MoveOpParallelizationStrategy::(\w+)", str(node["arguments"][0]))
             return output, match.group(1)
-    raise AssertionError("ttnn.move did not dispatch MoveDeviceOperation")
+    assert not dispatched, "ttnn.move did not dispatch MoveDeviceOperation"
+    return output, None
 
 
 def run_overlapping_move(device, shape, dummy_shape, layout, dtype, mem_config, iterations=3, seed=0):
@@ -483,3 +486,248 @@ def test_move_op_to_sharded_with_one_page_free_below_input(device, expect_error)
         ttnn.move(tensor, memory_config=height_sharded_on_grid(device, shape))
     for filler in fillers:
         ttnn.deallocate(filler)
+
+
+def l1_shards(memory_layout, shard_shape, grid_y, grid_x):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    return ttnn.MemoryConfig(
+        memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+def nd_shards(buffer_type, shard_shape, num_nodes=4):
+    """ND shards of shard_shape, round robin over the nodes (0, 0) to (num_nodes - 1, 0): cores in L1, banks in DRAM."""
+    nodes = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_nodes - 1, 0))})
+    spec = ttnn.NdShardSpec(
+        ttnn.Shape(shard_shape), nodes, ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardDistributionStrategy.ROUND_ROBIN_1D
+    )
+    return ttnn.MemoryConfig(buffer_type, spec)
+
+
+INTERLEAVED_TO_SHARDED = [
+    # layout, shape, sharded memory_config of the output
+    (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 8, 128), l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 32), 1, 4)),
+    # The last shard is half full.
+    (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 8, 96), l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 64), 1, 2)),
+    (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 8, 96), nd_shards(ttnn.BufferType.DRAM, [1, 1, 4, 64])),
+    (ttnn.TILE_LAYOUT, (1, 1, 64, 96), nd_shards(ttnn.BufferType.DRAM, [1, 1, 32, 64])),
+    (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 10, 96), l1_shards(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, (4, 96), 1, 3)),
+    (ttnn.TILE_LAYOUT, (1, 1, 64, 96), l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (64, 64), 1, 2)),
+    (ttnn.ROW_MAJOR_LAYOUT, (1, 1, 40, 96), l1_shards(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (20, 64), 2, 2)),
+]
+INTERLEAVED_TO_SHARDED_IDS = [
+    "rm-width-4x32",
+    "rm-width-96by64",
+    "rm-nd-96by64",
+    "tile-nd-96by64",
+    "rm-height",
+    "tile-width-96by64",
+    "rm-block-96by64",
+]
+
+
+@pytest.mark.parametrize("layout, shape, sharded", INTERLEAVED_TO_SHARDED, ids=INTERLEAVED_TO_SHARDED_IDS)
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16, ttnn.int32], ids=["float32", "bfloat16", "int32"])
+@pytest.mark.parametrize("input_buffer_type", [ttnn.BufferType.DRAM, ttnn.BufferType.L1], ids=["DRAM", "L1"])
+def test_move_interleaved_into_sharded(layout, shape, sharded, dtype, input_buffer_type, device):
+    """An interleaved tensor moved into a sharded memory_config keeps its values, also when the output's pages are
+    parts of a row (WIDTH, BLOCK and ND shards of a ROW_MAJOR tensor) or its last shard is partly filled."""
+    x = full_range_input(shape, dtype)
+    input_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, input_buffer_type)
+    input_tensor = ttnn.from_torch(x, dtype=dtype, layout=layout, device=device, memory_config=input_config)
+    expected = ttnn.to_torch(input_tensor)
+
+    output = ttnn.move(input_tensor, memory_config=sharded)
+
+    assert not input_tensor.is_allocated()
+    assert output.memory_config().memory_layout == sharded.memory_layout
+    assert_exact(expected, ttnn.to_torch(output))
+
+
+WHOLE_ROW_SHARDS = [
+    # shape, sharded memory_config whose pages are whole rows, like the interleaved input's
+    ((1, 1, 8, 96), l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 96), 1, 1)),
+    ((1, 1, 8, 96), l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 128), 1, 1)),
+    ((1, 1, 40, 96), l1_shards(ttnn.TensorMemoryLayout.BLOCK_SHARDED, (20, 96), 2, 1)),
+    ((1, 1, 8, 96), nd_shards(ttnn.BufferType.L1, [1, 1, 4, 96], num_nodes=2)),
+]
+WHOLE_ROW_SHARDS_IDS = ["width-one-shard", "width-one-wider-shard", "block-one-column", "nd-whole-rows"]
+
+
+@pytest.mark.parametrize("shape, sharded", WHOLE_ROW_SHARDS, ids=WHOLE_ROW_SHARDS_IDS)
+@pytest.mark.parametrize("input_buffer_type", [ttnn.BufferType.DRAM, ttnn.BufferType.L1], ids=["DRAM", "L1"])
+def test_move_row_major_into_whole_row_shards(device, shape, sharded, input_buffer_type):
+    # Shards as wide as the rows keep one row per page, so the move copies them itself: across buffer types, or staged
+    # when a 16-byte row freed above the L1 input makes the output overlap it.
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(torch.bfloat16)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, input_buffer_type)
+    dummy = ttnn.from_torch(torch.zeros(TINY_DUMMY, dtype=torch.bfloat16), device=device, memory_config=mem_config)
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=mem_config)
+    ttnn.deallocate(dummy)
+
+    output, strategy = move_with_strategy(tensor, sharded)
+
+    assert strategy == ("MULTI_CORE" if input_buffer_type == ttnn.BufferType.DRAM else "MULTI_CORE_OVERLAP")
+    assert not tensor.is_allocated()
+    assert_exact(torch_input, ttnn.to_torch(output))
+
+
+def test_move_shared_row_major_input_into_narrow_shards(device):
+    # Width shards narrower than the rows are resharded from the input, but an input that another tensor shares is
+    # returned unmoved, as for any other interleaved input.
+    torch.manual_seed(0)
+    torch_input = torch.randn([1, 1, 8, 128]).to(torch.bfloat16)
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    alias = ttnn.view(tensor, tensor.shape)  # same shape: shares the input
+    input_address = tensor.buffer_address()
+
+    output = ttnn.move(tensor, memory_config=l1_shards(ttnn.TensorMemoryLayout.WIDTH_SHARDED, (8, 32), 1, 4))
+
+    assert tensor.is_allocated()
+    assert output.buffer_address() == input_address
+    assert output.memory_config() == tensor.memory_config()
+    assert_exact(torch_input, ttnn.to_torch(output))
+    del alias
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "rm"])
+def test_move_interleaved_into_sharded_at_input_address(layout, device):
+    """An interleaved L1 tensor moved into height shards that take as many bytes per bank lands on the address the
+    input had. The shards order the pages differently over the banks, so the data still has to be moved."""
+    grid = device.compute_with_storage_grid_size()
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.L1).num_banks
+    if grid.x * grid.y != num_banks:
+        pytest.skip("Sizing assumes one L1 bank per compute core")
+    pages_per_bank = 4
+    # 2048-byte pages either way: a BFLOAT16 tile, or a row of 1024 values.
+    shape = (32 * num_banks, 32 * pages_per_bank) if layout == ttnn.TILE_LAYOUT else (pages_per_bank * num_banks, 1024)
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    shard_spec = ttnn.ShardSpec(cores, [shape[0] // num_banks, shape[1]], ttnn.ShardOrientation.ROW_MAJOR)
+    sharded = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    torch.manual_seed(0)
+    x = torch.randn(shape, dtype=torch.bfloat16)
+    input_tensor = ttnn.from_torch(
+        x, dtype=ttnn.bfloat16, layout=layout, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
+    )
+    input_address = input_tensor.buffer_address()
+
+    output = ttnn.move(input_tensor, memory_config=sharded)
+
+    assert not input_tensor.is_allocated()
+    assert output.buffer_address() == input_address
+    assert_exact(x, ttnn.to_torch(output))
+
+
+@pytest.mark.parametrize(
+    "rows_per_bank, shard_width, copied",
+    [(3, 96, False), (1, 128, False), (3, 128, True)],
+    ids=["three-rows-same-slots", "one-row-wider-slot", "three-rows-wider-slots"],
+)
+def test_move_row_major_into_one_row_shards_at_input_address(device, rows_per_bank, shard_width, copied):
+    # One-row ND shards round robin over every DRAM bank keep each 90-value row in its bank and land on the input's
+    # address. The input's rows take 192-byte slots and the output's 2 * shard_width bytes, so a row above a bank's
+    # first one is in place, and needs no copy, only when the slots are the same size.
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    shape = [1, 1, rows_per_bank * num_banks, 90]
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(torch.bfloat16)
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    input_address = tensor.buffer_address()
+    sharded = nd_shards(ttnn.BufferType.DRAM, [1, 1, 1, shard_width], num_nodes=num_banks)
+
+    output, strategy = move_with_strategy(tensor, sharded, dispatched=False)
+
+    assert output.buffer_address() == input_address
+    assert not tensor.is_allocated()
+    assert_exact(torch_input, ttnn.to_torch(output))
+    assert strategy == ("MULTI_CORE_OVERLAP" if copied else None)
+
+
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["RM-height", "TILE-nd"])
+def test_move_interleaved_into_sharded_in_place(device, layout):
+    # Shards of one page each, round robin over every DRAM bank in bank order, hold each page where the interleaved
+    # input has it. The output lands on the input's address, so the move returns it without copying.
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    if layout == ttnn.ROW_MAJOR_LAYOUT:
+        shape = [1, 1, num_banks, 1024]  # one row per bank
+        banks = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(num_banks - 1, 0))})
+        sharded = ttnn.MemoryConfig(
+            ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+            ttnn.BufferType.DRAM,
+            ttnn.ShardSpec(banks, [1, 1024], ttnn.ShardOrientation.ROW_MAJOR),
+        )
+    else:
+        shape = [1, 1, 64, 32 * num_banks]  # two tiles per bank
+        sharded = nd_shards(ttnn.BufferType.DRAM, [1, 1, 32, 32], num_nodes=num_banks)
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(torch.bfloat16)
+    tensor = ttnn.from_torch(torch_input, layout=layout, device=device)
+    input_address = tensor.buffer_address()
+
+    output, strategy = move_with_strategy(tensor, sharded, dispatched=False)
+
+    assert output.buffer_address() == input_address
+    assert strategy is None
+    assert not tensor.is_allocated()
+    assert_exact(torch_input, ttnn.to_torch(output))
+
+
+def test_move_op_overlap_dram_to_sharded_on_fewer_banks(device):
+    # ND shards over 4 DRAM banks take more bytes per bank than the input interleaved over all of them. Freeing an
+    # input-sized tensor below the input puts the output there, reaching into the input, so the move must stage it:
+    # copied straight across, some pages are overwritten before another core reads them.
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    if num_banks <= 4:
+        pytest.skip("Needs more than 4 DRAM banks")
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
+    pages_per_core = 16
+    shape, page_bytes = interleaved_shape(pages_per_core, num_cores, ttnn.TILE_LAYOUT, ttnn.bfloat16)
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(torch.bfloat16)
+    dram_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    below = ttnn.from_torch(
+        torch.zeros(shape, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram_config
+    )
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram_config)
+    ttnn.deallocate(below)
+    input_address = tensor.buffer_address()
+
+    output, strategy = move_with_strategy(tensor, nd_shards(ttnn.BufferType.DRAM, [1, 1, 32, 32]))
+
+    # One tile per shard over 4 banks: each bank holds a quarter of the tiles.
+    output_bytes_per_bank = pages_per_core * num_cores // 4 * page_bytes
+    assert output.buffer_address() < input_address < output.buffer_address() + output_bytes_per_bank
+    assert_exact(torch_input, ttnn.to_torch(output))
+    assert strategy == "MULTI_CORE_OVERLAP"
+
+
+def test_move_op_dram_to_sharded_padding_over_input(device):
+    # 33 tiles in two-tile ND shards round robin over 4 DRAM banks: bank 0 reserves 5 shards (10 tiles), but its last
+    # shard is half padding, so it holds 9 tiles. Freeing 9 tiles per bank below the input puts the output there with
+    # only its padding over the input, so the move copies straight across.
+    num_banks = ttnn.get_memory_view(device, ttnn.BufferType.DRAM).num_banks
+    if num_banks <= 4:
+        pytest.skip("Needs more than 4 DRAM banks")
+    pages_per_bank = 9
+    page_bytes = TILE_BYTES[ttnn.bfloat16]
+    shape = [1, 1, 32, 32 * 33]
+    torch.manual_seed(0)
+    torch_input = torch.randn(shape).to(torch.bfloat16)
+    dram_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.INTERLEAVED, ttnn.BufferType.DRAM)
+    below = ttnn.from_torch(
+        torch.zeros([1, 1, 32, 32 * pages_per_bank * num_banks], dtype=torch.bfloat16),
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=dram_config,
+    )
+    tensor = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=dram_config)
+    ttnn.deallocate(below)
+    input_address = tensor.buffer_address()
+
+    output, strategy = move_with_strategy(tensor, nd_shards(ttnn.BufferType.DRAM, [1, 1, 32, 64]))
+
+    assert output.buffer_address() + pages_per_bank * page_bytes == input_address
+    assert strategy == "MULTI_CORE"
+    assert_exact(torch_input, ttnn.to_torch(output))
