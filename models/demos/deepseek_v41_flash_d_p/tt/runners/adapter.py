@@ -463,6 +463,8 @@ class DS41PrefillRuntime:
             ids = self.make_chunk_input([0] * (end - start), start)
             with force_block_select(force[n_] if n_ < len(force) else None):
                 self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
+                if self.model.skip_mode in ("exact", "replay128"):  # (the chunks that skip the decoder)
+                    self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws, last=False)
             ttnn.deallocate(ids)
         if len(chunks) == 1:  # (no second kind fits: the first again on the plain path)
             start, end, ws = chunks[0]
@@ -566,14 +568,16 @@ class DS41PrefillRuntime:
         global_write_start=None,
         prev_token_ids=None,
         media_refs=(),
+        request_end=None,
         **_unused,
     ):
         """``prev_token_ids`` (tt-d-gen's prefill_token_window, the runner's PREFILL_TOKEN_WINDOW=3): the prompt's ids
         at the 3 positions before actual_start, PAD_ID (0xFFFFFFFF) where there is none; the engram layers' tails
         for this chunk, so no id history is kept per slot. None (an engine sending no window): the tails come from
         the slot's own history of the chunks it was fed.
-        ``last`` (P.30): whether the chunk is the request's last. tt-d-gen's chunk header has no such flag yet, so
-        the engine never passes it: None (every layer, today's behaviour). Under DECODER_SKIP=exact a caller passing
+        ``request_end`` (PREFILL_REQUEST_END=1): where the request's prefill stops. Under DECODER_SKIP=exact /
+        replay128 it sets ``last`` (model.runs_decoder).
+        ``last`` (P.30): whether the chunk runs the decoder. None without request_end (every layer). Under DECODER_SKIP=exact a caller passing
         False gets the decoder skipped (layers 20-39 write no window rows for the chunk); under replay128 (P.31) True
         runs the decoder on the chunk's tail only (the tail model's own caches: not the served decoder rows). The
         caller starts the request's last chunk at or before model.last_start(actual_end) (SKIP_TAIL_START, P.43:
@@ -592,6 +596,9 @@ class DS41PrefillRuntime:
         assert 0 <= int(slot_id) < kv_cache.contract.num_users, (slot_id, kv_cache.contract.num_users)
         assert tuple(input_tensor.shape)[-1] * self.geo.sp == c, input_tensor.shape
         gws = start if global_write_start is None else max(start, int(global_write_start))
+        if last is None and request_end is not None and self.model.skip_mode in ("exact", "replay128"):
+            assert end <= int(request_end), (end, request_end)
+            last = self.model.runs_decoder(end, int(request_end))
         images = self._fetch_images(media_refs, slot_id, start, end) if media_refs else None
         self._run(
             input_tensor,

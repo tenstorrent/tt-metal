@@ -187,9 +187,11 @@ class TtSparseAttention(TtWindowAttention):
         g = self.geo
         r, stripe = ckv_cache.ratio, ckv_cache.stripe
         assert ckv_cache.width == self.d and ckv_cache.tok_width * r == self.d, (ckv_cache.width, self.d)
-        nb = history_gather.chunk_periods(start, g.chunk, end)
-        loc = nb * stripe
-        assert loc <= ckv_cache.rows, f"chunk [{start}, {start + g.chunk}) past the compressed cache ({ckv_cache.rows})"
+        # the periods of the chunk that wrote the cache: the decoder tail reads it with a smaller chunk of its own
+        nb = history_gather.chunk_periods(start, ckv_cache.geo.chunk, start + g.chunk if end is None else end)
+        assert start < ckv_cache.max_seq, f"chunk at {start} past the compressed cache ({ckv_cache.max_seq})"
+        loc = min(nb * stripe, ckv_cache.rows)  # (the tail's pad rows may pass the cache's end)
+        nb = loc // stripe
         if self.gather == "rows":  # P.74: from the served slab into the persistent buffer, owner q at q R
             if ckv_cache.history_rows is None:  # (never expected: the state holds it for every source gathered in
                 # its mode, TtDS41Model.hold_history; e.g. a state not the active one at a mode switch)
