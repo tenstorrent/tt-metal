@@ -291,23 +291,27 @@ class ModelOptimizations:
                     settings["OpFidelity"][OpGroup.LI_QKV_PREFILL] = MathFidelitySetting.HIFI2_FP16
                 inst = cls(settings)
             else:
-                inst = cls(
-                    {
-                        "TensorPrecision": {
-                            TensorGroup.WQKV: PrecisionSetting.BF16,
-                            TensorGroup.KV_CACHE: PrecisionSetting.BF16,
-                            TensorGroup.WO: PrecisionSetting.BF16,
-                        },
-                        "OpFidelity": {
-                            OpGroup.LI_QKV_DECODE: MathFidelitySetting.HIFI4,
-                            OpGroup.LI_QKV_PREFILL: MathFidelitySetting.HIFI4,
-                            OpGroup.SDPA_DECODE: MathFidelitySetting.HIFI4,
-                            OpGroup.SDPA_PREFILL: MathFidelitySetting.HIFI4,
-                            OpGroup.LI_O_DECODE: MathFidelitySetting.HIFI4,
-                            OpGroup.LI_O_PREFILL: MathFidelitySetting.HIFI4,
-                        },
-                    }
-                )
+                settings = {
+                    "TensorPrecision": {
+                        TensorGroup.WQKV: PrecisionSetting.BF16,
+                        TensorGroup.KV_CACHE: PrecisionSetting.BF16,
+                        TensorGroup.WO: PrecisionSetting.BF16,
+                    },
+                    "OpFidelity": {
+                        OpGroup.LI_QKV_DECODE: MathFidelitySetting.HIFI4,
+                        OpGroup.LI_QKV_PREFILL: MathFidelitySetting.HIFI4,
+                        OpGroup.SDPA_DECODE: MathFidelitySetting.HIFI4,
+                        OpGroup.SDPA_PREFILL: MathFidelitySetting.HIFI4,
+                        OpGroup.LI_O_DECODE: MathFidelitySetting.HIFI4,
+                        OpGroup.LI_O_PREFILL: MathFidelitySetting.HIFI4,
+                    },
+                }
+                if base_model_name.startswith(("gemma-3", "medgemma")):
+                    logger.info(
+                        f"Gemma-3 model {model_name} drifts from fp32 with BFP8 activations, using BF16 activations in accuracy mode"
+                    )
+                    settings["TensorPrecision"][TensorGroup.ACTIVATION] = PrecisionSetting.BF16
+                inst = cls(settings)
         inst.__name__ = "accuracy"
         return inst
 
