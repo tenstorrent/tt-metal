@@ -147,7 +147,13 @@ TransposeDeviceOperation::program_factory_t TransposeDeviceOperation::select_pro
                              input_tensor.shard_spec()->orientation == output_memory_config.shard_spec()->orientation &&
                              input_tensor.logical_shape()[-1] == input_padded_shape[-1];
 
-    bool use_sharded_hc = native && input_height_sharded && output_height_sharded && is_row_major;
+    // The HC sharded factory writes output shard i on the core that holds input shard i, so it needs the output
+    // sharded like the input: native already requires the same grid, and this adds shard shape and orientation.
+    bool output_shards_match_input =
+        input_height_sharded && output_height_sharded &&
+        output_memory_config.shard_spec()->shape == input_tensor.shard_spec()->shape &&
+        output_memory_config.shard_spec()->orientation == input_tensor.shard_spec()->orientation;
+    bool use_sharded_hc = output_shards_match_input && is_row_major;
 
     auto parallelization_strategy = get_parallelization_strategy(operation_attributes, tensor_args);
 
