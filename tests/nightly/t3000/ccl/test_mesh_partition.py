@@ -391,3 +391,56 @@ def test_mesh_partition_tile(
         output_memory_config,
         scheme="random",
     )
+
+
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+@pytest.mark.parametrize("cluster_axis, length", [(1, 5376), (0, 2048), (1, 128)])
+def test_mesh_partition_1d_tile(mesh_device, mesh_shape, cluster_axis, length):
+    """A rank-1 TILE tensor partitions like a ROW_MAJOR one instead of failing slice's tile height check (#37676)."""
+    torch_input = torch.arange(length, dtype=torch.float32).bfloat16()
+    tt_input = ttnn.from_torch(
+        torch_input,
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+        # One placement per mesh axis, so that the output's label can be read by axis.
+        mesh_mapper=ttnn.create_mesh_mapper(
+            mesh_device,
+            ttnn.MeshMapperConfig([ttnn.PlacementReplicate(), ttnn.PlacementReplicate()], ttnn.MeshShape(*mesh_shape)),
+        ),
+    )
+
+    tt_output = ttnn.mesh_partition(tt_input, 0, cluster_axis=cluster_axis)
+
+    cluster_size = mesh_shape[cluster_axis]
+    share = length // cluster_size
+    assert tt_output.shape == ttnn.Shape([share])
+    assert tt_output.layout == ttnn.TILE_LAYOUT
+    placements = tt_output.tensor_topology().placements()
+    placement = placements[cluster_axis]
+    assert isinstance(placement, ttnn.PlacementShard) and placement.dim == 0, f"expected Shard(0), got {placements}"
+    for coord, device_tensor in zip(ttnn.MeshCoordinateRange(mesh_device.shape), ttnn.get_device_tensors(tt_output)):
+        index = coord[cluster_axis]
+        expected = torch_input[index * share : (index + 1) * share]
+        assert torch.equal(ttnn.to_torch(device_tensor), expected), f"device {coord}"
+
+
+@pytest.mark.parametrize(
+    "mesh_shape, mesh_device", [pytest.param((2, 4), (2, 4), id="2x4_grid")], indirect=["mesh_device"]
+)
+@pytest.mark.parametrize("length", [96, 120])
+def test_mesh_partition_1d_tile_rejects_partial_tile_share(mesh_device, mesh_shape, length, expect_error):
+    """A share of 24 or 30 elements isn't a whole tile. 120 elements are padded to 128, which splits into 32 per device:
+    every device but the first would get the wrong elements."""
+    tt_input = ttnn.from_torch(
+        torch.zeros(length),
+        device=mesh_device,
+        layout=ttnn.TILE_LAYOUT,
+        dtype=ttnn.bfloat16,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    with expect_error(RuntimeError, "shares of whole 32-wide tiles"):
+        ttnn.mesh_partition(tt_input, 0, cluster_axis=1)
