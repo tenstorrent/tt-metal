@@ -850,6 +850,56 @@ def test_zz_no_ttnn_was_imported_by_the_suite():
     assert "ttnn" not in sys.modules
 
 
+def test_seeded_chunked_prefill(monkeypatch):
+    monkeypatch.setattr(gvs, "DEVICE_TOP_K", 10)
+    ad, backend, gen, kv = _adapter()
+    prompt = _prompt(160, 1)
+    ad.prefill_forward(
+        _history([prompt[:128]]),
+        page_table=_table([_blocks(0, 128)], 1),
+        kv_cache=kv,
+        prompt_lens=[128],
+        empty_slots=[0],
+    )
+
+    prefill_chunk = backend.prefill_chunk
+
+    def check_seed(*args, **kwargs):
+        assert kwargs["chunk_start"] == 128 and kwargs["sample"].seed == 5
+        assert int(kwargs["io"].seeds.t[kwargs["slot"]]) == 5
+        return prefill_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(backend, "prefill_chunk", check_seed)
+    sampled = SimpleNamespace(temperature=[0.8], top_k=[5], top_p=[0.95], seed=[5])
+    out, _ = ad.prefill_forward(
+        _history([prompt]),
+        page_table=_table([_blocks(0, len(prompt))], 1),
+        kv_cache=kv,
+        prompt_lens=[len(prompt)],
+        start_pos=[128],
+        empty_slots=[0],
+        sampling_params=sampled,
+    )
+    assert out.item() == (prompt[-1] + 1) % VOCAB
+
+    seed_writes = gen.counters["seed_writes"]
+    rows = _greedy(B)
+    for field in ("temperature", "top_k", "top_p", "seed"):
+        getattr(rows, field)[0] = getattr(sampled, field)[0]
+    ad.decode_forward(
+        torch.tensor([[out.item()]] + [[0]] * (B - 1), dtype=torch.int32),
+        torch.tensor([len(prompt)] + [-1] * (B - 1), dtype=torch.int32),
+        page_table=_table([_blocks(0, len(prompt) + 1)], B),
+        kv_cache=kv,
+        sampling_params=rows,
+        reload_inputs=True,
+        reload_page_table=False,
+        reload_sampling_params=True,
+        reset_sampling_state=True,
+    )
+    assert gen.counters["seed_writes"] == seed_writes
+
+
 def test_sampled_rows_take_the_device_route(monkeypatch):
     """With the device sampler (the default construction) a sampled row -- temperature 1.0 / top-p 0.95 and no top-k,
     GLM's generation config -- is passed to the generator on the device route instead of refused. A decode layout

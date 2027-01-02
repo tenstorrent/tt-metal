@@ -2744,6 +2744,11 @@ class Glm53Generator(_ReadinessGenerator):
                         self.counters["window_rebuilds"] = self.counters.get("window_rebuilds", 0) + 1
             else:
                 st.active = True
+                if sp is not None and not skip[i]:
+                    # A logits-only chunk may have started the request without its sampling seed.
+                    st.params = sp
+                    if st.rng_seed != (sp.seed,):
+                        self._new_request_rng(b, slot, sp)
             sio = dict(state_src=prefix_attach.get(i), state_snap=snapshot_after.get(i))
             if snapshot_at and snapshot_at.get(i):  # one-replay store A: the KDA state at row i's checkpoint cut
                 if not getattr(self.backend, "kda_checkpoint_in_replay", False):
