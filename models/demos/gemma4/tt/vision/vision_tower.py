@@ -526,6 +526,10 @@ class VisionTransformer(LightweightModule):
             # Pad the sequence with an identity rotation (cos=1, sin=0) for the padding tokens.
             cos = ttnn.pad(cos, [(0, 0), (0, 0), (0, seq_len - num_patches), (0, 0)], value=1.0)
             sin = ttnn.pad(sin, [(0, 0), (0, 0), (0, seq_len - num_patches), (0, 0)], value=0.0)
+        if self.args.padded_head_dim > self.args.head_dim:
+            pad_head = self.args.padded_head_dim - self.args.head_dim
+            cos = ttnn.pad(cos, [(0, 0), (0, 0), (0, 0), (0, pad_head)], value=0.0)
+            sin = ttnn.pad(sin, [(0, 0), (0, 0), (0, 0), (0, pad_head)], value=0.0)
         rot_mats = [cos, sin]
 
         # Bidirectional padding mask, as window boundaries. ``Gemma4VisionModel``
