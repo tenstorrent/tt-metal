@@ -76,11 +76,15 @@ inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
  *    complement byte is zero-extended instead of being decoded as sign-magnitude, and put Dest in
  *    32 bit mode, which is enforced by a static_assert. The kernels below do the sign handling
  *    themselves on that raw byte.
- *  - Quasar: declare the circular buffers as Int8 and unpack the source to Dest. Int8 is a native
- *    Dest format there and its datums are sign-magnitude, which is what the shared kernel's SM8
- *    load and store decode, so the byte needs no reinterpretation on that path. Sign-magnitude
- *    has no -128, so the range is [-127, 127]. In a 32-bit Dest the datum is a whole word the
- *    packer reads as Int32 instead (#67811).
+ *  - Quasar: declare the circular buffers as UInt8, as on Wormhole/Blackhole, and unpack the source to Dest.
+ *    An Int8 endpoint is then raw 2's complement bytes (the ttnn INT8 layout): the source byte is read as
+ *    U8 and sign-extended, the result is saturated to [-128, 127] and written as a 2's complement byte.
+ *  - Quasar with INT8_TWOS_COMPLEMENT = false: declare the circular buffers as Int8. Int8 is a native Dest
+ *    format there and its datums are sign-magnitude, which is what the SM8 load and store decode, so the
+ *    byte needs no reinterpretation on that path. Sign-magnitude has no -128, so the range is [-127, 127].
+ *    In a 32-bit Dest the datum is a whole word the packer reads as Int32 instead (#67811).
+ *  The flag has no effect on Wormhole/Blackhole, which always work as in the first bullet, and none when
+ *  neither endpoint is Int8.
  *
  * Return value: None
  *
@@ -89,9 +93,14 @@ inline constexpr bool _typecast_is_sfpu_no_op_(DataFormat src, DataFormat dst) {
  * | tile_index     | The index of the tile in DST register buffer to perform typecast operation | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | IN_DTYPE       | Input data format                                                          | uint32_t | Must be valid tt::DataFormat                          | True     |
  * | OUT_DTYPE      | Desired output data format                                                 | uint32_t | Must be valid tt::DataFormat                          | True     |
+ * | INT8_TWOS_COMPLEMENT | Quasar only: an Int8 endpoint is 2's complement bytes in a UInt8 circular buffer; false for sign-magnitude Int8 in an Int8 circular buffer | bool | true or false (default true)               | False    |
  */
 // clang-format on
-template <uint32_t IN_DTYPE, uint32_t OUT_DTYPE, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+template <
+    uint32_t IN_DTYPE,
+    uint32_t OUT_DTYPE,
+    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    bool INT8_TWOS_COMPLEMENT = true>
 ALWI void typecast_tile(uint32_t idst) {
     constexpr DataFormat in_format = static_cast<DataFormat>(IN_DTYPE);
     constexpr DataFormat out_format = static_cast<DataFormat>(OUT_DTYPE);
@@ -118,7 +127,11 @@ ALWI void typecast_tile(uint32_t idst) {
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_typecast,
-            (effective_input_format, effective_output_format, is_fp32_dest_acc_en, SFPU_ITERATIONS),
+            (effective_input_format,
+             effective_output_format,
+             is_fp32_dest_acc_en,
+             SFPU_ITERATIONS,
+             INT8_TWOS_COMPLEMENT),
             idst,
             VectorMode::RC));
     }
