@@ -3,13 +3,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Driver for the upper-unclamped exp SFPU entry
-// (tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h).
+// (common/inc/sfpu/experimental/ckernel_sfpu_sdpa_exp_unclamped.h in tt_llk_blackhole and tt_llk_wormhole_b0).
 //
 // That header only exposes leaf helpers that map a vFloat to a vFloat; there is
 // no dst_reg loop and no _init_ entry. The loop lives in the metal llk_api tree
 // (`ckernel::sfpu::calculate_sdpa_exp_unclamped`, one SFPU slot per iteration,
 // 8 iterations per face, in
-// hw/ckernels/blackhole/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h),
+// hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h),
 // alongside the other SDPA SFPU wrappers, and this test drives it through the
 // standard VectorMode::RC dispatch.
 //
@@ -35,7 +35,7 @@
 // NOTE: the LLK header has an inverted dependency -- it does `#include
 // "ckernel_sfpu_exp.h"`, and there is no such file in tt-llk: the exp kernels
 // live one layer up, in the metal llk_api tree
-// (hw/ckernels/blackhole/metal/llk_api/llk_sfpu/). That unqualified spelling only
+// (hw/ckernels/{blackhole,wormhole_b0}/metal/llk_api/llk_sfpu/). That unqualified spelling only
 // resolves because the tt-llk test build now also puts llk_api/llk_sfpu on the
 // include path (see setup_compilation_options in helpers/test_config.py).
 
@@ -128,6 +128,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa_exp_unclamped.h"
 #undef DST_ACCUM_MODE
 
+namespace ckernel::sfpu
+{
+template <bool SCALE_EN, bool fp32_dest>
+inline void sdpa_exp_unclamped_under_test(const std::uint32_t exp_base_scale_factor)
+{
+    if constexpr (!fp32_dest)
+    {
+        calculate_sdpa_exp_unclamped<SCALE_EN, false>(exp_base_scale_factor);
+    }
+    else
+    {
+        static_assert(!SCALE_EN, "the FP32 Dest run is unscaled: it only exposes the store rounding");
+        for (int d = 0; d < 8; d++) // 8 SFPU slots per face, as in calculate_sdpa_exp_unclamped
+        {
+            const sfpi::vFloat val = sfpi::dst_reg[0];
+            sfpi::dst_reg[0]       = _sfpu_exp_21f_bf16_lower_clamp_only_<true>(val);
+            sfpi::dst_reg++;
+        }
+    }
+}
+} // namespace ckernel::sfpu
+
 using namespace ckernel;
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -178,7 +200,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     SFPU_UNARY_CALL(
                         DST_SYNC,
                         is_fp32_dest_acc_en,
-                        calculate_sdpa_exp_unclamped,
+                        sdpa_exp_unclamped_under_test,
                         (SFPU_SCALE_EN, is_fp32_dest_acc_en),
                         0 /* dst_index */,
                         VectorMode::RC,

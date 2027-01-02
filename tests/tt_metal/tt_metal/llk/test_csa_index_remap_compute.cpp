@@ -13,7 +13,10 @@
 
 namespace tt::tt_metal {
 
-TEST_F(LLKBlackholeSingleCardFixture, CsaIndexRemapReinitializesSfpu) {
+TEST_F(LLKMeshDeviceSingleCardFixture, CsaIndexRemapReinitializesSfpu) {
+    if (devices_.at(0)->arch() == tt::ARCH::QUASAR) {
+        GTEST_SKIP() << "This gtest covers Blackhole and Wormhole only";
+    }
     constexpr std::uint32_t tiles = 9;
     constexpr std::uint32_t devices = 8;
     constexpr std::uint32_t banks_per_device = 8;
