@@ -61,6 +61,7 @@
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
+#include <internal/mesh_device.hpp>
 #include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
@@ -770,10 +771,32 @@ private:
 
 }  // namespace
 
+namespace {
+
+// Reads only the MetalEnv's own cluster, so it never touches the process-default context.
+DispatchCoreConfig resolve_open_dispatch_core_config(MetalEnv& env, const OpenMeshDeviceOptions& options) {
+    // Deprecated fallback (PR #69935, tt-metal#63377; tracked in .github/deprecations.json as
+    // open-mesh-device-options-dispatch-core-config): once OpenMeshDeviceOptions::dispatch_core_config is removed,
+    // delete this legacy branch, resolve directly via resolve_board_dispatch_core_config(), and remove
+    // tt::tt_metal::internal::resolve_board_dispatch_core_config and its TTNN caller.
+    if (options.dispatch_core_type.has_value() || options.dispatch_core_axis.has_value()) {
+        TT_FATAL(
+            options.dispatch_core_config == DispatchCoreConfig{},
+            "Cannot specify both deprecated OpenMeshDeviceOptions::dispatch_core_config and "
+            "dispatch_core_type/dispatch_core_axis");
+        return internal::resolve_board_dispatch_core_config(
+            env, options.dispatch_core_type, options.dispatch_core_axis);
+    }
+    return options.dispatch_core_config;
+}
+
+}  // namespace
+
 std::shared_ptr<MeshDevice> MeshDevice::open_mesh_device(
     MetalEnv& env, const MeshDeviceConfig& config, const OpenMeshDeviceOptions& options) {
     // Associate a context ID for the mesh device's dependencies to easily access the MetalContext::instance(contextId)
     // TODO: Remove this and directly pass in the MetalEnv reference
+    MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto mesh_device = MeshDeviceImpl::create(
         context_guard.context_id(),
@@ -781,7 +804,7 @@ std::shared_ptr<MeshDevice> MeshDevice::open_mesh_device(
         options.l1_small_size,
         options.trace_region_size,
         options.num_command_queues,
-        options.dispatch_core_config,
+        resolve_open_dispatch_core_config(env, options),
         /*l1_bank_remap=*/{},
         options.worker_l1_size);
     if (context_guard.holds_context()) {
@@ -793,6 +816,7 @@ std::shared_ptr<MeshDevice> MeshDevice::open_mesh_device(
 
 std::shared_ptr<MeshDevice> MeshDevice::open_unit_mesh(
     MetalEnv& env, ChipId device_id, const OpenMeshDeviceOptions& options) {
+    MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto mesh_device = MeshDeviceImpl::create_unit_mesh(
         context_guard.context_id(),
@@ -800,7 +824,7 @@ std::shared_ptr<MeshDevice> MeshDevice::open_unit_mesh(
         options.l1_small_size,
         options.trace_region_size,
         options.num_command_queues,
-        options.dispatch_core_config,
+        resolve_open_dispatch_core_config(env, options),
         /*l1_bank_remap=*/{},
         options.worker_l1_size);
     if (context_guard.holds_context()) {
@@ -812,6 +836,7 @@ std::shared_ptr<MeshDevice> MeshDevice::open_unit_mesh(
 
 std::map<ChipId, std::shared_ptr<MeshDevice>> MeshDevice::open_unit_meshes(
     MetalEnv& env, ttsl::Span<const ChipId> device_ids, const OpenMeshDeviceOptions& options) {
+    MetalEnvAccessor(env).impl().restore_configured_fabric();
     TransitContextGuard context_guard(env);
     auto result = MeshDeviceImpl::create_unit_meshes(
         context_guard.context_id(),
@@ -819,7 +844,7 @@ std::map<ChipId, std::shared_ptr<MeshDevice>> MeshDevice::open_unit_meshes(
         options.l1_small_size,
         options.trace_region_size,
         options.num_command_queues,
-        options.dispatch_core_config,
+        resolve_open_dispatch_core_config(env, options),
         /*l1_bank_remap=*/{},
         options.worker_l1_size);
     if (context_guard.holds_context() && !result.empty()) {
@@ -1183,6 +1208,32 @@ bool MeshDeviceImpl::close() {
 
 uint64_t MeshDeviceImpl::close_count() { return mesh_device_close_count.load(std::memory_order_acquire); }
 
+namespace {
+
+// Closes the submeshes of `mesh`, each after its own submeshes, which drains their command queues.
+void close_submesh_tree(MeshDeviceImpl& mesh) {
+    for (const auto& submesh : mesh.get_submeshes()) {
+        close_submesh_tree(submesh->impl());
+        submesh->close();
+    }
+}
+
+void release_programs_in_submesh_tree(MeshDeviceImpl& mesh) {
+    for (const auto& submesh : mesh.get_submeshes()) {
+        release_programs_in_submesh_tree(submesh->impl());
+    }
+    mesh.release_programs_after_close();
+}
+
+// Releases everything in the submesh tree of `mesh` that refers to its devices. Every command queue is drained before
+// any program is destroyed, since queued commands may still read the kernel binaries the programs own.
+void release_device_users_in_submesh_tree(MeshDeviceImpl& mesh) {
+    close_submesh_tree(mesh);
+    release_programs_in_submesh_tree(mesh);
+}
+
+}  // namespace
+
 bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     TTZoneScopedD(MISC);
     mesh_device_close_count.fetch_add(1, std::memory_order_acq_rel);
@@ -1192,6 +1243,14 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // Shut down the CQ first so dispatch_s sends TERMINATE to the profiler core with the
     // final buffer; the push kernel, receiver thread, and callbacks must still be alive.
     if (is_initialized()) {
+        for (const auto* device : local_devices_) {
+            if (auto lifetime = device->lifetime().lock()) {
+                TT_FATAL(
+                    !lifetime->is_pinned_by_current_thread(),
+                    "Closing a MeshDevice while this thread holds a DeviceLifetime pin (e.g. from a GraphTracker "
+                    "callback) is not supported");
+            }
+        }
         if (metal_env().get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
             ReadMeshDeviceProfilerResults(*pimpl_wrapper, ProfilerReadState::LAST_FD_READ);
         }
@@ -1324,6 +1383,9 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
         // The devices must be closed while their context still exists. An uninitialized mesh (the parent built by
         // create_unit_meshes) skips the reset above.
         scoped_devices_.reset();
+        // The context frees the devices. Cached programs and the command queues of submeshes that outlive this close
+        // still refer to them, so they go first.
+        release_device_users_in_submesh_tree(*this);
         MetalContext::destroy_instance(false, context_id_);
         destroy_metal_context_instance_on_close_ = false;
     }
@@ -1393,6 +1455,11 @@ void MeshDeviceImpl::enable_program_cache() {
 void MeshDeviceImpl::clear_program_cache() {
     log_info(tt::LogMetal, "Clearing program cache on MeshDevice {}", this->id());
     program_cache_->clear();
+}
+
+void MeshDeviceImpl::release_programs_after_close() {
+    program_cache_->clear();
+    closed_held_workloads_.clear();
 }
 
 void MeshDeviceImpl::disable_and_clear_program_cache() {

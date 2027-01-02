@@ -477,6 +477,9 @@ public:
     void clear_program_cache() override;
     void disable_and_clear_program_cache() override;
     program_cache::detail::ProgramCache& get_program_cache() override;
+    // After close_impl(): destroys the cached programs and the workloads its command queues still held, which refer to
+    // the devices.
+    void release_programs_after_close();
     std::size_t num_program_cache_entries() override;
     HalProgrammableCoreType get_programmable_core_type(CoreCoord virtual_core) const override;
     HalMemType get_mem_type_of_core(CoreCoord virtual_core) const override;

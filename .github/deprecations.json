@@ -234,6 +234,23 @@
       "owners": [
         "mdragulaTT"
       ]
+    },
+    {
+      "id": "open-mesh-device-options-dispatch-core-config",
+      "description": "OpenMeshDeviceOptions::dispatch_core_config is deprecated in favor of OpenMeshDeviceOptions::dispatch_core_type and OpenMeshDeviceOptions::dispatch_core_axis (tt-metal#63377). While dispatch_core_config remains, leaving both optionals unset keeps the legacy dispatch_core_config default (WORKER), and TTNN's open_mesh_device(env=...) calls the temporary internal helper tt::tt_metal::internal::resolve_board_dispatch_core_config() so Python callers get board defaults immediately. The cleanup PR removes OpenMeshDeviceOptions::dispatch_core_config from mesh/mesh_device.hpp, deletes the legacy fallback branch in resolve_open_dispatch_core_config() in tt_metal/distributed/mesh_device.cpp so unset optionals resolve board defaults directly, deletes tt::tt_metal::internal::resolve_board_dispatch_core_config() from tt_metal/api/internal/mesh_device.hpp and tt_metal/impl/internal/mesh_device.cpp, passes dispatch_core_type and dispatch_core_axis directly in ttnn/core/distributed/distributed_nanobind.cpp, and updates MetalEnv.OpenMeshDeviceAppliesDispatchPreferences in tests/tt_metal/tt_metal/context/test_metal_env_api.cpp.",
+      "files": [
+        "tt_metal/api/tt-metalium/mesh/mesh_device.hpp",
+        "tt_metal/distributed/mesh_device.cpp",
+        "tt_metal/api/internal/mesh_device.hpp",
+        "tt_metal/impl/internal/mesh_device.cpp",
+        "ttnn/core/distributed/distributed_nanobind.cpp",
+        "tests/tt_metal/tt_metal/context/test_metal_env_api.cpp"
+      ],
+      "introduced_by_pr": 69935,
+      "grace": "4w",
+      "owners": [
+        "vtsilytskyiTT"
+      ]
     }
   ]
 }

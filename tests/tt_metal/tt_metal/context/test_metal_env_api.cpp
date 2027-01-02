@@ -23,7 +23,9 @@
 #include <tt-metalium/experimental/tensor_prefetcher.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 
+#include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
 #include "impl/device/mock_device_util.hpp"
@@ -411,6 +413,104 @@ TEST(MetalEnv, DispatchFabricKeepsSystemMesh) {
     auto& mesh_after = env.get_system_mesh();
     EXPECT_EQ(&mesh_before, &mesh_after);
     EXPECT_GT(mesh_after.shape().mesh_size(), 0);
+}
+
+// Closing a fabric mesh tears its fabric down. The fabric set with configure_fabric belongs to the env, so the next
+// mesh opened in it has fabric again, whether the env owns its MetalContext (after get_system_mesh) or each mesh owns
+// one. Without it the next mesh opened with fabric disabled and its CCL ops waited forever.
+class MetalEnvFabricReopen : public ::testing::TestWithParam<bool> {};
+
+TEST_P(MetalEnvFabricReopen, ConfiguredFabricSurvivesMeshClose) {
+    MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)});
+    env.configure_fabric({.fabric_config = tt_fabric::FabricConfig::FABRIC_1D});
+    const bool env_owns_context = GetParam();
+    const distributed::SystemMesh* system_mesh = env_owns_context ? &env.get_system_mesh() : nullptr;
+
+    const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 2u});
+    for (int round = 0; round < 2; ++round) {
+        auto mesh = distributed::MeshDevice::open_mesh_device(env, config);
+        EXPECT_EQ(tt_fabric::GetFabricConfig(*mesh), tt_fabric::FabricConfig::FABRIC_1D) << "open " << round;
+        mesh->close();
+    }
+    if (env_owns_context) {
+        EXPECT_EQ(system_mesh, &env.get_system_mesh());
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MetalEnv, MetalEnvFabricReopen, ::testing::Bool(), [](const ::testing::TestParamInfo<bool>& info) {
+        return info.param ? "EnvOwnsContext" : "MeshOwnsContext";
+    });
+
+TEST(MetalEnv, OpenMeshDeviceAppliesDispatchPreferences) {
+    struct Case {
+        const char* name;
+        int num_chips;
+        distributed::MeshShape shape;
+        distributed::OpenMeshDeviceOptions options;
+        DispatchCoreConfig expected;
+    };
+    const Case cases[] = {
+        // Neither optional set -> legacy dispatch_core_config behavior during the four-week deprecation window after
+        // PR #69935 merges (tracked in .github/deprecations.json as open-mesh-device-options-dispatch-core-config).
+        {"n150-legacy-default",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n300-legacy-default",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n150-legacy-eth",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {.dispatch_core_config = DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        // Either optional set -> board-default resolution for the unset field.
+        {"n300-worker",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_type = DispatchCoreType::WORKER},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+        {"n150-eth",
+         1,
+         distributed::MeshShape{1u, 1u},
+         {.dispatch_core_type = DispatchCoreType::ETH},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        {"n300-row",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_axis = DispatchCoreAxis::ROW},
+         DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW)},
+        // Both optionals set -> used verbatim.
+        {"n300-explicit-both",
+         2,
+         distributed::MeshShape{1u, 2u},
+         {.dispatch_core_type = DispatchCoreType::WORKER, .dispatch_core_axis = DispatchCoreAxis::ROW},
+         DispatchCoreConfig(DispatchCoreType::WORKER, DispatchCoreAxis::ROW)},
+    };
+    for (const auto& c : cases) {
+        SCOPED_TRACE(c.name);
+        MetalEnv env(
+            {.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, c.num_chips)});
+        const distributed::MeshDeviceConfig config(c.shape);
+        auto mesh = distributed::MeshDevice::open_mesh_device(env, config, c.options);
+        EXPECT_EQ(mesh->impl().metal_context().get_dispatch_core_config(), c.expected);
+        mesh->close();
+    }
+
+    // Mixing a non-default deprecated dispatch_core_config with the new optional fields is rejected.
+    {
+        MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::WORMHOLE_B0, 1)});
+        const distributed::MeshDeviceConfig config(distributed::MeshShape{1u, 1u});
+        const distributed::OpenMeshDeviceOptions mixed_options{
+            .dispatch_core_config = DispatchCoreConfig(DispatchCoreType::ETH, DispatchCoreAxis::ROW),
+            .dispatch_core_type = DispatchCoreType::WORKER,
+        };
+        EXPECT_THROW(distributed::MeshDevice::open_mesh_device(env, config, mixed_options), std::exception);
+    }
 }
 
 // --- Context leaks on failed mesh device creation (#57286) ---

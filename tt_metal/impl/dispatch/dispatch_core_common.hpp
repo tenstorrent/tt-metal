@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <optional>
 
+#include <tt-metalium/discovery/cluster.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
 #include <tt-umd/types/arch.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>  // tt::ChipId
@@ -64,5 +65,21 @@ DispatchCoreConfig resolve_dispatch_core_config(
     tt_fabric::FabricTensixConfig fabric_tensix_config,
     std::optional<DispatchCoreType> type = std::nullopt,
     std::optional<DispatchCoreAxis> axis = std::nullopt);
+
+// Axis used when none is requested: COL on Blackhole without a fabric tensix extension, ROW otherwise.
+DispatchCoreAxis default_dispatch_core_axis(tt::ARCH arch, tt_fabric::FabricTensixConfig fabric_tensix_config);
+
+// Resolve the caller's dispatch preferences against a board. Each unset field is chosen for the board: the axis is
+// ROW for ETH dispatch and default_dispatch_core_axis otherwise; the type is ETH only on N300, T3K and N300_2x2, whose
+// ethernet links are idle until dispatch uses them, and only when the axis is ROW and fabric_tensix_config is DISABLED
+// (COL and fabric tensix extensions such as MUX/UDM require WORKER dispatch core descriptors). Throws for ETH with COL.
+// Note: the legacy process-default resolver in ttnn/core/device.cpp (create_cluster_aware_dispatch_config) does not
+// check fabric_tensix_config when selecting ETH on ROW and is slated for removal.
+DispatchCoreConfig resolve_board_dispatch_core_config(
+    tt::ARCH arch,
+    ClusterType cluster_type,
+    tt_fabric::FabricTensixConfig fabric_tensix_config,
+    std::optional<DispatchCoreType> type,
+    std::optional<DispatchCoreAxis> axis);
 
 }  // namespace tt::tt_metal

@@ -73,14 +73,29 @@ using DeviceIds = std::vector<int>;
 
 // Options for creating a MeshDevice from a MetalEnv.
 //
-// num_command_queues, dispatch_core_config and worker_l1_size apply to the whole MetalEnv: while a MeshDevice created
-// from it is open, other open_* calls must pass the same values.
+// num_command_queues, the dispatch preferences and worker_l1_size apply to the whole MetalEnv: while a MeshDevice
+// created from it is open, other open_* calls must resolve to the same values.
+//
+// dispatch_core_type and dispatch_core_axis are optional dispatch preferences:
+// - If both are set, the requested values are used directly (ETH with COL is rejected).
+// - If one is set, the unset field is chosen for the board of the MetalEnv when the mesh opens: the type is ETH on
+//   N300, T3K and N300_2x2 when the axis is ROW and fabric tensix is DISABLED, and WORKER otherwise; the axis is ROW
+//   for ETH dispatch and otherwise follows the architecture and fabric tensix mode.
+// - If neither is set, the deprecated dispatch_core_config field is used during the four-week deprecation window
+//   after PR #69935 merges (defaulting to WORKER). After dispatch_core_config is removed, leaving both optionals
+//   unset will resolve both fields for the board of the MetalEnv.
 struct OpenMeshDeviceOptions {
     size_t l1_small_size = DEFAULT_L1_SMALL_SIZE;
     size_t trace_region_size = DEFAULT_TRACE_REGION_SIZE;
     uint8_t num_command_queues = 1;
+    // Deprecated (PR #69935, tt-metal#63377): use dispatch_core_type and dispatch_core_axis instead. Will be removed
+    // no earlier than four weeks after PR #69935 merges (tracked in .github/deprecations.json as
+    // open-mesh-device-options-dispatch-core-config), together with
+    // tt::tt_metal::internal::resolve_board_dispatch_core_config.
     DispatchCoreConfig dispatch_core_config;
     size_t worker_l1_size = DEFAULT_WORKER_L1_SIZE;
+    std::optional<DispatchCoreType> dispatch_core_type = std::nullopt;
+    std::optional<DispatchCoreAxis> dispatch_core_axis = std::nullopt;
 };
 
 class MeshDevice : public IDevice, public std::enable_shared_from_this<MeshDevice> {

@@ -537,10 +537,12 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
     service_core_manager_ = std::make_unique<internal::ServiceCoreManager>(MetalEnvAccessor(*this->env_).impl(), *this);
     host_transfer_stats_ = std::make_unique<HostTransferStats>(rtoptions().get_host_transfer_stats_enabled());
     device_manager_ = std::make_unique<DeviceManager>(metal_env, *this);
+    MetalEnvAccessor(*this->env_).impl().register_context(this);
 }
 
 MetalContext::~MetalContext() {
     teardown();
+    MetalEnvAccessor(*this->env_).impl().unregister_context(this);
     device_manager_.reset();
     if (env_owned_) {
         delete env_;

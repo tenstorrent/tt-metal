@@ -382,8 +382,8 @@ void py_module_types(nb::module_& mod) {
             "create_pair",
             // Single-process: both meshes live in this process, so the socket is built
             // without cross-process rendezvous. Returns (sender, receiver).
-            [](const MeshDevicePtr& sender_mesh,
-               const MeshDevicePtr& receiver_mesh,
+            [](nb::typed<nb::handle, tt::tt_metal::distributed::MeshDevice> sender_mesh_obj,
+               nb::typed<nb::handle, tt::tt_metal::distributed::MeshDevice> receiver_mesh_obj,
                const tt::tt_metal::TensorSpec& global_spec,
                std::unique_ptr<ttnn::distributed::TensorToMesh> mapper,
                uint32_t fifo_size_bytes,
@@ -397,6 +397,14 @@ void py_module_types(nb::module_& mod) {
                const nb::list& extra_tensors,
                bool relay,
                uint32_t packed_chunks) {
+                MeshDevicePtr sender_mesh;
+                MeshDevicePtr receiver_mesh;
+                if (!nb::try_cast<MeshDevicePtr>(sender_mesh_obj, sender_mesh)) {
+                    throw nb::type_error("sender_mesh must be a MeshDevice");
+                }
+                if (!nb::try_cast<MeshDevicePtr>(receiver_mesh_obj, receiver_mesh)) {
+                    throw nb::type_error("receiver_mesh must be a MeshDevice");
+                }
                 auto cfg = make_config(
                     global_spec,
                     std::move(mapper),
@@ -411,7 +419,15 @@ void py_module_types(nb::module_& mod) {
                     make_extra_tensors(*sender_mesh, extra_tensors),
                     relay,
                     packed_chunks);
-                return D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(cfg));
+                auto [sender, receiver] = D2DStreamService::create_pair(sender_mesh, receiver_mesh, std::move(cfg));
+                // Keep each Python MeshDevice wrapper (and through it its MetalEnv) alive until after its endpoint's
+                // C++ destructor runs; nb::keep_alive on the tuple would drop once unpacked, and dynamic attributes
+                // are cleared before the C++ destructor.
+                nb::object py_sender = nb::cast(std::move(sender));
+                nb::object py_receiver = nb::cast(std::move(receiver));
+                nb::detail::keep_alive(py_sender.ptr(), sender_mesh_obj.ptr());
+                nb::detail::keep_alive(py_receiver.ptr(), receiver_mesh_obj.ptr());
+                return nb::make_tuple(std::move(py_sender), std::move(py_receiver));
             },
             nb::arg("sender_mesh"),
             nb::arg("receiver_mesh"),
@@ -499,6 +515,8 @@ void py_module_types(nb::module_& mod) {
             nb::arg("extra_tensors") = nb::list(),
             nb::arg("relay") = false,
             nb::arg("packed_chunks") = 1u,
+            // Keep the Python MeshDevice wrapper (and through it its MetalEnv) alive as long as the sender is alive.
+            nb::keep_alive<0, 1>(),
             R"doc(
                 Build the SENDER endpoint in this (sender-rank) process. Must be called on
                 the rank equal to `sender_rank`; the matching `create_receiver` runs in the
@@ -575,6 +593,8 @@ void py_module_types(nb::module_& mod) {
             nb::arg("relay") = false,
             nb::arg("reserve_links_for_later_service") = true,
             nb::arg("packed_chunks") = 1u,
+            // Keep the Python MeshDevice wrapper (and through it its MetalEnv) alive as long as the receiver is alive.
+            nb::keep_alive<0, 1>(),
             R"doc(
                 Build the RECEIVER endpoint in this (receiver-rank) process. Must be called
                 on the rank equal to `receiver_rank`; the matching `create_sender` runs in
