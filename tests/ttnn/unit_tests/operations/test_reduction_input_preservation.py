@@ -95,8 +95,8 @@ PRIVATE_PADDING_SHAPES = [(2, 7, 33), (1, 33, 40), (2, 33, 40)]
 
 
 def _read_padded_bits(tensor):
-    """The full padded buffer, read as raw bf16 bits."""
-    return ttnn.to_torch(tensor).view(torch.int16).clone()
+    """The full padded buffer, read as raw 16-bit values. ttnn.to_torch would drop the tile padding."""
+    return tensor.cpu().to_torch_with_padded_shape().view(torch.int16).clone()
 
 
 @pytest.mark.parametrize("shape", PRIVATE_PADDING_SHAPES)
@@ -135,7 +135,7 @@ def test_pad_preserves_input_bits(device, shape):
     padding[-1] = (0, 1)
     tensor_pad = ttnn.from_torch(values, device=device, layout=ttnn.TILE_LAYOUT)
     before_pad = _read_padded_bits(tensor_pad)
-    ttnn.pad(tensor_pad, padding=padding, value=0.0)
+    ttnn.pad(tensor_pad, padding=padding, value=5.0)
     assert torch.equal(_read_padded_bits(tensor_pad), before_pad)
 
 
@@ -157,12 +157,15 @@ def test_gather_preserves_input_bits(device, shape):
     _ = ttnn.sum(tensor_sum, dim=-1)
     assert torch.equal(_read_padded_bits(tensor_sum), before_sum)
 
-    # Gather must not rewrite its caller's input tensor while filling the implicit padding.
+    # Gather must not rewrite its caller's input or index tensor while filling the implicit padding.
     tensor_gather = ttnn.from_torch(values, device=device, layout=ttnn.TILE_LAYOUT)
     before_gather = _read_padded_bits(tensor_gather)
     index_tensor = ttnn.from_torch(index, ttnn.uint16, layout=ttnn.Layout.TILE, device=device)
+    index_tensor = ttnn.fill_implicit_tile_padding(index_tensor, 7)
+    before_index = _read_padded_bits(index_tensor)
     _ = ttnn.gather(tensor_gather, dim=-1, index=index_tensor)
     assert torch.equal(_read_padded_bits(tensor_gather), before_gather)
+    assert torch.equal(_read_padded_bits(index_tensor), before_index)
 
 
 @pytest.mark.parametrize("shape", [(1, 1, 7, 33), (1, 1, 33, 40), (1, 2, 33, 40)])
@@ -188,9 +191,14 @@ def test_norm_pre_all_gather_preserves_input_bits(device, shape, with_residual, 
     _ = ttnn.sum(tensor_sum, dim=-1)
     assert torch.equal(_read_padded_bits(tensor_sum), before_sum)
 
+    # The op fills with zero, as from_torch does, so give the padding another value first.
     tensor_input = ttnn.from_torch(values, device=device, layout=ttnn.TILE_LAYOUT)
+    tensor_input = ttnn.fill_implicit_tile_padding(tensor_input, 7.0)
     before_input = _read_padded_bits(tensor_input)
-    residual_tensor = ttnn.from_torch(residual, device=device, layout=ttnn.TILE_LAYOUT) if with_residual else None
+    residual_tensor = None
+    if with_residual:
+        residual_tensor = ttnn.from_torch(residual, device=device, layout=ttnn.TILE_LAYOUT)
+        residual_tensor = ttnn.fill_implicit_tile_padding(residual_tensor, 7.0)
     before_residual = _read_padded_bits(residual_tensor) if with_residual else None
     norm(
         tensor_input,
