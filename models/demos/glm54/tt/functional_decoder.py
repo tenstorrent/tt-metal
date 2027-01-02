@@ -236,8 +236,11 @@ class Ops(LightweightModule):
         return x
 
     def sum(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """The fp32 partial sums of all chips -> bf16"""
-        return ttnn.typecast(ttnn.all_reduce(x) if self.chips > 1 else x, ttnn.bfloat16)
+        """The fp32 partial sums of all chips -> bf16. Each chip adds its part of the columns, and a gather joins the parts."""
+        for axis in (0, 1):
+            if self.shape[axis] > 1:
+                x = ttnn.reduce_scatter(x, dim=3, cluster_axis=axis)
+        return self.gather(ttnn.typecast(x, ttnn.bfloat16), dim=3)
 
     def linear(self, x: ttnn.Tensor, w: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
         return ttnn.linear(x, w, compute_kernel_config=self.fp32, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs)
@@ -283,13 +286,24 @@ class Ops(LightweightModule):
         rows = tokens // self.chips
         return cache if rows == cache.shape[2] else ttnn.slice(cache, (0, 0, 0, 0), (1, 1, rows, cache.shape[3]))
 
+    def exchange(self, x: ttnn.Tensor, have: int, want: int, axes: tuple[int, int]) -> ttnn.Tensor:
+        """From a part of dimension ``want`` and all of ``have`` on each chip to all of ``want`` and a part of ``have``"""
+        for axis in axes:
+            if self.shape[axis] > 1:
+                x = ttnn.experimental.all_to_all_async_generic(x, in_dim=want, out_dim=have, cluster_axis=axis)
+        return x
+
     def to_tokens(self, heads: ttnn.Tensor) -> ttnn.Tensor:
-        """[1, own heads, all tokens, d] -> [1, all heads, own tokens, d]"""
-        return self.local(self.gather(heads, dim=1), dim=2)
+        """[1, own heads, all tokens, d] -> [1, all heads, own tokens, d], with the heads in the order ``exchanged_heads``"""
+        return self.exchange(heads, have=2, want=1, axes=(0, 1))
 
     def to_heads(self, tokens: ttnn.Tensor) -> ttnn.Tensor:
         """The inverse of ``to_tokens``"""
-        return self.local(self.gather(tokens, dim=2), dim=1)
+        return self.exchange(tokens, have=1, want=2, axes=(1, 0))
+
+    def exchanged_heads(self, heads: int) -> torch.Tensor:
+        """The exchange over the rows comes first, so the heads of a column of the mesh are neighbours"""
+        return torch.arange(heads).reshape(*self.shape, -1).transpose(0, 1).reshape(-1)
 
 
 class FunctionalIndexer(Ops):
@@ -308,6 +322,8 @@ class FunctionalIndexer(Ops):
             self.weight(f"indexer.k_norm_{part}", lambda: weights[f"{at}k_norm.{part}"], ttnn.bfloat16)
             for part in ("weight", "bias")
         ]
+        order = torch.eye(cfg.index_n_heads)[:, self.exchanged_heads(cfg.index_n_heads)]
+        self.w_head_exchanged = self.linear(self.w_head, self.up(order, ttnn.float32), dtype=ttnn.float32)
         self.keys = self.empty_cache(cfg.index_head_dim, layout)
         self.scale = (cfg.index_n_heads * cfg.index_head_dim) ** -0.5
 
@@ -330,7 +346,9 @@ class FunctionalIndexer(Ops):
             return step.early[0]
         q = self._rotate_front(self.split_heads(self.linear(q_latent, self.w_q), self.heads), step)
         if prefill:
-            head = ttnn.multiply(self.linear(self.local(x, dim=2), self.w_head, dtype=ttnn.float32), self.scale)
+            head = ttnn.multiply(
+                self.linear(self.local(x, dim=2), self.w_head_exchanged, dtype=ttnn.float32), self.scale
+            )
             end = step.start + layout.chunk
             scores = ttnn.experimental.indexer_score_dsa(
                 self.to_tokens(q),

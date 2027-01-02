@@ -46,10 +46,11 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 | 3b | All 78 layers on the 8x4 mesh against the full CPU reference | Next |
 | 4a | Traced decode, caches split over the chips, decode with up to 1M tokens of cache | Done |
 | 4b | Prefill with sparse attention and one op for all experts, with the same weights as decode | Done |
-| 4c | Less transfer between the chips, and traces, in prefill | |
-| 4d | Fewer, larger ops in decode | |
+| 4c | Less transfer between the chips in prefill | Done |
+| 4d | Fewer, larger ops in decode, traces in prefill | |
 | 5 | MTP speculative decode | |
-| 6 | vLLM adapter, evaluations | |
+| 6 | vLLM adapter: one user, sampling on the host | Runs in `tests/test_model.py`, not yet in a server |
+| 6b | More users, sampling on the chips, evaluations | |
 | 7 | Image input | |
 
 `models/demos/deepseek_v3_d_p` runs the GLM-5.4 prefill as a stage of a deployment where decode has other chips. It keeps its
@@ -91,7 +92,8 @@ tokens on average.
 | 27 (loop, shared top-k) | 5120, in chunks of 4096 | 1 | 0.99999 | 0.99999 | 0.99999 | - |
 
 "Clear choice": if the 8th and the 9th expert of a token have almost the same score, the chip can choose the other one. In a
-chunk, the tokens with a score difference above 0.001 must pass the limit 0.9999, and all tokens together 0.9998. A decode
+chunk, the tokens with a score difference above 0.002 must pass the limit 0.9999, and all tokens together 0.9998. (The table
+uses 0.001. Measured on layers 26 and 27: 131 of 2048 tokens chose another 8th expert, at differences up to 0.0015.) A decode
 token must agree with the reference, or with the reference that has these two experts swapped. The damp gates agree to 0.0003
 or better.
 
@@ -104,7 +106,7 @@ or better.
 |---|---|
 | Hidden states after each of the 8 passes | 0.9997 or better |
 | Logits of the prefill | 0.99987 |
-| Logits of 16 decode steps, from a trace (the same values without) | 0.99993 |
+| Logits of a prompt and 16 decode steps through the vLLM adapter, from a trace (the same values without) | 0.99993 |
 
 The expert op works with LoFi math. With exact math for the experts, the logits of the prefill had PCC 0.99993.
 
@@ -119,29 +121,44 @@ Decode, one token, in microseconds. A pass has about 60 small ops.
 
 | Part | 1K tokens of cache | 32K | 1M |
 |---|---|---|---|
-| Pass, cycle 0 | 1385 | 1926 | 4240 |
-| Pass, cycle 1 | 1510 | 1585 | 3436 |
-| Attention, cycle 0 | 515 | 1060 | 3364 |
-| Indexer | - | 390 | 884 |
-| Attend the cache | 131 | 209 | 2053 |
-| Router and experts | 297 | 325 | 356 |
-| Shared expert | 37 | 62 | 95 |
+| Pass, cycle 0 | 1231 | 1942 | 4229 |
+| Pass, cycle 1 | 1362 | 1602 | 3432 |
+| Attention, cycle 0 | 537 | 1101 | 3391 |
+| Indexer | - | 406 | 864 |
+| Attend the cache | 179 | 266 | 2083 |
+| Router and experts | 150 | 189 | 342 |
+| Shared expert | 38 | 73 | 79 |
 
 Prefill, in milliseconds:
 
 | Part | Chunk of 1024, 1K tokens of cache | 1024, 32K | 8192, 32K | 1024, 1M | 8192, 1M |
 |---|---|---|---|---|---|
-| Pass, cycle 0 | 8.8 | 10.3 | 61.5 | 34.6 | 99.0 |
-| Pass, cycle 1 | 8.8 | 9.6 | 58.8 | 28.3 | 77.5 |
-| Attention, cycle 0 | 4.2 | 5.8 | 36.0 | 30.1 | 73.5 |
-| Indexer | - | 0.7 | 3.1 | 6.4 | 22.1 |
-| Attend the cache | 2.0 | 2.7 | 16.5 | 21.4 | 35.1 |
+| Pass, cycle 0 | 5.8 | 7.3 | 37.4 | 31.6 | 74.5 |
+| Pass, cycle 1 | 5.9 | 6.7 | 35.4 | 25.4 | 53.8 |
+| Attention, cycle 0 | 2.0 | 3.4 | 17.5 | 27.7 | 54.7 |
+| Indexer | - | 0.6 | 2.3 | 6.3 | 21.3 |
+| Attend the cache | 0.4 | 1.2 | 4.4 | 19.8 | 22.7 |
 | Router and experts | 2.3 | 2.3 | 9.1 | 2.3 | 9.1 |
 | Shared expert | 0.2 | 0.2 | 1.7 | 0.2 | 1.8 |
-| Sum over the chips | 1.3 | 1.3 | 10.4 | 1.3 | 10.5 |
+| Sum over the chips | 0.6 | 0.6 | 4.7 | 0.6 | 4.8 |
 
-From these numbers, the full model has a prefill speed of about 990 tokens/s (chunks of 1024) or 1300 tokens/s (chunks of 8192)
-at 32K tokens of cache, and about 330 or 950 tokens/s at 1M. This is a calculation, not a measurement.
+Calculated from these numbers for the full model (not measured):
+
+| | 32K tokens of cache | 1M |
+|---|---|---|
+| Prefill, chunks of 1024 | 1410 tokens/s | 360 tokens/s |
+| Prefill, chunks of 8192 | 2170 tokens/s | 1340 tokens/s |
+| Decode, one user | 5.8 tokens/s | 2.7 tokens/s |
+
+## vLLM
+
+`tt/generator_vllm.py` is the model class for [vllm-tt-plugin](https://github.com/tenstorrent/vllm-tt-plugin): one user
+(`--max-num-seqs 1`), text only, sampling on the host. `vllm_bundle` registers it, so the plugin does not change:
+
+```bash
+export EXTRA_MODELS_DIR=$TT_METAL_HOME/models/demos/glm54/vllm_bundle
+export GLM54_CACHE=<folder for the converted weights, 0.8 TB>
+```
 
 ## Tests
 

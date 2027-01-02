@@ -1,0 +1,6 @@
+{
+  "arch": "GlmLoopForConditionalGeneration",
+  "main_class": "models.demos.glm54.tt.generator_vllm:GLM54ForCausalLM",
+  "register_bare_arch": true,
+  "hf_config": "models.demos.glm54.tt.vllm_config:GlmLoopConfig"
+}

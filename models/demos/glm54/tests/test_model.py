@@ -21,7 +21,8 @@ from models.common.utility_functions import comp_pcc
 from models.demos.glm53_flash.tt.mesh import mesh_device_params
 from models.demos.glm54.reference.stack import book_ids, run
 from models.demos.glm54.reference.weights import Checkpoint
-from models.demos.glm54.tt.model import DecodeTrace, FunctionalModel
+from models.demos.glm54.tt.generator_vllm import GLM54ForCausalLM
+from models.demos.glm54.tt.model import FunctionalModel
 
 MODEL, GOLDEN, CACHE = (os.environ.get(f"GLM54_{name}") for name in ("HF_MODEL", "GOLDEN", "CACHE"))
 TOKENS, STEPS = 160, 16
@@ -38,7 +39,7 @@ pytestmark = [
 
 
 def compare(model: FunctionalModel, golden: dict[str, torch.Tensor], limit: float) -> None:
-    """The prefill after every pass and the logits; then a prefill of a part and decode of the rest."""
+    """The prefill after every pass and its logits; then, through the vLLM adapter, a prompt and decode of the rest."""
     ids, passes = golden["ids"], []
 
     def on_pass(p, x):
@@ -54,22 +55,21 @@ def compare(model: FunctionalModel, golden: dict[str, torch.Tensor], limit: floa
     best = golden["logits"].argmax(-1)
     same = (logits.argmax(-1) == best).float().mean().item()
     logger.info(f"GLM54_MODEL logits: PCC {pcc}, same best token {same:.4f}")
-    split = len(ids) - STEPS
-    model.forward(ids[:split], 0)
-    decoded = torch.cat([model.forward(ids[i : i + 1], i) for i in range(split, len(ids))])
-    _, pcc_decode = comp_pcc(golden["logits"][split:], decoded)
-    same_decode = (decoded.argmax(-1) == best[split:]).float().mean().item()
-    logger.info(f"GLM54_MODEL decode logits: PCC {pcc_decode}, same best token {same_decode:.4f}")
-    trace = DecodeTrace(model, int(ids[split]), split)
-    start = time.perf_counter()
-    replayed = torch.stack([trace(int(ids[i]), i) for i in range(split, len(ids))])
-    seconds = (time.perf_counter() - start) / STEPS
-    trace.release()
-    _, pcc_trace = comp_pcc(golden["logits"][split:], replayed)
-    logger.info(
-        f"GLM54_MODEL traced decode logits: PCC {pcc_trace}, {len(model.passes)} passes, {1 / seconds:.2f} tok/s"
-    )
-    assert min(pcc, pcc_decode, pcc_trace) >= limit
+    adapter, split, results = GLM54ForCausalLM(model), len(ids) - STEPS, {"prefill": pcc}
+    adapter.warmup_model_prefill()
+    for traced in (False, True):  # as vLLM calls it: the prompt, then token after token
+        adapter.warmup_model_decode(enable_trace=traced)
+        rows = [adapter.prefill_forward(ids[None], [0], [split])]
+        start = time.perf_counter()
+        for i in range(split, len(ids)):
+            rows.append(adapter.decode_forward(ids[i].reshape(1, 1), torch.tensor([i]), enable_trace=traced))
+        speed = STEPS / (time.perf_counter() - start)
+        got, name = torch.cat(rows)[:, 0], "traced decode" if traced else "decode"
+        _, results[name] = comp_pcc(golden["logits"][split - 1 :], got)
+        same = (got.argmax(-1) == best[split - 1 :]).float().mean().item()
+        logger.info(f"GLM54_MODEL {name} logits: PCC {results[name]}, same best token {same:.4f}, {speed:.2f} tok/s")
+    adapter.release_persistent_capture()
+    assert min(results.values()) >= limit, results
 
 
 def test_part(mesh_device):

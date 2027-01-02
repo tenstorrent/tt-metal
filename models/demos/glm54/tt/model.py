@@ -77,7 +77,7 @@ class FunctionalModel(LightweightModule):
         return copied(ids, self.device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, on_device)
 
     def run(self, tokens: ttnn.Tensor, step: StepInputs, on_pass=None) -> ttnn.Tensor:
-        """-> logits [1, 1, S, vocab / chips], each chip its part of the vocabulary"""
+        """-> the output of the last layer [1, 1, S, hidden]"""
         x = ttnn.embedding(tokens, self.embedding, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
         x = cycle_input = self.ops.gather(ttnn.reshape(x, (1, 1, tokens.shape[-1], x.shape[-1])), dim=3)
         cycle = None
@@ -90,7 +90,28 @@ class FunctionalModel(LightweightModule):
                 x = self.gates[p.gate_after].forward(cycle_input, x)
             if on_pass is not None:
                 on_pass(p, x)
+        return x
+
+    def logits(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """-> [1, 1, S, vocab / chips], each chip its part of the vocabulary"""
         return self.ops.linear(self.ops.norm(x, self.norm, self.cfg.rms_norm_eps), self.head, dtype=ttnn.float32)
+
+    def prefill(self, ids: torch.Tensor, start: int, on_pass=None) -> ttnn.Tensor:
+        """ids [S] of the chunk at ``start``, filled up to a whole chunk -> the output of the last layer"""
+        step = PrefillInputs.build(self.device, self.cfg, start, self.layout)
+        ids = torch.nn.functional.pad(ids, (0, self.layout.chunk - ids.numel()))
+        return self.run(self.tokens(ids), step, on_pass)
+
+    def decode(self, token: int, position: int) -> torch.Tensor:
+        """-> logits [vocab], without a trace"""
+        step = DecodeInputs.build(self.device, self.cfg, position, self.layout)
+        return self.to_host(self.logits(self.run(self.tokens(torch.tensor([token])), step)))[0]
+
+    def row_logits(self, x: ttnn.Tensor, row: int) -> torch.Tensor:
+        """-> logits [vocab] of one row on the host. The row is an input of the matmul, so each row uses the same program."""
+        pick = torch.zeros(1, 1, 1, x.shape[2])
+        pick[0, 0, 0, row] = 1.0
+        return self.to_host(self.logits(self.ops.linear(copied(pick, self.device), x)))[0]
 
     def to_host(self, logits: ttnn.Tensor) -> torch.Tensor:
         """-> [S, vocab]"""
@@ -98,15 +119,9 @@ class FunctionalModel(LightweightModule):
         return torch.cat(parts, dim=-1)[0, 0, :, : self.cfg.vocab_size]
 
     def forward(self, ids: torch.Tensor, start: int, on_pass=None) -> torch.Tensor:
-        """ids [S] at positions ``start``... -> logits [S, vocab] on the host. A prefill chunk (``start`` a multiple of ``layout.chunk``) or
-        one decode token. ``on_pass(layer_pass, x)`` sees the output of every layer pass."""
-        count, chunk = ids.numel(), self.layout.chunk
-        if count == 1 and start % chunk:
-            step = DecodeInputs.build(self.device, self.cfg, start, self.layout)
-        else:
-            step = PrefillInputs.build(self.device, self.cfg, start, self.layout)
-            ids = torch.nn.functional.pad(ids, (0, chunk - count))
-        return self.to_host(self.run(self.tokens(ids), step, on_pass))[:count]
+        """The prefill chunk at ``start``, ids [S] -> logits [S, vocab] on the host. ``on_pass(layer_pass, x)`` sees the output
+        of every layer pass."""
+        return self.to_host(self.logits(self.prefill(ids, start, on_pass)))[: ids.numel()]
 
     def generate(self, prompt: torch.Tensor, steps: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Greedy: (the prompt's logits [S, vocab], the new ids [steps])"""
@@ -114,7 +129,7 @@ class FunctionalModel(LightweightModule):
         logits = torch.cat([self.forward(ids, n * chunk) for n, ids in enumerate(prompt.split(chunk))])
         new = [int(logits[-1].argmax())]
         for start in range(len(prompt), len(prompt) + steps - 1):
-            new.append(int(self.forward(torch.tensor(new[-1:]), start)[-1].argmax()))
+            new.append(int(self.decode(new[-1], start).argmax()))
         return logits, torch.tensor(new)
 
 
@@ -126,9 +141,9 @@ class DecodeTrace:
         self.model, device = model, model.device
         self.step = DecodeInputs.build(device, model.cfg, position, model.layout)
         self.tokens = model.tokens(torch.tensor([token]))
-        model.run(self.tokens, self.step)
+        model.logits(model.run(self.tokens, self.step))
         self.trace = ttnn.begin_trace_capture(device, cq_id=0)
-        self.logits = model.run(self.tokens, self.step)
+        self.logits = model.logits(model.run(self.tokens, self.step))
         ttnn.end_trace_capture(device, self.trace, cq_id=0)
 
     def __call__(self, token: int, position: int) -> torch.Tensor:

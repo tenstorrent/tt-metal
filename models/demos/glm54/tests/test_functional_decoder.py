@@ -42,10 +42,11 @@ LONG = {1024: [(start, 1024) for start in range(0, 3072, 1024)], 4096: [(0, 4096
 # The output of a layer, the part that it adds to its input, and the state between its attention and its experts. A cycle 1
 # without its 128-token window gives 0.9996 (output) and 0.998 (added, decode) on layer 26, other mistakes less.
 PCC, PCC_ADDED, PCC_ATTENTION = 0.9999, 0.9995, 0.9999
-# If the 8th and the 9th expert of a token are this close, the chip can choose the other one. A decode token must then agree
-# with the reference that has these two swapped. In a prefill chunk, the tokens with a clear choice must pass ``PCC``, and all
-# tokens together ``PCC_CHUNK``.
-NEAR_TIE, PCC_CHUNK = 1e-3, 0.9998
+# If the 8th and the 9th expert of a token are this close, the chip can choose the other one: the small error of the state after
+# the attention is enough. Measured on layers 26 and 27: 131 of 2048 tokens chose another expert, at differences up to 0.0015,
+# and none of the 1071 tokens above 0.002. A decode token must then agree with the reference that has these two swapped. In a
+# prefill chunk, the tokens with a clear choice must pass ``PCC``, and all tokens together ``PCC_CHUNK``.
+NEAR_TIE, PCC_CHUNK = 2e-3, 0.9998
 # the top-k on the chip ranks bf16 scores, the reference fp32 ones: picks near the limit can differ
 TOPK_OVERLAP = 0.98
 
