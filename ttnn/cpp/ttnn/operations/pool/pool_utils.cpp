@@ -200,7 +200,6 @@ FactoryParameters get_factory_parameters(
     return FactoryParameters{
         .multi_buffering_factor = multi_buffering_factor,
         .split_reader = split_reader,
-        .has_scratch_cb = is_quasar && !return_indices,
         .num_threads_per_cluster = num_threads_per_cluster,
         .nbytes = nbytes,
         .index_nbytes = index_nbytes,
@@ -230,7 +229,6 @@ uint32_t PoolCBSizes::local_cb_total() const {
     }
     total += mpwi_total_size;
     total += pre_tilize_cb_pagesize * pre_tilize_cb_npages;
-    total += scratch_cb_pagesize * scratch_cb_npages;
     total += config_tensor_l1_size;
     return total;
 }
@@ -255,8 +253,7 @@ PoolCBSizes calculate_pool_cb_sizes(
     bool config_tensor_in_dram,
     uint32_t dram_alignment,
     std::optional<uint32_t> reader_indices_actual_page_size,
-    std::optional<uint32_t> scalar_config_actual_page_size,
-    uint32_t pre_tilize_tile_rows) {
+    std::optional<uint32_t> scalar_config_actual_page_size) {
     PoolCBSizes sizes;
     sizes.dram_alignment = dram_alignment;
     const bool is_output_tiled = output_layout == Layout::TILE;
@@ -303,19 +300,10 @@ PoolCBSizes calculate_pool_cb_sizes(
     sizes.has_pre_tilize = is_output_tiled;
     if (is_output_tiled) {
         sizes.pre_tilize_cb_pagesize = tt::constants::TILE_WIDTH * params.nbytes;
-        sizes.pre_tilize_cb_npages = pre_tilize_tile_rows * tt::constants::TILE_HEIGHT * params.in_ntiles_c;
+        sizes.pre_tilize_cb_npages = tt::constants::TILE_HEIGHT * params.in_ntiles_c;
     } else {
         sizes.pre_tilize_cb_pagesize = 0;
         sizes.pre_tilize_cb_npages = 0;
-    }
-
-    // Scratch CB: one full-width 32-row stick per entry. Row-major output uses 2 entries per thread: compute packs
-    // stick n+1 while the reader copies stick n out. With 1, large windows over several c-blocks hang: compute needs
-    // the entry after window n+1's first c-block, but the reader frees stick n only after pushing all of window n+1.
-    // Tiled output never packs into it.
-    if (params.has_scratch_cb) {
-        sizes.scratch_cb_pagesize = params.in_ntiles_c * tt::constants::TILE_HW * params.nbytes;
-        sizes.scratch_cb_npages = (is_output_tiled ? 1 : 2) * params.num_threads_per_cluster;
     }
 
     // Output CB (globally allocated, backed by output tensor buffer)
@@ -380,8 +368,7 @@ pool_op_l1_usage calculate_L1_usage(
     std::optional<int32_t> divisor_override,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows) {
+    bool config_tensor_in_dram) {
     const auto grid_size = input_memory.shard_spec().value().grid.bounding_box().grid_size();
     uint32_t num_shards_c = 0;
     if (input_memory.memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -422,8 +409,7 @@ pool_op_l1_usage calculate_L1_usage(
         config_tensor_in_dram,
         tt::tt_metal::experimental::get_device_properties(device).dram_alignment(),
         /*reader_indices_actual_page_size=*/std::nullopt,
-        /*scalar_config_actual_page_size=*/std::nullopt,
-        pre_tilize_tile_rows);
+        /*scalar_config_actual_page_size=*/std::nullopt);
 
     log_trace(
         tt::LogOp,
@@ -447,8 +433,7 @@ std::optional<ParallelConfig> determine_pool_config_for_auto_shard(
     bool return_indices,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows) {
+    bool config_tensor_in_dram) {
     uint32_t batch_size = sliding_window_config.batch_size;
     uint32_t channels = sliding_window_config.channels;
     auto output_shape = sliding_window_config.get_output_shape();
@@ -518,8 +503,7 @@ std::optional<ParallelConfig> determine_pool_config_for_auto_shard(
             divisor_override,
             output_layout,
             output_dtype,
-            config_tensor_in_dram,
-            pre_tilize_tile_rows);
+            config_tensor_in_dram);
 
         return {.l1_usage = l1_usage, .config = input_parallel_config};
     };
@@ -658,8 +642,7 @@ pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(
     Layout output_layout,
     const tt::tt_metal::MemoryConfig& input_memory_config,
     const sliding_window::SlidingWindowConfig& sliding_window_config,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows) {
+    bool config_tensor_in_dram) {
     // The input_memory_config passed in is already computed for the SLICED input dimensions
     // (see get_input_memory_config in generic_pools.cpp which calls get_pool_input_memory_config
     // with the sliced shape). So we can use its shard_spec directly.
@@ -802,8 +785,7 @@ pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(
         divisor_override,
         output_layout,
         dtype,
-        config_tensor_in_dram,
-        pre_tilize_tile_rows);
+        config_tensor_in_dram);
     uint32_t pool_cb_usage = pool_l1.total();
 
     // Calculate actual pool output tensor size for memory tracking

@@ -46,10 +46,8 @@ struct AvgPoolConfig {
 struct FactoryParameters {
     uint32_t multi_buffering_factor{};
     bool split_reader{};
-    // Quasar pool copy (not MPWI): compute packs each output stick into a full-tile scratch CB.
-    bool has_scratch_cb{};
     // SPMD compute threads (Tensix engines) per cluster. Consumed only by the Gen2/Quasar pool
-    // factory (scratch CB slot count + compute KernelSpec num_threads); Gen1 (WH/BH) kernel
+    // factory (CB entry counts + compute KernelSpec num_threads); Gen1 (WH/BH) kernel
     // specs must keep num_threads = 1.
     uint32_t num_threads_per_cluster{1};
     uint32_t nbytes{};
@@ -93,10 +91,6 @@ struct PoolCBSizes {
     uint32_t pre_tilize_cb_npages{};
     bool has_pre_tilize{};
 
-    // Scratch CB (FactoryParameters::has_scratch_cb)
-    uint32_t scratch_cb_pagesize{};
-    uint32_t scratch_cb_npages{};
-
     // Output CB (globally allocated - backed by output tensor buffer)
     uint32_t out_cb_pagesize{};
     uint32_t out_cb_npages{};
@@ -120,7 +114,6 @@ struct PoolCBSizes {
     uint32_t total() const;
 };
 
-// pre_tilize_tile_rows: tile rows the TILE-output pre_tilize CB holds (the Quasar pool uses 2, see #64327).
 PoolCBSizes calculate_pool_cb_sizes(
     const FactoryParameters& params,
     bool one_scalar_per_core,
@@ -131,8 +124,7 @@ PoolCBSizes calculate_pool_cb_sizes(
     bool config_tensor_in_dram,
     uint32_t dram_alignment,
     std::optional<uint32_t> reader_indices_actual_page_size = std::nullopt,
-    std::optional<uint32_t> scalar_config_actual_page_size = std::nullopt,
-    uint32_t pre_tilize_tile_rows = 1);
+    std::optional<uint32_t> scalar_config_actual_page_size = std::nullopt);
 
 // Separate L1 usage for local CBs vs globally-allocated tensor buffers.
 // Tracking these separately prevents two errors from cancelling out in validation
@@ -182,8 +174,7 @@ std::optional<sliding_window::ParallelConfig> determine_pool_config_for_auto_sha
     bool return_indices,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows = 1);
+    bool config_tensor_in_dram);
 
 DataType get_index_data_type(uint32_t in_h, uint32_t in_w, tt::ARCH arch);
 
@@ -222,8 +213,7 @@ pool_op_l1_usage calculate_L1_usage(
     std::optional<int32_t> divisor_override,
     const Layout& output_layout,
     const DataType& output_dtype,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows = 1);
+    bool config_tensor_in_dram);
 
 uint32_t get_aligned_stick_size(const ttnn::Shape& shape, const Tensor& tensor);
 
@@ -255,8 +245,7 @@ pool2d_slice_l1_usage calculate_L1_usage_for_pool2d_slice(
     Layout output_layout,
     const tt::tt_metal::MemoryConfig& input_memory_config,
     const sliding_window::SlidingWindowConfig& sliding_window_config,
-    bool config_tensor_in_dram,
-    uint32_t pre_tilize_tile_rows = 1);
+    bool config_tensor_in_dram);
 
 // pool specific validations are done in validate_pool2d, but we want to validate basic inputs to ensure
 // they are sensical to avoid problems in sliding window config, halo and other setup procedures

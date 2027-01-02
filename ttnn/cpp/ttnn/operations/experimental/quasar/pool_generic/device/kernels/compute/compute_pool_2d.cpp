@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstdint>
+#include <numeric>
 
 #include "api/compute/pack_untilize.h"
 #include "api/compute/reduce.h"
@@ -15,15 +16,6 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
-
-//   0 = production path: narrow pack_untilize straight into the real output CB (out_cb), then DPRINT it.
-//   1 = experiment:      full-tile (32x32) pack of the reduced DEST into the scratch CB, then DPRINT it
-//                        (out_cb still gets a balancing push with garbage).
-// The pack_untilize_dest_init and the pack call all follow this switch, so flipping this one value moves
-// the whole pack pipeline between the two CBs consistently.
-// NOTE: PACK_TO_SCRATCH==1 requires the reader-side scratch consume (reader_pool_2d.cpp) to be enabled
-// too — compute PRODUCES the scratch CB and the DM reader CONSUMES it; they must be on/off together.
-#define PACK_TO_SCRATCH 1
 
 #define ALWI inline __attribute__((always_inline))
 
@@ -48,7 +40,6 @@ void kernel_main() {
     // kernel is called
     constexpr uint32_t in_ntiles_c = get_arg(args::in_ntiles_c);
     constexpr uint32_t window_size_hw = get_arg(args::window_size_hw);
-    constexpr uint32_t scratch_npages = get_arg(args::scratch_npages);
 
     constexpr uint32_t max_out_sticks_per_core = get_arg(args::max_out_sticks_per_core);
     constexpr uint32_t in_c = get_arg(args::in_c);
@@ -61,7 +52,6 @@ void kernel_main() {
     constexpr auto in_cb_id_0 = dfb::in_cb_0;
     constexpr auto in_scalar_cb_id_0 = dfb::in_scalar_cb_0;
     constexpr auto out_cb_id = dfb::out_cb;
-    constexpr auto scratch_cb_id_0 = dfb::scratch_cb_0;
     constexpr bool one_scalar_per_core = get_arg(args::one_scalar_per_core);
     constexpr bool is_output_tiled = get_arg(args::is_output_tiled);  // 1 = TILED, 0 = ROW_MAJOR
     constexpr bool is_output_block_format = (bool)get_arg(args::is_output_block_format);
@@ -72,13 +62,6 @@ void kernel_main() {
     // to fast_tilize so the unpacker/math read the correct face count from CB metadata.
     constexpr auto fast_tilize_cb_id = dfb::fast_tilize_cb;
 #endif
-    // TILE output: pre_tilize holds two tile rows (sized by the factory). Each stick is packed as a full
-    // 32x32 untilized tile (rows s..s+31; only row 0 is the result), so the last stick of a tile row
-    // spills up to 31 rows past it. Every round pushes and pops the whole ring so it always restarts at row 0.
-    constexpr uint32_t pre_tilize_rows = 2 * TILE_HEIGHT;
-    // fast_tilize_cb views the same bytes as whole tiles: the ring is pre_tilize_rows / TILE_HEIGHT tile rows.
-    constexpr uint32_t fast_tilize_ring_tiles = (pre_tilize_rows / TILE_HEIGHT) * in_ntiles_c;
-
     constexpr bool last_tile_is_partial = in_c % TILE_WIDTH != 0;
     // QSR: match num_faces_in_input_tile_for_cb in the pool factory. The reduce-col strided tilize
     // requires a full 32x32 (4-face) SrcA tile, so always reduce 4 faces; padding rows [window,32) hold
@@ -131,7 +114,6 @@ void kernel_main() {
     DataflowBuffer in_scalar_cb_0(in_scalar_cb_id_0);
     DataflowBuffer in_cb_0(in_cb_id_0);
     DataflowBuffer out_cb(out_cb_id);
-    DataflowBuffer scratch_cb_0(scratch_cb_id_0);
 #ifdef OUTPUT_TILED
     DataflowBuffer pre_tilize_cb(pre_tilize_cb_id);
     DataflowBuffer fast_tilize_cb(fast_tilize_cb_id);
@@ -139,16 +121,32 @@ void kernel_main() {
 
     // Packer dest is baked at init (hw_startup + pack_untilize_dest_init) and must match the CB
     // the per-stick loop packs into. tilizeA_B_reduce_init only programs unpack+math (no ocb).
-#if PACK_TO_SCRATCH == 1
-    constexpr uint32_t pack_target_cb_id = is_output_tiled ? tilize_untilize_cb : scratch_cb_id_0;
+#ifdef ARCH_QUASAR
+    // The Quasar pack reads DEST in the layout of the output tile (1 row), so the reduce must write that layout.
+    constexpr bool dense_tiles = true;
 #else
-    constexpr uint32_t pack_target_cb_id = tilize_untilize_cb;
+    constexpr bool dense_tiles = false;
 #endif
-    compute_kernel_hw_startup(in_cb_id_0, in_scalar_cb_id_0, pack_target_cb_id);
-    tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool>(in_cb_id_0, in_scalar_cb_id_0, max_tiles_per_iter);
+#if defined(ARCH_QUASAR) && !defined(OUTPUT_TILED)
+    // Threads pack neighbouring output sticks at the same time, so a stick must not spill into the next one: out_cb has
+    // 1x32 tiles when the stick is a whole number of them and 1x16 tiles otherwise.
+    constexpr uint32_t out_stick_faces = get_arg(args::out_stick_faces);
+    constexpr uint32_t out_tile_faces = out_stick_faces % 2 == 0 ? 2 : 1;
+    constexpr uint32_t out_stick_tiles = out_stick_faces / out_tile_faces;
+    constexpr uint32_t c_block_out_tiles = max_tiles_per_iter * 2 / out_tile_faces;
+    // Tiles per pack call: a whole c-block, or less when the last c-block has an odd number of faces.
+    constexpr uint32_t out_tiles_per_pack =
+        in_nblocks_c == 1 ? out_stick_tiles : std::gcd(out_stick_tiles, c_block_out_tiles);
+#endif
+    compute_kernel_hw_startup(in_cb_id_0, in_scalar_cb_id_0, tilize_untilize_cb);
+    tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool, DST_ACCUM_MODE, dense_tiles>(
+        in_cb_id_0, in_scalar_cb_id_0, max_tiles_per_iter);
 
-    // full_ct_dim = in_ntiles_c: the pre_tilize / scratch row is the full stick width, each c-block packs its slice.
-    pack_untilize_dest_init<max_tiles_per_iter, in_ntiles_c>(pack_target_cb_id);
+#if defined(ARCH_QUASAR) && !defined(OUTPUT_TILED)
+    pack_untilize_dest_init<out_tiles_per_pack, out_stick_tiles>(out_cb_id);
+#else
+    pack_untilize_dest_init<max_tiles_per_iter, in_ntiles_c>(tilize_untilize_cb);
+#endif
 
     constexpr uint32_t remaining_elems = window_size_hw % max_sticks_for_reduction;
     constexpr uint32_t interm_reduction_chunks =
@@ -189,7 +187,6 @@ void kernel_main() {
         }
         for (uint32_t c_i = 0; c_i < in_nblocks_c; c_i++) {
             const bool last_c_block = c_i == in_nblocks_c - 1;
-            const bool first_c_block = c_i == 0;
             const uint32_t tiles_to_reduce =
                 tilize_reconfig ? (last_c_block ? partial_iter_output_tiles : max_tiles_per_iter) : max_tiles_per_iter;
             const uint32_t number_of_tiles = last_c_block ? partial_iter_output_tiles : max_tiles_per_iter;
@@ -198,7 +195,7 @@ void kernel_main() {
                  (in_c % TILE_WIDTH == FACE_WIDTH || single_partial_fits_in_face))
                     ? (number_of_tiles - 1) * num_faces_in_output_tile + num_faces_in_last_output_tile
                     : number_of_tiles * num_faces_in_output_tile;
-#if PACK_TO_SCRATCH == 0
+#ifndef ARCH_QUASAR
             if constexpr (!is_output_tiled) {
                 out_cb.reserve_back(output_faces);
             }
@@ -206,8 +203,8 @@ void kernel_main() {
             // Re-init the fused tilize+reduce for THIS stick/c-block through the compute API rather than
             // hand-issuing individual UNPACK/MATH llk_* calls: tiles_to_reduce changes across c-blocks
             // (e.g. 4 then 2 for 6 tiles / 192c), so UNPACK and MATH must both be re-programmed for the
-            // new count (PACK is re-init'd via pack_untilize_dest_init below).
-            tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool>(
+            // new count.
+            tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool, DST_ACCUM_MODE, dense_tiles>(
                 curr_in_cb_id, curr_scalar_cb_id, tiles_to_reduce);
             tile_regs_acquire();
             for (uint32_t chunk = 0; chunk < interm_reduction_chunks; chunk++) {
@@ -230,11 +227,7 @@ void kernel_main() {
                 // though this branch is discarded by `if constexpr` on the non-tiled build, the
                 // compiler still name-looks-up those DFB tokens, so the body must be #ifdef-gated.
 #ifdef OUTPUT_TILED
-                // Full 32x32 untilize pack of the reduced DEST at this stick's row (row 0 = the result,
-                // rows 1..31 are overwritten by the next sticks). The Quasar 1x32 tiny-tile untilize can't be
-                // used here: it reads DEST as tiny tiles (faces 8 rows apart), while the reduce leaves
-                // 32x32-layout tiles (faces 16 rows apart), so it packs the wrong DEST rows (#64327). The
-                // pre_tilize write cursor stays at the stick start until the last c-block pushes the whole stick.
+                // The pre_tilize write cursor stays at the stick start until the last c-block pushes the whole stick.
                 pack_untilize_dest<max_tiles_per_iter, in_ntiles_c>(pre_tilize_cb_id, 1, c_i);
                 if (last_c_block) {
                     pre_tilize_cb.push_back(in_ntiles_c);
@@ -250,11 +243,9 @@ void kernel_main() {
                         // Nothing unpacks pre_tilize (fast_tilize unpacks its fast_tilize_cb view), so order
                         // the pop_front below after this wait on Quasar (TEN-4746), as in release_out_pages.
                         dummy_unpack(pre_tilize_cb_id);
+                        // Push filler sticks so the CB pointers are correct before calling tilize.
+                        pre_tilize_cb.push_back((TILE_HEIGHT - last_tile_height) * in_ntiles_c);
                     }
-                    // Push filler sticks up to the full ring (the rest of a partial last tile row, plus the
-                    // spill tile row) so the CB pointers are correct before calling tilize and the next
-                    // round restarts at row 0.
-                    pre_tilize_cb.push_back((pre_tilize_rows - tilize_stick_counter) * in_ntiles_c);
                     pack_untilize_uninit(pre_tilize_cb_id);
 
                     unpack_tilizeA_B_uninit(curr_in_cb_id);
@@ -271,8 +262,8 @@ void kernel_main() {
                     // fast_tilize_cb since its reserve_back; on Quasar the push needs a packer op on this
                     // DFB after that wait (TEN-4746).
                     dummy_pack(fast_tilize_cb_id);
-                    fast_tilize_cb.push_back(fast_tilize_ring_tiles);
-                    fast_tilize_cb.wait_front(fast_tilize_ring_tiles);
+                    fast_tilize_cb.push_back(in_ntiles_c);
+                    fast_tilize_cb.wait_front(in_ntiles_c);
 
                     // Quasar tilize_init does not program PACK; retarget from pack-untilize (pre_tilize) to out_cb.
                     pack_init(out_cb_id);
@@ -282,15 +273,15 @@ void kernel_main() {
 
                     out_cb.push_back(in_ntiles_c);
                     release_out_pages(out_cb, in_ntiles_c);
-                    fast_tilize_cb.pop_front(fast_tilize_ring_tiles);
-                    fast_tilize_cb.reserve_back(fast_tilize_ring_tiles);
-                    pre_tilize_cb.pop_front(pre_tilize_rows * in_ntiles_c);
-                    pre_tilize_cb.reserve_back(pre_tilize_rows * in_ntiles_c);
+                    fast_tilize_cb.pop_front(in_ntiles_c);
+                    fast_tilize_cb.reserve_back(in_ntiles_c);
+                    pre_tilize_cb.pop_front(TILE_HEIGHT * in_ntiles_c);
+                    pre_tilize_cb.reserve_back(TILE_HEIGHT * in_ntiles_c);
 
                     tilize_stick_counter = 0;
 
                     // Re-init fused tilize+reduce: tilize_init reprogrammed the FPU (A2D datacopy).
-                    tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool>(
+                    tilizeA_B_reduce_init<neginf_srca_maxpool, zero_srca_avgpool, DST_ACCUM_MODE, dense_tiles>(
                         in_cb_id_0, in_scalar_cb_id_0, tiles_to_reduce);
                     if constexpr (is_output_block_format) {
                         pack_reconfig_data_format(pre_tilize_cb_id);
@@ -299,33 +290,25 @@ void kernel_main() {
                 }
 #endif  // OUTPUT_TILED
             } else {
-#if PACK_TO_SCRATCH == 1
-                const uint32_t curr_scratch_cb_id = scratch_cb_id_0;
-                auto& curr_scratch_cb = scratch_cb_0;
-                // One full-width stick per output row: reserve/push once, pack each c-block into its channel slice.
-                if (first_c_block) {
-                    curr_scratch_cb.reserve_back(1);
-                }
-                // Re-init pack-untilize for this stick's scratch CB.
-                // full_ct_dim = in_ntiles_c; block_c_index places the slice. Init width must match pack width.
-                if (last_c_block) {
-                    pack_untilize_dest_init<partial_iter_output_tiles, in_ntiles_c>(curr_scratch_cb_id);
-                    pack_untilize_dest<partial_iter_output_tiles, in_ntiles_c>(
-                        curr_scratch_cb_id, 1, (c_i * max_tiles_per_iter) / partial_iter_output_tiles);
-                } else {
-                    pack_untilize_dest_init<max_tiles_per_iter, in_ntiles_c>(curr_scratch_cb_id);
-                    pack_untilize_dest<max_tiles_per_iter, in_ntiles_c>(curr_scratch_cb_id, 1, c_i);
+#if defined(ARCH_QUASAR) && !defined(OUTPUT_TILED)
+                // This thread owns output sticks my_thread_id + n * num_threads. out_cb's write index stays at the
+                // first of them (nothing is pushed) and block_c_index carries the offset: the stick count need not be a
+                // multiple of num_threads, so the sticks cannot all be buffer entries.
+                constexpr uint32_t packs_per_stick = out_stick_tiles / out_tiles_per_pack;
+                constexpr uint32_t packs_per_c_block = c_block_out_tiles / out_tiles_per_pack;
+                const uint32_t first_pack = c_i * packs_per_c_block;
+                const uint32_t end_pack = last_c_block ? packs_per_stick : first_pack + packs_per_c_block;
+                for (uint32_t pack = first_pack; pack < end_pack; ++pack) {
+                    pack_untilize_dest<out_tiles_per_pack, out_stick_tiles>(
+                        out_cb_id,
+                        1,
+                        n * num_threads * packs_per_stick + pack,
+                        (pack - first_pack) * out_tiles_per_pack);
                 }
                 tile_regs_release();
-
-                if (last_c_block) {
-                    // One entry per output stick (the scratch DFB has 2 entries per thread, one full-width stick
-                    // each), pushed once after every c-block has packed its slice, so the reader sees whole sticks.
-                    curr_scratch_cb.push_back(1);  // hand off to the DM reader, which writes the output
-                }
-#else
-                // Production RM path: narrow pack straight into out_cb (already reserved above). Pair the
-                // pack-untilize init with a matching width per c-block (same contract as the scratch path).
+#elif !defined(ARCH_QUASAR)
+                // Narrow pack straight into out_cb (already reserved above). Pair the
+                // pack-untilize init with a matching width per c-block.
                 if (last_c_block) {
                     pack_untilize_dest_init<partial_iter_output_tiles>(out_cb_id);
                     pack_untilize_dest<partial_iter_output_tiles>(out_cb_id, 1, 0);
