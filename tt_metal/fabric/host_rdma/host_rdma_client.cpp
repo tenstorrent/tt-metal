@@ -5,6 +5,7 @@
 #include "tt_metal/fabric/host_rdma/host_rdma_client.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <chrono>
 
@@ -98,7 +99,6 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
         entry < sabi::MAX_CHANNELS, "host_rdma channel entry {} is past the service's {}", entry, sabi::MAX_CHANNELS);
     auto [it, inserted] = channels_.try_emplace(entry);
     if (inserted) {
-        const uint32_t base = channel_addr(entry);
         uint32_t active = 0;
         l1_->read(
             info_.layout_addr + offsetof(sabi::Layout, header) + offsetof(sabi::Header, active_channels),
@@ -107,7 +107,7 @@ HostRdmaClient::Channel& HostRdmaClient::channel(uint32_t entry) {
         TT_FATAL(
             ((active >> entry) & 1u) != 0, "host_rdma channel {} of the service on {} is not open", entry, info_.node);
         // `consumed` first: with at most QUEUE_DEPTH outstanding, the posted byte then gives the whole count.
-        l1_->read(base + offsetof(sabi::ChannelEntry, consumed), &it->second.consumed, sizeof(uint32_t));
+        read_consumed(entry, it->second);
         uint8_t posted = 0;
         l1_->read(posted_addr(entry), &posted, sizeof(posted));
         it->second.produced = it->second.consumed + static_cast<uint8_t>(posted - it->second.consumed);
@@ -129,14 +129,14 @@ DomainCompletions HostRdmaClient::domain_completions(const WriteRequest& request
     return it->second;
 }
 
-uint32_t HostRdmaClient::channel_entry(const WriteRequest& request) const {
-    const auto it = info_.channels_toward.find(request.dst);
+const std::vector<uint32_t>& HostRdmaClient::channels_toward(FabricNodeId dst) const {
+    const auto it = info_.channels_toward.find(dst);
     TT_FATAL(
         it != info_.channels_toward.end() && !it->second.empty(),
         "The host_rdma service on {} has no channel toward {}",
         info_.node,
-        request.dst);
-    return it->second[request.flow % it->second.size()];
+        dst);
+    return it->second;
 }
 
 namespace {
@@ -238,86 +238,151 @@ uint32_t HostRdmaClient::completions(DomainId source, uint32_t flow) const {
     return count;
 }
 
-uint32_t HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
+void HostRdmaClient::read_consumed(uint32_t entry, Channel& ch) const {
     l1_->read(channel_addr(entry) + offsetof(sabi::ChannelEntry, consumed), &ch.consumed, sizeof(ch.consumed));
-    return ch.consumed;
 }
 
-size_t HostRdmaClient::post(
-    std::span<const WriteRequest> requests, std::span<sabi::Request> encoded, bool count_per_chunk) {
-    size_t done = 0;
-    while (done < requests.size()) {
-        const uint32_t entry = channel_entry(requests[done]);
+// A call gives a link this many bytes before it uses another. Each link it uses costs the host a queue update, which a
+// second link does not win back on less.
+constexpr uint64_t kFillFirstBytes = 32 * 1024;
+
+size_t HostRdmaClient::split(std::span<const WriteRequest> requests, bool only_with_room, Shares& shares) {
+    std::array<uint64_t, sabi::MAX_CHANNELS> bytes{};
+    // At most one PCIe read per queue and call.
+    std::array<bool, sabi::MAX_CHANNELS> asked{};
+    const auto has_room = [&](uint32_t entry) {
+        if (!only_with_room) {
+            return true;
+        }
         Channel& ch = channel(entry);
-        if (sabi::QUEUE_DEPTH - (ch.produced - ch.consumed) == 0) {
+        if (shares[entry].size() >= ch.room() && !asked[entry]) {
+            asked[entry] = true;
             read_consumed(entry, ch);
         }
-        const uint32_t room = sabi::QUEUE_DEPTH - (ch.produced - ch.consumed);
-        if (room == 0) {
+        return shares[entry].size() < ch.room();
+    };
+    // Lower goes first: a link that this call has begun to fill, then the one with the fewest bytes.
+    const auto rank = [&](uint32_t entry) {
+        const bool begun = bytes[entry] != 0 && bytes[entry] < kFillFirstBytes;
+        return begun ? int64_t{-1} : static_cast<int64_t>(bytes[entry]);
+    };
+    // Looked up when the destination changes.
+    const std::vector<uint32_t>* toward = nullptr;
+    uint32_t* next_link = nullptr;
+    size_t taken = 0;
+    for (const WriteRequest& request : requests) {
+        if (toward == nullptr || request.dst != requests[taken - 1].dst) {
+            toward = &channels_toward(request.dst);
+            next_link = &next_link_[request.dst];
+        }
+        const auto& entries = *toward;
+        std::optional<uint32_t> entry;
+        if (request.link) {
+            const uint32_t pinned = entries[*request.link % entries.size()];
+            entry = has_room(pinned) ? std::optional(pinned) : std::nullopt;
+        } else {
+            uint32_t link = *next_link;
+            for (size_t i = 0; i < entries.size(); ++i) {
+                const uint32_t candidate = entries[link];
+                link = link + 1 < entries.size() ? link + 1 : 0;
+                if ((!entry || rank(candidate) < rank(*entry)) && has_room(candidate)) {
+                    entry = candidate;
+                    *next_link = link;
+                }
+            }
+        }
+        if (!entry) {
             break;
         }
-        // The run of following requests on the same channel that fits before the queue wraps.
+        shares[*entry].push_back(encode(request));
+        bytes[*entry] += request.size;
+        ++taken;
+    }
+    return taken;
+}
+
+void HostRdmaClient::post(uint32_t entry, std::span<const sabi::Request> requests) {
+    Channel& ch = channel(entry);
+    const uint32_t base = channel_addr(entry);
+    while (!requests.empty()) {
+        // Up to where the queue wraps.
         const uint32_t slot = ch.produced % sabi::QUEUE_DEPTH;
-        const uint32_t limit = std::min(room, sabi::QUEUE_DEPTH - slot);
-        size_t count = 1;
-        while (done + count < requests.size() && count < limit && channel_entry(requests[done + count]) == entry) {
-            ++count;
-        }
-        const auto chunk = encoded.subspan(done, count);
-        if (count_per_chunk) {
-            count_runs_once(chunk);
-        }
-        const uint32_t base = channel_addr(entry);
+        const auto chunk = requests.first(std::min<size_t>(requests.size(), sabi::QUEUE_DEPTH - slot));
         l1_->write(
             base + offsetof(sabi::ChannelEntry, queue) + slot * static_cast<uint32_t>(sizeof(sabi::Request)),
             chunk.data(),
             chunk.size_bytes());
-        ch.produced += static_cast<uint32_t>(count);
-        l1_->fence();
-        const auto posted = static_cast<uint8_t>(ch.produced);
-        l1_->write(posted_addr(entry), &posted, sizeof(posted));
-        l1_->fence();
-        done += count;
+        ch.produced += static_cast<uint32_t>(chunk.size());
+        requests = requests.subspan(chunk.size());
     }
-    return done;
+    l1_->fence();
+    const auto posted = static_cast<uint8_t>(ch.produced);
+    l1_->write(posted_addr(entry), &posted, sizeof(posted));
+    l1_->fence();
 }
 
-std::vector<sabi::Request> HostRdmaClient::encode_all(std::span<const WriteRequest> requests) const {
-    std::vector<sabi::Request> encoded;
-    encoded.reserve(requests.size());
-    for (const auto& request : requests) {
-        channel_entry(request);  // throws here, before anything is posted, if there is none
-        encoded.push_back(encode(request));
+void HostRdmaClient::post(Shares& shares) {
+    for (uint32_t entry = 0; entry < shares.size(); ++entry) {
+        if (!shares[entry].empty()) {
+            // Per call, so that a caller that stops part way leaves no write uncounted.
+            count_runs_once(shares[entry]);
+            post(entry, shares[entry]);
+        }
     }
-    return encoded;
 }
 
-size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests) {
-    // Per chunk, so that a caller that stops part way leaves no write uncounted.
-    auto encoded = encode_all(requests);
-    return post(requests, encoded, /*count_per_chunk=*/true);
-}
-
-void HostRdmaClient::write_batch(std::span<const WriteRequest> requests) {
-    // Over the whole batch, however the queues take it.
-    auto encoded = encode_all(requests);
-    count_runs_once(encoded);
-    std::span<sabi::Request> rest(encoded);
+void HostRdmaClient::post_all(Shares& shares) {
+    std::array<std::span<const sabi::Request>, sabi::MAX_CHANNELS> rest;
+    size_t left = 0;
+    for (uint32_t entry = 0; entry < shares.size(); ++entry) {
+        // Over the whole share, however the queue takes it.
+        count_runs_once(shares[entry]);
+        rest[entry] = shares[entry];
+        left += rest[entry].size();
+    }
     auto deadline = std::chrono::steady_clock::now() + kServiceTimeout;
-    while (!requests.empty()) {
-        const size_t posted = post(requests, rest, /*count_per_chunk=*/false);
+    while (left != 0) {
+        size_t posted = 0;
+        for (uint32_t entry = 0; entry < rest.size(); ++entry) {
+            if (rest[entry].empty()) {
+                continue;
+            }
+            Channel& ch = channel(entry);
+            if (ch.room() < std::min<size_t>(rest[entry].size(), sabi::QUEUE_DEPTH)) {
+                read_consumed(entry, ch);
+            }
+            const size_t count = std::min<size_t>(rest[entry].size(), ch.room());
+            if (count != 0) {
+                post(entry, rest[entry].first(count));
+                rest[entry] = rest[entry].subspan(count);
+                posted += count;
+            }
+        }
+        left -= posted;
+        const auto now = std::chrono::steady_clock::now();
         if (posted != 0) {
-            requests = requests.subspan(posted);
-            rest = rest.subspan(posted);
-            deadline = std::chrono::steady_clock::now() + kServiceTimeout;
+            deadline = now + kServiceTimeout;
             continue;
         }
         TT_FATAL(
-            std::chrono::steady_clock::now() < deadline,
+            now < deadline,
             "host_rdma: the service on {} took no request for {} s",
             info_.node,
             std::chrono::duration_cast<std::chrono::seconds>(kServiceTimeout).count());
     }
+}
+
+size_t HostRdmaClient::try_write_batch(std::span<const WriteRequest> requests) {
+    Shares shares;
+    const size_t taken = split(requests, /*only_with_room=*/true, shares);
+    post(shares);
+    return taken;
+}
+
+void HostRdmaClient::write_batch(std::span<const WriteRequest> requests) {
+    Shares shares;
+    split(requests, /*only_with_room=*/false, shares);
+    post_all(shares);
 }
 
 bool HostRdmaClient::drained() {
@@ -325,7 +390,8 @@ bool HostRdmaClient::drained() {
     bool all = true;
     for (auto& [entry, ch] : channels_) {
         if (ch.consumed != ch.produced) {
-            all &= read_consumed(entry, ch) == ch.produced;
+            read_consumed(entry, ch);
+            all &= ch.consumed == ch.produced;
         }
     }
     return all;

@@ -154,7 +154,9 @@ void HostRdmaDriver::drive() {
                         .dst = flow.dst_node,
                         .dst_at = {flow.receiver_core, flow.receiver_ring_base + flow.receiver_offset},
                         .size = flow.request_bytes,
-                        .flow = flow.completion_flow});
+                        .flow = flow.completion_flow,
+                        // In order: the rings free their slots by how many requests have completed.
+                        .link = flow.completion_flow});
                     advance(flow.stimulus_offset, flow.request_bytes, flow.stimulus_ring_bytes);
                     advance(flow.receiver_offset, flow.request_bytes, flow.receiver_ring_bytes);
                     flow.issued++;

@@ -239,7 +239,8 @@ TEST_F(HostRdmaServicesFixture, AttachedClientCountsPerFlow) {
             .dst = control_plane.get_fabric_node_id_from_physical_chip_id(dst),
             .dst_at = {dst_core, l1_base_ + kDataOffset},
             .size = static_cast<uint32_t>(kWords * sizeof(uint32_t)),
-            .flow = flow};
+            .flow = flow,
+            .link = 0};
         // Wrap the first channel twice. Every write, even to the same bytes, must count exactly once.
         const uint32_t count = written.empty() ? 2 * host_rdma::service_abi::QUEUE_DEPTH + 1 : 1;
         client.write_batch(std::vector<WriteRequest>(count, request));

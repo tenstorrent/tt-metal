@@ -431,14 +431,14 @@ void HostRdmaService::publish_word(uint32_t addr, uint32_t value) {
     tt_driver_atomics::sfence();
 }
 
-void HostRdmaService::channel_toward(FabricNodeId dst) {
+void HostRdmaService::ensure_channels_toward(FabricNodeId dst) {
     if (client_->info().channels_toward.contains(dst)) {
         return;
     }
     TT_FATAL(dst != node_, "A host_rdma write goes to another chip (the destination is the source, {})", node_);
-    const auto eth_chans = context_.get_control_plane().get_forwarding_eth_chans_to_chip(node_, dst);
-    TT_FATAL(!eth_chans.empty(), "No router on {} forwards toward {}", node_, dst);
-    client_->add_channel(dst, channel_on(eth_chans.front()));
+    // All at once: one opened later would change which link WriteRequest::link means.
+    open_channels_toward(std::span<const FabricNodeId>(&dst, 1));
+    TT_FATAL(client_->info().channels_toward.contains(dst), "No router on {} forwards toward {}", node_, dst);
 }
 
 void HostRdmaService::open_channels_toward(std::span<const FabricNodeId> destinations) {
@@ -503,7 +503,7 @@ void HostRdmaService::write_batch(std::span<const WriteRequest> requests) {
     for (const auto& request : requests) {
         // A peer domain's fabric nodes can reuse this domain's numbers: only the service's own domain checks them.
         if (request.dst_domain.value_or(client_->info().domain) == client_->info().domain) {
-            channel_toward(request.dst);
+            ensure_channels_toward(request.dst);
         }
     }
     client_->write_batch(requests);

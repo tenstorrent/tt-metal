@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -46,9 +47,14 @@ struct WriteRequest {
     // Unset: the service's own domain.
     std::optional<DomainId> dst_domain;
     // Once every packet has landed, the write adds one to this flow's completion counter for the service's domain on
-    // the destination chip. Consecutive writes of a batch to one chip, domain and flow add their count at once, when
-    // the last of them lands. The flow also keeps the write on one router.
+    // the destination chip. Consecutive writes to one counter over one link add their count at once, when the last of
+    // them lands. A flow's writes may take several links and land in any order, so a count of N does not say which N
+    // landed: give a flow one transfer at a time, or wait for all of its writes (FlowTracker). The counters outlive the
+    // client: one that starts over and counts its writes from 0 would see them landed too early.
     uint32_t flow = 0;
+    // The link toward `dst` to take, modulo their number: the writes of one link count in order. Unset: the client
+    // picks, and gives every link about the same number of bytes.
+    std::optional<uint32_t> link;
 };
 
 // Where a domain counts completions: the same core and L1 address on every chip of the domain.
@@ -120,16 +126,18 @@ private:
     uint64_t l1_noc_offset_;
 };
 
-// Posts write requests into a running service's channels and waits for them to be taken. Takes over each channel's
-// request counter from wherever the service left it; one poster per channel at a time. Not thread safe.
+// Posts write requests into a running service's channels and waits for them to be taken. Not thread safe.
+// Only one client may post to a service. A new one takes over each channel's request counter from where the last one
+// left it; after that, the last one (the service's own client included) must never post again: it would overwrite
+// requests and make the service run old ones.
 class HostRdmaClient {
 public:
     HostRdmaClient(std::unique_ptr<ServiceL1> l1, ServiceInfo info);
 
-    // Posts requests in order until one finds its channel's queue full, without waiting; returns how many were
-    // posted. A request's flow picks among the channels toward its destination, so a caller can keep one transfer on
-    // one router. A run of writes to one counter (see WriteRequest::flow) may count in parts, where a queue wraps or
-    // fills, so every posted write counts even when the call stops part way.
+    // Posts requests up to the first that finds no link with room, without waiting; returns how many. Each goes whole
+    // over WriteRequest::link, or else over the link with room that has the fewest bytes of this call, except that a
+    // call gives a link 32 KiB before it uses another: a small batch takes one link, and the next one the other. There
+    // is no order between links. Every posted write counts, even when the call stops part way.
     size_t try_write_batch(std::span<const WriteRequest> requests);
     // Waits for room. Returns once posted, not once the data has landed (see WriteRequest::flow). Throws after 10 s in
     // which the service took nothing, and writes it had posted may then never count: a caller that must account for
@@ -154,24 +162,32 @@ public:
 private:
     struct Channel {
         uint32_t produced = 0;
-        uint32_t consumed = 0;
+        uint32_t consumed = 0;  // when last read
+        uint32_t room() const { return service_abi::QUEUE_DEPTH - (produced - consumed); }
     };
     Channel& channel(uint32_t entry);
     bool is_dram_core(const tt_metal::CoreCoord& core) const;
     DomainCompletions domain_completions(const WriteRequest& request) const;
-    uint32_t channel_entry(const WriteRequest& request) const;
+    const std::vector<uint32_t>& channels_toward(FabricNodeId dst) const;
     uint32_t channel_addr(uint32_t entry) const;
     uint32_t posted_addr(uint32_t entry) const;
-    uint32_t read_consumed(uint32_t entry, Channel& ch) const;
+    void read_consumed(uint32_t entry, Channel& ch) const;
     service_abi::Request encode(const WriteRequest& request) const;
-    std::vector<service_abi::Request> encode_all(std::span<const WriteRequest> requests) const;
-    // Posts `encoded` (one per request) in order until a queue is full; returns how many. count_per_chunk: count runs
-    // within each chunk posted, not over all of `encoded`.
-    size_t post(std::span<const WriteRequest> requests, std::span<service_abi::Request> encoded, bool count_per_chunk);
+    // Encodes the requests into each channel's share, up to the first that finds no room if `only_with_room`; returns
+    // how many.
+    using Shares = std::array<std::vector<service_abi::Request>, service_abi::MAX_CHANNELS>;
+    size_t split(std::span<const WriteRequest> requests, bool only_with_room, Shares& shares);
+    // post() needs room for all of `shares`; post_all() waits for it.
+    void post(Shares& shares);
+    void post_all(Shares& shares);
+    // Posts requests the queue has room for, with one update of its posted count.
+    void post(uint32_t entry, std::span<const service_abi::Request> requests);
 
     std::unique_ptr<ServiceL1> l1_;
     ServiceInfo info_;
     std::unordered_map<uint32_t, Channel> channels_;
+    // The link a destination's next write takes if they are level, so that single writes take turns.
+    std::unordered_map<FabricNodeId, uint32_t> next_link_;
     // Row-major over [0, dram_grid_width_) x [0, dram_grid_height_): whether each virtual core is a DRAM core.
     std::vector<uint8_t> dram_grid_;
     size_t dram_grid_width_ = 0;

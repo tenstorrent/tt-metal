@@ -67,13 +67,14 @@ public:
     HostRdmaService& operator=(const HostRdmaService&) = delete;
 
     // Blocks while the queue is full. Returns once posted, not once the data has landed (see WriteRequest::flow).
-    // write_batch counts runs over the whole batch, as HostRdmaClient::write_batch does.
+    // write_batch counts runs over the whole batch, as HostRdmaClient::write_batch does. Not for use once another
+    // client has posted (see HostRdmaClient).
     void write(const WriteRequest& request);
     void write_batch(std::span<const WriteRequest> requests);
     void drain();
 
     // Opens a channel on every router that forwards toward each of `destinations`. A client attached afterwards
-    // can then post to all of them, spreading flows over the routers.
+    // can then post to all of them, spreading writes over the links.
     void open_channels_toward(std::span<const FabricNodeId> destinations);
     // Lets writes go into `domain`, another domain, counting completions in `completions` there. Every chip of the
     // service's domain adds the same.
@@ -110,7 +111,7 @@ private:
         ServiceCore core,
         DomainId domain);
     void barrier_service_core() const;
-    void channel_toward(FabricNodeId dst);
+    void ensure_channels_toward(FabricNodeId dst);
     uint32_t channel_on(chan_id_t eth_chan);
     uint32_t channel_addr(uint32_t entry) const;
     void clear_completions(uint32_t slot);
