@@ -102,6 +102,11 @@ as an untilizing pack does. The unpacker decodes each datum from its stored
 position before the reorder, so an MX datum keeps its own row's block scale.
 The packer reorders after its effects, which work on tile positions, and before
 the encode, so an MX output block shares a scale across 32 datums of one row.
+
+`Geometry(num_faces_r_dim=R)` is the kernel's `NUM_FACES_R_DIM`, the rows of
+faces in a tile. Only `fpu_broadcast` reads it, since a 32x16 and a 16x32 tile
+both have two faces and differ only in how they stack. Left at None, four faces
+form two rows and fewer form one.
 | `src_to_dest(values, dest_format, current=None, *, mov=False)` | Where a math result lands. |
 | `dest_to_srcA(dest_values, dest_format, src_format)` | The feedback path. Lossy, and the table below says by how much. |
 | `dest_to_srcB(...)` | The same conversion. |
@@ -296,6 +301,7 @@ decides the answer.
 
 | Call | What it is for |
 |---|---|
+| `blocks.fpu_broadcast(values, broadcast_type, geometry)` | A register's tiles as the FPU reads them broadcast: the first datum for `Scalar`, column 0 of the left face in each row of faces for `Column`, row 0 of the top face in each column of faces for `Row`. It moves values and never rounds. |
 | `blocks.fpu_elementwise(operation, srcA, srcB)` | One element-wise op (`Elwadd`, `Elwsub` or `Elwmul`) computed in a type exact for the operands it was handed. |
 | `blocks.fpu_sum_of_products(srcB_rows, srcA_cols)` | One matrix multiply, accumulated in `float64`, which is wider than its operands just as the hardware's network is. Which rows and columns go in is the operation's business. |
 | `blocks.fpu_models_fidelity(in_format)` | Whether a multiply on these datums decomposes into phases here. It takes the **format**, because an operation asks while it is building its pipeline, before any register holds a value. |

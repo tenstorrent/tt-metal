@@ -22,6 +22,7 @@ import torch
 from helpers.chip_architecture import ChipArchitecture
 from helpers.format_config import DataFormat
 from helpers.llk_params import (
+    BroadcastType,
     DestAccumulation,
     MathFidelity,
     MathOperation,
@@ -275,6 +276,15 @@ class DataTransferBlocks:
     # ------------------------------------------------------------------
     # FPU methods, forwarded one by one so an operation never holds the Fpu.
     # ------------------------------------------------------------------
+
+    def fpu_broadcast(
+        self,
+        values: torch.Tensor,
+        broadcast_type: BroadcastType,
+        geometry: Geometry = Geometry(),
+    ) -> torch.Tensor:
+        """A register's tiles as the FPU reads them broadcast."""
+        return self.arch.fpu.broadcast(values, broadcast_type, geometry)
 
     def fpu_elementwise(
         self, operation: MathOperation, srcA: torch.Tensor, srcB: torch.Tensor

@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional, Sequence
 
 import torch
 from helpers.data_format_inference import unpacks_to_dest
-from helpers.llk_params import DataCopyType, Transpose
+from helpers.llk_params import BroadcastType, DataCopyType, Transpose
 from helpers.tile_constants import FACE_C_DIM, MAX_FACE_R_DIM, MAX_NUM_FACES
 
 from ...data_transfer_blocks.data_transfer_blocks import DEST_32_BIT_FORMATS
@@ -39,9 +39,13 @@ class DataCopyGolden(Golden):
         untilize_ct_dim: Optional[int] = None,
         transpose: Transpose = Transpose.No,
         transpose_dest_faces: Optional[Transpose] = None,
+        unpack_to_dest: Optional[bool] = None,
+        broadcast: BroadcastType = BroadcastType.None_,
+        acc_to_dest: Optional[bool] = None,
     ):
         """`data_copy_type` names the src register. None goes straight to Dest
         wherever the harness unpacks to Dest, and through SrcA elsewhere.
+        `unpack_to_dest` overrides that choice with the harness's own flag.
 
         `tilize_ct_dim` says the input holds whole rows of that many tiles,
         which the unpacker tilizes. `untilize_ct_dim` says the packer writes
@@ -50,13 +54,21 @@ class DataCopyGolden(Golden):
         register. `transpose_dest_faces` adds the kernel's transpose_dest after
         the copy, which transposes within each face, and with ``Transpose.Yes``
         swaps faces 1 and 2 too. None leaves Dest alone.
+
+        `broadcast` replicates part of each tile as the FPU moves it into
+        Dest. `acc_to_dest` takes two operands: the first is copied into Dest,
+        and the second then overwrites it, or with True adds onto it. None
+        copies one operand.
         """
         super().__init__(arch, blocks)
         self.data_copy_type = data_copy_type
+        self.unpack_to_dest = unpack_to_dest
         self.tilize_ct_dim = tilize_ct_dim
         self.untilize_ct_dim = untilize_ct_dim
         self.transpose = transpose
         self.transpose_dest_faces = transpose_dest_faces
+        self.broadcast_type = broadcast
+        self.acc_to_dest = acc_to_dest
 
     def output_tile_count(
         self, layout: FoldLayout, operand_tiles: Sequence[int]
@@ -70,12 +82,18 @@ class DataCopyGolden(Golden):
             )
         return super().output_tile_count(layout, operand_tiles)
 
-    def build_chain(self, cfg: OpConfig) -> Chain:
+    def _unpacks_to_dest(self, cfg: OpConfig) -> bool:
+        """Whether the copy skips the src registers."""
+        if self.unpack_to_dest is not None:
+            return self.unpack_to_dest
         # A 32-bit input at dest_acc=Yes skips SrcA, which would truncate it,
         # unless the kernel names a src register.
-        direct = self.data_copy_type is None and unpacks_to_dest(
+        return self.data_copy_type is None and unpacks_to_dest(
             cfg.in_formats[0], cfg.dest_format in DEST_32_BIT_FORMATS
         )
+
+    def build_chain(self, cfg: OpConfig) -> Chain:
+        direct = self._unpacks_to_dest(cfg)
         # Compared as the enum, since Transpose.No is truthy.
         if direct and self.transpose == Transpose.Yes:
             raise ValueError(
@@ -83,11 +101,19 @@ class DataCopyGolden(Golden):
                 "that unpacks straight to Dest cannot transpose. Name a "
                 "data_copy_type."
             )
+        if direct and self.acc_to_dest is not None:
+            raise ValueError(
+                "acc_to_dest adds in the FPU, so a copy that unpacks straight "
+                "to Dest cannot take it."
+            )
         if self.data_copy_type == DataCopyType.B2D:
             register, unpack = Reg.SRC_B, self.l1_to_srcB
         else:
             register, unpack = Reg.SRC_A, self.l1_to_srcA
         tiles = range(cfg.output_tiles)
+        # The operands copied through a src register, none when unpacking to Dest.
+        copies = () if direct else range(1 if self.acc_to_dest is None else 2)
+        broadcast = self.broadcast_type != BroadcastType.None_
         tilize = self.tilize_ct_dim is not None
         chain = Chain()
         if tilize:
@@ -109,31 +135,42 @@ class DataCopyGolden(Golden):
                         transpose=self.transpose,
                     )
                 )
+                if broadcast:
+                    chain.then(self.broadcast(cfg, register, self.broadcast_type))
         per_tile = datums_per_tile(cfg.geometry.num_faces, cfg.geometry.face_r_dim)
         for tile in tiles:
             if direct and not tilize:
                 chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
-            elif not direct:
+            if direct and broadcast:
+                # MOVD2B then MOVB2D with the broadcast on. A 32-bit datum moves
+                # as its two halves, so every width comes back whole.
+                chain.then(self.broadcast(cfg, Dest(tile), self.broadcast_type))
+            for operand in copies:
+                accumulate = operand > 0 and bool(self.acc_to_dest)
                 if not tilize:
-                    # The only operand, so index 0 even for SrcB.
                     chain.then(
                         unpack(
                             cfg,
-                            source=In(0, tile),
+                            source=In(operand, tile),
                             into=register,
-                            index=0,
+                            index=operand,
                             transpose=self.transpose,
                         )
                     )
+                    if broadcast:
+                        chain.then(self.broadcast(cfg, register, self.broadcast_type))
                 # A MOV, which on Quasar truncates into a 16-bit Dest. A 32-bit
-                # Dest holds every src datum exactly.
+                # Dest holds every src datum exactly, so the ELWADD of zero the
+                # kernel uses there instead writes the same value. Accumulating
+                # is an ELWADD onto Dest, which rounds to the Dest format.
                 chain.then(
                     self.src_to_dest(
                         cfg,
                         self._src_tile(register, tile * per_tile, per_tile, tilize),
                         reads=(register,),
                         into=Dest(tile),
-                        mov=True,
+                        accumulate=accumulate,
+                        mov=not accumulate,
                     )
                 )
             if self.transpose_dest_faces is not None:
