@@ -135,7 +135,7 @@ def _parse_media(spec: str) -> list:
 
 def _load_env_config(check_budget: bool = True) -> None:
     global SP_FACTOR, CHUNK_SIZE, MAX_SEQ_LEN, NUM_LAYERS, ADAPTER, NUM_ACK_LAYERS, MTP_LEVELS
-    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, TOKEN_WINDOW, CACHED_PREFIX
+    global MTP_DECODE_LEVELS, FORWARD_CHUNKS, H2D_METADATA_SIZE_BYTES, MEDIA_MAX_REFS, MEDIA, TOKEN_WINDOW, CACHED_PREFIX, REQUEST_END
     global PASS_SCHEDULE
     # The host payload is one row per SP chip, in SP order, whichever mesh axis SP runs on; the
     # runner's H2D mapper places the rows, so the producer needs only the factor.
@@ -153,12 +153,14 @@ def _load_env_config(check_budget: bool = True) -> None:
     # The cached_prefix word in each record (prefill_chunk.py); must match the runner's PREFILL_CACHED_PREFIX. The
     # producer's requests start cold, so it sends 0.
     CACHED_PREFIX = int(os.environ.get("PREFILL_CACHED_PREFIX", 0)) != 0
+    # The request_end word in each record; must match the runner's PREFILL_REQUEST_END.
+    REQUEST_END = int(os.environ.get("PREFILL_REQUEST_END", 0)) != 0
     # Must match the runner's. PREFILL_PRODUCER_MEDIA="start:num_tokens,..." places synthetic images at those prompt
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
     H2D_METADATA_SIZE_BYTES = metadata_size_bytes(
-        FORWARD_CHUNKS, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+        FORWARD_CHUNKS, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX, request_end=REQUEST_END
     )
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))
     assert not MEDIA or MEDIA_MAX_REFS, "PREFILL_PRODUCER_MEDIA needs PREFILL_MEDIA_MAX_REFS > 0"
@@ -208,7 +210,13 @@ def _prev_ids(pool, actual_start: int) -> tuple:
 def _pack_metadata(chunks, refs=()) -> bytes:
     validate_media_refs(refs, chunks)
     return pack_forward_metadata(
-        chunks, FORWARD_CHUNKS, refs, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+        chunks,
+        FORWARD_CHUNKS,
+        refs,
+        MEDIA_MAX_REFS,
+        token_window=TOKEN_WINDOW,
+        cached_prefix=CACHED_PREFIX,
+        request_end=REQUEST_END,
     )
 
 
@@ -268,7 +276,11 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
     if FORWARD_CHUNKS == 1:
         (p,) = pushes
         pool = pool_of(p.slot_id)
-        chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool, p.actual_start))]
+        chunks = [
+            PrefillChunk(
+                p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool, p.actual_start), request_end=p.actual_isl
+            )
+        ]
         return (
             _h2d_rows(_chunk_slice(pool, p.actual_start, p.actual_isl), p.actual_start),
             _mtp_rows(pool, p.actual_start, p.actual_isl, actual_end=p.actual_end),
@@ -277,7 +289,13 @@ def _forward_payload(pushes: list, pool_of) -> tuple:
     pushes = _partial_runs_last(pushes)
     chunks = pad_chunks(
         [
-            PrefillChunk(p.slot_id, p.actual_start, p.actual_end, _prev_ids(pool_of(p.slot_id), p.actual_start))
+            PrefillChunk(
+                p.slot_id,
+                p.actual_start,
+                p.actual_end,
+                _prev_ids(pool_of(p.slot_id), p.actual_start),
+                request_end=p.actual_isl,
+            )
             for p in pushes
         ],
         FORWARD_CHUNKS,
@@ -323,7 +341,12 @@ def _shutdown_payload() -> tuple:
     if mtp is not None:
         mtp = np.concatenate([mtp] * FORWARD_CHUNKS, axis=-1)  # one block per chunk position
     sentinel = sentinel_metadata(
-        SHUTDOWN_WORD, FORWARD_CHUNKS, MEDIA_MAX_REFS, token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX
+        SHUTDOWN_WORD,
+        FORWARD_CHUNKS,
+        MEDIA_MAX_REFS,
+        token_window=TOKEN_WINDOW,
+        cached_prefix=CACHED_PREFIX,
+        request_end=REQUEST_END,
     )
     return rows, mtp, sentinel
 

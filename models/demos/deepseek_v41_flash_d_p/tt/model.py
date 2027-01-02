@@ -1438,7 +1438,7 @@ class TtDS41Model:
         if g > start:
             if not self.takes_replay():
                 raise ValueError(
-                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode / fill "
+                    f"global_write_start {g} > the chunk's start {start} (an encoder replay) needs DECODER_SKIP=decode / fill / exact / replay128 "
                     f"(this model: {self.skip_mode})"
                 )
             assert g % 32 == 0, f"global_write_start {g} must be 32-aligned (a kv block)"
@@ -1529,7 +1529,12 @@ class TtDS41Model:
     # ------------------------------------------------------------------ SKIP_TAIL_START (P.43)
     def takes_replay(self) -> bool:
         """A chunk may start below the engine's global_write_start (an encoder replay)."""
-        return self.skip_mode in ("decode", "fill")
+        return self.skip_mode in ("decode", "fill", "exact", "replay128")
+
+    def runs_decoder(self, end: int, request_end: int) -> bool:
+        """DECODER_SKIP=exact / replay128: whether the chunk ending at ``end`` holds rows that the window snapshot at
+        ``request_end`` depends on. Under exact that can be the last two chunks, when the last one is short."""
+        return int(end) > max(0, int(request_end) - self.last_rows) if self.last_rows else int(end) >= int(request_end)
 
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written

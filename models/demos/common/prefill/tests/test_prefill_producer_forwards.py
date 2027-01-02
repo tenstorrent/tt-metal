@@ -37,9 +37,11 @@ def env(monkeypatch):
         monkeypatch.setattr(producer, "SP_FACTOR", sp)
         monkeypatch.setattr(producer, "MTP_LEVELS", 0)
         monkeypatch.setattr(producer, "FORWARD_CHUNKS", forward_chunks)
-        # The record layout the recorded bytes assume, whatever the ambient PREFILL_TOKEN_WINDOW / _CACHED_PREFIX.
+        # The record layout the recorded bytes assume, whatever the ambient PREFILL_TOKEN_WINDOW, _CACHED_PREFIX or
+        # _REQUEST_END.
         monkeypatch.setattr(producer, "TOKEN_WINDOW", 0)
         monkeypatch.setattr(producer, "CACHED_PREFIX", False)
+        monkeypatch.setattr(producer, "REQUEST_END", False)
 
     return set_env
 
@@ -186,6 +188,15 @@ def test_single_chunk_payload_with_the_cached_prefix_word(env, monkeypatch):
     assert metadata == struct.pack("<4I", 2, C, 2 * C - 100, 0)
     _, _, metadata = producer._shutdown_payload()
     assert metadata == struct.pack("<iiii", -1, -1, -1, -1)
+
+
+def test_single_chunk_payload_with_the_request_end_word(env, monkeypatch):
+    """PREFILL_REQUEST_END=1 widens the record by the position the request's prefill stops at."""
+    env(forward_chunks=1)
+    monkeypatch.setattr(producer, "REQUEST_END", True)
+    pool = list(range(10, 10 + 3 * C))
+    _, _, metadata = producer._forward_payload([producer.ChunkPush(2, 0, 0, C, 2 * C - 100)], lambda s: pool)
+    assert metadata == struct.pack("<4I", 2, 0, C, 2 * C - 100)
 
 
 def test_single_chunk_shutdown_unchanged(env):

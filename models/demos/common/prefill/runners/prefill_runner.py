@@ -278,11 +278,13 @@ TOKEN_WINDOW = int(os.environ.get("PREFILL_TOKEN_WINDOW", 0))
 # [MATCH WORKER] replay_window != 0: every record carries the slot's cached_prefix word (prefill_chunk.py), which the
 # runner hands the model as ``global_write_start``.
 CACHED_PREFIX = int(os.environ.get("PREFILL_CACHED_PREFIX", 0)) != 0
+# [MATCH WORKER] prefill_request_end: every record carries the position its request's prefill stops at.
+REQUEST_END = int(os.environ.get("PREFILL_REQUEST_END", 0)) != 0
 
 
 def _layout() -> dict:
     """The H2D record layout (prefill_chunk.py keywords); read per call so a test may patch the two globals."""
-    return dict(token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX)
+    return dict(token_window=TOKEN_WINDOW, cached_prefix=CACHED_PREFIX, request_end=REQUEST_END)
 
 
 CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, **_layout())
@@ -427,6 +429,7 @@ def _meta_from_words(words) -> dict:
         "actual_end": head.actual_end,
         "prev_ids": head.prev_ids,
         "cached_prefix": head.cached_prefix,
+        "request_end": head.request_end,
         "chunks": chunks,
     }
 
@@ -1203,6 +1206,7 @@ def _prefill_chunks(
             **({"media_refs": refs} if refs else {}),
             **({"prev_token_ids": chunk.prev_ids} if TOKEN_WINDOW else {}),
             **_replay_kwargs(chunk.cached_prefix),
+            **({"request_end": chunk.request_end} if REQUEST_END else {}),
         )
         if last:
             assert out is None, f"the last rank's prefill_chunk returned an activation for chunk {k}"
@@ -1302,6 +1306,7 @@ def _compute_and_send(
                 metadata_msg=_ack_metadata(runtime, sockets, meta, d2h_service),
                 **({"prev_token_ids": meta["prev_ids"]} if TOKEN_WINDOW else {}),
                 **_replay_kwargs(meta["cached_prefix"]),
+                **({"request_end": meta["request_end"]} if REQUEST_END else {}),
                 **mtp_kwargs,
                 **media_kwargs,
                 **({"indexer_indices": indices} if indices is not None else {}),
