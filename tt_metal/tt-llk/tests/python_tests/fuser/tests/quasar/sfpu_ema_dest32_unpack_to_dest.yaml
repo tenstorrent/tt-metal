@@ -1,4 +1,4 @@
-# ema on Float32 unpacked straight to Dest (no TF32 narrowing); stimuli as in sfpu_ema_dest32.yaml.
+# ema on Float32 unpacked straight to Dest (no TF32 narrowing); stimuli as in sfpu_ema.yaml (dest32).
 
 dest_acc: true
 
