@@ -208,6 +208,7 @@ Activation functions
   elu_tile
   gelu_tile
   sigmoid_tile
+  sigmoid_bw_tile
   celu_tile
   silu_tile
   prelu_tile
