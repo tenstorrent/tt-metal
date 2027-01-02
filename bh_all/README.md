@@ -4,29 +4,30 @@ One command measures, on a single Blackhole card, main against branch for:
 
 | Key | PR | Branch | Head |
 |---|---|---|---|
-| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `aaa5037915e` |
-| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `4007d487913` |
-| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `9384ef6d7cf` |
-| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `6be57f2aed1` |
-| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `11521e54456` |
-| `elubw` | #72130 elu_bw | `virdhatchani/elu_bw_sfpu_op_class` | `dfd2ce13c94` |
-| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `d8271bad584` |
-| `hwbw` | #72132 hardswish_bw | `virdhatchani/hardswish_bw_sfpu_op_class` | `b18a0d20bb0` |
-| `asbw` | #72141 asin_bw | `virdhatchani/asin_bw_sfpu_op_class` | `ab27133e413` |
-| `acbw` | #72142 acos_bw | `virdhatchani/acos_bw_sfpu_op_class` | `7b590301c58` |
-| `ahbw` | #72140 asinh_bw | `virdhatchani/asinh_bw_sfpu_op_class` | `b0d630ab178` |
-| `lbw` | #72139 logit_bw | `virdhatchani/logit_bw_sfpu_op_class` | `6b0e2871e9f` |
+| `ln` | #72052 logical_not | `virdhatchani/logical_not_sfpu_op_class` | `79f730253fd` |
+| `shift` | #72055 binary shifts | `virdhatchani/binary_shift_sfpu_op_class` | `31431676eec` |
+| `cmp` | #72081 comparisons to zero | `virdhatchani/zero_comparison_sfpu_op_class` | `8698c6a2f8f` |
+| `sign` | #72094 sign | `virdhatchani/sign_sfpu_op_class` | `8c578e9103a` |
+| `sbw` | #72129 sigmoid_bw | `virdhatchani/sigmoid_bw_sfpu_op_class` | `f10f5390f2e` |
+| `elubw` | #72130 elu_bw | `virdhatchani/elu_bw_sfpu_op_class` | `469f043337e` |
+| `hsbw` | #72131 hardsigmoid_bw | `virdhatchani/hardsigmoid_bw_sfpu_op_class` | `6958e284a22` |
+| `hwbw` | #72132 hardswish_bw | `virdhatchani/hardswish_bw_sfpu_op_class` | `8486d166721` |
+| `asbw` | #72141 asin_bw | `virdhatchani/asin_bw_sfpu_op_class` | `55043439c53` |
+| `acbw` | #72142 acos_bw | `virdhatchani/acos_bw_sfpu_op_class` | `72df0aecfdf` |
+| `ahbw` | #72140 asinh_bw | `virdhatchani/asinh_bw_sfpu_op_class` | `1ee40ca497a` |
+| `lbw` | #72139 logit_bw | `virdhatchani/logit_bw_sfpu_op_class` | `5ea4cea2607` |
 
-All twelve are on main `2c5cf2f7981`. The last eight (`sbw` … `lbw`) are the backward ops.
+All twelve are on main `84cf6a9540a`. The last eight (`sbw` … `lbw`) are the backward ops.
 
 ## Prerequisites
 
 - **One Blackhole card**, with nothing else running on it. On a shared machine, set `LOCK` to the flock file the
   other jobs use (for example `/tmp/tt-llk-test-blackhole.lock`).
 - **A tt-metal checkout built with `./build_metal.sh`.** Keep the Tracy profiler on (the default; the kernel-time
-  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at `8c74ac580a4`, at main `2c5cf2f7981`,
-  or at any of the branches: they change device code, tt-llk tests and docs only, so the host build is the same. Main's commits from `8c74ac580a4` to `2c5cf2f7981` change host files only in
-  `models/experimental/llama32_1b_quasar`, which nothing here loads; the host check leaves `models/` out. It needs
+  stage needs it) and create `python_env` (`./create_venv.sh`). Check it out at `8c74ac580a4`, at main `84cf6a9540a`,
+  or at any of the branches: they change device code, tt-llk tests and docs only, so the host build is the same. Main's commits from `8c74ac580a4` to `84cf6a9540a` change host files only in
+  `models/`, `tt-train/`, the MoE block op (`ttnn/cpp/ttnn/operations/experimental/moe_block`) and its tests, and a
+  CI test list. Nothing here loads them, and the host check leaves them out. It needs
   a clean tree: no local changes to host code. The script uses this checkout's git only. It fetches the
   branches and adds detached worktrees under `OUT/work`. It never changes the checkout or its files.
 - **`git fetch` access to tenstorrent/tt-metal** as `origin` (set `REMOTE` if your remote has another name).

@@ -78,9 +78,9 @@ declare -A BRANCH=([ln]=virdhatchani/logical_not_sfpu_op_class [shift]=virdhatch
                    [hsbw]=virdhatchani/hardsigmoid_bw_sfpu_op_class [hwbw]=virdhatchani/hardswish_bw_sfpu_op_class
                    [asbw]=virdhatchani/asin_bw_sfpu_op_class [acbw]=virdhatchani/acos_bw_sfpu_op_class
                    [ahbw]=virdhatchani/asinh_bw_sfpu_op_class [lbw]=virdhatchani/logit_bw_sfpu_op_class)
-declare -A EXPECT=([ln]=aaa5037915e [shift]=4007d487913 [cmp]=9384ef6d7cf [sign]=6be57f2aed1
-                   [sbw]=11521e54456 [elubw]=dfd2ce13c94 [hsbw]=d8271bad584 [hwbw]=b18a0d20bb0
-                   [asbw]=ab27133e413 [acbw]=7b590301c58 [ahbw]=b0d630ab178 [lbw]=6b0e2871e9f)
+declare -A EXPECT=([ln]=79f730253fd [shift]=31431676eec [cmp]=8698c6a2f8f [sign]=8c578e9103a
+                   [sbw]=f10f5390f2e [elubw]=469f043337e [hsbw]=6958e284a22 [hwbw]=8486d166721
+                   [asbw]=55043439c53 [acbw]=72df0aecfdf [ahbw]=1ee40ca497a [lbw]=5ea4cea2607)
 # tt-llk perf slice: test module, selection, and the mathop names the report keeps. The backward ops select by
 # MathOperation (--op, exact): each has one perf test, and a -k substring like "sigmoid_bw" would also pick
 # hardsigmoid_bw's test once both are on main.
@@ -406,11 +406,14 @@ setup_pr() {  # resolve HEAD, commit 0 and main; add the two worktrees; write me
     if [[ -n $nontest ]]; then log "$pr: commit 0 $(git -C "$REPO" log -1 --format=%h "$c0") changes more than tt-llk tests: $nontest"; return 1; fi
     # The host build must match main's host code: the branches change only device code, tt-llk and docs. models/ is
     # left out too: no script here imports it and no kernel these ops compile is in it. Main's commits from
-    # 8c74ac580a4 (the Blackhole build) to 2c5cf2f7981 (the main all twelve branches are on) change host files only in
-    # models/experimental/llama32_1b_quasar.
+    # 8c74ac580a4 (the Blackhole build) to 84cf6a9540a (the main all twelve branches are on) change host files only in
+    # models/, tt-train/, the MoE block op (ttnn/.../experimental/moe_block) and its tests, and a CI test list. No
+    # script here loads them and none of the ops measured here calls the MoE block, so the check leaves them out.
     if git -C "$REPO" cat-file -e "$BUILD_HEAD^{commit}" 2> /dev/null; then
         hostdiff=$(git -C "$REPO" diff --name-only "$BUILD_HEAD" "$mainpt" -- . ':(exclude)tt_metal/hw' ':(exclude)tt_metal/tt-llk' ':(exclude)docs' \
-            ':(exclude)models' | head -5)
+            ':(exclude)models' ':(exclude)tt-train' ':(exclude)ttnn/cpp/ttnn/operations/experimental/moe_block' \
+            ':(exclude)tests/ttnn/unit_tests/operations/experimental/moe_block' \
+            ':(exclude)tests/ttnn/integration_tests/deepseek_moe' ':(exclude)tests/pipeline_reorg' | head -5)
         if [[ -n $hostdiff ]]; then
             log "$pr: BUILD ($BUILD_HEAD) host code differs from main $(git -C "$REPO" log -1 --format=%h "$mainpt"): $hostdiff ..."
             if [[ ${ALLOW_HOST_DIFF:-0} != 1 ]]; then log "$pr: build at main or one of the branches, or set ALLOW_HOST_DIFF=1"; return 1; fi
