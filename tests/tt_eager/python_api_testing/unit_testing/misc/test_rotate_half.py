@@ -77,6 +77,16 @@ def test_rotate_half_dtypes(dtype, device):
     torch.testing.assert_close(tt_got_back, rotate_half(x), rtol=1e-2, atol=1e-2)
 
 
+@pytest.mark.parametrize("shape", [[1, 1, 32, 64], [1, 8, 64, 128]])
+def test_rotate_half_float32_exact(shape, device):
+    x = torch.randn(shape)
+    xt = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+
+    tt_got_back = ttnn.to_torch(ttnn.experimental.rotate_half(xt))
+
+    assert torch.equal(tt_got_back, rotate_half(x))
+
+
 @pytest.mark.parametrize("head_dim", [48, 100])
 def test_rotate_half_rejects_sub_tile_head_dim(head_dim, device, expect_error):
     """A head dim with implicit tile padding would be split at the padded midpoint (32 / 64)."""

@@ -17,25 +17,14 @@ void kernel_main() {
     uint32_t half_row_size = get_arg(args::half_row_size);
     uint32_t start_id = get_arg(args::start_id);
 
-    constexpr uint16_t scalar_value = get_arg(args::scalar_value);
-
     DataflowBuffer dfb_in_no_mul(dfb::in_no_mul);
     DataflowBuffer dfb_in_mul(dfb::in_mul);
-    DataflowBuffer dfb_in_scalar(dfb::in_scalar);
 
     // in_no_mul, in_mul are from same tensor, so same sizes
     const uint32_t tile_bytes = dfb_in_no_mul.get_tile_size();
 
     constexpr uint32_t onetile = 1;
     const auto s = TensorAccessor(tensor::src);
-
-    // Fill tile with zeros
-    dfb_in_scalar.reserve_back(onetile);
-    uint32_t l1_zeros_addr_in_scalar = dfb_in_scalar.get_write_ptr();
-    volatile tt_l1_ptr uint16_t* scalar_buffer =
-        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_zeros_addr_in_scalar);
-    scalar_buffer[0] = scalar_value;
-    dfb_in_scalar.push_back(onetile);
 
     uint32_t in_no_mul_curr_id = start_id;
     uint32_t in_mul_curr_id = start_id + half_row_size;
