@@ -15,6 +15,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/fabric/fabric.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>  // tt::tile_size
 #include <tt-metalium/utils/work_split.hpp>          // corerange_to_cores
@@ -29,10 +30,11 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"                       // linearized index / neighbor / fwd-bwd config
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
 #include "ttnn/operations/ccl/ccl_op_fusion.hpp"  // AllGatherFusedOpSignaler
-// the fused AG helper (the only Linear+fuse-capable all-gather):
+// Single-ring transport for axis gathers and meshes without disjoint cycles.
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_multi_core_with_workers_program_factory.hpp"
 
 #include "indexer_score_host_common.hpp"  // shared causal geometry / device index / persistent-cache args
+#include "ring_indexer_gather_plan.hpp"
 #include "ring_indexer_score_schedule.hpp"
 #include "kernels/indexer_ring_schedule.hpp"
 #include "kernels/indexer_score_cb.hpp"
@@ -42,6 +44,7 @@
 namespace ttnn::operations::experimental::indexer_score::program {
 
 namespace ag_rt = ttnn::ring_attention_all_gather_async_detail;
+namespace ag_sem = ttnn::experimental::prim::ring_attention_all_gather_async_dynamic;
 
 using tt::tt_metal::CBDescriptor;
 using tt::tt_metal::CBFormatDescriptor;
@@ -69,8 +72,8 @@ constexpr uint32_t kAllGatherWriterBackwardKernelIndex =
 // Block-cyclic caches are slab-major on every SP rank. A global valid prefix can end partway through a
 // global slab, whose valid row count differs by rank, so gather complete touched slabs. This is the smallest
 // uniform per-rank prefix that preserves the fixed-size ring protocol and contains every valid key. KEEP IN
-// SYNC with compute_gather_valid_Ht() in the AG metadata helper and the gathered_shard_tiles calculation in
-// reader_indexer_score.cpp; all three define the producer/consumer midpoint boundary.
+// SYNC with compute_gather_valid_Ht() in the AG metadata helper and ShardMajorWorkUnitSpan::gathered_shard_tiles()
+// in indexer_score_common.hpp. All three define the producer/consumer midpoint boundary.
 std::optional<uint32_t> gather_valid_height_tiles(const operation_attributes_t& args, const Tensor& k_local) {
     if (!args.kv_len.has_value() || !args.block_cyclic.has_value()) {
         return std::nullopt;
@@ -85,12 +88,52 @@ std::optional<uint32_t> gather_valid_height_tiles(const operation_attributes_t& 
     return std::min<uint32_t>(valid_local_rows, k_local.logical_shape()[2]) / tt::constants::TILE_HEIGHT;
 }
 
-// One device's fused program: indexer compute (banded schedule, DSA path) + co-scheduled ring_attention AG.
+uint32_t valid_gather_pages(const operation_attributes_t& args, const Tensor& local) {
+    const auto height = gather_valid_height_tiles(args, local);
+    return height ? *height * (local.logical_shape()[3] / tt::constants::TILE_WIDTH) : cache_slot_pages(local);
+}
+
+using PortPlacement = IndexerScoreProgramConfig::PortPlacement;
+
+bool use_row_ports(const operation_attributes_t& args) {
+    // Spread the ports along the Ethernet row for long contexts. A column keeps
+    // one Q multicast per group. Choose once per program, even for a short prefix.
+    return args.program_config.port_placement != PortPlacement::Column;
+}
+
+// A band stays on one cycle. Each chip's consumers can start the next pair of source ranks
+// as soon as that hop is complete, even though the cycles visit those ranks in different orders.
+std::optional<detail::BandPlan> plan_banded_gather(const operation_attributes_t& args, const tensor_args_t& tensors) {
+    const auto& fused = *args.fused_ring;
+    auto* device = tensors.q.device();
+    const auto grid = device->compute_with_storage_grid_size();
+    const auto groups = tensors.q.logical_shape()[2] / args.program_config.q_chunk_size;
+    // Two complete query groups must fit across a row with space for the two
+    // transposed columns. Other geometries use the regular column-reserved grid.
+    if (!fused.multi_ring_candidate() || !args.block_cyclic ||
+        args.block_cyclic->sp != fused.mesh_rows * fused.mesh_cols || args.key_stripe_split != 1 ||
+        args.key_compression_ratio != 1 || tensors.k.logical_shape()[0] != 1 || device->arch() != tt::ARCH::BLACKHOLE ||
+        groups < 4 || grid.y != 2 * groups || grid.x != grid.y + 2 ||
+        !ag_rt::uses_output_bank_owned_schedule({*tensors.k_local}, {tensors.k}, 2)) {
+        return std::nullopt;
+    }
+    const uint32_t width = tensors.k.logical_shape()[3] / tt::constants::TILE_WIDTH;
+    const uint32_t height = tensors.k_local->logical_shape()[2] / tt::constants::TILE_HEIGHT;
+    const uint32_t unit = k_chunk_tiles(args.program_config, height);
+    const uint32_t bands = units_in_group(unit, height) * fused.mesh_rows * fused.mesh_cols;
+    if (band_row_blocks(groups, bands, grid.x - 1, grid.y) != 2) {
+        return std::nullopt;
+    }
+    return detail::BandPlan::make(fused, *tensors.k_local, unit * width, use_row_ports(args));
+}
+
+// One device's fused program: indexer compute (banded schedule, DSA path) + co-scheduled all-gather.
 ProgramDescriptor build_ring_program_descriptor(
     const operation_attributes_t& args,
     const tensor_args_t& tensors,
     const Tensor& out,
-    const ttnn::MeshCoordinate& coord) {
+    const ttnn::MeshCoordinate& coord,
+    const detail::BandPlan* bands) {
     ProgramDescriptor desc;
 
     const auto& q = tensors.q;
@@ -133,31 +176,24 @@ ProgramDescriptor build_ring_program_descriptor(
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
         ttnn::get_compute_kernel_config_args(q.device()->arch(), args.compute_kernel_config);
 
-    // --- banded-product schedule (DSA: group_count = Sqt/QC), on a grid REDUCED to leave AG worker columns. ---
+    // Keep the logical banded-product schedule independent of worker placement.
+    // Reserving a logical column preserves all query groups. Removing a row can
+    // halve rows_for_groups() when the group count divides the physical height.
     const auto phys_grid = q.device()->compute_with_storage_grid_size();
-    // Keep ALL compute ROWS and reserve COLUMNS for the AG workers. rows_for_groups() picks the largest DIVISOR
-    // of the group count <= grid_y, so shaving even one row can halve the schedule (10 groups: grid_y 10->9 drops
-    // group_rows 10->5 -> 55 cores instead of 110). cols_for_bands() just distributes the bands over min(bands,
-    // compute_cols_x) columns (uneven remainder handled by band_list), so a reserved column costs exactly one
-    // column of compute -- no divisor cliff. The AG uses num_links*2 workers, so compute keeps
-    // grid_y*compute_cols_x cores.
     const uint32_t grid_y = phys_grid.y;  // full compute-grid height (all rows kept for compute)
     TT_FATAL(fused.num_links >= 1, "indexer_score fused: num_links must be >= 1 (got {})", fused.num_links);
     const uint32_t ag_worker_cores = fused.num_links * ag_rt::kRingDirectionCount;
     const uint32_t reserved_cols = (ag_worker_cores + grid_y - 1) / grid_y;  // columns needed to hold the workers
     TT_FATAL(phys_grid.x > reserved_cols, "indexer_score fused: grid too small to reserve {} AG cols", reserved_cols);
-    // Compute columns after reserving the AG worker column(s); NOTE this differs from the classic factory's
-    // grid_x (which is the FULL grid width) -- here the rightmost reserved_cols columns belong to the AG.
     const uint32_t compute_cols_x = phys_grid.x - reserved_cols;
-    const CoreCoord ccl_core_grid_offset{compute_cols_x, 0};  // AG workers start in the first reserved column
 
     const uint32_t ring_size = ring_size_for(args, q);  // shared with validate/signaler (same ring extent)
     TT_FATAL(ring_size <= 32, "indexer_score fused: Ring size {} exceeds the consumer gate capacity 32", ring_size);
-    const uint32_t sll_t = Tt / ring_size;  // physical tiles per SP shard in gathered K
+    const uint32_t sll_t = Tt / ring_size;          // physical tiles per SP shard in gathered K
     const uint32_t KC = k_chunk_tiles(cfg, sll_t);  // units never cross a shard
     // The two-marker protocol requires both ring directions to carry slices. Linear topologies and a two-chip
     // ring leave one direction with no targets, whose writer intentionally discards its local packet stream.
-    const bool partial_readiness_enabled = fused.topology == ttnn::ccl::Topology::Ring && ring_size > 2 &&
+    const bool partial_readiness_enabled = !bands && fused.topology == ttnn::ccl::Topology::Ring && ring_size > 2 &&
                                            ag_rt::uses_output_bank_owned_schedule({k_local}, {k}, /*dim=*/2);
     const uint32_t units_per_shard = units_in_group(KC, sll_t);
     const uint32_t work_unit_count = ring_size * units_per_shard;
@@ -178,18 +214,38 @@ ProgramDescriptor build_ring_program_descriptor(
     // shard boundary, so each has exactly one readiness dependency. RingIdSequencer already emits each wave in
     // the desired paired-direction order; preserve it directly rather than reconstructing and sorting it later.
     const auto rw = ring_schedule::ring_writes_for(ring_size, transport_rank, fused.topology);
-    auto shards_by_wave = ring_schedule::arrival_waves(ring_size, transport_rank, rw);
-    for (auto& wave : shards_by_wave) {
-        for (auto& shard : wave) {
-            shard = transport_to_tensor_rank(args, shard);
+    std::vector<uint32_t> shard_order;
+    if (bands) {
+        const auto& order = bands->chips[detail::BandPlan::index(coord)].arrivals;
+        shard_order.assign(order.begin(), order.end());
+    } else {
+        for (const auto& wave : ring_schedule::arrival_waves(ring_size, transport_rank, rw)) {
+            for (const auto shard : wave) {
+                shard_order.push_back(transport_to_tensor_rank(args, shard));
+            }
         }
     }
-    const CoreRange core_rect(CoreCoord{0, 0}, CoreCoord{cols_used - 1, rows_used - 1});
-    const CoreRangeSet core_ranges(core_rect);
 
-    std::vector<std::vector<CoreCoord>> phys(rows_used, std::vector<CoreCoord>(cols_used));
+    const bool folded = bands && use_row_ports(args);
+    const auto worker = [&](uint32_t col, uint32_t row) -> CoreCoord {
+        const auto [x, y] = indexer_ring_schedule::worker(folded, group_rows, col, row);
+        return {x, y};
+    };
+    CoreRangeSet core_ranges(CoreRange({0, 0}, {cols_used - 1, rows_used - 1}));
+    if (folded) {
+        TT_FATAL(
+            num_blocks == 2 && group_phases == 1 && cols_used == phys_grid.x - 1,
+            "Multi-ring scoring needs two complete query groups");
+        // Use every row below the ports, plus the two middle cores between the ports.
+        core_ranges = CoreRangeSet(std::vector<CoreRange>{
+            CoreRange({0, 1}, {phys_grid.x - 1, phys_grid.y - 1}),
+            CoreRange({group_rows, 0}, {phys_grid.x - group_rows - 1, 0})});
+    }
+    // The folded grid still uses the same Cartesian physical-axis lookup as the rectangular grid.
+    const uint32_t grid_cols = folded ? phys_grid.x : cols_used;
+    std::vector<std::vector<CoreCoord>> phys(rows_used, std::vector<CoreCoord>(grid_cols));
     for (uint32_t row = 0; row < rows_used; ++row) {
-        for (uint32_t col = 0; col < cols_used; ++col) {
+        for (uint32_t col = 0; col < grid_cols; ++col) {
             phys[row][col] = q.device()->worker_core_from_logical_core(CoreCoord{col, row});
         }
     }
@@ -316,7 +372,7 @@ ProgramDescriptor build_ring_program_descriptor(
     if (k_mcast_on) {
         for (uint32_t blk = 0; blk < num_blocks; ++blk) {
             for (uint32_t col = 0; col < cols_used; ++col) {
-                signal_cores.push_back(CoreCoord{col, blk * group_rows});
+                signal_cores.push_back(worker(col, blk * group_rows));
             }
         }
     } else {
@@ -335,7 +391,14 @@ ProgramDescriptor build_ring_program_descriptor(
     }
     const uint32_t fused_sem0 = push_sem(0);
     const uint32_t fused_sem1 = push_sem(0);
-    sdpa_sig.fused_op_receiver_signal_semaphores = {fused_sem0, fused_sem1};
+    if (bands) {
+        // Each worker reports arrivals independently. Reserve contiguous semaphore
+        // IDs so a reader only needs the base and its cycle/direction.
+        for (uint32_t i = 2; i < bands->worker_count(); ++i) {
+            push_sem(0);
+        }
+    }
+    sdpa_sig.fused_op_receiver_signal_semaphores = {fused_sem0, bands ? fused_sem0 : fused_sem1};
     sdpa_sig.num_fused_op_cores_to_signal = static_cast<uint32_t>(sdpa_sig.fused_op_receiver_cores_noc.size());
     sdpa_sig.initialized_fused_op = true;
 
@@ -394,6 +457,9 @@ ProgramDescriptor build_ring_program_descriptor(
     kernel_args.rank_mapping_mesh_rows = rank_mapping.mesh_rows;
     kernel_args.rank_mapping_mesh_cols = rank_mapping.mesh_cols;
     kernel_args.partial_readiness = partial_readiness_enabled;
+    kernel_args.band_rings = bands ? bands->rings : 1u;
+    kernel_args.band_links = bands ? bands->links_per_direction : 0u;
+    kernel_args.folded_grid = folded;
     kernel_args.metadata_mode = has_meta;
     kernel_args.meta_rt_base = indexer_common::reader::ChunkMetadata;
     if (has_meta) {
@@ -435,6 +501,17 @@ ProgramDescriptor build_ring_program_descriptor(
     writer_kernel.core_ranges = core_ranges;
     writer_kernel.compile_time_args = writer_ct;
     writer_kernel.config = WriterConfigDescriptor{};
+    if (bands) {
+        // Each scorer selects a pair of opposite NoCs from its physical position.
+        using tt::tt_metal::DataMovementConfigDescriptor;
+        using tt::tt_metal::DataMovementProcessor;
+        using tt::tt_metal::NOC;
+        using tt::tt_metal::NOC_MODE;
+        reader_kernel.config = DataMovementConfigDescriptor{
+            .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_0, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
+        writer_kernel.config = DataMovementConfigDescriptor{
+            .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_1, .noc_mode = NOC_MODE::DM_DYNAMIC_NOC};
+    }
 
     KernelDescriptor compute_kernel{};
     compute_kernel.kernel_source = kdir + "compute_indexer_score.cpp";
@@ -472,19 +549,12 @@ ProgramDescriptor build_ring_program_descriptor(
     sdpa_sig.push_ring_sdpa_fused_op_rt_args(fused_rt);
     TT_FATAL(fused_rt.size() == indexer_rt::reader::FusedRingWidth, "indexer_score fused ring argument layout drifted");
 
-    // Share the rank-mapped arrival order across cores; kernels derive each lane
-    // from its core identity and reconstruct the KC-unit sequence.
-    std::vector<uint32_t> shard_order;
-    for (const auto& wave : shards_by_wave) {
-        shard_order.insert(shard_order.end(), wave.begin(), wave.end());
-    }
-
     for (uint32_t row = 0; row < rows_used; ++row) {
         for (uint32_t col = 0; col < cols_used; ++col) {
             // One identity per core; all schedule geometry is invariant within this program.
             KernelDescriptor::RTArgList runtime;
             runtime.push_back(row * cols_used + col);
-            const CoreCoord core{col, row};
+            const auto core = worker(col, row);
             reader_kernel.emplace_runtime_args(core, runtime);
             compute_kernel.emplace_runtime_args(core, runtime);
             writer_kernel.emplace_runtime_args(core, runtime);
@@ -558,6 +628,18 @@ ProgramDescriptor build_ring_program_descriptor(
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
     desc.kernels.push_back(std::move(compute_kernel));
+    if (bands) {
+        bands->append(
+            desc,
+            args,
+            tensors,
+            coord,
+            valid_gather_pages(args, k_local),
+            kdir,
+            fused_sem0,
+            sdpa_sig.fused_op_receiver_cores_noc);
+        return desc;
+    }
 
     // Producer-side signaler copies the consumer's receiver cores + signal semaphores.
     std::optional<ttnn::experimental::ccl::AllGatherFusedOpSignaler> ag_sig =
@@ -606,6 +688,7 @@ ProgramDescriptor build_ring_program_descriptor(
 
     std::vector<Tensor> ag_in = {k_local};
     std::vector<Tensor> ag_out = {k};
+    const CoreCoord ccl_core_grid_offset{compute_cols_x, 0};
     // The gather concatenates the SP shards along the seq axis (dim 2); the reader's block-cyclic permutation
     // assumes this, so it is a fixed constant, not a configurable knob.
     constexpr int32_t ag_seq_concat_dim = 2;
@@ -729,16 +812,15 @@ std::vector<ttnn::PerDeviceRuntimeArgsWords> RingIndexerScoreDsaProgramFactory::
 }
 
 tt::tt_metal::WorkloadDescriptor RingIndexerScoreDsaProgramFactory::create_workload_descriptor(
-    const operation_attributes_t& unresolved_args,
+    const detail::DescriptorArgs& args,
     const tensor_args_t& tensors,
     tensor_return_value_t& out,
     const ttnn::MeshCoordinateRangeSet& tensor_coords) {
-    const auto args = CMAKE_UNIQUE_NAMESPACE::resolve_full_mesh_route(unresolved_args, tensors.q);
     tt::tt_metal::WorkloadDescriptor wd;
     const auto coords = tensor_coords.coords();
     wd.programs.reserve(coords.size());
     for (const auto& coord : coords) {
-        auto desc = CMAKE_UNIQUE_NAMESPACE::build_ring_program_descriptor(args, tensors, out, coord);
+        auto desc = CMAKE_UNIQUE_NAMESPACE::build_ring_program_descriptor(args.op, tensors, out, coord, args.bands);
         wd.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
     }
     return wd;
@@ -753,10 +835,19 @@ RingIndexerScoreDsaMeshWorkloadFactory::create_mesh_workload(
     using namespace CMAKE_UNIQUE_NAMESPACE;
     // Program-cache miss: prove the full-mesh route once; create_workload_descriptor then sees it resolved.
     const auto args = resolve_full_mesh_route(unresolved_args, tensors.q);
+    const auto bands = plan_banded_gather(args, tensors);
+    TT_FATAL(
+        bands || args.program_config.port_placement == PortPlacement::Auto,
+        "Explicit port placement requires a supported 4x4 multi-ring gather with semaphore coverage on the selected "
+        "workers");
     // override_runtime_arguments sets the per-device words of a merged range with SetRuntimeArgsPerDevice, so this
     // factory takes the merged programs.
-    auto descriptor_cached =
-        descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensors, out, ttnn::MergePerDevicePrograms{});
+    auto descriptor_cached = descriptor_adapter_t::create_mesh_workload(
+        detail::DescriptorArgs{args, bands ? &*bands : nullptr},
+        tensor_coords,
+        tensors,
+        out,
+        ttnn::MergePerDevicePrograms{});
     std::unordered_map<ttnn::MeshCoordinateRange, shared_variables_t> shared_variables;
     constexpr std::array kernel_indices{
         kAllGatherReaderForwardKernelIndex,
@@ -766,12 +857,22 @@ RingIndexerScoreDsaMeshWorkloadFactory::create_mesh_workload(
     for (auto& [range, program] : descriptor_cached.workload.get_programs()) {
         auto& shared = shared_variables[range];
         shared.descriptor = std::move(descriptor_cached.shared_variables.at(range));
+        // Repeated input buffers leave the descriptor without any address bindings. Never cache
+        // such a program: the next call could write to the warm-up output or read its user slot.
+        TT_FATAL(
+            shared.descriptor.unpatchable_buffer_addresses.empty(),
+            "ring_indexer_score_dsa: use distinct input buffers when creating the program, including for slot, "
+            "chunk start and valid end metadata");
         for (const auto& coord : range) {
             shared.device_indices.push_back(transport_to_tensor_rank(args, transport_rank_for(args, coord, tensors.q)));
             shared.tp_indices.push_back(
                 (args.tp_axis().has_value() && tensors.q.device_storage().get_coords().size() > 1)
                     ? ttnn::ccl::get_linearized_index_from_physical_coord(tensors.q, coord, args.tp_axis())
                     : 0u);
+        }
+        if (bands) {
+            shared.multi_ring = true;
+            continue;
         }
         for (size_t index = 0; index < kernel_indices.size(); ++index) {
             auto& plan = shared.ag_plans[index];
@@ -788,6 +889,15 @@ RingIndexerScoreDsaMeshWorkloadFactory::create_mesh_workload(
                 !plan.active_cores.empty(),
                 "indexer_score fused AG kernel {} has no runtime arguments",
                 plan.kernel_idx);
+            if (args.fused_ring->multi_ring_candidate()) {
+                const bool forward = plan.kernel_idx == kAllGatherReaderForwardKernelIndex ||
+                                     plan.kernel_idx == kAllGatherWriterForwardKernelIndex;
+                const auto sem = forward ? ag_sem::kForwardSemaphoreIdx : ag_sem::kBackwardSemaphoreIdx;
+                TT_FATAL(
+                    args.fused_ring->semaphore_covers(sem, CoreRangeSet(plan.active_cores)),
+                    "indexer_score semaphore {} must cover gather workers",
+                    sem);
+            }
         }
     }
     return {std::move(descriptor_cached.workload), std::move(shared_variables)};
@@ -851,9 +961,11 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
         .num_layers = args.index_cache_num_layers,
         .layer_index = args.index_cache_layer_idx,
         .block_max_from_tiles = tt::div_up(args.block_max_from_length, tt::constants::TILE_WIDTH),
-        .backward_semaphore = static_cast<uint32_t>(semaphores[0].address()),
-        .forward_semaphore = static_cast<uint32_t>(semaphores[1].address())};
-    auto& previous_controls = cached.shared_variables.begin()->second.scalar_controls;
+        .backward_semaphore = static_cast<uint32_t>(semaphores[ag_sem::kBackwardSemaphoreIdx].address()),
+        .forward_semaphore = static_cast<uint32_t>(semaphores[ag_sem::kForwardSemaphoreIdx].address())};
+    auto& first = cached.shared_variables.begin()->second;
+    const bool banded = first.multi_ring;
+    auto& previous_controls = first.scalar_controls;
     if (previous_controls == scalar_controls) {
         return;
     }
@@ -890,13 +1002,13 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
         update_metadata && has_slot_metadata ? tensors.cache_batch_idx_tensor->mesh_buffer().address() : 0u;
     const uint32_t ag_meta_base = ag_rt::reader_metadata_base(/*num_inputs=*/1);
     std::array<ttsl::SmallVector<std::pair<uint32_t, uint32_t>, 3>, 4> ag_updates;
-    if (update_semaphores) {
+    if (update_semaphores && !banded) {
         ag_updates[0].emplace_back(ag_rt::kReaderReadySemaphoreFieldOffset, scalar_controls.forward_semaphore);
         ag_updates[1].emplace_back(ag_rt::kReaderReadySemaphoreFieldOffset, scalar_controls.backward_semaphore);
         ag_updates[2].emplace_back(ag_rt::kWriterReadySemaphoreFieldOffset, scalar_controls.forward_semaphore);
         ag_updates[3].emplace_back(ag_rt::kWriterReadySemaphoreFieldOffset, scalar_controls.backward_semaphore);
     }
-    if (update_extent) {
+    if (update_extent && !banded) {
         const auto& shape = k_local.padded_shape();
         const uint32_t Ht = shape[2] / tt::constants::TILE_HEIGHT;
         const uint32_t Wt = shape[3] / tt::constants::TILE_WIDTH;
@@ -1013,7 +1125,25 @@ void RingIndexerScoreDsaMeshWorkloadFactory::override_runtime_arguments(
             writer_common.at(common::writer::BlockMaxFrom) = scalar_controls.block_max_from_tiles;
         }
 
-        // Semaphore rotation need not rewrite the unchanged extent or consumer geometry.
+        // The multi-ring ports share the same common argument layout on every chip.
+        if (banded) {
+            namespace gather = indexer_common::gather;
+            auto& reader = GetCommonRuntimeArgs(program, kFirstAllGatherKernelIndex);
+            auto& sender = GetCommonRuntimeArgs(program, kFirstAllGatherKernelIndex + 1);
+            if (update_semaphores) {
+                reader[gather::Arrived] = sender[gather::Arrived] = scalar_controls.forward_semaphore;
+                sender[gather::Started] = scalar_controls.backward_semaphore;
+            }
+            if (update_extent) {
+                reader[gather::ValidPages] = sender[gather::ValidPages] = valid_gather_pages(args, k_local);
+                reader[gather::LocalOffset] = k_local_batch_page_offset;
+            }
+            if (update_metadata) {
+                reader[gather::Layers] = scalar_controls.num_layers;
+                reader[gather::Layer] = scalar_controls.layer_index;
+            }
+            continue;
+        }
         for (size_t i = 0; i < ag_updates.size(); ++i) {
             patch_fields(i, ag_updates[i]);
         }

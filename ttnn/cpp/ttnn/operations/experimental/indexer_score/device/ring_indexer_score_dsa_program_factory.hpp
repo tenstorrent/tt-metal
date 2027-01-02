@@ -18,17 +18,17 @@
 
 namespace ttnn::operations::experimental::indexer_score::program {
 
-// Ring-fused indexer_score factory (descriptor model). Selected only when operation_attributes.fused_ring is
-// set; the classic IndexerScoreProgramFactory stays byte-identical for all unfused usage. Mirrors
-// RingJointSDPAMeshWorkloadFactory: one ProgramDescriptor per coordinate co-scheduling the indexer compute +
-// the ring_attention all-gather (the only Linear+fuse-capable AG) into ONE program, with a producer->consumer
-// semaphore handshake. The reader gates each K band on ONLY the SP shards that band's tiles land in (fine-
-// grained per-band overlap; NOT a coarse whole-gather barrier), so already-arrived shards score while farther
-// slabs are still in flight. DSA-only (relu, num_groups == 1, no block-pool): the fused path serves the
-// lightning indexer's all-gather-then-score flow.
+// One program per coordinate co-schedules indexer compute and the all-gather.
+// The optional multi-ring route is planned once for the mesh on a cache miss.
 namespace detail {
+struct BandPlan;
+struct DescriptorArgs {
+    const indexer_score::operation_attributes_t& op;
+    const BandPlan* bands = nullptr;
+};
+
 struct RingIndexerScoreDsaDescriptorAdapterOperation {
-    using operation_attributes_t = indexer_score::operation_attributes_t;
+    using operation_attributes_t = DescriptorArgs;
     using tensor_args_t = indexer_score::tensor_args_t;
     using spec_return_value_t = indexer_score::spec_return_value_t;
     using tensor_return_value_t = indexer_score::tensor_return_value_t;
@@ -46,7 +46,7 @@ struct RingIndexerScoreDsaProgramFactory {
     static constexpr bool pad_per_device_runtime_args = true;
     static std::vector<ttnn::PerDeviceRuntimeArgsWords> per_device_runtime_args_words();
     static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
-        const operation_attributes_t& args,
+        const detail::DescriptorArgs& args,
         const tensor_args_t& tensors,
         tensor_return_value_t& out,
         const ttnn::MeshCoordinateRangeSet& tensor_coords);
@@ -76,6 +76,7 @@ struct RingIndexerScoreDsaMeshWorkloadFactory {
     struct shared_variables_t {
         typename descriptor_adapter_t::shared_variables_t descriptor;
         std::array<AgArgumentPlan, 4> ag_plans;
+        bool multi_ring = false;
         // Per coordinate of the program's range, in its iteration order.
         std::vector<uint32_t> device_indices;
         std::vector<uint32_t> tp_indices;

@@ -12,6 +12,10 @@ SP rings and measures one such post-TP lane per chip. The 55K and 512K
 key-cache lengths cover the normal production prefix and the long-context
 transport/score regime.
 
+For a single Galaxy 4x4 prefill stage, run this file with -k 4x4 through
+models/demos/deepseek_v3_d_p/tests/run_4x4_stage_tests.sh --half top --
+or models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh.
+
 Run (requires an IOMMU-enabled Blackhole runner):
     scripts/run_safe_pytest.sh \\
         tests/ttnn/nightly/unit_tests/operations/experimental/indexer_score/test_ring_indexer_score_dsa_perf.py -s
@@ -19,22 +23,34 @@ Run (requires an IOMMU-enabled Blackhole runner):
 
 import math
 import statistics
+from functools import partial
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.measure.trace import TracedStep
 from tt_py_test_utils_common.utility_functions import run_for_blackhole, skip_with_llk_assert, skip_with_watcher
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.tt.mla.mla_config import get_indexer_key_chunk
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache
-from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import to_device
+from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    STAGE_QUERIES,
+    STAGE_ROWS,
+    _replicated_u32,
+    check_replay,
+    ring_ccl,
+    ring_stage_params,
+    update_metadata,
+    stage_score_options,
+)
 from tests.ttnn.profiling.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     _global_inputs,
     _to_slab,
     glx_config,
+    to_device,
 )
 
 # 55 Ki tokens is the GLM chunked-prefill width (50 Ki history + 5 Ki chunk).
@@ -55,9 +71,9 @@ GLM53_INDEX_CACHE_SLOTS = sum(indexer_type == "full" for indexer_type in GLM53Co
 GLM53_INDEX_CACHE_SLOT = GLM53_INDEX_CACHE_SLOTS - 1
 
 RING_PERF_CASES = (
-    pytest.param(GLM53_KV_55K, "scalar", id="scalar-55k"),
-    pytest.param(GLM53_KV_512K, "scalar", id="scalar-512k"),
-    pytest.param(GLM53_KV_512K, "metadata", id="metadata-512k"),
+    (GLM53_KV_55K, "scalar", "scalar-55k"),
+    (GLM53_KV_512K, "scalar", "scalar-512k"),
+    (GLM53_KV_512K, "metadata", "metadata-512k"),
 )
 GLM53_K_CHUNK = get_indexer_key_chunk(GLM53_INDEX_HEADS)
 
@@ -107,32 +123,34 @@ _BH_CLOCK_GHZ = 1.35
 _LOFI_MUL_ADDS_PER_CYCLE_PER_CORE = 4096
 
 
-def _make_ccl_context(mesh_device):
-    """Create the two ring-direction semaphores on the mesh's worker sub-device."""
-    grid = mesh_device.compute_with_storage_grid_size()
-    worker_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-    worker_subdevice_id = ttnn.SubDeviceId(0)
-    manager = mesh_device.create_sub_device_manager([ttnn.SubDevice([worker_cores])], 0)
-    mesh_device.load_sub_device_manager(manager)
-    mesh_device.set_sub_device_stall_group([worker_subdevice_id])
-    semaphores = [ttnn.create_global_semaphore(mesh_device, worker_cores, 0) for _ in range(2)]
-    return semaphores, worker_subdevice_id
-
-
-def _clear_ccl_context(mesh_device):
-    mesh_device.reset_sub_device_stall_group()
-    mesh_device.clear_loaded_sub_device_manager()
-
-
-def _ring_indexer_duration_ns(programs):
+def _ring_indexer_duration_ns(programs, *, multi_ring=False):
     """Return the critical path of the one fused program, identified by its defining kernels."""
     fused = [
-        info["duration_ns"]
+        info
         for info in programs.values()
         if any("/experimental/indexer_score/" in source.replace("\\", "/") for source in info["kernel_sources"])
     ]
     assert len(fused) == 1, f"expected one fused ring-indexer program, found {len(fused)} in {list(programs)}"
-    return fused[0]
+    if multi_ring:
+        # A fallback to one ring can still pass a compute-bound latency threshold.
+        sources = {s.replace("\\", "/").rsplit("/", 1)[-1] for s in fused[0]["kernel_sources"]}
+        assert {
+            "ring_indexer_gather_sender.cpp",
+            "ring_indexer_gather_reader.cpp",
+            "compute_indexer_score.cpp",
+        } <= sources
+    return fused[0]["duration_ns"]
+
+
+def _profile_warm_trace(trace, *, multi_ring):
+    # One warm-up and one window per timed replay. Replays share a runtime ID, so the profiler
+    # would merge several samples in one window into a maximum. Short bands need more samples.
+    replay = partial(trace.replay, sync=False)
+    durations = []
+    for _ in range(1 + (9 if multi_ring else RING_INDEXER_PERF_REPLAYS)):
+        _, programs = profile_realtime_program_merged(trace.mesh_device, replay, record_timeout_seconds=30.0)
+        durations.append(_ring_indexer_duration_ns(programs, multi_ring=multi_ring))
+    return statistics.median(durations[1:])
 
 
 def _largest_divisor_leq(value, cap):
@@ -197,33 +215,10 @@ def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, expect_erro
     q_host, k_host, w_host = _global_inputs(heads, chunk, cache_width, seed=42)
     slab_k_host = _to_slab(k_host, sp, chunk)
     shard = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(2, None))
-    q_dev = ttnn.from_torch(q_host, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard)
-    w_dev = ttnn.from_torch(w_host, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard)
-    k_local = ttnn.from_torch(
-        slab_k_host, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard
-    )
-    k_gathered = ttnn.from_torch(
-        torch.zeros_like(k_host),
-        device=mesh_device,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat16,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    q_dev, w_dev, k_local = (to_device(t, mesh_device, mesh_mapper=shard) for t in (q_host, w_host, slab_k_host))
+    k_gathered = to_device(torch.zeros_like(k_host), mesh_device, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device))
 
-    def make_metadata(value, *, on_device):
-        kwargs = {
-            "dtype": ttnn.uint32,
-            "layout": ttnn.ROW_MAJOR_LAYOUT,
-            "mesh_mapper": ttnn.ReplicateTensorToMesh(mesh_device),
-        }
-        if on_device:
-            kwargs.update(device=mesh_device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        return ttnn.from_torch(torch.tensor([[[[value]]]], dtype=torch.int64), **kwargs)
-
-    semaphores, subdevice_id = _make_ccl_context(mesh_device)
-    trace_id = None
-    trace_capture_ended = False
-    try:
+    with ring_ccl(mesh_device) as (semaphores, subdevice_id):
 
         def run_once(*, chunk_start=None, metadata=None):
             return ttnn.experimental.ring_indexer_score_dsa(
@@ -243,208 +238,186 @@ def test_ring_indexer_score_dsa_metadata_trace_full_box(mesh_device, expect_erro
                 program_config=glx_config(heads),
             )
 
-        validation_metadata = make_metadata(chunk_starts[0], on_device=True)
+        metadata = _replicated_u32(mesh_device, chunk_starts[0])
         with expect_error(RuntimeError, "chunk_start_idx and chunk_start_idx_tensor are mutually exclusive"):
-            run_once(chunk_start=chunk_starts[0], metadata=validation_metadata)
+            run_once(chunk_start=chunk_starts[0], metadata=metadata)
 
         references = {}
-        for chunk_start in chunk_starts:
-            output = run_once(chunk_start=chunk_start)
+        for start in chunk_starts:
+            output = run_once(chunk_start=start)
             ttnn.synchronize_device(mesh_device, sub_device_ids=[subdevice_id])
-            references[chunk_start] = ttnn.to_torch(output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
+            actual = ttnn.to_torch(output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
+            references[start] = actual[..., : min(start + chunk, cache_width)]
+            ttnn.deallocate(output)
 
-        metadata = make_metadata(chunk_starts[0], on_device=True)
-        host_metadata = {value: make_metadata(value, on_device=False) for value in chunk_starts}
-        run_once(metadata=metadata)
-        ttnn.synchronize_device(mesh_device, sub_device_ids=[subdevice_id])
+        with TracedStep(mesh_device, partial(run_once, metadata=metadata)) as trace:
+            trace.capture()
+            for start in chunk_starts + chunk_starts[::-1]:
+                check_replay(trace, references[start], (metadata, start))
 
-        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        traced_output = run_once(metadata=metadata)
-        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-        trace_capture_ended = True
-        for chunk_start in chunk_starts + chunk_starts[::-1]:
-            ttnn.copy_host_to_device_tensor(host_metadata[chunk_start], metadata)
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=True)
-            actual = ttnn.to_torch(traced_output, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=2))
-            valid_width = min(chunk_start + chunk, cache_width)
-            assert torch.equal(actual[..., :valid_width], references[chunk_start][..., :valid_width])
-    finally:
-        if trace_id is not None:
-            try:
-                if not trace_capture_ended:
-                    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-            finally:
-                ttnn.release_trace(mesh_device, trace_id)
-        _clear_ccl_context(mesh_device)
+
+# Full-mesh prefill, 2,560 tokens per chunk. Upper bounds on the median
+# fused-program time, in microseconds. Lengths exclude the incoming chunk.
+# Include half a band, one, two and three full bands per chip. Each replay
+# uses its own profiler window, including at short lengths. Both fabrics
+# must meet the same ceiling for each query shape.
+_STAGE_PRIOR_TOKENS = (0, 2_560, 7_680, 12_800, 61_440, 158_720, 512_000, 1_044_480)
+_STAGE_LIMITS_US = {
+    8: (74, 82, 86, 92, 195, 415, 1220, 2460),
+    32: (85, 92, 96, 126, 240, 480, 1510, 3020),
+}
+
+
+def _check_axis_utilization(mesh, kv_len, source, duration_ns):
+    sp, tp = mesh.shape
+    start = kv_len - sp * GLM53_Q_PER_CHIP
+    ideal_cycles = _ring_indexer_ideal_compute_cycles(mesh, kv_len, start)
+    utilization = ideal_cycles / (duration_ns * _BH_CLOCK_GHZ) * 100
+    expected = RING_INDEXER_EXPECTED_FPU_UTIL[sp, kv_len]
+    logger.info(
+        "ring_indexer_score_dsa perf: mesh={} bounds={} kv_len={} duration={:.3f} ms, fpu_util={:.2f}% (expected {:.2f}%)",
+        (sp, tp),
+        source,
+        kv_len,
+        duration_ns / 1e6,
+        utilization,
+        expected,
+    )
+    lower = expected * (1 - RING_INDEXER_PERF_MARGIN)
+    upper = expected * (1 + RING_INDEXER_PERF_MARGIN)
+    assert lower <= utilization <= upper, (sp, kv_len, source, utilization, lower, upper)
+
+
+def _axis_sweep(mesh, kv_len, source):
+    """One GLM TP lane on the complete physical SP ring. Use its last indexer cache slot."""
+    start = kv_len - mesh.get_num_devices() * GLM53_Q_PER_CHIP
+    bounds = (
+        dict(chunk_start_idx=start, kv_len=kv_len)
+        if source == "scalar"
+        else dict(chunk_start_idx_tensor=_replicated_u32(mesh, start))
+    )
+    options = dict(
+        cluster_axis=0,
+        topology=ttnn.Topology.Ring,
+        cache_batch_idx=GLM53_INDEX_CACHE_SLOT,
+        block_cyclic_sp_axis=0,
+        block_cyclic_chunk_local=GLM53_Q_PER_CHIP,
+        program_config=_ring_perf_config(),
+        **bounds,
+    )
+    yield options, ((start, None),)
+
+
+def _stage_sweeps(mesh, capacity, heads):
+    """Each placement reuses a single captured program as the prefix grows."""
+    options = stage_score_options(mesh, capacity)
+    options.update(
+        full_mesh_outer_axis=0,
+        cache_batch_idx_tensor=_replicated_u32(mesh, 0),
+        chunk_start_idx_tensor=_replicated_u32(mesh, 0),
+        valid_end_tensor=_replicated_u32(mesh, STAGE_ROWS * mesh.get_num_devices()),
+        block_max_from_length=176_640,
+    )
+    placement = ttnn.IndexerScoreProgramConfig.PortPlacement
+    cases = tuple(zip(_STAGE_PRIOR_TOKENS, _STAGE_LIMITS_US[heads], strict=True))
+    yield options, cases
+    short = [(pos, limit) for pos, limit in cases if pos <= 61_440]
+    options["program_config"].port_placement = placement.COLUMN
+    yield options, short
+    options["program_config"].port_placement = placement.AUTO
+    options.update(block_max_output=None, block_max_from_length=0)
+    yield options, short
 
 
 @run_for_blackhole("ring_indexer_score_dsa perf requires Blackhole fabric")
-@pytest.mark.requires_host_iommu
-@skip_with_llk_assert("No need to verify LLK asserts for performance tests.")
-@skip_with_watcher("Watcher perturbs kernel timing; perf checks are not meaningful with it enabled.")
-@pytest.mark.parametrize("mesh_device", RING_PERF_MESHES, ids=RING_PERF_MESH_IDS, indirect=True)
-@pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_DEVICE_PARAMS], indirect=True)
-@pytest.mark.parametrize("kv_len,bounds_source", RING_PERF_CASES)
-@pytest.mark.timeout(0)
-def test_ring_indexer_score_dsa_perf(mesh_device, kv_len, bounds_source):
-    """Profile the median warm fused ring score at a 55K or 512K KV prefix.
-
-    The realtime profiler's fused-program critical path is converted to FPU
-    utilization using a test-local mirror of the op's fusion-aware
-    ideal-compute-cycle model. Each physical box has its own expected
-    utilization and a +/-2% relative CI band, matching the existing
-    single-chip indexer perf gate.
-    """
+@skip_with_llk_assert("LLK asserts perturb performance")
+@skip_with_watcher("Watcher perturbs performance")
+@pytest.mark.parametrize(
+    "mesh_device,device_params,kv_len,bounds_source",
+    [
+        pytest.param(
+            mesh,
+            _FABRIC_2D_TORUS_DEVICE_PARAMS,
+            length,
+            source,
+            id=f"{case}-{box}",
+            marks=(pytest.mark.requires_host_iommu, pytest.mark.timeout(0)),
+        )
+        for mesh, box in zip(RING_PERF_MESHES, RING_PERF_MESH_IDS, strict=True)
+        for length, source, case in RING_PERF_CASES
+    ]
+    + ring_stage_params(None, "metadata"),
+    indirect=["mesh_device", "device_params"],
+)
+def test_ring_indexer_score_dsa_perf(mesh_device, device_params, kv_len, bounds_source):
+    """Gate warm fused-program time on 4×4 stages and FPU utilization on 4×1 and 8×1 rings."""
     require_realtime_profiler("ring_indexer_score_dsa perf checks")
+    mesh = mesh_device
+    shape = tuple(mesh.shape)
+    fabric = device_params["fabric_config"]
+    assert ttnn.get_fabric_config(mesh) == fabric
+    stage = shape == (4, 4)
+    if stage:
+        capacity, layers, queries = 1_064_960, 1, STAGE_QUERIES
+        rows, mapper = STAGE_ROWS, ttnn.ReplicateTensorToMesh(mesh)
+    else:
+        assert shape in RING_PERF_MESHES and ttnn.get_num_devices() == mesh.get_num_devices()
+        assert kv_len % 32 == 0 and GLM53_Q_PER_SP_RANK == GLM53_Q_PER_CHIP * GLM53_TP
+        capacity, layers = GLM53_K_CACHE_CAPACITY, GLM53_INDEX_CACHE_SLOTS
+        queries = ((GLM53_INDEX_HEADS, ttnn.bfloat8_b),)
+        rows = shape[0] * GLM53_Q_PER_CHIP
+        mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=shape, dims=(2, None))
 
-    sp, tp = mesh_device.shape
-    assert (sp, tp) in RING_PERF_MESHES
-    assert ttnn.get_num_devices() == sp * tp, "perf proxy must use the complete physical box"
-    assert ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_2D_TORUS_XY
-    assert kv_len % 32 == 0
-    assert GLM53_Q_PER_SP_RANK == GLM53_Q_PER_CHIP * GLM53_TP
-
-    # Match the GLM-5.3 fused-op inputs: 128-d BFP8 Q/K, BF16 gates, 32
-    # resident index heads, and 160 post-TP query rows per physical chip. A
-    # TP-free box runs one TP lane on every SP rank. The physical proxy has no
-    # TP axis, so its cache uses the corresponding 160-row lane slab; the
-    # production 640-row SP slab needs its real TP=4 mesh axis for the op's
-    # exact 2-D block-cyclic geometry.
-    q_rows = sp * GLM53_Q_PER_CHIP
-    chunk_start = kv_len - q_rows
-    q_host = torch.randn((1, GLM53_INDEX_HEADS, q_rows, GLM53_INDEX_DIM), dtype=torch.bfloat16)
-    w_host = torch.randn((1, 1, q_rows, GLM53_INDEX_HEADS), dtype=torch.bfloat16)
-
-    sp_shard = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(sp, tp), dims=(2, None))
-    q_dev = ttnn.from_torch(
-        q_host, device=mesh_device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat8_b, mesh_mapper=sp_shard
-    )
-    w_dev = to_device(w_host, mesh_device, mesh_mapper=sp_shard)
-    # The production GLM-5.3 cache is 1 Mi tokens wide, ND-sharded in DRAM,
-    # and has one slot per full indexer layer. The fused program is compiled
-    # from this *capacity* (not kv_len): kv_len bounds the populated prefix,
-    # but leaves the capacity-sized K-band schedule intact. Selecting slot 20
-    # matches the final full GLM-5.3 indexer layer.
+    # Capacity determines the compiled band schedule. Only the valid prefix changes during replay.
+    dim = GLM53_INDEX_DIM
     k_local = init_kvpe_cache(
-        kvpe_cache_head_dim=GLM53_INDEX_DIM,
-        mesh_device=mesh_device,
-        seq_len=GLM53_K_CACHE_CAPACITY,
-        mesh_shape=(sp, tp),
-        sp_axis=0,
-        num_kvpe_cache_layers=GLM53_INDEX_CACHE_SLOTS,
-        num_users=1,
-        dtype=ttnn.bfloat8_b,
+        dim, mesh, capacity, shape, sp_axis=0, tp_axis=1 if stage else None, num_kvpe_cache_layers=layers
     )
-    # The all-gather output is persistent and full-width on every rank.  It is
-    # zero-seeded because only shape/route/device timing matters here.
-    k_gathered = ttnn.from_torch(
-        torch.zeros((1, 1, GLM53_K_CACHE_CAPACITY, GLM53_INDEX_DIM), dtype=torch.bfloat16),
-        device=mesh_device,
-        layout=ttnn.TILE_LAYOUT,
-        dtype=ttnn.bfloat8_b,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
-    chunk_start_metadata = ttnn.from_torch(
-        torch.tensor([[[[chunk_start]]]], dtype=torch.int64),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
-
-    semaphores, subdevice_id = _make_ccl_context(mesh_device)
-    trace_id = None
-    trace_capture_ended = False
-    trace_out = None
-    try:
-
-        def run_once():
-            bounds_kwargs = (
-                {"chunk_start_idx": chunk_start, "kv_len": kv_len}
-                if bounds_source == "scalar"
-                else {"chunk_start_idx_tensor": chunk_start_metadata}
-            )
-            return ttnn.experimental.ring_indexer_score_dsa(
-                q_dev,
-                k_gathered,
-                w_dev,
-                k_local,
-                semaphores,
-                cluster_axis=0,
-                topology=ttnn.Topology.Ring,
-                num_links=2,
-                ag_sub_device_id=subdevice_id,
-                cache_batch_idx=GLM53_INDEX_CACHE_SLOT,
-                block_cyclic_sp_axis=0,
-                block_cyclic_chunk_local=GLM53_Q_PER_CHIP,
-                program_config=_ring_perf_config(),
-                **bounds_kwargs,
-            )
-
-        # Compile/cache warm-up is deliberately outside the profiler window.
-        warmup = run_once()
-        ttnn.synchronize_device(mesh_device, sub_device_ids=[subdevice_id])
-        ttnn.deallocate(warmup)
-
-        trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        trace_out = run_once()
-        ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-        trace_capture_ended = True
-        ttnn.synchronize_device(mesh_device, sub_device_ids=[subdevice_id])
-
-        def replay_once():
-            ttnn.execute_trace(mesh_device, trace_id, cq_id=0, blocking=False)
-
-        # Profile and discard the warm replay. Realtime-profiler records arrive asynchronously, so an
-        # unprofiled warm replay can otherwise leak into the measured callback below. Trace replays reuse
-        # their runtime ID, causing the merge helper to take the slower of the stale and measured records.
-        _, warm_programs = profile_realtime_program_merged(mesh_device, replay_once, record_timeout_seconds=30.0)
-        _ring_indexer_duration_ns(warm_programs)
-
-        # Use separate profiler windows because captured trace replays share a runtime ID and would be merged
-        # into one maximum if queued in a single window.
-        measured_durations_ns = []
-        for _ in range(RING_INDEXER_PERF_REPLAYS):
-            _, programs = profile_realtime_program_merged(mesh_device, replay_once, record_timeout_seconds=30.0)
-            measured_durations_ns.append(_ring_indexer_duration_ns(programs))
-        duration_ns = statistics.median(measured_durations_ns)
-        ideal_compute_cycles = _ring_indexer_ideal_compute_cycles(mesh_device, kv_len, chunk_start)
-        fpu_utilization = ideal_compute_cycles / (duration_ns * _BH_CLOCK_GHZ) * 100
-        expected_fpu_utilization = RING_INDEXER_EXPECTED_FPU_UTIL[(sp, kv_len)]
-        lower = expected_fpu_utilization * (1 - RING_INDEXER_PERF_MARGIN)
-        upper = expected_fpu_utilization * (1 + RING_INDEXER_PERF_MARGIN)
-        logger.info(
-            "ring_indexer_score_dsa perf: mesh={} bounds={} fabric={} topology=ring heads={} k_capacity={} kv_len={} "
-            "q_per_chip={} duration={:.3f} ms, fpu_util={:.2f}% (expected {:.2f}%, band [{:.2f}, {:.2f}])".format(
-                tuple(mesh_device.shape),
-                bounds_source,
-                ttnn.get_fabric_config(mesh_device),
-                GLM53_INDEX_HEADS,
-                GLM53_K_CACHE_CAPACITY,
-                kv_len,
-                GLM53_Q_PER_CHIP,
-                duration_ns / 1e6,
-                fpu_utilization,
-                expected_fpu_utilization,
-                lower,
-                upper,
-            )
-        )
-        assert duration_ns > 0, "fused ring-indexer profiler duration must be positive"
-        assert lower <= fpu_utilization <= upper, (
-            f"ring_indexer_score_dsa mesh={(sp, tp)} bounds={bounds_source} kv_len={kv_len}: FPU utilization "
-            f"{fpu_utilization:.2f}% outside band [{lower:.2f}, {upper:.2f}] "
-            f"(expected {expected_fpu_utilization:.2f}%, margin +/- {RING_INDEXER_PERF_MARGIN * 100:.1f}%)"
-        )
-    finally:
-        if trace_id is not None:
-            try:
-                if not trace_capture_ended:
-                    ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
-            finally:
-                ttnn.release_trace(mesh_device, trace_id)
-        if trace_out is not None:
-            ttnn.deallocate(trace_out)
-        _clear_ccl_context(mesh_device)
+    k = ttnn.zeros([1, 1, capacity, dim], device=mesh, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)
+    with ring_ccl(mesh) as (semaphores, subdevice):
+        for heads, dtype in queries:
+            q = to_device(torch.randn(1, heads, rows, dim, dtype=torch.bfloat16), mesh, dtype, mesh_mapper=mapper)
+            w = to_device(torch.randn(1, 1, rows, heads, dtype=torch.bfloat16), mesh, mesh_mapper=mapper)
+            sweeps = _stage_sweeps(mesh, capacity, heads) if stage else _axis_sweep(mesh, kv_len, bounds_source)
+            for options, cases in sweeps:
+                score = partial(
+                    ttnn.experimental.ring_indexer_score_dsa,
+                    q,
+                    k,
+                    w,
+                    k_local,
+                    semaphores,
+                    num_links=2,
+                    ag_sub_device_id=subdevice,
+                    **options,
+                )
+                with TracedStep(mesh, score) as trace:
+                    trace.capture()
+                    programs = mesh.num_program_cache_entries()
+                    for pos, limit in cases:
+                        if stage:
+                            update_metadata(
+                                mesh,
+                                (options["chunk_start_idx_tensor"], pos),
+                                (options["valid_end_tensor"], pos + rows * mesh.get_num_devices()),
+                            )
+                        ttnn.synchronize_device(mesh)
+                        duration_ns = _profile_warm_trace(trace, multi_ring=stage)
+                        assert duration_ns > 0
+                        if stage:
+                            ports = options["program_config"].port_placement
+                            us = duration_ns / 1000
+                            logger.info(
+                                "4x4 perf fabric={} ports={} heads={} maxima={} prior={} measured={:.2f} us limit={} us",
+                                fabric,
+                                ports.name,
+                                heads,
+                                options["block_max_output"] is not None,
+                                pos,
+                                us,
+                                limit,
+                            )
+                            assert us <= limit, (fabric, ports, heads, pos, us, limit)
+                        else:
+                            _check_axis_utilization(mesh, kv_len, bounds_source, duration_ns)
+                    assert programs == mesh.num_program_cache_entries()

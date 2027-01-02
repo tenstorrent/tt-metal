@@ -79,6 +79,7 @@ constexpr uint32_t rank_mapping_mesh_rows = get_named_compile_time_arg_val("rank
 constexpr uint32_t rank_mapping_mesh_cols = get_named_compile_time_arg_val("rank_mapping_mesh_cols");
 constexpr bool partial_readiness_enabled = get_named_compile_time_arg_val("partial_readiness") != 0;
 constexpr uint32_t fused_physical_sp = get_named_compile_time_arg_val("physical_sp");
+constexpr uint32_t band_links = get_named_compile_time_arg_val("band_links");
 
 FORCE_INLINE constexpr uint32_t tensor_rank_from_transport_rank(uint32_t transport_rank) {
     return ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
@@ -272,8 +273,7 @@ inline void fill_w_group_const() {
     cb.push_back(w_group_tiles);
 }
 
-// Expand the gate columns in place once the group's first K chunk is published; compute's gate fold waits for
-// them. The weight row multicast must still complete before any column multicast or fabric wait.
+// Expand the gate columns in place after the weight row multicast. Compute waits for them to fold the gate.
 inline void expand_w_group() {
     constexpr uint32_t head_tiles = (num_heads + tt::constants::TILE_WIDTH - 1) / tt::constants::TILE_WIDTH;
     using namespace tt::constants;
@@ -429,21 +429,18 @@ inline void read_k_chunk_fused(
     uint32_t local_batch_page_offset) {
     read_block_or_mcast<cb_k, k_mcast_on, k_send_sem, k_recv_sem, k_valid_sem>(
         noc, k_chunk_tiles, k_chunk_tiles * k_tile_bytes, k_dir, [&](uint32_t addr) {
-            for (uint32_t k_col = 0; k_col < k_tiles_in_unit; ++k_col) {
-                const uint32_t physical_tile = physical_tile_start + k_col;
-                const uint32_t shard = physical_tile / tiles_per_shard;
-                if (shard == ring_index) {
-                    const uint32_t local_base =
-                        local_batch_page_offset + (physical_tile - ring_index * tiles_per_shard) * head_dim_tiles;
-                    read_ktile_dims(noc, k_local_acc, addr, k_col, local_base);  // OWN shard from the SP-local cache
-                } else {
-                    read_ktile_dims(
-                        noc,
-                        k_acc,
-                        addr,
-                        k_col,
-                        gathered_batch_page_offset + physical_tile * head_dim_tiles);  // remote shard
+            // Units never cross a shard. Choose the input once for the entire band.
+            const auto read = [&](const auto& acc, uint32_t base) {
+                for (uint32_t col = 0; col < k_tiles_in_unit; ++col) {
+                    read_ktile_dims(noc, acc, addr, col, base + col * head_dim_tiles);
                 }
+            };
+            if (physical_tile_start / tiles_per_shard == ring_index) {
+                read(
+                    k_local_acc,
+                    local_batch_page_offset + (physical_tile_start - ring_index * tiles_per_shard) * head_dim_tiles);
+            } else {
+                read(k_acc, gathered_batch_page_offset + physical_tile_start * head_dim_tiles);
             }
         });
 }
@@ -494,6 +491,9 @@ struct FusedRingGate {
         if (slot_override_active) {
             local_batch_page_offset = local_offset_override;
         }
+        if constexpr (band_links > 0) {
+            return;  // Multi-ring arrival order comes directly from the producer.
+        }
         RingIdSequencer s = recv.seq;  // fresh copy (received={0,0}); replay to index (dir,val) by shard id
         for (uint32_t i = 0; i < ring_size; ++i) {
             uint32_t cap_dir = 0, cap_val = 0;
@@ -541,9 +541,22 @@ struct FusedRingGate {
         uint32_t k_tiles_in_unit,
         uint32_t midpoint_tiles,
         const McastDir& k_dir,
-        uint32_t k_batch_page_offset) const {
+        uint32_t k_batch_page_offset,
+        const indexer_ring_schedule::Iterator& arrival) const {
         if (k_mcast_on == 0 || k_dir.role == iscore::mcast_role_sender) {
-            gate_shard(physical_tile_start, k_tiles_in_unit, midpoint_tiles);
+            if constexpr (band_links > 0) {
+                if (arrival.wave() != 0) {
+                    // A complete unit arrives over one direction of its ring. Only
+                    // the diametrically opposite shard is split across both directions.
+                    const uint32_t first = sem_id[0] + arrival.ring_direction() * band_links;
+                    const uint32_t count = arrival.wave() == ring_size / 2 ? 2 * band_links : band_links;
+                    for (uint32_t i = 0; i < count; ++i) {
+                        Semaphore<>(first + i).wait_min(arrival.wave());
+                    }
+                }
+            } else {
+                gate_shard(physical_tile_start, k_tiles_in_unit, midpoint_tiles);
+            }
         }
         read_k_chunk_fused(
             noc,
@@ -571,45 +584,46 @@ void kernel_main() {
     constexpr uint32_t fused_common_base = indexer_common::reader::Count + fused_physical_sp;
     constexpr uint32_t x_base =
         fused_ring_enabled ? fused_common_base + indexer_rt::reader::FusedRingWidth : indexer_common::reader::Count;
-    constexpr uint32_t y_base = x_base + schedule_cols;
+    constexpr bool folded = get_named_compile_time_arg_val("folded_grid");
+    constexpr uint32_t y_base = x_base + schedule_cols + folded;
     const uint32_t block = schedule.block;
     const uint32_t col = schedule.col;
     const uint32_t first_row = block * group_stride;
     const uint32_t row = first_row + row_group0;
-    const auto x = [](uint32_t c) { return get_common_arg_val<uint32_t>(x_base + c); };
-    const auto y = [](uint32_t r) { return get_common_arg_val<uint32_t>(y_base + r); };
-    uint32_t xs = x(0), xe = xs;
-    for (uint32_t c = 1; c < schedule_cols; ++c) {
-        const uint32_t px = x(c);
-        xs = px < xs ? px : xs;
-        xe = px > xe ? px : xe;
-    }
-    uint32_t ys = y(first_row), ye = ys;
-    for (uint32_t r = first_row + 1; r < first_row + group_stride; ++r) {
-        const uint32_t py = y(r);
-        ys = py < ys ? py : ys;
-        ye = py > ye ? py : ye;
-    }
-    const uint32_t diag = row < schedule_cols ? row : schedule_cols - 1;
-    const McastDir k_dir{
-        k_mcast_on ? (row == first_row ? iscore::mcast_role_sender : iscore::mcast_role_receiver)
-                   : iscore::mcast_role_none,
-        x(col),
-        ys,
-        x(col),
-        ye,
-        x(col),
-        y(first_row),
-        group_stride - 1};
-    const McastDir q_dir{
-        q_mcast_on ? (col == diag ? iscore::mcast_role_sender : iscore::mcast_role_receiver) : iscore::mcast_role_none,
-        xs,
-        y(row),
-        xe,
-        y(row),
-        x(diag),
-        y(row),
-        schedule_cols - 1};
+    const auto physical = [](uint32_t c, uint32_t r) -> indexer_ring_schedule::Worker {
+        const auto [x, y] = indexer_ring_schedule::worker(folded, group_stride, c, r);
+        return {get_common_arg_val<uint32_t>(x_base + x), get_common_arg_val<uint32_t>(y_base + y)};
+    };
+    // Each multicast lies on one contiguous physical row or column. Take bounds
+    // after translation, since harvested workers can leave gaps in the NoC axes.
+    const bool reverse = get_named_compile_time_arg_val("band_links") != 0 &&
+                         indexer_ring_schedule::reverse_nocs(folded, group_stride, schedule.col, schedule.row);
+    const auto direction = [reverse](bool enabled, bool sender, uint32_t source, uint32_t count, auto worker) {
+        const auto [sx, sy] = worker(source);
+        uint32_t xs = sx, xe = sx, ys = sy, ye = sy;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto [x, y] = worker(i);
+            xs = std::min(xs, x);
+            xe = std::max(xe, x);
+            ys = std::min(ys, y);
+            ye = std::max(ye, y);
+        }
+        const auto role = !enabled ? iscore::mcast_role_none
+                          : sender ? iscore::mcast_role_sender
+                                   : iscore::mcast_role_receiver;
+        // NoC1 walks the multicast rectangle in reverse order.
+        return reverse ? McastDir{role, xe, ye, xs, ys, sx, sy, count - 1}
+                       : McastDir{role, xs, ys, xe, ye, sx, sy, count - 1};
+    };
+    const auto k_dir = direction(
+        k_mcast_on, row == first_row, 0, group_stride, [&](uint32_t i) { return physical(col, first_row + i); });
+    // The folded grid has two separate Q/W multicast groups on either side of the turn.
+    constexpr uint32_t split = folded ? schedule_cols - 2 : schedule_cols;
+    const uint32_t begin = col < split ? 0 : split;
+    const uint32_t width = col < split ? split : schedule_cols - split;
+    const uint32_t diag = folded ? row % width : std::min(row, schedule_cols - 1);
+    const auto q_dir =
+        direction(q_mcast_on, col == begin + diag, diag, width, [&](uint32_t i) { return physical(begin + i, row); });
     // Persistent-cache args remain common and are re-applied on every dispatch.
     const uint32_t k_batch_page_offset = get_common_arg_val<uint32_t>(
         indexer_common::reader::BatchOffset);  // indexed-cache page offset; 0 when not indexed
@@ -620,7 +634,7 @@ void kernel_main() {
     const auto k_acc = TensorAccessor(k_args, k_addr, k_tile_bytes);
     const auto w_acc = TensorAccessor(w_args, w_addr, bf16_tile_bytes);
 
-    Noc noc;
+    Noc noc(reverse ? 1 : noc_index);
 
     // The gate exists only on the fused branch. Passing a pointer into one shared loop keeps all fused runtime
     // argument reads behind if constexpr, so the regular binary never touches the fused-only tail.
@@ -638,45 +652,40 @@ void kernel_main() {
         ShardMajorWorkUnitSpan<block_cyclic, bc_chunk_local, bc_sp, fused_physical_sp> shard_span;
         shard_span.set_valid_k_len_tiles(kv_len_tiles);
         for (uint32_t phase = 0; phase < group_phases; ++phase) {
-            auto ring_schedule = indexer_ring_schedule::
-                for_lane<fused_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
+            auto ring_schedule = shard_span.for_lane(band0);
             const uint32_t group = row_group0 + phase * group_stride;
             const uint32_t q_row_start = group * q_tiles_per_unit;
             if constexpr (fused_ring_enabled) {
                 // Complete q/w multicast before waiting on per-band fabric arrival.
                 read_q_block(noc, q_acc, q_row_start, q_dir);
                 read_w_group(noc, w_acc, q_row_start, q_dir);
+                // Publish gates before the fabric wait, even for lanes with no live bands.
+                if constexpr (band_rings > 1 && !synthesize_gate) {
+                    expand_w_group();
+                }
             }
             for (uint32_t band = 0; band < num_bands; ++band) {
                 if constexpr (fused_ring_enabled) {
-                    uint32_t physical_start = 0;
-                    ring_schedule.next(
-                        [](uint32_t shard) {
-                            return get_common_arg_val<uint32_t>(indexer_common::reader::Count + shard);
-                        },
-                        physical_start);
-                    shard_span.set(group, physical_start, gate->tiles_per_shard);
+                    if (!shard_span.next<indexer_common::reader::Count>(group, ring_schedule)) {
+                        break;
+                    }
                     const uint32_t k_tiles_in_unit = shard_span.k_tiles();
                     // q/w were multicasted before this loop. Every row of this K-mcast column has
                     // the same work list, so skipping an empty runtime-prefix unit preserves both
                     // the fabric gate and the local CB protocol.
                     if (k_tiles_in_unit != 0) {
-                        uint32_t gathered_shard_tiles = gate->tiles_per_shard;
-                        if constexpr (block_cyclic) {
-                            // Partial-height gathers are enabled only for the ordinary SP-only layout. A
-                            // TP-inner reconstructed cache (bc_sp > ring_size) gathers the full physical
-                            // shard, so its midpoint must stay at half that shard as well.
-                            if (bc_sp == gate->ring_size) {
-                                const uint32_t global_slab_tiles = bc_chunk_local * bc_sp;
-                                const uint32_t valid_slabs = (kv_len_tiles + global_slab_tiles - 1) / global_slab_tiles;
-                                gathered_shard_tiles = std::min(valid_slabs * bc_chunk_local, gate->tiles_per_shard);
-                            }
-                        }
                         // KEEP IN SYNC with the AG writer's row-aligned midpoint_prefix_pages() and the host's
                         // gather_valid_height_tiles(). Units crossing this boundary wait for completion.
-                        const uint32_t midpoint_tiles = (gathered_shard_tiles + 1) / 2;
+                        const uint32_t midpoint_tiles = (shard_span.gathered_shard_tiles() + 1) / 2;
                         gate->read_k(
-                            noc, k_acc, physical_start, k_tiles_in_unit, midpoint_tiles, k_dir, k_batch_page_offset);
+                            noc,
+                            k_acc,
+                            shard_span.physical_tile_start,
+                            k_tiles_in_unit,
+                            midpoint_tiles,
+                            k_dir,
+                            k_batch_page_offset,
+                            ring_schedule);
                     }
                 } else {
                     span.set(group, band0 + band);
@@ -691,9 +700,7 @@ void kernel_main() {
                         read_k_chunk(noc, k_acc, span.k_tile_start(), span.k_tiles(), k_dir, k_batch_page_offset);
                     }
                 }
-                // Expand the gate columns once the group's first k chunk is published (compute's gate fold waits on
-                // them).
-                if constexpr (!synthesize_gate) {
+                if constexpr (band_rings == 1 && !synthesize_gate) {
                     if (band == 0) {
                         expand_w_group();
                     }

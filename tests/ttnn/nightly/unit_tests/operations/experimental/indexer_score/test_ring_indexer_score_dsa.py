@@ -13,12 +13,15 @@ Run:  scripts/run_safe_pytest.sh tests/ttnn/nightly/unit_tests/operations/experi
 """
 
 import os
+from contextlib import ExitStack
+from functools import partial
 
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.measure.trace import TracedStep
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.topk_two_level_reference import (
     block_maxima,
@@ -43,6 +46,13 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_in
     ST_T,
 )
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.ring_indexer_score_test_utils import (
+    STAGE_QUERIES,
+    STAGE_ROWS,
+    _replicated_u32,
+    check_replay,
+    ring_ccl,
+    ring_stage_params,
+    stage_score_options,
     close_mesh_ccl,
     gather_device_outputs,
     open_mesh_ccl,
@@ -99,10 +109,10 @@ def _fused_dev_inputs(submesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
     return q_dev, w_dev, k_local, k_gathered
 
 
-def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16):
+def _full_mesh_inputs(mesh, q_g, w_g, k_host, *, k_dtype=ttnn.bfloat16, q_dtype=ttnn.bfloat16):
     """Canonical flat row-major sequence shards plus a complete-mesh replicated gather scratch."""
     shard = ttnn.ShardTensorToMesh(mesh, dim=2)
-    q_dev = ttnn.from_torch(q_g, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, mesh_mapper=shard)
+    q_dev = ttnn.from_torch(q_g, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=q_dtype, mesh_mapper=shard)
     w_dev = to_device(w_g, mesh, mesh_mapper=shard)
     k_local = ttnn.from_torch(k_host, device=mesh, layout=ttnn.TILE_LAYOUT, dtype=k_dtype, mesh_mapper=shard)
     k_gathered = ttnn.from_torch(
@@ -1325,6 +1335,146 @@ def test_indexer_score_full_mesh_accepts_stale_shard_placement():
         close_mesh_ccl(mesh)
 
 
+@pytest.mark.parametrize("mesh_device,device_params", ring_stage_params(), indirect=True)
+def test_indexer_score_full_mesh_4x4_traced(mesh_device, device_params, expect_error):
+    """Check each port placement, both mesh orders, remote K, scores and maxima against a one-link ring."""
+    placement = ttnn.IndexerScoreProgramConfig.PortPlacement
+    mesh = mesh_device
+    assert ttnn.get_fabric_config(mesh) == device_params["fabric_config"]
+    ranks = mesh.get_num_devices()
+    chunk = ranks * STAGE_ROWS
+    capacity = 9 * chunk
+    # Shrink to one live tile on a single shard, then grow through whole and straddling bands.
+    cases = [
+        (1, 8 * chunk, capacity - 32),
+        (0, 0, 32),
+        (0, 0, chunk),
+        (1, chunk, 2 * chunk),
+        (0, 3 * chunk, 4 * chunk),
+        (1, 3 * chunk + 32, 4 * chunk + 32),
+        (0, 5 * chunk, 6 * chunk),
+    ]
+    with ring_ccl(mesh) as (semaphores, subdevice):
+        for axis, (heads, q_dtype) in enumerate(STAGE_QUERIES):
+            ranks_by_device = _device_tensor_ranks(tuple(mesh.shape), axis)
+            q, k, w = _global_inputs(heads, chunk, capacity, seed=2345)
+            slots = torch.cat([k, -k, k.flip(2), -k.flip(2)])
+            k_host = torch.cat([_to_slab(slot, ranks, chunk) for slot in slots.split(1)])
+            q_dev, w_dev, local, gathered = _full_mesh_inputs(
+                mesh,
+                *[_to_device_order(t, ranks_by_device) for t in (q, w, k_host)],
+                k_dtype=ttnn.bfloat8_b,
+                q_dtype=q_dtype,
+            )
+            k_nd = ttnn.to_memory_config(local, _nd_sharded_dram_config(mesh, rows_per_shard=32))
+            options = stage_score_options(mesh, capacity)
+            slot, start, valid = (_replicated_u32(mesh, v) for v in (0, 0, chunk))
+
+            def run(links, scratch, *, keys=k_nd, sems=semaphores, outer_axis=axis, **bounds):
+                return ttnn.experimental.ring_indexer_score_dsa(
+                    q_dev,
+                    scratch,
+                    w_dev,
+                    keys,
+                    sems,
+                    num_links=links,
+                    ag_sub_device_id=subdevice,
+                    full_mesh_outer_axis=outer_axis,
+                    index_cache_num_layers=2,
+                    index_cache_layer_idx=1,
+                    **options,
+                    **bounds,
+                )
+
+            def traced_score(position=start):
+                return run(
+                    2, gathered, cache_batch_idx_tensor=slot, chunk_start_idx_tensor=position, valid_end_tensor=valid
+                )
+
+            # Explicit placement must never silently select the one-link fallback.
+            config = options["program_config"]
+            config.port_placement = placement.ROW
+            with expect_error(RuntimeError, "Explicit port placement requires a supported 4x4 multi-ring gather"):
+                run(1, gathered, cache_batch_idx=1, chunk_start_idx=0, kv_len=chunk)
+            with expect_error(RuntimeError, "use distinct input buffers"):
+                traced_score(position=slot)
+            config.port_placement = placement.AUTO
+
+            # Separate scratch prevents stale reference writes from passing the remote-slot check.
+            scratch = ttnn.empty_like(gathered)
+            fresh_k = ttnn.empty_like(gathered)
+            expected = []
+            for user, pos, end in cases:
+                bounds = dict(cache_batch_idx=user * 2 + 1, chunk_start_idx=pos, kv_len=end)
+                ref = run(1, scratch, **bounds)
+                expected.append(gather_device_outputs(ref)[..., :end].clone())
+                ttnn.deallocate(ref)
+                # Exercise the scalar slot and prefix rebind as well as the metadata replay below.
+                programs = mesh.num_program_cache_entries()
+                eager = run(2, fresh_k, sems=semaphores[::-1] if user else semaphores, **bounds)
+                if len(expected) > 1:
+                    assert programs == mesh.num_program_cache_entries()
+                assert torch.equal(gather_device_outputs(eager)[..., :end], expected[-1])
+                ttnn.deallocate(eager)
+
+            # A two-slab band needs multiple pages per DRAM bank. Exercise the other mesh order
+            # for each query shape, with the same keys in interleaved DRAM and interleaved L1.
+            probe = dict(cache_batch_idx=0, chunk_start_idx=chunk, kv_len=2 * chunk, outer_axis=1 - axis)
+            ref = run(1, scratch, **probe)
+            target = gather_device_outputs(ref)[..., : 2 * chunk].clone()
+            ttnn.deallocate(ref)
+            # Changing only semaphore coverage must switch AUTO back to the original four workers.
+            x = mesh.compute_with_storage_grid_size().x - 1
+            column = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x, 0), ttnn.CoreCoord(x, 3))})
+            scoped = [ttnn.create_global_semaphore(mesh, column, 0) for _ in semaphores]
+            l1_keys = ttnn.to_memory_config(local, ttnn.L1_MEMORY_CONFIG)
+            for keys, pair in ((l1_keys, semaphores), (local, semaphores), (local, scoped)):
+                fresh_k = ttnn.zeros_like(gathered)
+                scored = run(2, fresh_k, keys=keys, sems=pair, **probe)
+                _assert_remote_gather_slots(
+                    local,
+                    fresh_k,
+                    ranks,
+                    valid_local_rows=2 * STAGE_ROWS,
+                    cache_batch_idx=0,
+                    tensor_ranks=_device_tensor_ranks(tuple(mesh.shape), probe["outer_axis"]),
+                )
+                assert torch.equal(gather_device_outputs(scored)[..., : 2 * chunk], target)
+                ttnn.deallocate(scored)
+            with expect_error(RuntimeError, "two distinct gather semaphores"):
+                run(2, fresh_k, keys=local, sems=[semaphores[0]] * 2, **probe)
+            ttnn.deallocate(l1_keys)
+            ttnn.deallocate(scratch)
+            ttnn.deallocate(fresh_k)
+
+            # The port grid is part of the program key. Prefix, slot and valid end remain dynamic.
+            for ports in (placement.ROW, placement.COLUMN, placement.AUTO):
+                config.port_placement = ports
+                gathered = ttnn.empty_like(gathered)
+                programs = mesh.num_program_cache_entries()
+                with TracedStep(mesh, traced_score) as trace:
+                    trace.capture()
+                    if ports != placement.AUTO:
+                        assert mesh.num_program_cache_entries() == programs + 1
+                    captured = mesh.num_program_cache_entries()
+                    for (user, pos, end), reference in zip(cases, expected, strict=True):
+                        got = check_replay(trace, reference, (slot, user), (start, pos), (valid, end))
+                        _assert_remote_gather_slots(
+                            local,
+                            gathered,
+                            ranks,
+                            valid_local_rows=((end + chunk - 1) // chunk) * STAGE_ROWS,
+                            cache_batch_idx=user * 2 + 1,
+                            tensor_ranks=ranks_by_device,
+                        )
+                        if pos == 0 and axis == 0 and ports == placement.ROW:
+                            golden = _sptp_full_mesh_ref(q, slots[1:2], w, tuple(mesh.shape), chunk, pos, end)
+                            assert_indexer_match(got, golden, chunk, end, check_neg=True)
+                        maxima = gather_device_outputs(options["block_max_output"])[..., : end // 32]
+                        assert torch.equal(normalize(maxima), block_maxima(got, end))
+                assert mesh.num_program_cache_entries() == captured
+
+
 def test_indexer_score_full_mesh_traced_slot_metadata_replay():
     """Trace replay on the full mesh must follow the user slot in cache_batch_idx_tensor and the captured layer.
 
@@ -1343,7 +1493,6 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
     kv_len = chunk_start + ring_size * local_sq
 
     mesh, semaphores, subdevice_id, stall_group = open_mesh_ccl((2, 4), trace_region_size=32 * 1024 * 1024)
-    trace_ids = {}
     try:
         q_g, _, w_g = _global_inputs(heads, chunk_global, t_alloc, seed=2030)
         k_slots = torch.cat(
@@ -1357,27 +1506,8 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
         k_local = ttnn.to_memory_config(k_local_i, _nd_sharded_dram_config(mesh, rows_per_shard=32))
         ttnn.deallocate(k_local_i)
 
-        def _host_metadata(value):
-            return ttnn.from_torch(
-                torch.tensor([[[[value]]]], dtype=torch.int64),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-            )
-
-        def _device_metadata(value):
-            return ttnn.from_torch(
-                torch.tensor([[[[value]]]], dtype=torch.int64),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-                device=mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-        user_tensor = _device_metadata(0)
-        chunk_start_tensor = _device_metadata(chunk_start)
-        host_users = {user: _host_metadata(user) for user in range(num_users)}
+        user_tensor = _replicated_u32(mesh, 0)
+        chunk_start_tensor = _replicated_u32(mesh, chunk_start)
 
         mesh.enable_program_cache()
         mesh.clear_program_cache()
@@ -1405,43 +1535,25 @@ def test_indexer_score_full_mesh_traced_slot_metadata_replay():
                 **slot_kwargs,
             )
 
-        def _read(tensor):
-            return ttnn.to_torch(tensor, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=2))
-
         references = {}
         for user in range(num_users):
             for layer in range(num_layers):
                 out = _run(layer, slot=user * num_layers + layer)
                 ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-                references[(user, layer)] = _read(out)
+                references[(user, layer)] = gather_device_outputs(out)
                 ttnn.deallocate(out)
         assert not torch.equal(references[(0, 0)], references[(1, 0)]), "distinct users produced identical scores"
         assert not torch.equal(references[(0, 0)], references[(0, 1)]), "distinct layers produced identical scores"
 
-        traced_outputs = {}
-        for layer in range(num_layers):
-            warmup = _run(layer)
-            ttnn.synchronize_device(mesh, sub_device_ids=stall_group)
-            ttnn.deallocate(warmup)
-            trace_ids[layer] = ttnn.begin_trace_capture(mesh, cq_id=0)
-            traced_outputs[layer] = _run(layer)
-            ttnn.end_trace_capture(mesh, trace_ids[layer], cq_id=0)
-
-        for layer in range(num_layers):
-            for user in (1, 0, 1):
-                ttnn.copy_host_to_device_tensor(host_users[user], user_tensor)
-                ttnn.execute_trace(mesh, trace_ids[layer], cq_id=0, blocking=True)
-                assert torch.equal(_read(traced_outputs[layer]), references[(user, layer)]), (
-                    f"trace replay (layer {layer}) did not score user {user}'s slot "
-                    f"{user * num_layers + layer} -- the slot tensor is not re-read per dispatch"
-                )
-        logger.info(
-            f"full-mesh traced slot metadata: {num_layers} captured layers x {num_users} replayed users "
-            "matched the scalar cache_batch_idx oracle"
-        )
+        # Keep both layer captures alive while the same user tensor changes under each one.
+        with ExitStack() as stack:
+            traces = [
+                stack.enter_context(TracedStep(mesh, partial(_run, layer))).capture() for layer in range(num_layers)
+            ]
+            for layer, trace in enumerate(traces):
+                for user in (1, 0, 1):
+                    check_replay(trace, references[user, layer], (user_tensor, user))
     finally:
-        for trace_id in trace_ids.values():
-            ttnn.release_trace(mesh, trace_id)
         if mesh is not None:
             mesh.disable_and_clear_program_cache()
         close_mesh_ccl(mesh)
@@ -1624,17 +1736,6 @@ def _vend_ceil32(x: int) -> int:
     return ((x + 31) // 32) * 32
 
 
-def _replicated_u32(submesh, value: int):
-    return ttnn.from_torch(
-        torch.tensor([[[[value]]]], dtype=torch.int64),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
-        device=submesh,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-
 _VEND_CHUNK_START = QB_HISTORY
 _VEND_PADDED_END = QB_HISTORY + RING * QB_SQ  # what the reader derives with no bound
 _VEND_STALE = 8.0  # the tail value; distinct from the seeded keys so its influence is unmistakable
@@ -1647,25 +1748,31 @@ def _vend_inputs(submesh, heads, real_end):
     return _fused_dev_inputs(submesh, q_g, w_g, _to_slab(k_g, RING, CHUNK_GLOBAL))
 
 
-def _vend_runner(submesh, ccl_semaphores, subdevice_id, stall_group, heads, dev):
+def _vend_dispatch(ccl_semaphores, subdevice_id, heads, dev):
     q_dev, w_dev, k_local, k_gathered = dev
 
+    return partial(
+        ttnn.experimental.ring_indexer_score_dsa,
+        q_dev,
+        k_gathered,
+        w_dev,
+        k_local,
+        ccl_semaphores,
+        cluster_axis=SP_AXIS,
+        topology=ttnn.Topology.Linear,
+        num_links=1,
+        ag_sub_device_id=subdevice_id,
+        block_cyclic_sp_axis=SP_AXIS,
+        block_cyclic_chunk_local=QB_SQ,
+        program_config=glx_config(heads),
+    )
+
+
+def _vend_runner(submesh, ccl_semaphores, subdevice_id, stall_group, heads, dev):
+    dispatch = _vend_dispatch(ccl_semaphores, subdevice_id, heads, dev)
+
     def run(**kwargs):
-        out = ttnn.experimental.ring_indexer_score_dsa(
-            q_dev,
-            k_gathered,
-            w_dev,
-            k_local,
-            ccl_semaphores,
-            cluster_axis=SP_AXIS,
-            topology=ttnn.Topology.Linear,
-            num_links=1,
-            ag_sub_device_id=subdevice_id,
-            block_cyclic_sp_axis=SP_AXIS,
-            block_cyclic_chunk_local=QB_SQ,
-            program_config=glx_config(heads),
-            **kwargs,
-        )
+        out = dispatch(**kwargs)
         ttnn.synchronize_device(submesh, sub_device_ids=stall_group)
         return ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(submesh, dim=2))
 
@@ -1848,16 +1955,6 @@ def test_indexer_score_ring4_fused_valid_end_varies_on_a_warm_program():
         _close_ring4_ccl(parent, submesh, stall_group)
 
 
-def _vend_host_u32(submesh, value: int):
-    """Host-side 1-element uint32, for copy_host_to_device_tensor between trace replays."""
-    return ttnn.from_torch(
-        torch.tensor([[[[value]]]], dtype=torch.int64),
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
-    )
-
-
 def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
     """A CAPTURED program must serve a different real end on every replay.
 
@@ -1875,71 +1972,24 @@ def test_indexer_score_ring4_fused_valid_end_varies_across_trace_replays():
     bounds = (tight, tight + 17, _VEND_PADDED_END)
 
     submesh, parent, ccl_semaphores, subdevice_id, stall_group = _open_ring4_ccl(trace_region_size=1 << 20)
-    trace_id = None
-    capture_ended = False
     try:
-        # Real tokens stop at the tightest bound, so a looser bound admits stale tail and the replays are
-        # genuinely distinguishable rather than all landing on the same scores.
-        q_dev, w_dev, k_local, k_gathered = _vend_inputs(submesh, heads, _vend_ceil32(tight))
-        chunk_start_tensor = _replicated_u32(submesh, _VEND_CHUNK_START)
-
-        def dispatch(vend_tensor):
-            """The op call itself -- returns the DEVICE tensor, which a capture needs."""
-            return ttnn.experimental.ring_indexer_score_dsa(
-                q_dev,
-                k_gathered,
-                w_dev,
-                k_local,
-                ccl_semaphores,
-                cluster_axis=SP_AXIS,
-                topology=ttnn.Topology.Linear,
-                num_links=1,
-                ag_sub_device_id=subdevice_id,
-                block_cyclic_sp_axis=SP_AXIS,
-                block_cyclic_chunk_local=QB_SQ,
-                program_config=glx_config(heads),
-                chunk_start_idx_tensor=chunk_start_tensor,
-                valid_end_tensor=vend_tensor,
-            )
-
-        def compose(out):
-            return ttnn.to_torch(out, mesh_composer=ttnn.ConcatMeshToTensor(submesh, dim=2))
-
-        # Untraced oracles, one per bound, each with its own tensor.
+        # Poison keys beyond the tightest bound so each rewrite is observable.
+        dev = _vend_inputs(submesh, heads, _vend_ceil32(tight))
+        dispatch = partial(
+            _vend_dispatch(ccl_semaphores, subdevice_id, heads, dev),
+            chunk_start_idx_tensor=_replicated_u32(submesh, _VEND_CHUNK_START),
+        )
         references = {}
-        for valid_end in bounds:
-            out = dispatch(_replicated_u32(submesh, valid_end))
+        for end in bounds:
+            out = dispatch(valid_end_tensor=_replicated_u32(submesh, end))
             ttnn.synchronize_device(submesh, sub_device_ids=stall_group)
-            references[valid_end] = compose(out)
+            references[end] = gather_device_outputs(out)[..., : min(_VEND_PADDED_END, _vend_ceil32(end))]
+            ttnn.deallocate(out)
 
-        # The buffer the capture will bake in, plus a host-side value per bound to rewrite it with.
-        vend_tensor = _replicated_u32(submesh, bounds[0])
-        host_values = {valid_end: _vend_host_u32(submesh, valid_end) for valid_end in bounds}
-
-        dispatch(vend_tensor)  # warm the program before capturing
-        ttnn.synchronize_device(submesh, sub_device_ids=stall_group)
-
-        trace_id = ttnn.begin_trace_capture(submesh, cq_id=0)
-        traced_output = dispatch(vend_tensor)
-        ttnn.end_trace_capture(submesh, trace_id, cq_id=0)
-        capture_ended = True
-
-        # Replay each bound, and revisit them in reverse so the bound both shrinks and grows.
-        for valid_end in list(bounds) + list(bounds)[::-1]:
-            ttnn.copy_host_to_device_tensor(host_values[valid_end], vend_tensor)
-            ttnn.execute_trace(submesh, trace_id, cq_id=0, blocking=True)
-            prefix = min(_VEND_PADDED_END, _vend_ceil32(valid_end))
-            actual = compose(traced_output)
-            assert torch.equal(actual[:, :, :, :prefix], references[valid_end][:, :, :, :prefix]), (
-                f"trace replay with valid_end={valid_end} (ceil32 -> {prefix}) did not match the untraced "
-                "run at the same bound -- the captured program is not re-reading actual_end per replay"
-            )
-            logger.info(f"ring4 valid_end trace replay: valid_end={valid_end} matched its untraced oracle")
+        valid = _replicated_u32(submesh, tight)
+        with TracedStep(submesh, partial(dispatch, valid_end_tensor=valid)) as trace:
+            trace.capture()
+            for end in bounds + bounds[::-1]:
+                check_replay(trace, references[end], (valid, end))
     finally:
-        if trace_id is not None:
-            try:
-                if not capture_ended:
-                    ttnn.end_trace_capture(submesh, trace_id, cq_id=0)
-            finally:
-                ttnn.release_trace(submesh, trace_id)
         _close_ring4_ccl(parent, submesh, stall_group)

@@ -79,8 +79,8 @@ _TARGETS_MS = {
         "glm_5_3-no_indexer": (1.39, 1.06, 1.39, 1.06),
     },
     "Galaxy 4x4": {
-        "kimi_k3_1": (1.73, 1.63, 3.55, 3.42),
-        "glm_5_3": (2.49, 2.16, 3.97, 3.56),
+        "kimi_k3_1": (1.73, 1.63, 3.45, 3.30),
+        "glm_5_3": (2.49, 2.16, 3.30, 3.17),
         "glm_5_3-no_indexer": (1.93, 1.47, 1.72, 1.49),
         # Mistral Large 4's full-indexer RoPE layer 16 at its own layout (SP axis 0): mean of 3 runs on one tray half of
         # a 130 W Galaxy, 2026-12-11, synthetic weights. Run-to-run within ±0.5% (warm untraced
@@ -88,8 +88,8 @@ _TARGETS_MS = {
         "mistral_large_4": (2.34, 2.03, 8.44, 8.07),
     },
     "Galaxy 4x4 subtorus": {
-        "kimi_k3_1": (2.42, 2.24, 4.05, 3.85),
-        "glm_5_3": (1.65, 1.55, 3.32, 3.43),
+        "kimi_k3_1": (2.42, 2.24, 3.43, 3.28),
+        "glm_5_3": (1.65, 1.55, 3.28, 3.15),
         "glm_5_3-no_indexer": (1.23, 0.99, 1.25, 1.02),
     },
     "LoudBox": {
