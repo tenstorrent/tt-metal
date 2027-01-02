@@ -1285,3 +1285,12 @@ def test_from_torch_width_sharded_l1_tilize_with_sub_devices(device, torch_dtype
         device.reset_sub_device_stall_group()
         device.clear_loaded_sub_device_manager()
         device.remove_sub_device_manager(sub_device_manager)
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+@pytest.mark.parametrize("shape", [(2, 3), (3, 40, 50)])
+def test_to_numpy_bfloat16_returns_float32(layout, shape):
+    torch_tensor = torch.randn(shape, dtype=torch.bfloat16)
+    result = ttnn.from_torch(torch_tensor, dtype=ttnn.bfloat16, layout=layout).to_numpy()
+    assert result.dtype == np.float32
+    np.testing.assert_array_equal(result, torch_tensor.float().numpy())
