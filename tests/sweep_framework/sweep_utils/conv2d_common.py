@@ -324,7 +324,7 @@ def run_conv2d_short_sweep(
     torch_out_golden_tensor = torch.permute(torch_out_golden_tensor, (0, 2, 3, 1))
 
     return [
-        *check_with_pcc_without_tensor_printout(torch_output_tensor, torch_out_golden_tensor, pcc=0.985),
+        *check_with_pcc_without_tensor_printout(torch_out_golden_tensor, torch_output_tensor, pcc=0.985),
         e2e_perf,
         torch_output_tensor,
         torch_out_golden_tensor,
@@ -403,4 +403,4 @@ def run_conv1d_short_sweep(
 
     torch_output_tensor = torch.permute(torch_output_tensor, (0, 2, 1))
 
-    return [check_with_pcc_without_tensor_printout(torch_output_tensor, torch_out_golden_tensor, pcc=0.998), e2e_perf]
+    return [check_with_pcc_without_tensor_printout(torch_out_golden_tensor, torch_output_tensor, pcc=0.998), e2e_perf]
