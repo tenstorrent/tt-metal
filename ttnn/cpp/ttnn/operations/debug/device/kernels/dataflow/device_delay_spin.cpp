@@ -5,10 +5,10 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "experimental/kernel_args.h"
 
-// Compile-time arg 0: delay cycles
 void kernel_main() {
-    constexpr uint32_t delay_cycles = get_compile_time_arg_val(0);
+    constexpr uint32_t delay_cycles = get_arg(args::delay_cycles);
     DPRINT("Device delay spin kernel started\n");
     DPRINT("Delay cycles: {}\n", delay_cycles);
     volatile uint tt_reg_ptr* clock_lo = reinterpret_cast<volatile uint tt_reg_ptr*>(RISCV_DEBUG_REG_WALL_CLOCK_L);

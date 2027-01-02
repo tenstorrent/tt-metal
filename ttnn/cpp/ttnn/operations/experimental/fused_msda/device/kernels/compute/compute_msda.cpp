@@ -63,42 +63,33 @@
 #include "api/compute/pack.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_dfb_id.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_tiled_geometry.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/msda_work_list.hpp"
 
 #include "ttnn/cpp/ttnn/operations/experimental/fused_msda/device/kernels/compute/msda_geometry.hpp"
 
-constexpr uint32_t input_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t scalar_cb_index = get_compile_time_arg_val(1);
-constexpr uint32_t output_cb_index = get_compile_time_arg_val(2);
-constexpr uint32_t n_d_tiles = get_compile_time_arg_val(3);  // = ceil(D / 32)
+constexpr uint32_t input_cb_index = dfb::input_tile;
+constexpr uint32_t scalar_cb_index = dfb::scalar;
+constexpr uint32_t output_cb_index = dfb::output_tile;
+constexpr uint32_t n_d_tiles = get_arg(args::n_d_tiles);  // = ceil(D / 32)
 
-// Geometry pipes. The reader stages the operands here and takes back the
-// corner word.
-constexpr uint32_t geom_x_cb_index = get_compile_time_arg_val(4);
-constexpr uint32_t geom_y_cb_index = get_compile_time_arg_val(5);
-constexpr uint32_t attn_tile_cb_index = get_compile_time_arg_val(6);
-constexpr uint32_t corner_cb_index = get_compile_time_arg_val(7);
-
-constexpr uint32_t NUM_LEVELS = get_compile_time_arg_val(8);
-constexpr uint32_t NUM_POINTS = get_compile_time_arg_val(9);
-constexpr bool FROM_OFFSETS = get_compile_time_arg_val(10) != 0;
+constexpr uint32_t NUM_HEADS = get_arg(args::num_heads);
+constexpr uint32_t NUM_LEVELS = get_arg(args::num_levels);
+constexpr uint32_t NUM_POINTS = get_arg(args::num_points);
+constexpr bool FROM_OFFSETS = get_arg(args::from_offsets) != 0;
 // Row-major staging (see fused_msda_reader_common.hpp): the reader hands over a
 // point's four corners as one row-major block, tilized here into tiled_cb.
-constexpr bool RM_STAGING = get_compile_time_arg_val(11) != 0;
-constexpr uint32_t tiled_cb_index = get_compile_time_arg_val(12);
+constexpr bool RM_STAGING = get_arg(args::rm_staging) != 0;
+constexpr uint32_t tiled_cb_index = dfb_id_if_bound<"tiled_input">();
 constexpr uint32_t mul_cb_index = RM_STAGING ? tiled_cb_index : input_cb_index;
 
-constexpr bool TILED_GEOMETRY = get_compile_time_arg_val(13) != 0;
-constexpr uint32_t geom_rm_cb_index = get_compile_time_arg_val(14);
-constexpr uint32_t geom_operand_cb_index = get_compile_time_arg_val(15);
-constexpr uint32_t ref_tile_cb_index = get_compile_time_arg_val(16);
-constexpr uint32_t const_cb_index = get_compile_time_arg_val(17);
-constexpr uint32_t weight_cb_index = get_compile_time_arg_val(18);
+constexpr bool TILED_GEOMETRY = get_arg(args::tiled_geometry) != 0;
 // float32 reference points on the tiled geometry. The per-point path needs no
-// flag: the factory's UnpackToDestFp32 on geom_x / geom_y carries them.
-constexpr bool TILED_REF_FP32 = get_compile_time_arg_val(19) != 0;
-constexpr uint32_t ref_parts_cb_index = get_compile_time_arg_val(20);
+// flag: the factory's UnpackToDest on geom_x / geom_y carries them.
+constexpr bool TILED_REF_FP32 = get_arg(args::tiled_ref_fp32) != 0;
 
 constexpr uint32_t POINTS_PER_BLOCK = NUM_LEVELS * NUM_POINTS;
 static_assert(!TILED_GEOMETRY || POINTS_PER_BLOCK <= fused_msda_tiled_geometry::MAX_POINTS);
@@ -108,21 +99,52 @@ static_assert(!TILED_GEOMETRY || POINTS_PER_BLOCK <= fused_msda_tiled_geometry::
 constexpr uint32_t SOLVE_NEXT_BLOCK_AT = fused_msda_tiled_geometry::SOLVE_NEXT_BLOCK_AT;
 static_assert(!TILED_GEOMETRY || POINTS_PER_BLOCK >= fused_msda_tiled_geometry::MIN_POINTS);
 
-// Runtime args: [0] output tiles, then CONSTANTS_PER_LEVEL uint32 per level,
-// in the order fused_msda_program_factory.cpp::append_axis_constants emits.
-// With MSDA_DEVICE_COUNTS defined, [0] is unused: the reader derives the tile
-// count on device and passes it through MSDA_TILE_COUNT_CB.
+// Runtime args: the common axis_constants, CONSTANTS_PER_LEVEL uint32 per level
+// in the order fused_msda_program_factory.cpp::append_axis_constants emits, and
+// the work split's core_index, num_cores and (MSDA_HOST_COUNTS) valid_counts,
+// from which compute derives its tile count as the reader does. With MSDA_DEVICE_COUNTS the counts
+// are a tensor only the reader reads; it passes the count through
+// dfb::tile_count instead.
 constexpr uint32_t CONSTANTS_PER_AXIS = fused_msda_tiled_geometry::CONSTANTS_PER_AXIS;
 
 void kernel_main() {
+    DataflowBufferAnyPattern input_cb(dfb::input_tile);
+    DataflowBufferAnyPattern scalar_cb(dfb::scalar);
+    DataflowBufferAnyPattern output_cb(dfb::output_tile);
+    DataflowBufferAnyPattern corner_cb(dfb::corner);
+    // Bound only with row-major staging (tiled_cb), only for the per-point
+    // geometry (geom_x, geom_y, attn_tile) or only for the tiled geometry.
+    DataflowBufferAnyPattern tiled_cb(tiled_cb_index);
+    DataflowBufferAnyPattern geom_x_cb(dfb_id_if_bound<"geom_x">());
+    DataflowBufferAnyPattern geom_y_cb(dfb_id_if_bound<"geom_y">());
+    DataflowBufferAnyPattern attn_tile_cb(dfb_id_if_bound<"attn_tile">());
+    DataflowBufferAnyPattern geom_rm_cb(dfb_id_if_bound<"geom_rm">());
+    DataflowBufferAnyPattern geom_operand_cb(dfb_id_if_bound<"geom_operand">());
+    DataflowBufferAnyPattern ref_tile_cb(dfb_id_if_bound<"ref_tile">());
+    DataflowBufferAnyPattern ref_parts_cb(dfb_id_if_bound<"ref_parts">());
+    DataflowBufferAnyPattern const_cb(dfb_id_if_bound<"consts">());
+    DataflowBufferAnyPattern weight_cb(dfb_id_if_bound<"weights">());
+
     compute_kernel_hw_startup(input_cb_index, scalar_cb_index, output_cb_index);
 
 #ifdef MSDA_DEVICE_COUNTS
-    CircularBuffer(MSDA_TILE_COUNT_CB).wait_front(1);
-    const uint32_t num_output_tiles = read_tile_value(MSDA_TILE_COUNT_CB, 0, 0);
-    CircularBuffer(MSDA_TILE_COUNT_CB).pop_front(1);
+    DataflowBufferAnyPattern tile_count_cb(dfb::tile_count);
+    tile_count_cb.wait_front(1);
+    const uint32_t num_output_tiles = tile_count_cb.read_tile_value(0, 0);
+    tile_count_cb.pop_front(1);
+#elif defined(MSDA_HOST_COUNTS)
+    const auto valid_counts = get_arg(args::valid_counts);
+    const uint32_t num_output_tiles =
+        fused_msda_work::core_run(
+            fused_msda_work::active_tiles([&](uint32_t b) { return valid_counts[b]; }, MSDA_BATCH, NUM_HEADS),
+            get_arg(args::core_index),
+            get_arg(args::num_cores))
+            .count;
 #else
-    const uint32_t num_output_tiles = get_arg_val<uint32_t>(0);
+    const uint32_t num_output_tiles =
+        fused_msda_work::AllValidWorkList<MSDA_BATCH, get_arg(args::num_queries), NUM_HEADS>(
+            get_arg(args::core_index), get_arg(args::num_cores))
+            .run.count;
 #endif
 
     // Per-level normalized -> pixel constants, folded on the host so that
@@ -130,50 +152,40 @@ void kernel_main() {
     // branch on device. See fused_msda_program_factory.cpp::axis_constants.
     fused_msda_geometry::AxisConstants kx[NUM_LEVELS];
     fused_msda_geometry::AxisConstants ky[NUM_LEVELS];
-    auto axis_constants = [](uint32_t a) {
+    const auto axis_args = get_arg(args::axis_constants);
+    auto axis_constants = [&](uint32_t a) {
         return fused_msda_geometry::AxisConstants{
-            .primary_scale = get_arg_val<uint32_t>(a + 0),
-            .secondary_scale = get_arg_val<uint32_t>(a + 1),
-            .bias = get_arg_val<uint32_t>(a + 2),
-            .extent = get_arg_val<uint32_t>(a + 3),
+            .primary_scale = axis_args[a + 0],
+            .secondary_scale = axis_args[a + 1],
+            .bias = axis_args[a + 2],
+            .extent = axis_args[a + 3],
         };
     };
     for (uint32_t l = 0; l < NUM_LEVELS; ++l) {
-        const uint32_t base = 1 + fused_msda_tiled_geometry::CONSTANTS_PER_LEVEL * l;
+        const uint32_t base = fused_msda_tiled_geometry::CONSTANTS_PER_LEVEL * l;
         kx[l] = axis_constants(base);
         ky[l] = axis_constants(base + CONSTANTS_PER_AXIS);
     }
 
-    constexpr fused_msda_geometry::GeometryPipes geometry_cb{
-        .geom_x = geom_x_cb_index,
-        .geom_y = geom_y_cb_index,
-        .attn = attn_tile_cb_index,
-        .corner = corner_cb_index,
-        .scalar = scalar_cb_index,
-    };
-
-    constexpr fused_msda_geometry::BlockPipes block_cb{
-        .rm = geom_rm_cb_index,
-        .operands = geom_operand_cb_index,
-        .ref = ref_tile_cb_index,
+    const fused_msda_geometry::BlockPipes block_cb{
+        .rm = geom_rm_cb,
+        .operands = geom_operand_cb,
+        .ref = ref_tile_cb,
         // Must agree with block<..., TILED_REF_FP32>: it pops one tile here,
         // the split's tiles when float32.
-        .ref_parts = TILED_REF_FP32 ? ref_parts_cb_index : ref_tile_cb_index,
-        .consts = const_cb_index,
-        .weights = weight_cb_index,
-        .corner = corner_cb_index,
+        .ref_parts = TILED_REF_FP32 ? ref_parts_cb : ref_tile_cb,
+        .consts = const_cb,
+        .weights = weight_cb,
+        .corner = corner_cb,
     };
-
-    CircularBuffer input_cb(input_cb_index);
-    CircularBuffer scalar_cb(scalar_cb_index);
-    CircularBuffer output_cb(output_cb_index);
+    auto& mul_cb = RM_STAGING ? tiled_cb : input_cb;
 
     // Seeded with what startup left SrcA on (icb0), so the first geometry copy
     // reconfigures rather than comparing a CB against itself.
     uint32_t srca_cb = input_cb_index;
 
     if constexpr (TILED_GEOMETRY) {
-        CircularBuffer(const_cb_index).wait_front(fused_msda_tiled_geometry::const_tiles(POINTS_PER_BLOCK));
+        const_cb.wait_front(fused_msda_tiled_geometry::const_tiles(POINTS_PER_BLOCK));
         if (num_output_tiles > 0) {
             fused_msda_geometry::block<POINTS_PER_BLOCK, TILED_REF_FP32>(block_cb, srca_cb);
         }
@@ -184,13 +196,15 @@ void kernel_main() {
         // into them in L1, so they stay resident for every point of the block.
         output_cb.reserve_back(n_d_tiles);
 
-        auto solve_geometry = [&](uint32_t j) {
+        // Inlined so the DFB ids fold; called out of line, it takes them as runtime values.
+        auto solve_geometry = [&](uint32_t j) __attribute__((always_inline)) {
             const uint32_t l = j / NUM_POINTS;
             // The geometry packs plain results. The previous point's reduction
             // left L1 accumulate enabled, so it has to be cleared before these
             // packs or they would add into the accumulator.
             pack_reconfig_l1_acc(0);
-            fused_msda_geometry::point<FROM_OFFSETS>(geometry_cb, kx[l], ky[l], srca_cb);
+            fused_msda_geometry::point<FROM_OFFSETS>(
+                geom_x_cb, geom_y_cb, attn_tile_cb, corner_cb, scalar_cb, kx[l], ky[l], srca_cb);
         };
 
         // One point of lookahead, matching the reader's: point j+1 is solved on
@@ -204,7 +218,7 @@ void kernel_main() {
                 // The previous point's reduction left L1 accumulate enabled;
                 // these packs must overwrite.
                 pack_reconfig_l1_acc(0);
-                fused_msda_geometry::extract<POINTS_PER_BLOCK>(block_cb, scalar_cb_index, j, srca_cb);
+                fused_msda_geometry::extract<POINTS_PER_BLOCK>(block_cb, scalar_cb, j, srca_cb);
                 if (j == SOLVE_NEXT_BLOCK_AT && out + 1 < num_output_tiles) {
                     fused_msda_geometry::block<POINTS_PER_BLOCK, TILED_REF_FP32>(block_cb, srca_cb);
                 }
@@ -215,7 +229,6 @@ void kernel_main() {
             if constexpr (RM_STAGING) {
                 // Tilize all four corners in one pass; the packer must not
                 // accumulate into tiled_cb.
-                CircularBuffer tiled_cb(tiled_cb_index);
                 pack_reconfig_l1_acc(0);
                 tilize_init(input_cb_index, 4 * n_d_tiles, tiled_cb_index);
                 input_cb.wait_front(4 * n_d_tiles);
@@ -228,7 +241,6 @@ void kernel_main() {
 
             bcast_init<EltwiseBinaryType::ELWMUL, BroadcastType::COL>(mul_cb_index, scalar_cb_index);
             srca_cb = mul_cb_index;
-            CircularBuffer mul_cb(mul_cb_index);
             if constexpr (RM_STAGING) {
                 mul_cb.wait_front(4 * n_d_tiles);
             }

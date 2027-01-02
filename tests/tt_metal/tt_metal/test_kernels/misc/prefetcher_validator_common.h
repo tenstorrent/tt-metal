@@ -2,14 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The half of the prefetcher validator receivers that does not depend on the transport: deriving a
+// The half of the prefetcher validator receiver that does not depend on the transport: deriving a
 // receiver's expected tiles for one block, and comparing them against what was delivered.
 //
 // The derivation is the prefetcher-vs-matmul contract itself
 // (tt_metal/impl/buffers/prefetcher_matmul_design.md, §3 "Per-block source tiles"), and the point
-// of a validator is that the host and the kernel arrive at it independently. It lives here so the
-// GlobalCircularBuffer and PrefetcherPipe receivers cannot drift into validating two different
-// contracts -- each only supplies its own wait/read/pop.
+// of a validator is that the host and the kernel arrive at it independently.
 
 #pragma once
 

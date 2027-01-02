@@ -33,46 +33,47 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/tilize.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 
 #include "api/compute/matmul.h"
 #include "api/compute/eltwise_unary/relu.h"
 
-constexpr uint32_t corner_block_cb_index = get_named_compile_time_arg_val("corner_block_cb");
-constexpr uint32_t scalar_cb_index = get_named_compile_time_arg_val("scalar_tile_cb");
-constexpr uint32_t geom_in_cb_index = get_named_compile_time_arg_val("geom_in_cb");
-constexpr uint32_t geom_index_cb_index = get_named_compile_time_arg_val("geom_index_cb");
-constexpr uint32_t geom_weight_cb_index = get_named_compile_time_arg_val("geom_weight_cb");
-constexpr uint32_t output_cb_index = get_named_compile_time_arg_val("output_cb");
+constexpr uint32_t corner_block_cb_index = dfb::corner_block;
+constexpr uint32_t scalar_cb_index = dfb::scalar_tile;
+constexpr uint32_t geom_in_cb_index = dfb::geom_in;
+constexpr uint32_t geom_index_cb_index = dfb::geom_index;
+constexpr uint32_t geom_weight_cb_index = dfb::geom_weight;
+constexpr uint32_t output_cb_index = dfb::output;
 // The second reader's buffers, for the odd blocks; the ones above serve the even ones.
-constexpr uint32_t odd_corner_block_cb_index = get_named_compile_time_arg_val("odd_corner_block_cb");
-constexpr uint32_t odd_scalar_cb_index = get_named_compile_time_arg_val("odd_scalar_tile_cb");
-constexpr uint32_t odd_geom_in_cb_index = get_named_compile_time_arg_val("odd_geom_in_cb");
-constexpr uint32_t odd_geom_index_cb_index = get_named_compile_time_arg_val("odd_geom_index_cb");
-constexpr uint32_t odd_geom_weight_cb_index = get_named_compile_time_arg_val("odd_geom_weight_cb");
-constexpr uint32_t odd_output_cb_index = get_named_compile_time_arg_val("odd_output_cb");
-constexpr uint32_t geom_kernel_cb_index = get_named_compile_time_arg_val("geom_kernel_cb");
-constexpr uint32_t geom_scratch_cb_index = get_named_compile_time_arg_val("geom_scratch_cb");
-constexpr uint32_t tiled_cb_index = get_named_compile_time_arg_val("tiled_block_cb");
+constexpr uint32_t odd_corner_block_cb_index = dfb::odd_corner_block;
+constexpr uint32_t odd_scalar_cb_index = dfb::odd_scalar_tile;
+constexpr uint32_t odd_geom_in_cb_index = dfb::odd_geom_in;
+constexpr uint32_t odd_geom_index_cb_index = dfb::odd_geom_index;
+constexpr uint32_t odd_geom_weight_cb_index = dfb::odd_geom_weight;
+constexpr uint32_t odd_output_cb_index = dfb::odd_output;
+constexpr uint32_t geom_kernel_cb_index = dfb::geom_kernel;
+constexpr uint32_t geom_scratch_cb_index = dfb::geom_scratch;
+constexpr uint32_t tiled_cb_index = dfb::tiled_block;
 // A block's columns of one pass, the weight slices, the output accumulators and the bias.
-constexpr uint32_t column_cb_index = get_named_compile_time_arg_val("column_cb");
-constexpr uint32_t conv_weight_cb_index = get_named_compile_time_arg_val("conv_weight_cb");
-constexpr uint32_t acc_cb_index = get_named_compile_time_arg_val("acc_cb");
-constexpr uint32_t bias_cb_index = get_named_compile_time_arg_val("bias_cb");
-constexpr uint32_t CHUNK_TILES = get_named_compile_time_arg_val("chunk_tiles");  // input channels per pass / 32
-constexpr uint32_t CHUNKS = get_named_compile_time_arg_val("chunks");            // passes per kernel position
-constexpr uint32_t kernel_positions = get_named_compile_time_arg_val("kernel_positions");
-constexpr uint32_t OUT_TILES = get_named_compile_time_arg_val("out_tiles");  // C_out / 32
-constexpr bool HAS_BIAS = get_named_compile_time_arg_val("has_bias");
-constexpr bool RELU = get_named_compile_time_arg_val("relu");
+constexpr uint32_t column_cb_index = dfb::column;
+constexpr uint32_t conv_weight_cb_index = dfb::conv_weight;
+constexpr uint32_t acc_cb_index = dfb::acc;
+constexpr uint32_t bias_cb_index = dfb::bias;
+constexpr uint32_t CHUNK_TILES = get_arg(args::chunk_tiles);  // input channels per pass / 32
+constexpr uint32_t CHUNKS = get_arg(args::chunks);            // passes per kernel position
+constexpr uint32_t kernel_positions = get_arg(args::kernel_positions);
+constexpr uint32_t OUT_TILES = get_arg(args::out_tiles);  // C_out / 32
+constexpr bool HAS_BIAS = get_arg(args::has_bias);
+constexpr bool RELU = get_arg(args::relu);
 // fp32 bits of the input height and width, and of each less one.
-constexpr uint32_t IN_H_FP32 = get_named_compile_time_arg_val("in_h_fp32");
-constexpr uint32_t IN_H_LESS_ONE_FP32 = get_named_compile_time_arg_val("in_h_less_one_fp32");
-constexpr uint32_t IN_W_FP32 = get_named_compile_time_arg_val("in_w_fp32");
-constexpr uint32_t IN_W_LESS_ONE_FP32 = get_named_compile_time_arg_val("in_w_less_one_fp32");
+constexpr uint32_t IN_H_FP32 = get_arg(args::in_h_fp32);
+constexpr uint32_t IN_H_LESS_ONE_FP32 = get_arg(args::in_h_less_one_fp32);
+constexpr uint32_t IN_W_FP32 = get_arg(args::in_w_fp32);
+constexpr uint32_t IN_W_LESS_ONE_FP32 = get_arg(args::in_w_less_one_fp32);
 // A core's blocks run in WAVES waves of up to WAVE_BLOCKS blocks, each through every pass.
-constexpr uint32_t WAVE_BLOCKS = get_named_compile_time_arg_val("wave_blocks");
-constexpr uint32_t WAVES = get_named_compile_time_arg_val("waves");
+constexpr uint32_t WAVE_BLOCKS = get_arg(args::wave_blocks);
+constexpr uint32_t WAVES = get_arg(args::waves);
 constexpr uint32_t CORNERS = 4;
 constexpr uint32_t BLOCK_TILES = CORNERS * CHUNK_TILES;
 constexpr uint32_t WEIGHT_SLICE_TILES = CHUNK_TILES * OUT_TILES;
@@ -221,11 +222,15 @@ inline void axis_weights(uint32_t size_fp32, uint32_t size_less_one_fp32) {
 // kept in fp32 L1 between rounds: the rows' weights times the mask, then the top-left corner's page
 // y0 * W + x0 and the columns' weights, then the corners' weights, two a round. A corner's weight is
 // its row weight times the mask times its column weight.
-void compute_geometry(uint32_t in_cb_index, uint32_t index_cb_index, uint32_t weight_cb_index) {
-    CircularBuffer geom_in_cb(in_cb_index);
-    CircularBuffer index_cb(index_cb_index);
-    CircularBuffer weight_cb(weight_cb_index);
-    CircularBuffer scratch_cb(geom_scratch_cb_index);
+template <typename Dfb>
+void compute_geometry(
+    uint32_t in_cb_index,
+    uint32_t index_cb_index,
+    uint32_t weight_cb_index,
+    Dfb& geom_in_cb,
+    Dfb& index_cb,
+    Dfb& weight_cb,
+    Dfb& scratch_cb) {
     geom_in_cb.wait_front(GEOM_IN_TILES);
     reconfig_data_format_srca(in_cb_index);
 
@@ -308,20 +313,39 @@ void compute_geometry(uint32_t in_cb_index, uint32_t index_cb_index, uint32_t we
 
 void kernel_main() {
     compute_kernel_hw_startup(corner_block_cb_index, scalar_cb_index, column_cb_index);
-    const uint32_t core_num_blocks = get_arg_val<uint32_t>(0);
+    const uint32_t core_num_blocks = get_arg(args::core_num_blocks);
 
-    CircularBuffer tiled_cb(tiled_cb_index);
-    CircularBuffer column_cb(column_cb_index);
-    CircularBuffer conv_weight_cb(conv_weight_cb_index);
-    CircularBuffer acc_cb(acc_cb_index);
+    DataflowBuffer even_corner_block_cb(dfb::corner_block);
+    DataflowBuffer even_scalar_cb(dfb::scalar_tile);
+    DataflowBuffer even_geom_in_cb(dfb::geom_in);
+    DataflowBuffer even_geom_index_cb(dfb::geom_index);
+    DataflowBuffer even_geom_weight_cb(dfb::geom_weight);
+    DataflowBuffer even_output_cb(dfb::output);
+    DataflowBuffer odd_corner_block_cb(dfb::odd_corner_block);
+    DataflowBuffer odd_scalar_cb(dfb::odd_scalar_tile);
+    DataflowBuffer odd_geom_in_cb(dfb::odd_geom_in);
+    DataflowBuffer odd_geom_index_cb(dfb::odd_geom_index);
+    DataflowBuffer odd_geom_weight_cb(dfb::odd_geom_weight);
+    DataflowBuffer odd_output_cb(dfb::odd_output);
+    DataflowBuffer geom_kernel_cb(dfb::geom_kernel);
+    DataflowBuffer scratch_cb(dfb::geom_scratch);
+    DataflowBuffer tiled_cb(dfb::tiled_block);
+    DataflowBuffer column_cb(dfb::column);
+    DataflowBuffer conv_weight_cb(dfb::conv_weight);
+    DataflowBuffer acc_cb(dfb::acc);
+    DataflowBuffer bias_cb(dfb::bias);
     // Written once by the reader and kept for every block.
-    CircularBuffer(geom_kernel_cb_index).wait_front(2);
+    geom_kernel_cb.wait_front(2);
     auto geometry_of = [&](uint32_t block) {
         const bool odd = block & 1;
         compute_geometry(
             odd ? odd_geom_in_cb_index : geom_in_cb_index,
             odd ? odd_geom_index_cb_index : geom_index_cb_index,
-            odd ? odd_geom_weight_cb_index : geom_weight_cb_index);
+            odd ? odd_geom_weight_cb_index : geom_weight_cb_index,
+            odd ? odd_geom_in_cb : even_geom_in_cb,
+            odd ? odd_geom_index_cb : even_geom_index_cb,
+            odd ? odd_geom_weight_cb : even_geom_weight_cb,
+            scratch_cb);
     };
     bool bias_ready = false;
 
@@ -330,7 +354,7 @@ void kernel_main() {
     // other blocks still compute.
     auto finish_block = [&](uint32_t block) {
         const uint32_t out_index = (block & 1) ? odd_output_cb_index : output_cb_index;
-        CircularBuffer output_cb(out_index);
+        auto& output_cb = (block & 1) ? odd_output_cb : even_output_cb;
         acc_cb.wait_front(OUT_TILES);
         if constexpr (HAS_BIAS) {
             reconfig_data_format(acc_cb_index, bias_cb_index);
@@ -384,7 +408,7 @@ void kernel_main() {
             geometry_of(block);
         }
         if (HAS_BIAS && !bias_ready) {
-            CircularBuffer(bias_cb_index).wait_front(OUT_TILES);
+            bias_cb.wait_front(OUT_TILES);
             bias_ready = true;
         }
 
@@ -395,14 +419,19 @@ void kernel_main() {
                 const bool odd = block & 1;
                 const uint32_t corner_cb_index = odd ? odd_corner_block_cb_index : corner_block_cb_index;
                 const uint32_t scalar_index = odd ? odd_scalar_cb_index : scalar_cb_index;
-                CircularBuffer corner_block_cb(corner_cb_index);
-                CircularBuffer scalar_cb(scalar_index);
+                auto& corner_block_cb = odd ? odd_corner_block_cb : even_corner_block_cb;
+                auto& scalar_cb = odd ? odd_scalar_cb : even_scalar_cb;
 
                 // The block's columns of this pass: the four corners times their scalars, summed.
                 reconfig_data_format_srca(corner_cb_index);
                 pack_reconfig_data_format(tiled_cb_index);
                 pack_reconfig_l1_acc(0);
-                fast_tilize_init(corner_cb_index, BLOCK_TILES, tiled_cb_index);
+                // A constant DFB per init: WH bakes the input format into address-mode immediates.
+                if (odd) {
+                    fast_tilize_init(odd_corner_block_cb_index, BLOCK_TILES, tiled_cb_index);
+                } else {
+                    fast_tilize_init(corner_block_cb_index, BLOCK_TILES, tiled_cb_index);
+                }
                 corner_block_cb.wait_front(BLOCK_TILES);
                 tiled_cb.reserve_back(BLOCK_TILES);
                 fast_tilize_block(corner_cb_index, BLOCK_TILES, tiled_cb_index);
@@ -471,5 +500,9 @@ void kernel_main() {
             }
             conv_weight_cb.pop_front(WEIGHT_SLICE_TILES);
         }
+    }
+    geom_kernel_cb.pop_front(2);
+    if constexpr (HAS_BIAS) {
+        bias_cb.pop_front(OUT_TILES);
     }
 }

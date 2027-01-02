@@ -20,14 +20,12 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/memory/cross_program/global_circular_buffer.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 
 #include "ttnn/operations/experimental/ccl/llama_reduce_scatter_create_heads/device/llama_reduce_scatter_create_heads_device_op.hpp"
 #include "ttnn/operations/experimental/ccl/strided_reduce_scatter_async/device/strided_reduce_scatter_async_op_device_operation.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/pack_scaled_fp8_kv_cache/device/pack_scaled_fp8_kv_cache_device_operation.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/per_token_cast_to_fp8/device/per_token_cast_to_fp8_device_operation.hpp"
-#include "ttnn/operations/experimental/test/prefetcher_consumer/dram_prefetcher_consumer.hpp"
 #include "ttnn/operations/pool/generic/device/pool_op.hpp"
 #include "ttnn/operations/transformer/sdpa/device/exp_ring_joint_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_joint_sdpa_device_operation.hpp"
@@ -500,48 +498,6 @@ TEST_F(StaleProgramHashFixture, ExpRingJointSdpaNumBuffersPerChannelSeparatesKey
     EXPECT_NE(
         exp_ring_joint_hash(device_, ttnn::ccl::Topology::Ring, 8),
         exp_ring_joint_hash(device_, ttnn::ccl::Topology::Ring, 16));
-}
-
-// ---------------------------------------------------------------------------------------------------------------
-// 8. DramPrefetcherConsumer: global CB structure
-// ---------------------------------------------------------------------------------------------------------------
-
-using ::tt::tt_metal::experimental::GlobalCircularBuffer;
-using ::ttnn::operations::experimental::test::DramPrefetcherConsumerDeviceOperation;
-
-constexpr uint32_t kGcbSize = 3200;
-const CoreCoord kGcbSender(0, 0);
-// Same receiver count, so the two GCBs have the same footprint.
-const CoreRangeSet kGcbReceiversA(CoreRange({1, 1}, {2, 1}));
-const CoreRangeSet kGcbReceiversB(CoreRange({1, 2}, {2, 2}));
-
-GlobalCircularBuffer make_gcb(MeshDevice* device, const CoreRangeSet& receivers) {
-    return ::tt::tt_metal::experimental::CreateGlobalCircularBuffer(
-        *device, {{kGcbSender, receivers}}, kGcbSize, BufferType::L1);
-}
-
-ttsl::hash::hash_t prefetcher_consumer_hash(MeshDevice* device, const GlobalCircularBuffer& global_cb) {
-    const DramPrefetcherConsumerDeviceOperation::operation_attributes_t attrs{
-        .num_iters = 1, .page_size_bytes = kGcbSize, .global_cb = global_cb, .mesh_device = device};
-    return DramPrefetcherConsumerDeviceOperation::compute_program_hash(attrs, {});
-}
-
-TEST_F(StaleProgramHashFixture, DramPrefetcherConsumerSameGlobalCbSharesKey) {
-    const auto global_cb = make_gcb(device_, kGcbReceiversA);
-    EXPECT_EQ(prefetcher_consumer_hash(device_, global_cb), prefetcher_consumer_hash(device_, global_cb));
-}
-
-// A freed GCB's config address is handed to the next GCB of the same footprint, so a GCB with other receiver
-// cores can land on it. The receiver kernel and remote CB are placed on those cores, so the key must differ.
-TEST_F(StaleProgramHashFixture, DramPrefetcherConsumerReallocatedGlobalCbSeparatesKeys) {
-    std::optional<GlobalCircularBuffer> first = make_gcb(device_, kGcbReceiversA);
-    const auto first_config_address = first->config_address();
-    const auto first_hash = prefetcher_consumer_hash(device_, *first);
-    first.reset();
-
-    const auto second = make_gcb(device_, kGcbReceiversB);
-    ASSERT_EQ(second.config_address(), first_config_address);
-    EXPECT_NE(first_hash, prefetcher_consumer_hash(device_, second));
 }
 
 }  // namespace

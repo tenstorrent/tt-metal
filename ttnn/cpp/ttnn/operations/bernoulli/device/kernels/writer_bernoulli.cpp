@@ -4,41 +4,42 @@
 #include "api/tile_constants.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 using namespace tt;
 
 void kernel_main() {
-    constexpr uint32_t in_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t intermed_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t intermed1_cb_id = get_compile_time_arg_val(2);
-
-    auto out_addr = get_arg_val<uint32_t>(0);
-    auto start_id = get_arg_val<uint32_t>(1);
-    auto num_tiles = get_arg_val<uint32_t>(2);
+    auto start_id = get_arg(args::start_id);
+    auto num_tiles = get_arg(args::num_tiles);
     uint32_t end_id = start_id + num_tiles;
 
-    constexpr auto out_args = TensorAccessorArgs<3>();
-    const auto output_addrg = TensorAccessor(out_args, out_addr);
-
-    const uint32_t page_bytes = get_local_cb_interface(intermed1_cb_id).fifo_page_size;
+    const auto output_addrg = TensorAccessor(tensor::output);
 
     Noc noc;
-    CircularBuffer cb_in(in_cb_id);
-    CircularBuffer cb_intermed(intermed_cb_id);
-    CircularBuffer cb_intermed1(intermed1_cb_id);
+    DataflowBuffer in_dfb(dfb::in);
+    DataflowBuffer intermed_dfb(dfb::intermed);
+    // Staging tile for the output, writer-private.
+    const Scratchpad<uint32_t> intermed1(scratch::intermed1);
 
-    cb_intermed1.reserve_back(1);
-    uint32_t intermed1_cb_write_ptr = cb_intermed1.get_write_ptr();
+    const uint32_t page_bytes = intermed1.size_in_bytes();
+    // The RISC fills the tile that the NoC then writes out: on Quasar DM through the uncached L1 alias, as
+    // DataflowBuffer::get_write_ptr() does (the NoC maps it back).
+    uint32_t intermed1_cb_write_ptr =
+        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(intermed1.local_mem()));
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    intermed1_cb_write_ptr += MEM_L1_UNCACHED_BASE;
+#endif
 
     for (uint32_t i = start_id; i < end_id; ++i) {
-        cb_in.wait_front(1);
-        cb_intermed.wait_front(1);
+        in_dfb.wait_front(1);
+        intermed_dfb.wait_front(1);
 
-        uint32_t intermed_cb_read_ptr = cb_intermed.get_read_ptr();
-        uint32_t in_cb_read_ptr = cb_in.get_read_ptr();
+        uint32_t intermed_cb_read_ptr = intermed_dfb.get_read_ptr();
+        uint32_t in_cb_read_ptr = in_dfb.get_read_ptr();
 
         auto in_cb_addr = reinterpret_cast<uint8_t*>(in_cb_read_ptr);
         auto intermed_cb_addr = reinterpret_cast<float*>(intermed_cb_read_ptr);
@@ -77,8 +78,8 @@ void kernel_main() {
                 intermed_cb_addr += 1;
             }
         }
-        cb_in.pop_front(1);
-        cb_intermed.pop_front(1);
+        in_dfb.pop_front(1);
+        intermed_dfb.pop_front(1);
 
         noc.async_write(
             CoreLocalMem<uint32_t>(intermed1_cb_write_ptr),

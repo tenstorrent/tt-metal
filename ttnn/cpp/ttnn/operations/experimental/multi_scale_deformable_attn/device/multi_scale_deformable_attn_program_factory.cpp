@@ -7,17 +7,14 @@
 #include <vector>
 
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
-#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
-#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include "hostdevcommon/kernel_structs.h"
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 
 #include "multi_scale_deformable_attn_device_operation.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::multi_scale_deformable_attn {
 
@@ -31,9 +28,22 @@ uint32_t aligned_page_size(const Tensor& tensor, uint32_t raw_bytes) {
 
 }  // namespace
 
-ProgramDescriptor MSDAOperation::create_descriptor(
+ttnn::device_operation::ProgramArtifacts MSDAOperation::MSDAProgramFactory::create_program_artifacts(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args, Tensor& output) {
-    ProgramDescriptor descriptor{};
+    const KernelSpecName READER{"reader"};
+    const KernelSpecName COMPUTE{"compute"};
+    const KernelSpecName WRITER{"writer"};
+    const DFBSpecName INPUT_TILE{"input_tile"};
+    const DFBSpecName SCALAR_TILE{"scalar_tile"};
+    const DFBSpecName OUTPUT_TILE{"output_tile"};
+    const ScratchpadSpecName VALUE_SCRATCH{"value_scratch"};
+    const ScratchpadSpecName GRID_SCRATCH{"grid_scratch"};
+    const ScratchpadSpecName ATTN_SCRATCH{"attn_scratch"};
+    const ScratchpadSpecName OUTPUT_SCRATCH{"output_scratch"};
+    const TensorParamName VALUE{"value"};
+    const TensorParamName GRID{"grid"};
+    const TensorParamName ATTN{"attn"};
+    const TensorParamName OUTPUT{"output"};
 
     const auto& value = tensor_args.value;
     const auto& grid = tensor_args.grid;
@@ -96,106 +106,161 @@ ProgramDescriptor MSDAOperation::create_descriptor(
     // Work split across cores in tile units.
     auto [num_cores, all_cores, core_group_1, core_group_2, tiles_per_core_group_1, tiles_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_grid, total_output_tiles);
+    // Every core's tile list is sized for the larger group; a core reads only its own count.
+    const uint32_t max_tiles_per_core = std::max(tiles_per_core_group_1, tiles_per_core_group_2);
 
-    // Data formats (all bf16).
-    const auto value_fmt = datatype_to_dataformat_converter(value.dtype());
-    const auto grid_fmt = datatype_to_dataformat_converter(grid.dtype());
-    const auto attn_fmt = datatype_to_dataformat_converter(attn.dtype());
     const auto output_fmt = datatype_to_dataformat_converter(output.dtype());
 
-    // CB indices. CBFormatDescriptor::buffer_index is uint8_t — keep these
-    // typed the same so push_cb's aggregate init doesn't trigger a narrowing
-    // conversion (forbidden in brace-init).
-    constexpr uint8_t value_scratch_cb = tt::CBIndex::c_0;   // raw stick scratch (reader-only)
-    constexpr uint8_t grid_cb = tt::CBIndex::c_1;            // grid scratch (reader-only)
-    constexpr uint8_t attn_cb = tt::CBIndex::c_2;            // attn scratch (reader-only)
-    constexpr uint8_t input_tile_cb = tt::CBIndex::c_3;      // reader -> compute (tile)
-    constexpr uint8_t scalar_tile_cb = tt::CBIndex::c_4;     // reader -> compute (tile)
-    constexpr uint8_t output_tile_cb = tt::CBIndex::c_16;    // compute -> writer (tile)
-    constexpr uint8_t output_scratch_cb = tt::CBIndex::c_5;  // writer-only stick scratch
+    ProgramSpec spec;
+    spec.name = "multi_scale_deformable_attn";
 
-    auto push_cb = [&](uint8_t idx, uint32_t pages, uint32_t page_size, tt::DataFormat fmt) {
-        descriptor.cbs.push_back(CBDescriptor{
-            .total_size = pages * page_size,
-            .core_ranges = all_cores,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = idx,
-                .data_format = fmt,
-                .page_size = page_size,
-            }}},
-        });
-    };
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = VALUE, .spec = value.mesh_tensor().tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = GRID, .spec = grid.mesh_tensor().tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = ATTN, .spec = attn.mesh_tensor().tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.mesh_tensor().tensor_spec()});
+
     // Reader-only scratches sized to hold one full output tile worth of
-    // staging (up to 32 queries per tile). Reader reserves the whole CB
-    // once at startup and treats each as a linear L1 arena.
-    push_cb(value_scratch_cb, TILE_MAX_ROWS, value_stick_aligned, value_fmt);
-    push_cb(grid_cb, TILE_MAX_ROWS * P, grid_stick_aligned, grid_fmt);
-    push_cb(attn_cb, TILE_MAX_ROWS, attn_stick_aligned, attn_fmt);
-    // Reader -> compute pipes: double-buffered blocks of n_d_tiles tiles.
-    push_cb(input_tile_cb, 2 * n_d_tiles, tile_nbytes, data_format);
-    push_cb(scalar_tile_cb, 2, tile_nbytes, data_format);
-    // Compute -> writer pipe: double-buffered blocks of n_d_tiles tiles.
-    push_cb(output_tile_cb, 2 * n_d_tiles, tile_nbytes, output_fmt);
-    // Writer-only scratch: 1 page.
-    push_cb(output_scratch_cb, 1, output_stick_aligned, output_fmt);
+    // staging (up to 32 queries per tile); the reader treats each as a
+    // linear L1 arena.
+    spec.scratchpads.push_back(
+        ScratchpadSpec{.unique_id = VALUE_SCRATCH, .size_per_node = TILE_MAX_ROWS * value_stick_aligned});
+    spec.scratchpads.push_back(
+        ScratchpadSpec{.unique_id = GRID_SCRATCH, .size_per_node = TILE_MAX_ROWS * P * grid_stick_aligned});
+    spec.scratchpads.push_back(
+        ScratchpadSpec{.unique_id = ATTN_SCRATCH, .size_per_node = TILE_MAX_ROWS * attn_stick_aligned});
+    // Writer-only scratch: 1 stick.
+    spec.scratchpads.push_back(ScratchpadSpec{.unique_id = OUTPUT_SCRATCH, .size_per_node = output_stick_aligned});
 
-    // Reader kernel descriptor (CT args, NoC config, but runtime args filled later).
-    KernelDescriptor::CompileTimeArgs reader_ct{
-        value_scratch_cb,
-        grid_cb,
-        attn_cb,
-        input_tile_cb,
-        scalar_tile_cb,
-        D,
-        Q,
-        P,
-        h_in,
-        w_in,
-        value_stick_aligned,
-        grid_stick_aligned,
-        attn_stick_aligned,
-        static_cast<uint32_t>(operation_attributes.align_corners),
+    // Reader -> compute: double-buffered blocks of n_d_tiles tiles.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = INPUT_TILE,
+        .entry_size = tile_nbytes,
+        .num_entries = 2 * n_d_tiles,
+        .data_format_metadata = data_format,
+    });
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = SCALAR_TILE,
+        .entry_size = tile_nbytes,
+        .num_entries = 2,
+        .data_format_metadata = data_format,
+    });
+    // Compute -> writer: double-buffered blocks of n_d_tiles tiles.
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = OUTPUT_TILE,
+        .entry_size = tile_nbytes,
+        .num_entries = 2 * n_d_tiles,
+        .data_format_metadata = output_fmt,
+    });
+
+    KernelSpec reader{
+        .unique_id = READER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/dataflow/reader_msda.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_TILE,
+                    .accessor_name = "input_tile",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = SCALAR_TILE,
+                    .accessor_name = "scalar_tile",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = VALUE_SCRATCH, .accessor_name = "value_scratch"},
+                ScratchpadBinding{.scratchpad_spec_name = GRID_SCRATCH, .accessor_name = "grid_scratch"},
+                ScratchpadBinding{.scratchpad_spec_name = ATTN_SCRATCH, .accessor_name = "attn_scratch"},
+            },
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = VALUE, .accessor_name = "value"},
+                TensorBinding{.tensor_parameter_name = GRID, .accessor_name = "grid"},
+                TensorBinding{.tensor_parameter_name = ATTN, .accessor_name = "attn"},
+            },
+        .compile_time_args =
+            {
+                {"D", D},
+                {"Q", Q},
+                {"P", P},
+                {"h_in", h_in},
+                {"w_in", w_in},
+                {"value_stick_nbytes", value_stick_aligned},
+                {"grid_stick_nbytes", grid_stick_aligned},
+                {"attn_stick_nbytes", attn_stick_aligned},
+                {"align_corners", static_cast<uint32_t>(operation_attributes.align_corners)},
+            },
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_output_tiles"},
+                .runtime_array_args = {{.name = "tile_args", .size = 3 * max_tiles_per_core}},
+            },
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    TensorAccessorArgs(value.mesh_tensor()).append_to(reader_ct);
-    TensorAccessorArgs(grid.mesh_tensor()).append_to(reader_ct);
-    TensorAccessorArgs(attn.mesh_tensor()).append_to(reader_ct);
 
-    KernelDescriptor reader_desc;
-    reader_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/dataflow/reader_msda.cpp";
-    reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    reader_desc.core_ranges = all_cores;
-    reader_desc.compile_time_args = std::move(reader_ct);
-    reader_desc.config = ReaderConfigDescriptor{};
-
-    // Compute kernel descriptor.
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/compute/msda_compute.cpp";
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = {input_tile_cb, scalar_tile_cb, output_tile_cb, reduction_size, n_d_tiles};
-    compute_desc.config = ComputeConfigDescriptor{};
-
-    // Writer kernel descriptor.
-    KernelDescriptor::CompileTimeArgs writer_ct{
-        output_tile_cb,
-        output_scratch_cb,
-        output_stick_aligned,
-        D,
+    KernelSpec compute{
+        .unique_id = COMPUTE,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/compute/msda_compute.cpp",
+        // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = INPUT_TILE,
+                    .accessor_name = "input_tile",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = SCALAR_TILE,
+                    .accessor_name = "scalar_tile",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_TILE,
+                    .accessor_name = "output_tile",
+                    .endpoint_type = DFBEndpointType::PRODUCER,
+                },
+            },
+        .compile_time_args = {{"reduction_size", reduction_size}, {"n_d_tiles", n_d_tiles}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_output_tiles"}},
+        .hw_config = ComputeHardwareConfig{},
     };
-    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct);
 
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source =
-        "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/dataflow/writer_msda.cpp";
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct);
-    writer_desc.config = WriterConfigDescriptor{};
+    KernelSpec writer{
+        .unique_id = WRITER,
+        .source =
+            "ttnn/cpp/ttnn/operations/experimental/multi_scale_deformable_attn/device/kernels/dataflow/writer_msda.cpp",
+        .dfb_bindings =
+            {
+                DFBBinding{
+                    .dfb_spec_name = OUTPUT_TILE,
+                    .accessor_name = "output_tile",
+                    .endpoint_type = DFBEndpointType::CONSUMER,
+                },
+            },
+        .scratchpad_bindings =
+            {
+                ScratchpadBinding{.scratchpad_spec_name = OUTPUT_SCRATCH, .accessor_name = "output_scratch"},
+            },
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+        .compile_time_args = {{"output_stick_nbytes", output_stick_aligned}, {"D", D}},
+        .runtime_arg_schema =
+            {
+                .runtime_arg_names = {"num_output_tiles"},
+                .runtime_array_args = {{.name = "tile_args", .size = 2 * max_tiles_per_core}},
+            },
+        .hw_config = ttnn::create_writer_datamovement_config(),
+    };
 
-    // Per-core runtime args. Buffer* entries auto-register as buffer bindings
-    // so the framework patches addresses on cache hits (no override_runtime_arguments).
+    KernelRunArgs reader_run_args{.kernel = READER};
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    KernelRunArgs writer_run_args{.kernel = WRITER};
+
+    // Per-core tile lists: (n, q_start, v_rows) for the reader, (start stick, v_rows) for the writer.
     const auto logical_cores = corerange_to_cores(all_cores, num_cores, /*row_wise=*/true);
     uint32_t tile_cursor = 0;
     for (const auto& core : logical_cores) {
@@ -208,40 +273,51 @@ ProgramDescriptor MSDAOperation::create_descriptor(
             continue;
         }
 
-        KernelDescriptor::RTArgList reader_args;
-        reader_args.reserve(4 + tiles_here * 3);
-        reader_args.push_back(value.mesh_tensor());
-        reader_args.push_back(grid.mesh_tensor());
-        reader_args.push_back(attn.mesh_tensor());
-        reader_args.push_back(tiles_here);
-
-        KernelDescriptor::RTArgList writer_args;
-        writer_args.reserve(2 + tiles_here * 2);
-        writer_args.push_back(output.mesh_tensor());
-        writer_args.push_back(tiles_here);
-
+        std::vector<uint32_t> reader_tile_args(3 * max_tiles_per_core, 0);
+        std::vector<uint32_t> writer_tile_args(2 * max_tiles_per_core, 0);
         for (uint32_t i = 0; i < tiles_here; ++i) {
             const auto& asn = tiles[tile_cursor + i];
-            reader_args.push_back(asn.n);
-            reader_args.push_back(asn.q_start);
-            reader_args.push_back(asn.v_rows);
-            writer_args.push_back(asn.n * Q + asn.q_start);
-            writer_args.push_back(asn.v_rows);
+            reader_tile_args[3 * i] = asn.n;
+            reader_tile_args[3 * i + 1] = asn.q_start;
+            reader_tile_args[3 * i + 2] = asn.v_rows;
+            writer_tile_args[2 * i] = asn.n * Q + asn.q_start;
+            writer_tile_args[2 * i + 1] = asn.v_rows;
         }
 
-        reader_desc.emplace_runtime_args(core, reader_args);
-        compute_desc.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{tiles_here});
-        writer_desc.emplace_runtime_args(core, writer_args);
+        AddRuntimeArgsForNode(reader_run_args.runtime_arg_values, core, {{"num_output_tiles", tiles_here}});
+        reader_run_args.runtime_array_arg_values["tile_args"][core] = reader_tile_args;
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"num_output_tiles", tiles_here}});
+        AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"num_output_tiles", tiles_here}});
+        writer_run_args.runtime_array_arg_values["tile_args"][core] = writer_tile_args;
 
         tile_cursor += tiles_here;
     }
 
-    // Kernels pushed in a fixed order (reader=0, compute=1, writer=2).
-    descriptor.kernels.push_back(std::move(reader_desc));
-    descriptor.kernels.push_back(std::move(compute_desc));
-    descriptor.kernels.push_back(std::move(writer_desc));
+    spec.kernels.push_back(std::move(reader));
+    spec.kernels.push_back(std::move(compute));
+    spec.kernels.push_back(std::move(writer));
 
-    return descriptor;
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "multi_scale_deformable_attn",
+        .kernels = {READER, COMPUTE, WRITER},
+        .target_nodes = all_cores,
+    });
+
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {
+        std::move(reader_run_args),
+        std::move(compute_run_args),
+        std::move(writer_run_args),
+    };
+    run_args.tensor_args.emplace(VALUE, value.mesh_tensor());
+    run_args.tensor_args.emplace(GRID, grid.mesh_tensor());
+    run_args.tensor_args.emplace(ATTN, attn.mesh_tensor());
+    run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+    return ttnn::device_operation::ProgramArtifacts{
+        .spec = std::move(spec),
+        .run_params = std::move(run_args),
+    };
 }
 
 }  // namespace ttnn::operations::experimental::multi_scale_deformable_attn

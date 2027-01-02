@@ -84,7 +84,7 @@ D = head_dim
 fixed by the feature-pyramid config, it is needed for address arithmetic in the
 reader, and reading it from device would force a host sync. `level_start_index`
 is derived from it on host (exclusive prefix sum of `H_l * W_l`) and shipped as
-runtime args — callers never pass it.
+common runtime args — callers never pass it.
 
 `value_layout="auto"` tells canonical and packed `value` apart by rank.
 `value_layout="head_major"` declares the head-major layout: one page holds 32
@@ -291,37 +291,32 @@ cross-core reduction**.
 The program and the tiles it runs are sized separately:
 
 ```text
-slots per core = ceil(B * H * ceil(Q / 32) / cores)       fixed per program
-active tiles   = sum_b H * ceil(q_end_b / 32)            per call
+cores          = split_work_to_cores(B * H * ceil(Q / 32))    fixed per program
+active tiles   = sum_b H * ceil(q_end_b / 32)                  per call
 q_end_b        = num_valid_queries[b], min(tensor[b], Q), or Q when not given
 ```
 
 `split_work_to_cores` over `compute_with_storage_grid_size()` picks the cores
-and the slot count from every query, so neither depends on `num_valid_queries`.
-The active tiles are then spread evenly over those cores. Every core gets the
-same number of slots, and `msda_runtime_args` zero-fills the unused ones, so
-each core's runtime-arg vector has that fixed length.
-`Kernel::set_runtime_args_count` only widens a core's reported count to the
-longest vector in its kernel group; it does not write those slots. A shorter
-vector on a cache hit would not match that count.
+from every query, so they do not depend on `num_valid_queries`. The active
+tiles are then spread evenly over those cores.
 
 Each core takes a contiguous run of the tile list. The list is ordered `b`, then
 query block, then head, so a core's consecutive tiles mostly share one query
 block: `reference_points` is head-invariant, and the V2 reader stages it once
 per query block rather than once per tile.
 
-All runtime args, buffer addresses included, are plain values that
-`ProgramFactory::override_runtime_arguments` rebuilds on every cache hit. That
-is what lets `num_valid_queries` stay out of the program hash.
-
 The tile order and the per-core runs are `kernels/msda_work_list.hpp`, plain
-arithmetic over the per-batch counts that both the factory and the kernels
-include. With `num_valid_queries_tensor` the factory lists no tiles and
-allocates no slots: each core gets its index and the core count, and the reader
-and the writer each read the counts into their own CB and derive the core's run
-from that header (`dataflow/msda_device_counts.hpp`). The reader hands its tile
-count to compute through `tile_count`. Nothing that depends on the counts is a
-runtime arg, which is what a trace needs.
+arithmetic over the per-batch counts. Each core gets its index and the core
+count, which never change, and the kernels derive the core's run from the
+counts (`dataflow/msda_device_counts.hpp`; compute derives only its tile
+count). The counts are the `valid_counts` common arg, which
+`ProgramFactory::override_runtime_arguments` re-applies on every cache hit along
+with the tensors: that is what lets `num_valid_queries` stay out of the program
+hash, and no per-core arg changes on a hit. With `num_valid_queries_tensor` the
+reader and the writer each read the counts tensor into their own scratchpad
+instead, and the reader hands its tile count to compute through `tile_count`.
+Nothing that depends on the counts is a runtime arg then, which is what a trace
+needs.
 
 A partial block is supported wherever a batch's rows end: at `Q % 32`, or at
 `num_valid_queries[b] % 32`. That tile carries `v_rows` below 32. Rows `>= v_rows`
@@ -357,37 +352,41 @@ output block instead of once per point.
 
 With the split gather (§8) a fourth, reader <-> writer, runs beside them:
 `gather_mailbox` plus the `ready` / `done` semaphores, one point at a time. The
-writer then also decodes the corner word at the reader's CB front, so the
+writer then also decodes the corner word at the reader's DFB front, so the
 reader pops a point's corner tile, or a tiled block's corner tiles, only after
 `done`.
 
-| CB | Role | Pages | Page size |
+Every name below is a DFB, except the scratchpads (kernel-private L1 arenas):
+`value_scratch`, `attn_scratch`, `loc_scratch`, `ref_scratch`,
+`gather_mailbox` (reader and writer) and the two counts copies.
+
+| DFB / scratchpad | Role | Pages | Page size |
 | --- | --- | --- | --- |
-| `c_0` `value_scratch` | reader-only L1 arena, one staged `D`-stick per row | 32 | `align(D*2)` |
-| `c_1` `attn_scratch` | reader-only arena for attention weights | 32 (packed) or 32*L | `align(attn_stick)` |
-| `c_2` `loc_scratch` | reader-only arena for sampling locations (V1) / offsets (V2) | 32 (packed) or 32*L*P | `align(loc_stick)` |
-| `c_3` `input_tile` | reader → compute, the `V_corner` values: tiles, or a row-major `[NW \| NE \| SW \| SE]` block per point when `D % 32 == 0` | `8 * n_d_tiles` | 2048 |
-| `c_4` `scalar_tile` | compute → compute, `attn * bilinear_coeff` per row | 8 | 2048 |
-| `c_6` `ref_scratch` | **V2 only** — reference points arena, in the tensor's dtype. float32 builds a separate program, which keeps the point float32 through `geom_x` / `geom_y`, or `ref_tile` and its exact three-way bf16 split | 32*R | `align(2*sizeof(ref))` (raw stick 4 B bf16, 8 B fp32) |
-| `c_7` `geom_x`, `c_8` `geom_y` | reader → compute, the primary operand (location, or reference point for V2) in column 0 and, on V2, the raw sampling offset in column 16 (per-point geometry) | 4 | 2048, or 4096 when the reference point is float32 |
-| `c_11` `attn_tile` | reader → compute, the attention weight (per-point geometry) | 4 | 2048 |
-| `c_12` `corner` | compute → reader (and writer), the corner word: column 16 per point, or column 16 + J % 16 of tile J / 16 for point J of a tiled block | 3, or `2 * G` tiled | 4096 (float32) |
-| `c_9` `geom_rm` | reader → compute, one block's row-major `[offsets \| attn]` rows (tiled geometry) | `G + 1` | 2048 |
-| `c_10` `geom_operand` | compute scratch, `geom_rm` tilized (tiled geometry) | `G + 1` | 2048 |
-| `c_14` `ref_tile` | reader → compute, the block's reference points (tiled geometry) | 1 | 2048, or 4096 when the reference point is float32 |
-| `c_13` `ref_parts` | compute scratch, a float32 `ref_tile` as three bf16 tiles that sum to it (tiled geometry, float32 reference points) | 3 | 2048 |
-| `c_15` `const` | reader → compute once, `M_off`, `M_ref`, `M_extent` per group and one `E_j` per lane in use (tiled geometry) | `3 * G + min(L * P, 16)` | 2048 |
-| `c_19` `weight` | compute → compute, a block's four weight tiles per group (tiled geometry) | `8 * G` | 2048 |
-| `c_16` `output_tile` | compute → writer, the accumulator | `2 * n_d_tiles` | 2048 |
-| `c_17` `tiled_input` | compute → compute, the tilized corners (only when `D % 32 == 0`) | `8 * n_d_tiles` | 2048 |
-| `c_18` `gather_mailbox` | reader → writer, one point's split-gather arguments (split gather only: `D % 32 == 0` on Blackhole) | 1 | 64 |
-| `c_20` `reader_counts`, `c_21` `writer_counts` | reader-only and writer-only L1 scratch, never pushed: each kernel's copy of the valid query counts (`num_valid_queries_tensor` only) | 1 | `align(B*4)` |
-| `c_22` `tile_count` | reader → compute, the core's tile count, read with `read_tile_value` (`num_valid_queries_tensor` only) | 1 | L1 alignment, UInt32 |
+| `value_scratch` | reader-only L1 arena, one staged `D`-stick per row | 32 | `align(D*2)` |
+| `attn_scratch` | reader-only arena for attention weights | 32 (packed) or 32*L | `align(attn_stick)` |
+| `loc_scratch` | reader-only arena for sampling locations (V1) / offsets (V2) | 32 (packed) or 32*L*P | `align(loc_stick)` |
+| `input_tile` | reader → compute, the `V_corner` values: tiles, or a row-major `[NW \| NE \| SW \| SE]` block per point when `D % 32 == 0` | `8 * n_d_tiles` | 2048 |
+| `scalar` | compute → compute, `attn * bilinear_coeff` per row | 8 | 2048 |
+| `ref_scratch` | **V2 only** — reference points arena, in the tensor's dtype. float32 builds a separate program, which keeps the point float32 through `geom_x` / `geom_y`, or `ref_tile` and its exact three-way bf16 split | 32*R | `align(2*sizeof(ref))` (raw stick 4 B bf16, 8 B fp32) |
+| `geom_x`, `geom_y` | reader → compute, the primary operand (location, or reference point for V2) in column 0 and, on V2, the raw sampling offset in column 16 (per-point geometry) | 4 | 2048, or 4096 when the reference point is float32 |
+| `attn_tile` | reader → compute, the attention weight (per-point geometry) | 4 | 2048 |
+| `corner` | compute → reader (and writer), the corner word: column 16 per point, or column 16 + J % 16 of tile J / 16 for point J of a tiled block | 3, or `2 * G` tiled | 4096 (float32) |
+| `geom_rm` | reader → compute, one block's row-major `[offsets \| attn]` rows (tiled geometry) | `G + 1` | 2048 |
+| `geom_operand` | compute scratch, `geom_rm` tilized (tiled geometry) | `G + 1` | 2048 |
+| `ref_tile` | reader → compute, the block's reference points (tiled geometry) | 1 | 2048, or 4096 when the reference point is float32 |
+| `ref_parts` | compute scratch, a float32 `ref_tile` as three bf16 tiles that sum to it (tiled geometry, float32 reference points) | 3 | 2048 |
+| `consts` | reader → compute once, `M_off`, `M_ref`, `M_extent` per group and one `E_j` per lane in use (tiled geometry) | `3 * G + min(L * P, 16)` | 2048 |
+| `weights` | compute → compute, a block's four weight tiles per group (tiled geometry) | `8 * G` | 2048 |
+| `output_tile` | compute → writer, the accumulator | `2 * n_d_tiles` | 2048 |
+| `tiled_input` | compute → compute, the tilized corners (only when `D % 32 == 0`) | `8 * n_d_tiles` | 2048 |
+| `gather_mailbox` | reader → writer, one point's split-gather arguments (split gather only: `D % 32 == 0` on Blackhole) | 1 | 64 |
+| `reader_counts`, `writer_counts` | reader-only and writer-only L1 scratch: each kernel's copy of the valid query counts (`num_valid_queries_tensor` only) | 1 | `align(B*4)` |
+| `tile_count` | reader → compute, the core's tile count, read with `read_tile_value` (`num_valid_queries_tensor` only) | 1 | L1 alignment, UInt32 |
 
 `n_d_tiles = ceil(D / 32)`; `G = ceil(L * P / 16)`, the tiled geometry's groups
-of points. The tiled geometry replaces `c_1`, `c_2`, `c_7`, `c_8` and `c_11`
-with `c_9`, `c_10`, `c_14`, `c_15`, `c_19` and, for float32 reference points,
-`c_13`.
+of points. The tiled geometry replaces `attn_scratch`, `loc_scratch`, `geom_x`,
+`geom_y` and `attn_tile` with `geom_rm`, `geom_operand`, `ref_tile`, `consts`,
+`weights` and, for float32 reference points, `ref_parts`.
 `derive_circular_buffer_plan` is the source of truth for the sizes, and
 `circular_buffer_bytes_per_core` sums them for §2.4.
 

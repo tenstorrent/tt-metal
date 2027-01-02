@@ -36,7 +36,7 @@ struct Run {
     uint32_t count;  // tiles the core runs
 };
 
-inline uint32_t tiles_of(uint32_t valid_rows, uint32_t num_heads) {
+constexpr uint32_t tiles_of(uint32_t valid_rows, uint32_t num_heads) {
     return (valid_rows + TILE_ROWS - 1) / TILE_ROWS * num_heads;
 }
 
@@ -71,5 +71,25 @@ Unit unit(const Valid& valid, uint32_t batch, uint32_t num_heads, uint32_t g) {
     }
     return Unit{0, 0, 0, 0};
 }
+
+// Every query of every batch valid (no counts): each batch has the same tiles, so the run and the units are
+// closed-form, the same as unit() with valid(b) = Q.
+template <uint32_t BATCH, uint32_t Q, uint32_t NUM_HEADS>
+struct AllValidWorkList {
+    static constexpr uint32_t TILES_PER_BATCH = tiles_of(Q, NUM_HEADS);
+    Run run;
+
+    AllValidWorkList(uint32_t core, uint32_t num_cores) : run(core_run(BATCH * TILES_PER_BATCH, core, num_cores)) {}
+
+    Unit unit(uint32_t t) const {
+        const uint32_t g = run.first + t;
+        const uint32_t b = g / TILES_PER_BATCH;
+        const uint32_t g_in_batch = g - b * TILES_PER_BATCH;
+        const uint32_t block = g_in_batch / NUM_HEADS;
+        const uint32_t q_start = block * TILE_ROWS;
+        const uint32_t rows = Q - q_start;
+        return Unit{b, g_in_batch - block * NUM_HEADS, q_start, rows < TILE_ROWS ? rows : TILE_ROWS};
+    }
+};
 
 }  // namespace fused_msda_work

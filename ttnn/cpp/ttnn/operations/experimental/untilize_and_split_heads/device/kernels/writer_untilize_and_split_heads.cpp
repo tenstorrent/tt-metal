@@ -8,23 +8,21 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
-constexpr uint32_t out_cb_index = get_compile_time_arg_val(0);
-constexpr uint32_t TILES_PER_PAGE = get_compile_time_arg_val(1);
-constexpr uint32_t PAGE_NBYTES = get_compile_time_arg_val(2);  // 32 * D * 2
-constexpr auto out_args = TensorAccessorArgs<3>();
+constexpr uint32_t TILES_PER_PAGE = get_arg(args::tiles_per_page);
+constexpr uint32_t PAGE_NBYTES = get_arg(args::page_nbytes);  // 32 * D * 2
 
 void kernel_main() {
-    const uint32_t out_addr = get_arg_val<uint32_t>(0);
-    const uint32_t first_page = get_arg_val<uint32_t>(1);
-    const uint32_t num_pages = get_arg_val<uint32_t>(2);
+    const uint32_t first_page = get_arg(args::first_page);
+    const uint32_t num_pages = get_arg(args::num_pages);
 
-    const auto out_acc = TensorAccessor(out_args, out_addr, PAGE_NBYTES);
+    const auto out_acc = TensorAccessor(tensor::output);
     Noc noc;
-    CircularBuffer out_cb(out_cb_index);
+    DataflowBuffer out_cb(dfb::out);
 
     for (uint32_t p = first_page; p < first_page + num_pages; ++p) {
         out_cb.wait_front(TILES_PER_PAGE);

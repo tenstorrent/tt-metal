@@ -12,7 +12,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "ttnn/tensor/tensor.hpp"
 
 namespace ttnn::operations::debug {
@@ -56,36 +56,42 @@ ApplyDeviceDelayDeviceOperation::tensor_return_value_t ApplyDeviceDelayDeviceOpe
     return std::vector<ttnn::Tensor>{};
 }
 
-tt::tt_metal::ProgramDescriptor ApplyDeviceDelayDeviceOperation::create_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts
+ApplyDeviceDelayDeviceOperation::ProgramFactory::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& /*tensor_args*/,
     tensor_return_value_t& /*tensor_return_value*/,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    TT_FATAL(
-        mesh_dispatch_coordinate.has_value(),
-        "ApplyDeviceDelayDeviceOperation::create_descriptor requires a mesh dispatch coordinate");
-    const ttnn::MeshCoordinate& mesh_coordinate = mesh_dispatch_coordinate.value();
-    log_debug(tt::LogAlways, "Creating delay program at mesh coordinate: {}", mesh_coordinate);
-
-    tt::tt_metal::ProgramDescriptor desc;
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    const KernelSpecName DELAY{"delay"};
 
     const auto subdevice_cores = corerange_to_cores(operation_attributes.worker_core_range_set);
     const CoreCoord target_core = subdevice_cores.at(0);
     const CoreRangeSet kernel_core_range_set{CoreRange(target_core, target_core)};
 
-    tt::tt_metal::KernelDescriptor kernel_desc;
-    kernel_desc.kernel_source = "ttnn/cpp/ttnn/operations/debug/device/kernels/dataflow/device_delay_spin.cpp";
-    kernel_desc.source_type = tt::tt_metal::KernelDescriptor::SourceType::FILE_PATH;
-    kernel_desc.core_ranges = kernel_core_range_set;
-    kernel_desc.compile_time_args = {operation_attributes.delays[mesh_coordinate[0]][mesh_coordinate[1]]};
-    // Default DataMovementConfig (RISCV_0 / NOC_0) preserves the original CreateKernel(... DataMovementConfig{...})
-    // call.
-    kernel_desc.config = tt::tt_metal::DataMovementConfigDescriptor{};
-
-    desc.kernels.push_back(std::move(kernel_desc));
-
-    log_debug(tt::LogAlways, "Created delay program at mesh coordinate: {}", mesh_coordinate);
-    return desc;
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    for (const auto& mesh_coordinate : tensor_coords.coords()) {
+        log_debug(tt::LogAlways, "Creating delay program at mesh coordinate: {}", mesh_coordinate);
+        ProgramSpec spec{
+            .name = "apply_device_delay",
+            .kernels = {KernelSpec{
+                .unique_id = DELAY,
+                .source = "ttnn/cpp/ttnn/operations/debug/device/kernels/dataflow/device_delay_spin.cpp",
+                .compile_time_args =
+                    {{"delay_cycles", operation_attributes.delays[mesh_coordinate[0]][mesh_coordinate[1]]}},
+                .hw_config =
+                    DataMovementHardwareConfig{
+                        .config_1xx =
+                            DataMovementHardwareConfig::DataMovement1XXConfig{
+                                .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}},
+            }},
+            .work_units = {{.name = "delay", .kernels = {DELAY}, .target_nodes = kernel_core_range_set}},
+        };
+        artifacts.programs.push_back({
+            .range = ttnn::MeshCoordinateRange(mesh_coordinate),
+            .spec = std::move(spec),
+        });
+    }
+    return artifacts;
 }
 
 }  // namespace ttnn::operations::debug

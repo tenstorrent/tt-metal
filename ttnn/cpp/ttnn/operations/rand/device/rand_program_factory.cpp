@@ -4,16 +4,13 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <ctime>
-#include <limits>
 #include <memory>
-#include <random>
 
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "rand_device_operation.hpp"
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::rand {
 
@@ -25,7 +22,12 @@ namespace {
 constexpr const char* WRITER_KERNEL_PATH = "ttnn/cpp/ttnn/operations/uniform/device/kernels/writer_uniform.cpp";
 constexpr const char* COMPUTE_KERNEL_PATH = "ttnn/cpp/ttnn/operations/uniform/device/kernels/compute_uniform.cpp";
 
-// Work split + per-device tile offset, shared by create_descriptor (cache miss) and
+const KernelSpecName WRITER{"writer"};
+const KernelSpecName COMPUTE{"compute"};
+const DFBSpecName OUTPUT_DFB{"out"};
+const TensorParamName OUTPUT{"output"};
+
+// Work split + per-device tile offset, shared by create_mesh_workload_artifacts (cache miss) and
 // override_runtime_arguments (cache hit) so both derive the identical core list and tile offset.
 struct RandWorkSplit {
     std::uint32_t num_cores = 0;
@@ -90,13 +92,19 @@ RandWorkSplit compute_rand_work_split(
         device_tile_offset};
 }
 
-// Seed of the stream every core draws from: each value is a function of the seed and its tile and position, so
-// the cores share it. prim::uniform has already replaced seed 0 with one fresh seed for the whole dispatch.
-std::uint32_t rand_stream_seed(const RandDeviceOperation::operation_attributes_t& attrs) { return attrs.seed; }
+// The device's first tile in the stream. Only a sharded tensor offsets it per device, so only then does the cache hit
+// need the device's work split.
+std::uint32_t rand_device_tile_offset(
+    const RandDeviceOperation::operation_attributes_t& attrs,
+    RandDeviceOperation::tensor_return_value_t& output,
+    const ttnn::MeshCoordinate& coord) {
+    if (std::ranges::find(attrs.mesh_dim_is_sharded, true) == attrs.mesh_dim_is_sharded.end()) {
+        return 0;
+    }
+    return compute_rand_work_split(attrs, output, coord).device_tile_offset;
+}
 
-// Per-core work assignment. Single-sourced so the cache-miss build (create_descriptor) and the
-// cache-hit patch (override_runtime_arguments) can never drift on core-group selection or tile_offset
-// accumulation — each derives its runtime args from the same layout.
+// Per-core work assignment: core-group selection and tile_offset accumulation.
 struct RandCoreWork {
     CoreCoord core;
     std::uint32_t units_per_core;
@@ -121,23 +129,53 @@ std::vector<RandCoreWork> rand_core_layout(const RandWorkSplit& ws) {
     return layout;
 }
 
+// The first stream tile of every device of `range`, in range order: the run arg in which the devices of a mesh differ.
+std::vector<std::uint32_t> rand_device_tile_offsets(
+    const RandDeviceOperation::operation_attributes_t& attrs,
+    RandDeviceOperation::tensor_return_value_t& output,
+    const ttnn::MeshCoordinateRange& range) {
+    std::vector<std::uint32_t> offsets;
+    for (const auto& coord : range) {
+        offsets.push_back(rand_device_tile_offset(attrs, output, coord));
+    }
+    return offsets;
+}
+
+// Per-device values for the devices whose tile offset differs from the first device's, which the base carries. A
+// one-device range, or a replicated tensor, has none and skips the per-device path on cache hits.
+std::vector<ttnn::device_operation::DeviceRunArgs> rand_per_device_tile_offset_run_args(
+    const ttnn::MeshCoordinateRange& range, const std::vector<std::uint32_t>& offsets) {
+    std::vector<ttnn::device_operation::DeviceRunArgs> per_device;
+    size_t i = 0;
+    for (const auto& coord : range) {
+        if (offsets[i] != offsets.front()) {
+            KernelRunArgs compute_run_args{.kernel = COMPUTE};
+            compute_run_args.common_runtime_arg_values = {{"device_tile_offset", offsets[i]}};
+            ProgramRunArgs values;
+            values.kernel_run_args.push_back(std::move(compute_run_args));
+            per_device.push_back({.device = coord, .values = std::move(values)});
+        }
+        ++i;
+    }
+    return per_device;
+}
+
 }  // namespace
 
-ProgramDescriptor RandDeviceOperation::RandProgramFactory::create_descriptor(
+ttnn::device_operation::MeshWorkloadArtifacts RandDeviceOperation::RandProgramFactory::create_mesh_workload_artifacts(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& /*tensor_args*/,
     tensor_return_value_t& output,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    if (operation_attributes.restricted_mesh_coords.has_value() &&
-        (!mesh_dispatch_coordinate.has_value() ||
-         std::ranges::find(*operation_attributes.restricted_mesh_coords, *mesh_dispatch_coordinate) ==
-             operation_attributes.restricted_mesh_coords->end())) {
-        return {};
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    // A restricted coordinate set runs programs only on its own devices.
+    std::vector<ttnn::MeshCoordinateRange> ranges;
+    if (operation_attributes.restricted_mesh_coords.has_value()) {
+        for (const auto& coord : *operation_attributes.restricted_mesh_coords) {
+            ranges.emplace_back(coord);
+        }
+    } else {
+        ranges = tensor_coords.ranges();
     }
-
-    const auto ws = compute_rand_work_split(operation_attributes, output, mesh_dispatch_coordinate);
-    const auto& all_cores = ws.all_cores;
-    const auto num_cores_total = ws.cores.size();
 
     DataType output_dtype = output.dtype();
     auto out_data_format = datatype_to_dataformat_converter(output_dtype);
@@ -145,104 +183,125 @@ ProgramDescriptor RandDeviceOperation::RandProgramFactory::create_descriptor(
 
     constexpr std::uint32_t output_num_tiles = 2;
 
-    constexpr std::uint32_t output_cb_id = CBIndex::c_24;
-
-    ProgramDescriptor desc;
-
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = output_num_tiles * dtype_tile_size,
-        .core_ranges = all_cores,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = output_cb_id,
-            .data_format = out_data_format,
-            .page_size = dtype_tile_size,
-        }}},
-    });
-
-    KernelDescriptor::CompileTimeArgs writer_ct_args;
-    writer_ct_args.reserve(8);
-    writer_ct_args.push_back(output_cb_id);
-    TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct_args);
-
-    KernelDescriptor writer_desc;
-    writer_desc.kernel_source = WRITER_KERNEL_PATH;
-    writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    writer_desc.core_ranges = all_cores;
-    writer_desc.compile_time_args = std::move(writer_ct_args);
-    writer_desc.config = WriterConfigDescriptor{};
-    writer_desc.runtime_args.reserve(num_cores_total);
-
-    KernelDescriptor compute_desc;
-    compute_desc.kernel_source = COMPUTE_KERNEL_PATH;
-    compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
-    compute_desc.core_ranges = all_cores;
-    compute_desc.compile_time_args = {output_cb_id};
-    compute_desc.config = ComputeConfigDescriptor{
-        .math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
-        // Retain generated values in FP32 until packing so reduced destination
-        // precision cannot cross the validated inclusive bounds.
-        .fp32_dest_acc_en = true,
-        .dst_full_sync_en = false,
-        .math_approx_mode = true,
-    };
-    compute_desc.runtime_args.reserve(num_cores_total);
-
     const std::uint32_t lower_bound_bits = std::bit_cast<std::uint32_t>(operation_attributes.lower_bound);
     const std::uint32_t upper_bound_bits = std::bit_cast<std::uint32_t>(operation_attributes.upper_bound);
 
-    const std::uint32_t seed = rand_stream_seed(operation_attributes);
-    const auto layout = rand_core_layout(ws);
-    for (const auto& [core, units_per_core, tile_offset] : layout) {
-        // seed/range bounds are DYNAMIC (omitted from the cache key / attribute_names): baked here for the
+    ttnn::device_operation::MeshWorkloadArtifacts artifacts;
+    for (const auto& range : ranges) {
+        const auto ws = compute_rand_work_split(operation_attributes, output, range.start_coord());
+        const auto& all_cores = ws.all_cores;
+
+        ProgramSpec spec;
+        spec.name = "rand";
+        spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec()});
+
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = OUTPUT_DFB,
+            .entry_size = dtype_tile_size,
+            .num_entries = output_num_tiles,
+            .data_format_metadata = out_data_format,
+        });
+
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = WRITER,
+            .source = WRITER_KERNEL_PATH,
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUTPUT_DFB,
+                .accessor_name = "out",
+                .endpoint_type = DFBEndpointType::CONSUMER,
+            }},
+            .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
+            .runtime_arg_schema = {.runtime_arg_names = {"start_id", "num_tiles"}},
+            .hw_config = ttnn::create_writer_datamovement_config(),
+        });
+
+        spec.kernels.push_back(KernelSpec{
+            .unique_id = COMPUTE,
+            .source = COMPUTE_KERNEL_PATH,
+            // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .dfb_bindings = {DFBBinding{
+                .dfb_spec_name = OUTPUT_DFB,
+                .accessor_name = "out",
+                .endpoint_type = DFBEndpointType::PRODUCER,
+            }},
+            .runtime_arg_schema =
+                {
+                    .runtime_arg_names = {"start_id", "num_tiles"},
+                    .common_runtime_arg_names = {"seed", "lower_bound", "upper_bound", "device_tile_offset"},
+                },
+            .hw_config =
+                ComputeHardwareConfig{
+                    .fpu_math_fidelity = tt::tt_metal::MathFidelity::HiFi4,
+                    .sfpu_precision_mode = Precision::Approximate,  // math_approx_mode = true
+                    // Retain generated values in FP32 until packing so reduced destination
+                    // precision cannot cross the validated inclusive bounds.
+                    .enable_32_bit_dest = true,
+                    .double_buffer_dest = true,  // dst_full_sync_en = false
+                },
+        });
+
+        spec.work_units.push_back(WorkUnitSpec{
+            .name = "rand",
+            .kernels = {WRITER, COMPUTE},
+            .target_nodes = all_cores,
+        });
+
+        KernelRunArgs writer_run_args{.kernel = WRITER};
+        KernelRunArgs compute_run_args{.kernel = COMPUTE};
+
+        // seed/range bounds are DYNAMIC (omitted from the cache key / attribute_names): set here for the
         // cache-miss build, and re-applied on every cache hit via override_runtime_arguments().
-        compute_desc.runtime_args.emplace_back(
-            core,
-            KernelDescriptor::CoreRuntimeArgs{
-                seed, lower_bound_bits, upper_bound_bits, ws.device_tile_offset + tile_offset, units_per_core});
+        const auto offsets = rand_device_tile_offsets(operation_attributes, output, range);
+        compute_run_args.common_runtime_arg_values = {
+            {"seed", operation_attributes.seed},
+            {"lower_bound", lower_bound_bits},
+            {"upper_bound", upper_bound_bits},
+            {"device_tile_offset", offsets.front()}};
 
-        // Register the output address as a Buffer* binding so rand takes the fast cache-hit path
-        // (real program caching) with the address correctly re-patched each dispatch.
-        writer_desc.emplace_runtime_args(core, {output.mesh_tensor(), tile_offset, units_per_core});
+        for (const auto& [core, units_per_core, tile_offset] : rand_core_layout(ws)) {
+            AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values, core, {{"start_id", tile_offset}, {"num_tiles", units_per_core}});
+            AddRuntimeArgsForNode(
+                writer_run_args.runtime_arg_values, core, {{"start_id", tile_offset}, {"num_tiles", units_per_core}});
+        }
+
+        ProgramRunArgs run_args;
+        run_args.kernel_run_args = {std::move(writer_run_args), std::move(compute_run_args)};
+        run_args.tensor_args.emplace(OUTPUT, output.mesh_tensor());
+
+        artifacts.programs.push_back({
+            .range = range,
+            .spec = std::move(spec),
+            .run_params = std::move(run_args),
+            .per_device_run_params = rand_per_device_tile_offset_run_args(range, offsets),
+        });
     }
-
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-
-    return desc;
+    return artifacts;
 }
 
-void RandDeviceOperation::RandProgramFactory::override_runtime_arguments(
-    tt::tt_metal::Program& program,
+ttnn::device_operation::RangeRunArgs RandDeviceOperation::RandProgramFactory::override_runtime_arguments(
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& /*tensor_args*/,
     tensor_return_value_t& output,
-    const std::optional<ttnn::MeshCoordinate>& mesh_dispatch_coordinate) {
-    // Re-derive every per-dispatch arg on each cache hit from the same builder create_descriptor uses:
-    // compute's seed/bounds and the writer's output address. override replaces resolve_bindings, so
-    // the address is ours to re-apply too. Push order in create_descriptor: writer 0, compute 1.
-    constexpr std::uint32_t writer_kernel_idx = 0;
-    constexpr std::uint32_t compute_kernel_idx = 1;
+    const ttnn::MeshCoordinateRange& range) {
+    // Re-derive every per-dispatch arg on each cache hit: compute's seed/bounds (common args) and the output
+    // binding, which the override must re-supply, plus the per-device tile offsets, which every call must list. The
+    // per-core args derive from the hashed output spec, so the cache-miss values are kept. The base carries the
+    // range's first device's tile offset.
+    const auto offsets = rand_device_tile_offsets(operation_attributes, output, range);
 
-    const auto ws = compute_rand_work_split(operation_attributes, output, mesh_dispatch_coordinate);
-    const std::uint32_t lower_bound_bits = std::bit_cast<std::uint32_t>(operation_attributes.lower_bound);
-    const std::uint32_t upper_bound_bits = std::bit_cast<std::uint32_t>(operation_attributes.upper_bound);
-    const std::uint32_t out_addr = output.mesh_buffer().address();
+    KernelRunArgs compute_run_args{.kernel = COMPUTE};
+    compute_run_args.common_runtime_arg_values = {
+        {"seed", operation_attributes.seed},
+        {"lower_bound", std::bit_cast<std::uint32_t>(operation_attributes.lower_bound)},
+        {"upper_bound", std::bit_cast<std::uint32_t>(operation_attributes.upper_bound)},
+        {"device_tile_offset", offsets.front()}};
+    ProgramRunArgs base;
+    base.kernel_run_args.push_back(std::move(compute_run_args));
+    base.tensor_args.emplace(OUTPUT, output.mesh_tensor());
 
-    const std::uint32_t seed = rand_stream_seed(operation_attributes);
-    const auto layout = rand_core_layout(ws);
-    for (const auto& [core, units_per_core, tile_offset] : layout) {
-        auto& compute_args = tt::tt_metal::GetRuntimeArgs(program, compute_kernel_idx, core);
-        compute_args[0] = seed;
-        compute_args[1] = lower_bound_bits;
-        compute_args[2] = upper_bound_bits;
-        compute_args[3] = ws.device_tile_offset + tile_offset;
-        compute_args[4] = units_per_core;
-
-        auto& writer_args = tt::tt_metal::GetRuntimeArgs(program, writer_kernel_idx, core);
-        writer_args[0] = out_addr;
-        writer_args[1] = tile_offset;
-        writer_args[2] = units_per_core;
-    }
+    return {.base = std::move(base), .per_device = rand_per_device_tile_offset_run_args(range, offsets)};
 }
 
 }  // namespace ttnn::operations::rand
