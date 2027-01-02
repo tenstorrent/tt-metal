@@ -21,6 +21,25 @@
 namespace ckernel {
 namespace sfpu {
 
+// DIV special cases, applied to result = in0 * recip(in1); listed in calculate_sfpu_binary's DIV note.
+// That product is already NaN for 0 / 0, inf / inf and a NaN operand, and ±inf for x / ±0.
+sfpi_inline sfpi::vFloat sfpu_binary_div_special_cases(
+    sfpi::vFloat result, const sfpi::vFloat in0, const sfpi::vFloat in1) {
+    const sfpi::vUInt bits0 = sfpi::as<sfpi::vUInt>(in0);
+    const sfpi::vUInt sign_bits = bits0 ^ sfpi::as<sfpi::vUInt>(in1);
+    const sfpi::vFloat sign = sfpi::as<sfpi::vFloat>(sign_bits);
+    const sfpi::vFloat zero_or_nan = in0 * 0.0f;  // NaN for an inf or NaN dividend, else +0
+
+    // x / ±x is exactly ±1.0, NaN for inf and NaN. << 1 drops the sign, so the first test is |in0| == |in1|
+    // and the second leaves ±0 / ±0 out.
+    v_if((sign_bits << 1) == 0 && (bits0 << 1) != 0) { result = zero_or_nan + sfpi::copysgn(sfpi::vFloat(1.0f), sign); }
+    // The reciprocal flushes to ±0 for |in1| >= 2**126, where inf * recip(in1) is NaN rather than ±inf.
+    // in1 * 0 keeps a NaN divisor NaN.
+    v_elseif(sfpi::as<sfpi::vInt>(zero_or_nan) != 0) { result = in1 * 0.0f + sfpi::copysgn(in0, sign); }
+    v_endif
+    return result;
+}
+
 /** @brief Float ADD, SUB, RSUB (b - a) or MUL math policy, shared by Dest and SrcS. */
 template <BinaryOp BINOP>
 struct BinaryFloatMath {
@@ -51,24 +70,11 @@ struct DivFloatMath {
     // APPROXIMATION_MODE the caller's init was given.
     static void init_op() { _init_reciprocal_<false /*APPROXIMATION_MODE*/>(); }
 
-    // Special cases: 0 / 0 -> NaN, x / 0 -> +-inf with the sign of x (both as on BH), x / +-x -> +-1.0 exactly.
     sfpi_inline static sfpi::vFloat apply(sfpi::vFloat in0, sfpi::vFloat in1) {
         constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
         sfpi::vFloat result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
 
-        v_if(in1 == 0) {
-            v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
-            v_else {
-                result = std::numeric_limits<float>::infinity();
-                result = sfpi::copysgn(result, in0);
-            }
-            v_endif;
-        }
-        // sfpi's vFloat equality subtracts the operands as integers and tests the
-        // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
-        // magnitude from the shortcut and the sign from the quotient, correct for both.
-        v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
-        v_endif;
+        result = sfpu_binary_div_special_cases(result, in0, in1);
 
         if constexpr (!IS_FP32) {
             // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
@@ -157,10 +163,12 @@ inline void calculate_sfpu_binary_two_row(
 /**
  * @brief LLK caller for binary SFPU operations: ADD, SUB, RSUB, MUL, DIV, XLOGY, NEXTAFTER and NEXTAFTER_BF16.
  *
- * @note DIV special cases (matching BH semantics):
- *   - 0 / 0 -> NaN
- *   - x / 0 -> ±inf, sign of x
- *   - x / x -> 1.0 (forced exact, regardless of reciprocal rounding)
+ * @note DIV special cases (IEEE 754 for NaN and inf; zero results are always +0):
+ *   - ±0 / ±0, ±inf / ±inf and any NaN operand -> NaN
+ *   - x / ±0 and ±inf / x -> ±inf, sign of the dividend XOR sign of the divisor
+ *   - x / ±x -> ±1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
+ *   - x / ±inf and ±0 / x -> +0, as in0 * recip(in1) gives (IEEE gives -0 for opposite signs)
+ *   - denormal / ±0 -> NaN, since SFPMUL reads a denormal as 0 (IEEE gives ±inf)
  * @note XLOGY is in0 * ln(in1): NaN for a negative (also negative denormal) or NaN in1, in0 * -inf for +-0 and
  *       positive denormal in1.
  * @note NEXTAFTER / NEXTAFTER_BF16 step in0 one fp32 / bfloat16 ULP toward in1 (in1 when they are equal); a
@@ -234,19 +242,7 @@ inline void calculate_sfpu_binary(
             constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
             result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
 
-            v_if(in1 == 0) {
-                v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
-                v_else {
-                    result = std::numeric_limits<float>::infinity();
-                    result = sfpi::copysgn(result, in0);
-                }
-                v_endif
-            }
-            // sfpi's vFloat equality subtracts the operands as integers and tests the
-            // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
-            // magnitude from the shortcut and the sign from the quotient, correct for both.
-            v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
-            v_endif
+            result = sfpu_binary_div_special_cases(result, in0, in1);
 
             if constexpr (round_div_to_bf16) {
                 // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
