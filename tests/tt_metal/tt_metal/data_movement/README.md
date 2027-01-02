@@ -65,6 +65,10 @@ Both API versions run the same test cases but use different underlying implement
 | Quasar Addrgen              | 900-909                         | Quasar-only: example kernels exercising the hardware address generator (1D/2D/face/interleaved). |
 | Quasar IDMA                 | 910-911                         | Quasar-only: example kernels exercising the IDMA engine (basic linear copy and 1D strided). |
 | Quasar Narrow-Row Untilize  | 918                             | Quasar-only: narrow-row pack-untilize the HW packer cannot express — stock whole-tile untilize followed by an iDMA gather that compacts each row. Verified against the NOC-read-per-row workaround it replaces. |
+| Quasar Cache Write Sizes    | 912                             | Quasar-only: single-DM-core write performance to Tensix L1, uncached writes vs. cached writes followed by an L2 flush, swept over data size. See `quasar_cache_perf/README.md`. |
+| Quasar Cache Management     | N/A                             | Quasar-only: functional gtests for L1 D$ and L2 cache flush/invalidate operations on DM cores (`QuasarL1DCacheOps`, `QuasarL2CacheOps`). |
+| Device PCIe Loopback        | N/A                             | Quasar-only: device reads from and writes back to host memory through the PCIe NOC path (`HostHugepagePcieLoopback`). |
+| PCIe MID Cleanup            | N/A                             | Blackhole-only: regression test that the NOC MID register is cleaned up after PCIe-routed transactions (`PCIeMidCleanup`). |
 
 
 ## Running Tests
@@ -94,7 +98,7 @@ pytest tests/tt_metal/tt_metal/data_movement/python/test_data_movement.py <optio
 ```
 
 Options can be used to disable new profiling (i.e. use existing results), enable plotting of results etc.
-An exhaustive list of options and their descriptions can be found in `./conftest.py`
+An exhaustive list of options and their descriptions can be found in `./python/conftest.py`
 
 ## Adding Tests
 Follow these steps to add new tests to this test suite.
