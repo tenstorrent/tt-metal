@@ -14,6 +14,7 @@
 #include "core/tt_tensor_utils.hpp"
 #include "ops/unary_ops.hpp"
 #include "test_utils/bf16_ulp.hpp"
+#include "test_utils/glu_reference.hpp"
 #include "test_utils/random_data.hpp"
 #include "ttnn/operations/core/core.hpp"
 
@@ -36,21 +37,25 @@ protected:
 // device read:
 //     silu(x)  = x * s(x)
 //     silu'(x) = s(x) * (1 + x * s(-x)),  s(x) = 1 / (1 + exp(-x))
-// s(-x) is computed directly rather than as 1 - s(x), which loses precision for large x.
+// Both come from test_utils::glu_reference: SiLU gating with up = 1.
 // ============================================================================
 
 namespace {
 
-xt::xarray<double> sigmoid_reference(const xt::xarray<double>& x) {
-    return 1.0 / (1.0 + xt::exp(-x));
-}
-
 xt::xarray<double> silu_reference(const xt::xarray<double>& x) {
-    return x * sigmoid_reference(x);
+    xt::xarray<double> out = xt::empty_like(x);
+    for (size_t i = 0; i < x.size(); ++i) {
+        out.flat(i) = ttml::test_utils::glu_reference(ttml::metal::GluActivation{}, x.flat(i), 1.0).h;
+    }
+    return out;
 }
 
 xt::xarray<double> silu_grad_reference(const xt::xarray<double>& x) {
-    return sigmoid_reference(x) * (1.0 + x * sigmoid_reference(-x));
+    xt::xarray<double> out = xt::empty_like(x);
+    for (size_t i = 0; i < x.size(); ++i) {
+        out.flat(i) = ttml::test_utils::glu_reference(ttml::metal::GluActivation{}, x.flat(i), 1.0).dh_dgate;
+    }
+    return out;
 }
 
 // ttnn::silu and ttnn::silu_bw (with a gradient of ones) are within 1 bf16 ULP of the exact result in every

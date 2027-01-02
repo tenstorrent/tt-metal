@@ -32,6 +32,7 @@
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
 #include "test_utils/bf16_ulp.hpp"
 #include "test_utils/device_tensors.hpp"
+#include "test_utils/glu_reference.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
@@ -57,9 +58,8 @@ constexpr double kMaxUlpP99 = 2.5;
 // 0.53), including dgate around the zero of silu'(gate) at gate ~ -1.28.
 constexpr double kMaxUlpBackward = 1.0;
 
-xt::xarray<double> sigmoid(const xt::xarray<double>& x) {
-    return 1.0 / (1.0 + xt::exp(-x));
-}
+// SiLU gating, the only activation of the packed ops. The references are test_utils::glu_reference's.
+const ttml::metal::GluActivation kSilu{};
 
 xt::xarray<float> first_half(const xt::xarray<float>& packed) {
     const size_t inner = packed.shape().back() / 2U;
@@ -108,20 +108,27 @@ PackedInputs make_inputs(uint32_t batch, uint32_t seq, uint32_t inner, uint32_t 
 }
 
 void expect_forward_matches_reference(const ttnn::Tensor& h, const PackedInputs& in, const std::string& label) {
-    const xt::xarray<double> gate = xt::cast<double>(first_half(in.packed_stored));
-    const xt::xarray<double> up = xt::cast<double>(second_half(in.packed_stored));
-    const xt::xarray<double> expected = gate * sigmoid(gate) * up;
+    const xt::xarray<float> gate = first_half(in.packed_stored);
+    const xt::xarray<float> up = second_half(in.packed_stored);
+    xt::xarray<double> expected = xt::zeros<double>(gate.shape());
+    for (size_t i = 0; i < expected.size(); ++i) {
+        expected.flat(i) = ttml::test_utils::glu_reference(kSilu, gate.flat(i), up.flat(i)).h;
+    }
     expect_within_bf16_ulp(ttml::core::to_xtensor(h), expected, label, kMaxUlp, kMaxUlpP99);
 }
 
 void expect_backward_matches_reference(
     const ttnn::Tensor& dL_dpacked, const PackedInputs& in, const xt::xarray<float>& dL_dh, const std::string& label) {
-    const xt::xarray<double> gate = xt::cast<double>(first_half(in.packed_stored));
-    const xt::xarray<double> up = xt::cast<double>(second_half(in.packed_stored));
-    const xt::xarray<double> dh = xt::cast<double>(dL_dh);
-    const xt::xarray<double> s = sigmoid(gate);
-    const xt::xarray<double> expected_dgate = dh * up * (s * (1.0 + gate * (1.0 - s)));
-    const xt::xarray<double> expected_dup = dh * gate * s;
+    const xt::xarray<float> gate = first_half(in.packed_stored);
+    const xt::xarray<float> up = second_half(in.packed_stored);
+    ASSERT_EQ(dL_dh.shape(), gate.shape()) << label;
+    xt::xarray<double> expected_dgate = xt::zeros<double>(gate.shape());
+    xt::xarray<double> expected_dup = xt::zeros<double>(gate.shape());
+    for (size_t i = 0; i < gate.size(); ++i) {
+        const auto element = ttml::test_utils::glu_reference(kSilu, gate.flat(i), up.flat(i));
+        expected_dgate.flat(i) = dL_dh.flat(i) * element.dh_dgate;
+        expected_dup.flat(i) = dL_dh.flat(i) * element.dh_dup;
+    }
 
     const auto got = ttml::core::to_xtensor(dL_dpacked);
     ASSERT_EQ(got.shape(), in.packed_stored.shape()) << label;
@@ -176,7 +183,7 @@ struct GateGrads {
 
 // float64 gradients, with ttnn::silu_bw's conventions: NaN dL/d(gate) for an infinite or NaN gate, zero for a
 // finite gate below -131.75, where exp(gate) * 2^64 is below the smallest normal; dL/d(up) = dL/dh * gate * s(gate)
-// is NaN for gate = -inf, as -inf * 0.
+// is NaN for gate = -inf, as -inf * 0. Other gates take test_utils::glu_reference.
 GateGrads every_gate_reference(double gate, double dh, double up) {
     constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
     if (std::isnan(gate)) {
@@ -188,9 +195,8 @@ GateGrads every_gate_reference(double gate, double dh, double up) {
     if (gate < -131.75) {
         return {0.0, 0.0};
     }
-    const double s = 1.0 / (1.0 + std::exp(-gate));
-    const double s_minus = 1.0 / (1.0 + std::exp(gate));
-    return {dh * up * (s * (1.0 + gate * s_minus)), dh * gate * s};
+    const auto element = ttml::test_utils::glu_reference(kSilu, gate, up);
+    return {dh * element.dh_dgate, dh * element.dh_dup};
 }
 
 // Whether `got` is `expected` as a bf16 DEST stores it, within kMaxUlpBackward (see matches_bf16_dest), as in ttnn's

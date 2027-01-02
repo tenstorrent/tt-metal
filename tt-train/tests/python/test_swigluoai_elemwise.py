@@ -20,7 +20,7 @@ import pytest
 
 import ttml
 from bf16_ulp import assert_each_within_bf16_ulp
-from tensor_helpers import as_stored, sigmoid, to_device, to_host
+from tensor_helpers import as_stored, sigmoid, swigluoai, to_device, to_host
 
 pytestmark = pytest.mark.requires_device
 
@@ -37,11 +37,6 @@ MAX_ULP = 1.0
 
 # (batch, S, I): a shape that is not whole tiles.
 SHAPE = (1, 40, 150)
-
-
-def reference(gate, up, alpha=ALPHA, limit=LIMIT):
-    g = np.minimum(gate, limit)
-    return (np.clip(up, -limit, limit) + 1.0) * g * sigmoid(alpha * g)
 
 
 def reference_backward(gate, up, dh, alpha=ALPHA, limit=LIMIT):
@@ -63,7 +58,7 @@ def inputs(seed, shape=SHAPE, span=12.0):
 
 
 def assert_forward(got, gate, up, label, alpha=ALPHA, limit=LIMIT):
-    assert_each_within_bf16_ulp(got, reference(as_stored(gate), as_stored(up), alpha, limit), label, MAX_ULP)
+    assert_each_within_bf16_ulp(got, swigluoai(as_stored(gate), as_stored(up), alpha, limit), label, MAX_ULP)
 
 
 def assert_backward(got, gate, up, dh, label, alpha=ALPHA, limit=LIMIT):

@@ -35,6 +35,7 @@
 #include "metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
 #include "test_utils/bf16_ulp.hpp"
 #include "test_utils/device_tensors.hpp"
+#include "test_utils/glu_reference.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
 #include "tt-metalium/data_formats/bfloat16.hpp"
@@ -72,18 +73,15 @@ ttml::metal::GluActivation swigluoai(const Constants& c = {}) {
     return {.kind = ttml::metal::GluActivationKind::SwigluOai, .alpha = c.alpha, .limit = c.limit};
 }
 
-double sigmoid(double x) {
-    return 1.0 / (1.0 + std::exp(-x));
-}
+// The references below add the routine's rules for infinite and NaN inputs, and for gates so negative that the
+// sigmoid vanishes, to test_utils::glu_reference, which holds the formula for the other inputs.
 
 // float64 h. A NaN gate or up and gate = -inf (as -inf * 0) give NaN; the other infinities are clamped.
 double forward_reference(double gate, double up, const Constants& c = {}) {
     if (std::isnan(gate) || std::isnan(up) || gate == -kInf) {
         return kNaN;
     }
-    const double limit = c.limit;
-    const double g = std::min(gate, limit);
-    return (std::clamp(up, -limit, limit) + 1.0) * g * sigmoid(c.alpha * g);
+    return ttml::test_utils::glu_reference(swigluoai(c), gate, up).h;
 }
 
 struct Grads {
@@ -101,15 +99,13 @@ Grads backward_reference(double gate, double up, double dh, const Constants& c =
     const double limit = c.limit;
     const bool gate_gives_nan = std::isnan(gate) || gate == -kInf;
     const bool vanished = std::isfinite(gate) && alpha * gate < -190.0 * std::numbers::ln2;
-    const double g = std::min(gate, limit);
     Grads out{0.0, 0.0};
     if (gate_gives_nan || std::isnan(up)) {
         out.dgate = kNaN;
     } else if (vanished) {
         out.dgate = dh * 0.0;
     } else if (gate <= limit) {
-        const double s = sigmoid(alpha * g);
-        out.dgate = dh * (std::clamp(up, -limit, limit) + 1.0) * (s * (1.0 + alpha * g * sigmoid(-alpha * g)));
+        out.dgate = dh * ttml::test_utils::glu_reference(swigluoai(c), gate, up).dh_dgate;
     }
     if (!std::isnan(up) && up >= -limit && up <= limit) {
         if (gate_gives_nan) {
@@ -117,7 +113,7 @@ Grads backward_reference(double gate, double up, double dh, const Constants& c =
         } else if (vanished) {
             out.dup = dh * 0.0;
         } else {
-            out.dup = dh * g * sigmoid(alpha * g);
+            out.dup = dh * ttml::test_utils::glu_reference(swigluoai(c), gate, up).dh_dup;
         }
     }
     return out;
@@ -185,12 +181,11 @@ void expect_silu_backward(
     const ttml::metal::SwigluElemwiseBwResult& grads, const Inputs& in, const std::string& label) {
     xt::xarray<double> expected_dgate = xt::zeros<double>(in.gate_stored.shape());
     xt::xarray<double> expected_dup = xt::zeros<double>(in.gate_stored.shape());
+    const ttml::metal::GluActivation silu{};
     for (size_t i = 0; i < expected_dgate.size(); ++i) {
-        const double gate = in.gate_stored.data()[i];
-        const double s = sigmoid(gate);
-        expected_dgate.data()[i] =
-            in.dh_stored.data()[i] * in.up_stored.data()[i] * (s * (1.0 + gate * sigmoid(-gate)));
-        expected_dup.data()[i] = in.dh_stored.data()[i] * gate * s;
+        const auto element = ttml::test_utils::glu_reference(silu, in.gate_stored.data()[i], in.up_stored.data()[i]);
+        expected_dgate.data()[i] = in.dh_stored.data()[i] * element.dh_dgate;
+        expected_dup.data()[i] = in.dh_stored.data()[i] * element.dh_dup;
     }
     expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dgate), expected_dgate, label + " dgate", kMaxUlp);
     expect_each_within_bf16_ulp(ttml::core::to_xtensor(grads.dup), expected_dup, label + " dup", kMaxUlp);

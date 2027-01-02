@@ -17,6 +17,7 @@
 #include "metal/operations.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/unary_ops.hpp"
+#include "test_utils/glu_reference.hpp"
 
 namespace {
 
@@ -46,6 +47,9 @@ struct Problem {
     std::array<xt::xarray<float>, 4> taps;
 };
 
+// silu(preact) and silu'(preact) in the references are test_utils::glu_reference's SiLU gating with up = 1.
+const ttml::metal::GluActivation kSilu{};
+
 Problem random_problem(const Shape& s, uint32_t seed, float x_scale = 1.0F) {
     Problem p;
     p.x = x_scale * random_tensor({1, s.T, s.C()}, seed);
@@ -69,11 +73,15 @@ Reference reference(const Shape& s, const Problem& p) {
     for (size_t j = 0; j < 4; ++j) {
         preact += p.taps[j] * xt::view(window, xt::all(), xt::range(j, j + T), xt::all());
     }
-    xt::xarray<float> sig = 1.0F / (1.0F + xt::exp(-preact));
-    xt::xarray<float> grad_preact = p.grad_y * sig * (1.0F + preact * (1.0F - sig));
-    xt::xarray<float> grad_window = xt::zeros_like(window);
+    xt::xarray<float> grad_preact = xt::empty_like(preact);
     Reference ref;
-    ref.y = preact * sig;
+    ref.y = xt::empty_like(preact);
+    for (size_t i = 0; i < preact.size(); ++i) {
+        const auto silu = ttml::test_utils::glu_reference(kSilu, preact.flat(i), 1.0);
+        ref.y.flat(i) = static_cast<float>(silu.h);
+        grad_preact.flat(i) = static_cast<float>(p.grad_y.flat(i) * silu.dh_dgate);
+    }
+    xt::xarray<float> grad_window = xt::zeros_like(window);
     for (size_t j = 0; j < 4; ++j) {
         xt::view(grad_window, xt::all(), xt::range(j, j + T), xt::all()) += p.taps[j] * grad_preact;
         ref.grad_taps[j] =
@@ -92,8 +100,10 @@ xt::xarray<double> grad_input_f64(const Shape& s, const Problem& p) {
     for (size_t j = 0; j < 4; ++j) {
         preact += f64(p.taps[j]) * xt::view(window, xt::all(), xt::range(j, j + T), xt::all());
     }
-    xt::xarray<double> sig = 1.0 / (1.0 + xt::exp(-preact));
-    xt::xarray<double> grad_preact = f64(p.grad_y) * sig * (1.0 + preact * (1.0 - sig));
+    xt::xarray<double> grad_preact = xt::empty_like(preact);
+    for (size_t i = 0; i < preact.size(); ++i) {
+        grad_preact.flat(i) = p.grad_y.flat(i) * ttml::test_utils::glu_reference(kSilu, preact.flat(i), 1.0).dh_dgate;
+    }
     xt::xarray<double> grad_window = xt::zeros_like(window);
     for (size_t j = 0; j < 4; ++j) {
         xt::view(grad_window, xt::all(), xt::range(j, j + T), xt::all()) += f64(p.taps[j]) * grad_preact;
