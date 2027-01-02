@@ -1947,6 +1947,8 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
     compute_kernel.defines = kernel_defines;
+    // Every sliding_ring_sdpa program sits near the kernel config buffer limit: main's code size (llk_kernel_flags.h).
+    compute_kernel.defines.emplace_back("LLK_SIZE_MODE", "1");
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
         .fp32_dest_acc_en = fp32_dest_acc_en,
