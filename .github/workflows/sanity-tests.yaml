@@ -108,6 +108,24 @@ on:
         type: boolean
         default: true
         description: "Publish the AI run summary. A caller that invokes this workflow more than once per run must pass false on all but one invocation, or the reports collide on the artifact name."
+      # Build once, test several times in one run (sanity-tests-debug): call once with
+      # build-only, then pass that call's `build` output as prebuilt-build to each test pass.
+      # Only for build settings that don't change between the passes: watcher and LLK
+      # asserts are test-time env vars (setup-job), so they can share one build.
+      build-only:
+        required: false
+        type: boolean
+        default: false
+        description: "Build and publish the artifacts, run no tests. Read them back from the `build` output."
+      prebuilt-build:
+        required: false
+        type: string
+        default: ""
+        description: "The `build` output of a build-only call earlier in this run. Skips the build and the docker image build."
+    outputs:
+      build:
+        description: "JSON of build-artifact's outputs (artifact names, docker tags), to pass as prebuilt-build"
+        value: ${{ toJSON(jobs.build-artifact.outputs) }}
   workflow_dispatch:
     inputs:
       with-retries:
@@ -346,6 +364,17 @@ jobs:
       use-system-sfpi: true
       ref: ${{ needs.resolve-ref.outputs.sha }}
       checkout-filter: tree:0
+      # Set only when a build-only call earlier in this run already built (see build-only).
+      # The `inputs` context is empty on push/schedule, so these resolve to '' there.
+      prebuilt-build-artifact-name: ${{ fromJSON(inputs.prebuilt-build || '{}').build-artifact-name || '' }}
+      prebuilt-wheel-artifact-name: ${{ fromJSON(inputs.prebuilt-build || '{}').wheel-artifact-name || '' }}
+      prebuilt-packages-artifact-name: ${{ fromJSON(inputs.prebuilt-build || '{}').packages-artifact-name || '' }}
+      ci-build-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').ci-build-docker-image || '' }}
+      ci-test-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').ci-test-docker-image || '' }}
+      dev-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').dev-docker-image || '' }}
+      basic-dev-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').basic-dev-docker-image || '' }}
+      basic-ttnn-runtime-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').basic-ttnn-runtime-docker-image || '' }}
+      manylinux-docker-image: ${{ fromJSON(inputs.prebuilt-build || '{}').manylinux-docker-image || '' }}
 
   resolve-docker-pull-refs:
     needs: [check-harbor, build-artifact]
@@ -362,7 +391,8 @@ jobs:
 
   bake-env-ci-test-wheel:
     needs: [build-artifact, resolve-ref]
-    if: ${{ !cancelled() && needs.build-artifact.result == 'success' }}
+    # Each test pass bakes its own copy; a build-only call has no tests to bake it for.
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && !inputs.build-only }}
     uses: ./.github/workflows/build-prebuilt-tests-image.yaml
     permissions:
       contents: read
@@ -408,6 +438,9 @@ jobs:
   # Single SKU list that gates every suite (L2-nightly style). Each impl filters this list against
   # its own tests yaml via prepare_test_matrix.py, so an empty intersection just yields no jobs.
   generate-sku-matrix:
+    # Skipped on a build-only call. Every test job gates on this job's outputs, which are
+    # empty when it is skipped, so no test job runs either.
+    if: ${{ !inputs.build-only }}
     runs-on: ubuntu-slim
     outputs:
       sanity-skus: ${{ steps.parse.outputs.sanity-skus }}
