@@ -285,6 +285,28 @@ def scheduler_shm_name(service_id: str) -> str:
     return f"/tt_prefill_layer_completions_{service_id}"
 
 
+def default_layer_completion_ring_base() -> str:
+    """Per-user base name for stage and mirror rings."""
+    uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+    return f"/tt_prefill_layer_completion_ring_{uid}"
+
+
+def unlink_stale_shm(name: str) -> None:
+    """Remove a stale ring file, raising a clear error when another user owns it."""
+    path = f"/dev/shm/{name.lstrip('/')}"
+    try:
+        os.remove(path)
+    except FileNotFoundError:
+        return
+    except PermissionError as err:
+        try:
+            owner = os.lstat(path).st_uid
+        except FileNotFoundError:
+            return
+        raise RuntimeError(f"cannot remove stale shm {path} owned by uid {owner}; remove it as that user") from err
+    logger.warning(f"[migration] removed stale shm {path} from a prior run")
+
+
 def connect_layer_completion_channel(timeout_s: int):
     """Attach (consumer side) to the master router's completion ring. None if unavailable."""
     from ttnn._experimental.layer_completion import LayerCompletionQueue

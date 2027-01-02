@@ -123,7 +123,10 @@ environment silently wins over both. Leave them unset.
 
 Set only what is specific to the deployment:
 
-- `PREFILL_H2D_SERVICE_ID`, matching the producer.
+- `PREFILL_H2D_SERVICE_ID`, matching the producer and any completion-ring consumers.
+  On a shared host, use a user-specific service ID such as `glm53-prefill-$(id -u)`
+  to avoid collisions with another user's scheduler ring under `/dev/shm`.
+  The per-user `PREFILL_LAYER_COMPLETION_RING` default covers the stage and mirror rings.
 - Migration: `PREFILL_ENABLE_MIGRATION=1`, `PREFILL_MIGRATION_EXPORT_TO_FILE=1`,
   `PREFILL_MIGRATION_TABLE_PATH` on storage all hosts share, and
   `PREFILL_MIGRATION_DEVICE_MAP_PATH` on host-local storage.
