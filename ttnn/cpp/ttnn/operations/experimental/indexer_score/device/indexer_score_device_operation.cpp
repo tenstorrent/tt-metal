@@ -254,6 +254,9 @@ void validate_fused_runtime_values(const operation_attributes_t& attrs, const te
         semaphores.size() >= 2,
         "indexer_score fused: ag_multi_device_global_semaphore needs >= 2 global semaphores (got {})",
         semaphores.size());
+    TT_FATAL(
+        !attrs.fused_ring->multi_ring_candidate() || semaphores[0].address() != semaphores[1].address(),
+        "ring_indexer_score_dsa requires two distinct gather semaphores");
     for (const auto& semaphore : semaphores) {
         TT_FATAL(
             semaphore.device() == t.q.device(),
@@ -440,10 +443,9 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
     // apply_relu / num_groups / block_size pick the compile-time kernel path, so they MUST be hashed (else
     // DSA vs MSA, or pooled vs unpooled, would collide). Hash via the SP/TP accessors so the key is identical
     // to the pre-consolidation (cluster_axis, seq_subshard_axis) form.
-    // The fused descriptor embeds the AG semaphore addresses in worker runtime arguments, but the cache-hit
-    // override re-applies them to all four AG worker kernels. Semaphore identity therefore does not shape the
-    // program and is deliberately excluded from the cache key (matching ExpRingJointSDPA). num_links,
-    // topology, and sub-device selection still shape worker allocation/routing and must remain hashed.
+    // Semaphore coverage can select the multi-ring or single-ring workers. GlobalSemaphore hashes
+    // core ranges and buffer type only. The worker addresses remain dynamic across cache hits.
+    std::size_t semaphore_layout = 0;
     uint32_t fused_num_links = 0;
     ttnn::ccl::Topology fused_topology = ttnn::ccl::Topology::Linear;
     bool fused_has_sub_device = false;
@@ -456,6 +458,9 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
     std::optional<uint64_t> fused_route_plan_hash;
     if (attrs.fused_ring.has_value()) {
         const auto& fused = *attrs.fused_ring;
+        if (fused.multi_ring_candidate() && fused.ag_semaphore.size() >= 2) {
+            semaphore_layout = ttsl::hash::hash_objects_with_default_seed(fused.ag_semaphore[0], fused.ag_semaphore[1]);
+        }
         fused_num_links = fused.num_links;
         fused_topology = fused.topology;
         fused_has_sub_device = fused.ag_sub_device_id.has_value();
@@ -506,6 +511,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         // (else a fused and an unfused dispatch with otherwise-identical shapes would collide on one program).
         attrs.has_fused_ring(),
         fused_num_links,
+        semaphore_layout,
         fused_topology,
         fused_has_sub_device,
         fused_sub_device,
@@ -714,6 +720,9 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
 
     // Work-unit knobs (elements, tile-aligned); see IndexerScoreProgramConfig.
     const auto& cfg = attrs.program_config;
+    TT_FATAL(
+        attrs.has_fused_ring() || cfg.port_placement == IndexerScoreProgramConfig::PortPlacement::Auto,
+        "Explicit port placement requires ring_indexer_score_dsa");
     TT_FATAL(
         cfg.q_chunk_size % tt::constants::TILE_HEIGHT == 0 && cfg.k_chunk_size % tt::constants::TILE_WIDTH == 0,
         "q_chunk_size {} / k_chunk_size {} must be tile-aligned",
@@ -1415,7 +1424,7 @@ ttnn::Tensor ring_indexer_score_dsa(
             q.logical_shape()[2],
             weights.logical_shape()[2]);
         const auto fabric_config = tt::tt_fabric::GetFabricConfig(*q.device());
-        // A full mesh is gathered as one snake across both axes, which only a 2D fabric can route.
+        // Both the single snake and the multi-ring gather span two physical mesh axes.
         TT_FATAL(
             tt::tt_fabric::is_2d_fabric_config(fabric_config),
             "ring_indexer_score_dsa cluster_axis=None requires a 2D fabric config (FABRIC_2D or "

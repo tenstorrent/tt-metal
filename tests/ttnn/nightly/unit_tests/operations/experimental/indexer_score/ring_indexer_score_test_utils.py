@@ -9,9 +9,22 @@ invocation, reference and output helpers that `test_ring_indexer_score_dsa.py` a
 `test_ring_indexer_score_dsa_4d.py` share.
 """
 
+import os
+from contextlib import contextmanager
+
+import pytest
 import torch
 
 import ttnn
+
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
+    STAGE_4X4_RING_RING_TOPOLOGY,
+    STAGE_4X4_TOPOLOGY,
+    assert_requested_tp_wrap_was_realized,
+    mesh_descriptor_topologies,
+    torus_x_device_params,
+    torus_xy_device_params,
+)
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     QB_HISTORY,
@@ -75,6 +88,108 @@ def _to_tp_inner_reconstructed(k_natural, *, sp, tp, chunk_local):
     return reconstructed
 
 
+def _make_ccl_context(mesh_device):
+    """Create the two ring-direction semaphores on the mesh's worker sub-device."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    worker_cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
+    worker_subdevice_id = ttnn.SubDeviceId(0)
+    manager = mesh_device.create_sub_device_manager([ttnn.SubDevice([worker_cores])], 0)
+    mesh_device.load_sub_device_manager(manager)
+    mesh_device.set_sub_device_stall_group([worker_subdevice_id])
+    semaphores = [ttnn.create_global_semaphore(mesh_device, worker_cores, 0) for _ in range(2)]
+    return semaphores, worker_subdevice_id
+
+
+def _clear_ccl_context(mesh_device):
+    mesh_device.reset_sub_device_stall_group()
+    mesh_device.clear_loaded_sub_device_manager()
+
+
+@contextmanager
+def ring_ccl(mesh):
+    semaphores, subdevice = _make_ccl_context(mesh)
+    try:
+        yield semaphores, subdevice
+    finally:
+        _clear_ccl_context(mesh)
+
+
+STAGE_ROWS = 160  # 2,560 query tokens / 16 chips
+STAGE_QUERIES = ((8, ttnn.bfloat16), (32, ttnn.bfloat8_b))
+
+
+def ring_stage_params(*args):
+    """Select the explicit Galaxy descriptor before device open. Both carves have 16 chips."""
+    path = os.environ.get("TT_MESH_GRAPH_DESC_PATH")
+    try:
+        topologies = mesh_descriptor_topologies(path) if path else []
+    except AssertionError:  # Other test jobs may use a non-2D descriptor.
+        topologies = []
+    cases = []
+    for name, topology, config in (
+        ("line-ring-4x4", STAGE_4X4_TOPOLOGY, torus_x_device_params),
+        ("torus-xy-4x4", STAGE_4X4_RING_RING_TOPOLOGY, torus_xy_device_params),
+    ):
+        params = config(
+            fabric_payload_size=7232,
+            l1_small_size=12288,
+            trace_region_size=8 << 20,
+            require_exact_physical_num_devices=True,
+        )
+        cases.append(
+            pytest.param(
+                (4, 4),
+                params,
+                *args,
+                id=name,
+                marks=pytest.mark.skipif(topologies != [topology], reason=f"requires {topology} Galaxy descriptor"),
+            )
+        )
+    return cases
+
+
+def stage_score_options(mesh, capacity):
+    """One 320-key band spans two 160-token slabs for both query shapes."""
+    assert_requested_tp_wrap_was_realized(mesh)
+    return dict(
+        cluster_axis=None,
+        topology=ttnn.Topology.Linear,
+        block_cyclic_chunk_local=STAGE_ROWS,
+        program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=32, k_chunk_size=2 * STAGE_ROWS),
+        block_max_output=ttnn.allocate_tensor_on_device(
+            ttnn.Shape([1, 1, STAGE_ROWS, capacity // 32]),
+            ttnn.bfloat16,
+            ttnn.ROW_MAJOR_LAYOUT,
+            mesh,
+            ttnn.DRAM_MEMORY_CONFIG,
+        ),
+    )
+
+
+def _replicated_u32(submesh, value: int, *, host=False):
+    return ttnn.from_torch(
+        torch.tensor([[[[value]]]], dtype=torch.int64),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(submesh),
+        device=None if host else submesh,
+    )
+
+
+def update_metadata(mesh, *updates):
+    for tensor, value in updates:
+        ttnn.copy_host_to_device_tensor(_replicated_u32(mesh, value, host=True), tensor)
+
+
+def check_replay(trace, reference, *updates):
+    """A bounded gather leaves the rest of the output unchanged. Compare only the written prefix."""
+    update_metadata(trace.mesh_device, *updates)
+    trace.replay()
+    actual = gather_device_outputs(trace.output)[..., : reference.shape[-1]]
+    assert torch.equal(actual, reference), f"replayed metadata {tuple(value for _, value in updates)}"
+    return actual
+
+
 def _open_ring4_ccl(trace_region_size: int = 0):
     """Open the full system mesh with 2D fabric, carve a 1x4 submesh, load a worker sub-device, make 2 CCL
     semaphores (the two ring directions, as ring_attention_all_gather_async needs). Returns
@@ -97,17 +212,9 @@ def _open_ring4_ccl(trace_region_size: int = 0):
         parent = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(rows, cols), trace_region_size=trace_region_size)
         submesh = parent.create_submesh(ttnn.MeshShape(1, RING))
 
-        grid = submesh.compute_with_storage_grid_size()
-        ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-        worker_sub_device = ttnn.SubDevice([ccl_crs])
-        worker_sub_device_id = ttnn.SubDeviceId(0)
+        semaphores, worker_sub_device_id = _make_ccl_context(submesh)
         stall_group = [worker_sub_device_id]
-        mgr = submesh.create_sub_device_manager([worker_sub_device], 0)
-        submesh.load_sub_device_manager(mgr)
-        submesh.set_sub_device_stall_group(stall_group)
-
-        ccl_semaphores = [ttnn.create_global_semaphore(submesh, ccl_crs, 0) for _ in range(2)]
-        return submesh, parent, ccl_semaphores, worker_sub_device_id, stall_group
+        return submesh, parent, semaphores, worker_sub_device_id, stall_group
     except Exception:
         if parent is not None:
             ttnn.close_mesh_device(parent)
@@ -118,8 +225,7 @@ def _open_ring4_ccl(trace_region_size: int = 0):
 def _close_ring4_ccl(parent, submesh, stall_group):
     try:
         try:
-            submesh.reset_sub_device_stall_group()
-            submesh.clear_loaded_sub_device_manager()
+            _clear_ccl_context(submesh)
         finally:
             ttnn.close_mesh_device(parent)
     finally:
@@ -163,15 +269,8 @@ def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS
     mesh = None
     try:
         mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*mesh_shape), trace_region_size=trace_region_size)
-        grid = mesh.compute_with_storage_grid_size()
-        ccl_crs = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))})
-        worker_sub_device = ttnn.SubDevice([ccl_crs])
-        worker_sub_device_id = ttnn.SubDeviceId(0)
+        semaphores, worker_sub_device_id = _make_ccl_context(mesh)
         stall_group = [worker_sub_device_id]
-        manager = mesh.create_sub_device_manager([worker_sub_device], 0)
-        mesh.load_sub_device_manager(manager)
-        mesh.set_sub_device_stall_group(stall_group)
-        semaphores = [ttnn.create_global_semaphore(mesh, ccl_crs, 0) for _ in range(2)]
         return mesh, semaphores, worker_sub_device_id, stall_group
     except Exception:
         if mesh is not None:
@@ -183,8 +282,7 @@ def open_mesh_ccl(mesh_shape, *, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS
 def close_mesh_ccl(mesh):
     try:
         try:
-            mesh.reset_sub_device_stall_group()
-            mesh.clear_loaded_sub_device_manager()
+            _clear_ccl_context(mesh)
         finally:
             ttnn.close_mesh_device(mesh)
     finally:

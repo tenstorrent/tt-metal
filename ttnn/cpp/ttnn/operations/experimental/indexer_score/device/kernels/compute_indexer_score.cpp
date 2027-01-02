@@ -26,7 +26,7 @@
 
 #include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/chain.hpp"
-#include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
+#include "indexer_score_common.hpp"  // shared CB indices, compile-time dims, work-unit walk
 #include "block_maxima_pool.hpp"
 #include "pack_row_select.hpp"
 
@@ -330,10 +330,7 @@ inline void stamp_masked_row(
             return k_col < capacity ? span.logical_tile(k_col) : 0xFFFFFFFFu;
         };
         if constexpr (!shard_block_cyclic || shard_key_stripes == shard_physical_sp) {
-            uint32_t valid = 0;
-            while (valid < k_tiles_in_unit && span.logical_tile(valid) < partial_tile) {
-                ++valid;
-            }
+            const uint32_t valid = span.prefix_before(k_tiles_in_unit, partial_tile);
             for (uint32_t k_col = valid; k_col < k_tiles_per_unit; ++k_col) {
                 stamp(k_col, logical_tile(k_col));
             }
@@ -399,18 +396,15 @@ void kernel_main() {
     // group-OUTER, band-INNER: q/w resident for a group's whole band run; each band is one QC x KC unit.
     // A partial last band (valid < KC) is masked by the stamp below.
     for (uint32_t phase = 0; phase < group_phases; ++phase) {
-        auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
+        auto ring_schedule = shard_span.for_lane(band0);
         const uint32_t group = row_group0 + phase * group_stride;
         bool q_gated = false;  // gated q is folded at the group's first unit with work
         for (uint32_t band = 0; band < num_bands; ++band) {
             uint32_t k_tiles_in_unit = 0;
             if constexpr (fused_ring_enabled) {
-                uint32_t physical_start = 0;
-                ring_schedule.next(
-                    [](uint32_t shard) { return get_common_arg_val<uint32_t>(indexer_common::compute::Count + shard); },
-                    physical_start);
-                shard_span.set(group, physical_start, k_len_tiles / shard_physical_sp);
+                if (!shard_span.next<indexer_common::compute::Count>(group, ring_schedule)) {
+                    break;
+                }
                 k_tiles_in_unit = shard_span.k_tiles();
             } else {
                 span.set(group, band0 + band);
@@ -421,11 +415,12 @@ void kernel_main() {
             if (k_tiles_in_unit == 0) {
                 continue;
             }
-            k.wait_front(k_chunk_tiles);
+            // Prepare the resident query while the first remote keys are still in flight.
             if (!q_gated) {
                 fold_gate_into_q();
                 q_gated = true;
             }
+            k.wait_front(k_chunk_tiles);
 
             // One output plane per group (g-major): group g sums only its reduce_heads heads into the
             // accumulator, then untilizes/pools its own plane. num_out_groups==1 = head-summed (one plane);
