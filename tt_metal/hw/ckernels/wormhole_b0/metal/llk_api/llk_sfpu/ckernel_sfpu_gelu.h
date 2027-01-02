@@ -482,6 +482,21 @@ constexpr float GELU_DERIV_H6 = 6.0921474869e-06f;
 constexpr float GELU_DERIV_H7 = -2.3764030743e-07f;
 constexpr float GELU_DERIV_H8 = 4.2734988881e-09f;
 
+template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en>
+sfpi_inline sfpi::vFloat gelu_derivative_negative_tail(sfpi::vFloat x, sfpi::vFloat x2) {
+    constexpr float INV_SQRT_2PI = 0.3989422804014327f;
+    sfpi::vFloat x_exp = x_times_exp_negative_tail(x, x2 * (-0.5f));
+    if constexpr (APPROXIMATION_MODE) {
+        return x_exp * INV_SQRT_2PI;
+    } else {
+        // One Newton step suffices for BF16. FP32 requires two.
+        sfpi::vFloat inv_x2 = sfpu_reciprocal_iter<is_fp32_dest_acc_en ? 2 : 1>(x2);
+        sfpi::vFloat inv_x4 = inv_x2 * inv_x2;
+        sfpi::vFloat correction = 1.0f - inv_x2 + inv_x4;
+        return x_exp * INV_SQRT_2PI * correction;
+    }
+}
+
 // GELU Derivative Evaluation with Polynomial Approximation
 // Saturation thresholds derived from exhaustive BF16 research (DAZ+FTZ model):
 // - Zero saturation: x <= -13.375 (GELU'(x) becomes 0 in BF16)
@@ -538,30 +553,26 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // For APPROXIMATION_MODE=true: use simple x*φ(x) (~1% relative error)
     // For APPROXIMATION_MODE=false: use Mills ratio correction (<0.01% relative error)
     v_elseif(x > -13.375f) {
-        constexpr float INV_SQRT_2PI = 0.3989422804014327f;  // 1/sqrt(2*pi)
-
-        sfpi::vFloat x2;
-        if constexpr (is_fp32_dest_acc_en) {
-            x2 = x2_all;
-        } else {
-            x2 = x * x;
-        }
-        sfpi::vFloat t = x2 * (-0.5f);  // t = -x²/2
-
-        sfpi::vFloat x_exp = x_times_exp_negative_tail(x, t);
-
-        if constexpr (APPROXIMATION_MODE) {
-            result = x_exp * INV_SQRT_2PI;
-        } else {
-            // 1 NR step suffices for BF16 (7 mantissa bits); FP32 needs 2 steps (23 bits).
-            sfpi::vFloat inv_x2 = sfpu_reciprocal_iter<is_fp32_dest_acc_en ? 2 : 1>(x2);  // 1/x²
-            sfpi::vFloat inv_x4 = inv_x2 * inv_x2;                                        // 1/x⁴
-            sfpi::vFloat correction = 1.0f - inv_x2 + inv_x4;
-            result = x_exp * INV_SQRT_2PI * correction;
+        if constexpr (!is_fp32_dest_acc_en) {
+            sfpi::vFloat x2 = x * x;
+            result = gelu_derivative_negative_tail<APPROXIMATION_MODE, is_fp32_dest_acc_en>(x, x2);
         }
     }
     // For x <= -13.375, saturate to 0
     v_endif;
+
+    // fp32 destination: both tails share one evaluation at -|x|. GELU'(x) = 1 - GELU'(-x) gives the positive side,
+    // where GELU'(x) is above 1 (1.0075 at 3.1719, 1 + 6e-8 at 5.9). Past 13.375 it is 1 in fp32.
+    if constexpr (is_fp32_dest_acc_en) {
+        sfpi::vFloat neg = sfpi::setsgn(x, 1);
+        v_if(neg < -3.0f && neg > -13.375f) {
+            sfpi::vFloat tail = gelu_derivative_negative_tail<APPROXIMATION_MODE, true>(neg, x2_all);
+            v_if(x < 0.0f) { result = tail; }
+            v_elseif(x >= 3.1719f) { result = 1.0f - tail; }
+            v_endif;
+        }
+        v_endif;
+    }
 
     // NaN (fp32 destination only; tenstorrent/tt-llk#1701 item 12). Every region test above is
     // an SFPMAD subtract followed by a sign test, and a NaN out of SFPMAD carries the product's
