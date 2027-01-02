@@ -1573,7 +1573,7 @@ class TtDS41Model:
         w = self.cfg.window
         dec = -(-(int(end) - w) // 32) * 32
         if self.tail_from_cap():
-            dec = min(dec, snapshot_cap(end) - w)
+            dec = min(dec, (snapshot_cap(end) - w) // 32 * 32)
         return max(int(start), dec)
 
     def _check_last_start(self, start: int, end: int, state: DS41DeviceState) -> None:

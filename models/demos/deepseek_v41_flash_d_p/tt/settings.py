@@ -977,7 +977,8 @@ TABLE = {
         "below it. P.49 (DS41-219): under PD_DISAGG tt-d-gen hands prefill actual_end = prompt_compute_end = "
         "prompt_len - 1 (types.hpp:101-110, prefill_writer.cpp:125-131), so the model computes decode's cap as "
         "actual_end // kv_block_size x kv_block_size (tt/attention.snapshot_cap); a one-token prompt (actual_end 1) "
-        "gives 0 both ways. Set it to the deployed worker's value",
+        "gives 0 both ways. Set it to the deployed worker's value, or to 2 when it has handoff_fills_window: the "
+        "stop is then any even position, and a request ending on a kv block is unchanged",
     ),
     "PACKED": Setting(
         "off",
