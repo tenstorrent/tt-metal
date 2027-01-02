@@ -121,9 +121,9 @@ ENV_BLOCKLIST = frozenset(
 # --- what tt-run prints and reads ------------------------------------------------------------------------------------
 PRETTY_PRINT_THRESHOLD = 10  # Minimum args to trigger multi-line formatting
 
-RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slot\s*=.*$", re.IGNORECASE)
+RANKFILE_LINE_PATTERN = re.compile(r"^\s*rank\s+\d+\s*=\s*([^\s]+)\s+slots?\s*=.*$", re.IGNORECASE)
 # A Phase 1 rankfile slot that lists a rank's own cores ("0-7", "0,1"), not just its index on its host ("3").
-RANKFILE_CORE_LIST_SLOT = re.compile(r"\bslot\s*=\s*\S*[-,]", re.IGNORECASE)
+RANKFILE_CORE_LIST_SLOT = re.compile(r"\bslots?\s*=\s*\S*[-,]", re.IGNORECASE)
 CPU_LIST_PATTERN = re.compile(r"^\d+(-\d+)?(,\d+(-\d+)?)*$")
 # With this tt-metal option on, DeviceManager binds threads across every host CPU, ignoring the rank's CPU mask.
 NUMA_AFFINITY_ENV = "TT_METAL_NUMA_BASED_AFFINITY"
