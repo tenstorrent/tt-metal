@@ -224,15 +224,10 @@ class LlamaConfig:
         return cls(**{**architecture, **overrides})
 
 
-class Llama(AbstractModuleBase):
-    """Llama decoder-only transformer (Python implementation)."""
-
-    def __init__(self, config: LlamaConfig) -> None:
-        super().__init__()
-
+class _LlamaBase(AbstractModuleBase):
+    def _init_tp_state(self, config: LlamaConfig) -> None:
         self.config = config
-        sequence_parallel = config.tp_strategy.sequence_parallel
-
+        self.tp_size = 1
         if config.tp_strategy.tensor_parallel:
             # Pad the vocab so the LM head's sharded output rows are
             # tile-aligned: ColumnParallelLinear shards dim 2 across TP, so
@@ -243,117 +238,86 @@ class Llama(AbstractModuleBase):
             self.tp_size = mesh.axis_size("tp")
             config.check_tensor_parallel(self.tp_size)
             self._tp_axis = mesh.axis_index("tp")
-            self.padded_vocab_size = round_up_to_tile(config.vocab_size, ttnn.TILE_SIZE * self.tp_size)
             self._tp_vocab_pad_bias: Optional[ttnn.Tensor] = None
+        self.padded_vocab_size = round_up_to_tile(config.vocab_size, ttnn.TILE_SIZE * self.tp_size)
+
+    def _build_lm_head(self) -> AbstractModuleBase:
+        config = self.config
+        if config.tp_strategy.tensor_parallel:
             # No gather after LM head, because vocab_parallel_cross_entropy_loss
             # expects a vocab-sharded tensor. Under SP the head input is sequence-sharded
             # and the column-parallel input gather restores the full sequence, so the
             # logits come out exactly as in classic TP.
-            self.fc = ColumnParallelLinear(
+            fc: AbstractModuleBase = ColumnParallelLinear(
                 config.hidden_size,
                 self.padded_vocab_size,
                 has_bias=False,
                 gather_output=False,
-                sequence_parallel=sequence_parallel,
+                sequence_parallel=config.tp_strategy.sequence_parallel,
                 axis_name="tp",
             )
-            if config.embedding_placement == EmbeddingPlacement.VocabParallel:
-                self.tok_emb = VocabParallelEmbedding(
-                    self.padded_vocab_size,
-                    config.hidden_size,
-                    weight_init=ttml.init.normal(0.0, 0.02),
-                    sequence_parallel=sequence_parallel,
-                    axis_name="tp",
-                )
-            elif config.embedding_placement == EmbeddingPlacement.FeatureParallel:
-                self.tok_emb = FeatureParallelEmbedding(
-                    self.padded_vocab_size,
-                    config.hidden_size,
-                    weight_init=ttml.init.normal(0.0, 0.02),
-                    axis_name="tp",
-                )
-            else:
-                self.tok_emb = Embedding(
-                    self.padded_vocab_size,
-                    config.hidden_size,
-                    weight_init=ttml.init.normal(0.0, 0.02),
-                )
         else:
-            self.padded_vocab_size = round_up_to_tile(config.vocab_size)
-            self.fc = LinearLayer(
-                config.hidden_size,
-                self.padded_vocab_size,
-                False,
-            )
-            self.tok_emb = Embedding(
-                self.padded_vocab_size,
-                config.hidden_size,
-                weight_init=ttml.init.normal(0.0, 0.02),
-            )
-
-        if config.weight_tying == ttml.models.WeightTyingType.Enabled:
-            self.tok_emb.weight = self.fc.weight
+            fc = LinearLayer(config.hidden_size, self.padded_vocab_size, False)
         # The vocab is padded to a multiple of 32 (times the TP size), so the padded extent depends on the parallel
         # configuration; the logical row count lets ttml.distributed_checkpointing reshard the weight across it.
-        self.fc.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
-        self.tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
+        fc.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
+        return fc
 
+    def _build_embedding(self) -> tuple[AbstractModuleBase, bool]:
+        config = self.config
+        tp = config.tp_strategy.tensor_parallel
+        sp = config.tp_strategy.sequence_parallel
+        init = ttml.init.normal(0.0, 0.02)
+        if tp and config.embedding_placement == EmbeddingPlacement.VocabParallel:
+            tok_emb: AbstractModuleBase = VocabParallelEmbedding(
+                self.padded_vocab_size, config.hidden_size, weight_init=init, sequence_parallel=sp, axis_name="tp"
+            )
+        elif tp and config.embedding_placement == EmbeddingPlacement.FeatureParallel:
+            tok_emb = FeatureParallelEmbedding(self.padded_vocab_size, config.hidden_size, weight_init=init, axis_name="tp")
+        else:
+            tok_emb = Embedding(self.padded_vocab_size, config.hidden_size, weight_init=init)
+        tok_emb.weight.checkpoint_layout = {"logical_extent": (2, config.vocab_size)}
         # Block 0 needs a sequence-sharded residual. Embeddings that emit the full sequence
         # on every rank are sliced locally; the vocab-parallel one already lands sharded.
-        # At tp=1 there is nothing to slice.
-        self._slice_sequence = (
-            sequence_parallel and self.tp_size > 1 and not isinstance(self.tok_emb, VocabParallelEmbedding)
-        )
+        slice_sequence = sp and self.tp_size > 1 and not isinstance(tok_emb, VocabParallelEmbedding)
+        return tok_emb, slice_sequence
 
+    def _build_ln_fc(self) -> RMSNormLayer:
+        ln_fc = RMSNormLayer(self.config.hidden_size, self.config.rms_norm_eps)
+        if self.config.tp_strategy.sequence_parallel:
+            mark_partial(ln_fc, "tp")
+        return ln_fc
+
+    def _block_factory(self):
+        config = self.config
         rope_params = build_rope_params_from_config(config, config.hidden_size // config.num_attention_heads)
-
         # Depth-scaled init for the residual-writing projections (attention out-proj, MLP
-        # down-proj): each of them adds its output into the residual stream, so the stream's
-        # variance at init grows ~linearly with the number of such additions.
-        # Std is the usual 1/sqrt(fan_in) damped by 1/sqrt(N), where N is the total number of
-        # residual additions. Each block adds into the stream twice (after attention and after
-        # the MLP), so N = 2 * num_hidden_layers. fan_in differs between the two: hidden_size
-        # for out-proj, intermediate_size for down-proj.
+        # down-proj): each block adds into the residual stream twice, so N = 2 * num_hidden_layers.
         intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
         num_residual_writes = 2 * config.num_hidden_layers
         out_proj_init = ttml.init.normal(0.0, 1.0 / sqrt(config.hidden_size * num_residual_writes))
         down_proj_init = ttml.init.normal(0.0, 1.0 / sqrt(intermediate_size * num_residual_writes))
 
-        # Transformer blocks (ModuleList auto-registers all blocks)
-        self.blocks = ModuleList(
-            [
-                LlamaBlock(
-                    hidden_size=config.hidden_size,
-                    num_attention_heads=config.num_attention_heads,
-                    num_key_value_heads=config.num_key_value_heads,
-                    rope_params=rope_params,
-                    attention_dropout=config.attention_dropout,
-                    mlp_dropout=config.mlp_dropout,
-                    intermediate_size=config.intermediate_size,
-                    attention_bias=config.attention_bias,
-                    rms_norm_eps=config.rms_norm_eps,
-                    tp_strategy=config.tp_strategy,
-                    out_proj_init=out_proj_init,
-                    down_proj_init=down_proj_init,
-                    use_composite_sdpa=config.use_composite_sdpa,
-                )
-                for _ in range(config.num_hidden_layers)
-            ]
-        )
+        def make_block() -> LlamaBlock:
+            return LlamaBlock(
+                hidden_size=config.hidden_size,
+                num_attention_heads=config.num_attention_heads,
+                num_key_value_heads=config.num_key_value_heads,
+                rope_params=rope_params,
+                attention_dropout=config.attention_dropout,
+                mlp_dropout=config.mlp_dropout,
+                intermediate_size=config.intermediate_size,
+                attention_bias=config.attention_bias,
+                rms_norm_eps=config.rms_norm_eps,
+                tp_strategy=config.tp_strategy,
+                out_proj_init=out_proj_init,
+                down_proj_init=down_proj_init,
+                use_composite_sdpa=config.use_composite_sdpa,
+            )
 
-        self.ln_fc = RMSNormLayer(config.hidden_size, config.rms_norm_eps)
-        if sequence_parallel:
-            mark_partial(self.ln_fc, "tp")
+        return make_block
 
-    def forward(
-        self,
-        input: ttml.autograd.Tensor,
-        mask: ttml.autograd.Tensor,
-        kv_cache: Optional[ttml.models.KvCache] = None,
-        new_tokens: Optional[int] = None,
-        unpadded_token_positions: Optional[ttml.autograd.Tensor] = None,
-    ) -> ttml.autograd.Tensor:
-        """``unpadded_token_positions``: [B, S] UINT32 ROW_MAJOR, sharded like input, ids < max_position_embeddings."""
+    def _embed_tokens(self, input, kv_cache=None):
         # Token IDs must be padded to the tile boundary so the embedding lookup
         # produces a tile-aligned tensor.  The padding is stripped after lookup.
         TILE_SIZE = 32
@@ -396,11 +360,13 @@ class Llama(AbstractModuleBase):
 
         if self._slice_sequence:
             out = ttml.ops.distributed.scatter(out, SEQUENCE_DIM, self._tp_axis)
+        return out
 
+    def _run_blocks(self, blocks, out, mask, unpadded_token_positions, kv_cache=None, new_tokens=None):
         rope_positions = None
         if unpadded_token_positions is not None:
             rope_positions = ttml.ops.rope.RotaryEmbeddingPositions(unpadded_token_positions)
-        for layer_idx, block in enumerate(self.blocks):
+        for layer_idx, block in enumerate(blocks):
             extra_args = () if kv_cache is None else (kv_cache, layer_idx, new_tokens)
             if self.config.runner_type == ttml.models.RunnerType.MemoryEfficient:
                 out = memory_efficient_runner(block, out, mask, *extra_args, rope_positions=rope_positions)
@@ -408,7 +374,9 @@ class Llama(AbstractModuleBase):
                 out = block(out, mask, *extra_args, rope_positions=rope_positions)
             else:
                 raise ValueError("Unknown runner type. Supported runner types ['default', 'memory_efficient']")
+        return out
 
+    def _apply_head(self, out):
         out = self.ln_fc(out)
         logits = self.fc(out)
         if self.padded_vocab_size != self.config.vocab_size:
@@ -433,6 +401,34 @@ class Llama(AbstractModuleBase):
             )
         return ttml.autograd.create_tensor(self._tp_vocab_pad_bias, requires_grad=False)
 
+
+class Llama(_LlamaBase):
+    """Llama decoder-only transformer (Python implementation)."""
+
+    def __init__(self, config: LlamaConfig) -> None:
+        super().__init__()
+        self._init_tp_state(config)
+        self.fc = self._build_lm_head()
+        self.tok_emb, self._slice_sequence = self._build_embedding()
+        if config.weight_tying == WeightTyingType.Enabled:
+            self.tok_emb.weight = self.fc.weight
+        make_block = self._block_factory()
+        self.blocks = ModuleList([make_block() for _ in range(config.num_hidden_layers)])
+        self.ln_fc = self._build_ln_fc()
+
+    def forward(
+        self,
+        input: ttml.autograd.Tensor,
+        mask: ttml.autograd.Tensor,
+        kv_cache: Optional[ttml.models.KvCache] = None,
+        new_tokens: Optional[int] = None,
+        unpadded_token_positions: Optional[ttml.autograd.Tensor] = None,
+    ) -> ttml.autograd.Tensor:
+        """``unpadded_token_positions``: [B, S] UINT32 ROW_MAJOR, sharded like input, ids < max_position_embeddings."""
+        out = self._embed_tokens(input, kv_cache)
+        out = self._run_blocks(self.blocks, out, mask, unpadded_token_positions, kv_cache, new_tokens)
+        return self._apply_head(out)
+
     @classmethod
     def hf_spec(
         cls,
@@ -446,11 +442,13 @@ class Llama(AbstractModuleBase):
 
 from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
 from .flops import calculate_flops_per_token
+from .stage import LlamaStage
 
 __all__ = [
     "Llama",
     "LlamaConfig",
     "LlamaRopeScalingConfig",
+    "LlamaStage",
     "calculate_flops_per_token",
     "load_from_safetensors",
     "patch_hf_config",

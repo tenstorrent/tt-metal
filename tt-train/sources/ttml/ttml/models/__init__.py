@@ -85,7 +85,7 @@ sys.modules[f"{__name__}.mlp"] = mlp
 # --- Python implementations ---
 from .linear_regression import LinearRegression, create_linear_regression_model
 from .nanogpt import NanoGPT, NanoGPTConfig, create_nanogpt
-from .llama import Llama, LlamaConfig
+from .llama import Llama, LlamaConfig, LlamaStage
 from .deepseek import DeepSeek, DeepSeekConfig
 from .qwen3 import Qwen3, Qwen3Config
 from .builder import (
@@ -112,6 +112,7 @@ __all__ = [
     "HfModelSpec",
     "Llama",
     "LlamaConfig",
+    "LlamaStage",
     "LinearRegression",
     "NanoGPT",
     "NanoGPTConfig",
