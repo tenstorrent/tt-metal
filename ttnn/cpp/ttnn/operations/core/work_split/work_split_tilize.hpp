@@ -8,6 +8,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cmath>
 #include <optional>
 #include <set>
@@ -91,7 +92,9 @@ inline std::pair<int, int> closest_square_larger_than_b(int b, int width, int he
         }
     }
 
-    return {1, 1};
+    // No block size leaves a core free: a one-core grid (ref == 1). One block covers the whole tensor.
+    const int side = std::max({width, height, 1});
+    return {side * side, side};
 }
 
 inline NcoresWH compute_ncores_wh(size_t grid_area, uint32_t nblocks, uint32_t width_tiles, uint32_t height_tiles) {
