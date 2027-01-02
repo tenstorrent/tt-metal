@@ -262,7 +262,7 @@ inline void _llk_math_reduce_(const std::uint32_t dst_index, const ckernel::Tens
     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     if constexpr (type == PoolType::MAX && dim == ReduceDim::REDUCE_ROW)
     {
-        ckernel::math::_configure_preserve_zero_flag_state_();
+        ckernel::math::_configure_elw_zero_flag_state_();
     }
     // This must stay outside the MOP because sparse SDPA expects the math MOP and replay to stay the same, just to avoid one init
     if constexpr (dim == ReduceDim::REDUCE_COL && type == PoolType::MAX)
@@ -433,11 +433,12 @@ inline void _llk_math_reduce_init_(const ckernel::TensorShape& tensor_shape)
 
     hal_lib::reset_counters_abd_f();
 
-    // Max row reduce transposes through MOVD2B and ELWADD, which flush values with a zero low byte unless the flag is kept on.
+    // Max row reduce transposes through MOVD2B and ELWADD, and the ELWADD needs the Src zero flag clear. MOVD2B
+    // writes SrcB with a real exponent, so the flag zeroes only true zeros there.
     // All other reduces use the default flag, so a previous copy init cannot leak into the pooling.
     if constexpr (type == PoolType::MAX && dim == ReduceDim::REDUCE_ROW)
     {
-        ckernel::math::_configure_preserve_zero_flag_state_();
+        ckernel::math::_configure_elw_zero_flag_state_();
     }
     else
     {

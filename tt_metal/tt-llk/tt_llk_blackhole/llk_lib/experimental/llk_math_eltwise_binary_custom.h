@@ -49,8 +49,8 @@ inline constexpr rwc::MathCounter CLR_B_SET_ABD {.src_a = rwc::Set(0), .src_b = 
  *       present for signature parity with WH, whose init programs the bcast addr-mods from it.
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4> (ELWMUL only)
  * @param num_faces: Number of faces to process (1, 2, or 4)
- * @note Establishes the operand-driven default Src zero-substitution state, which the bcast-col compute asserts
- *       under LLK asserts; an op that leaves it at keep must be followed by this init again.
+ * @note Clears the Src zero-substitution flag, as ELW* need and the bcast-col compute asserts under LLK
+ *       asserts; an op that sets it must be followed by this init again.
  */
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType src_b_bcast_type, MathFidelity math_fidelity = MathFidelity::LoFi>
 inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
@@ -68,8 +68,8 @@ inline void _llk_math_eltwise_binary_init_custom_(const std::uint32_t num_faces)
 
     hal_lib::reset_counters_abd_f();
 
-    // A preceding datacopy leaves the Src zero flag at keep; the FPU op needs the operand-driven value.
-    ckernel::math::_configure_default_zero_flag_state_();
+    // A preceding datacopy leaves the Src zero flag set; ELW* need it clear.
+    ckernel::math::_configure_elw_zero_flag_state_();
 }
 
 inline void _llk_math_eltwise_binary_uninit_custom_()
@@ -122,8 +122,7 @@ inline void _bcast_cols_op_()
  * @note Canonical description of the shared blocked bcast-col mechanism; other files reference this one.
  * @note Programs ADDR_MOD_1/2/4/5 on every call and leaves the ADDR_MOD_6/7 invariants untouched, so nothing is
  *       restored on return. ADDR_MOD_3 is not used.
- * @note Call @ref _llk_math_eltwise_binary_init_custom_ first; re-run it after any op that leaves the Src zero flag
- *       at keep.
+ * @note Call @ref _llk_math_eltwise_binary_init_custom_ first; re-run it after any op that sets the Src zero flag.
  */
 template <EltwiseBinaryType eltwise_binary_type, MathFidelity math_fidelity = MathFidelity::LoFi>
 inline void _llk_math_bcast_cols_reuse_custom_(
@@ -136,9 +135,9 @@ inline void _llk_math_bcast_cols_reuse_custom_(
         math_fidelity == MathFidelity::LoFi || eltwise_binary_type == EltwiseBinaryType::ELWMUL,
         "Math fidelity larger than LoFi only works with Eltwise multiply");
     LLK_ASSERT(
-        math::src_zero_flag_hw == (requires_disabled_src_zero_flag(math::src_zero_flag_srca_fmt, math::src_zero_flag_srcb_fmt) ? 1u : 0u),
-        "bcast-col custom: Src zero-substitution flag does not hold the operand-driven value; an op between the init and "
-        "this call left it at keep, so denormal Src operands would not be flushed");
+        math::src_zero_flag_hw == 0,
+        "bcast-col custom: Src zero-substitution flag is set; an op between the init and this call left it set, and "
+        "ELWMUL/ELWSUB need it clear");
 
     LLK_ASSERT(validate_tensor_shape_tile_dependent_ops_(tensor_shape), "Invalid tensor shape for tile-dependent op");
 
@@ -284,7 +283,8 @@ inline void _llk_math_sub_bcast_cols_compensated_(
 
     namespace eltwise_binary_custom = hal_lib::eltwise_binary_custom;
     namespace rwc                   = hal::counters::rwc;
-    ckernel::math::_configure_preserve_zero_flag_state_();
+    // ELWSUB needs the Src zero flag clear.
+    ckernel::math::_configure_elw_zero_flag_state_();
     for (std::uint32_t tile = 0; tile < ct_dim; ++tile)
     {
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index + tile);

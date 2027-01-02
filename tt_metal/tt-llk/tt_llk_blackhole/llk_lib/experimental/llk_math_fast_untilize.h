@@ -156,6 +156,10 @@ inline void _llk_math_fast_untilize_block_(const std::uint32_t dst_index, const 
 {
     LLK_ASSERT(block_ct_dim >= 2 && block_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM, "BH fast-untilize supports block_ct_dim 2, 3, or 4");
 
+    if constexpr (is_fp32_dest_acc_en)
+    {
+        ckernel::math::_configure_elw_zero_flag_state_(); // the fp32 copy is ELWADD, which needs the Src zero flag clear
+    }
     hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::SrcRegs>(dst_index);
     hal_lib::reset_counters_abd_f();
 

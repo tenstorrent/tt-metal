@@ -66,8 +66,13 @@ ALWI void unary_bcast_init(LLKOperand<Format, Shape> src) {
           DST_ACCUM_MODE,
           bcast_type>()));
     if constexpr (dcopy == DataCopyType::B2D && bcast_type != BroadcastType::COL) {
-        // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0.
-        MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<LLKOperand<Format, Shape>::descriptor, DST_ACCUM_MODE>()));
+        // Same Src zero-flag policy as copy_init; otherwise MOVB2D flushes bf16 -0.0 to +0.0. A copy that runs as
+        // ELWADD (FP32 dest) keeps the flag clear.
+        MATH((llk_math_eltwise_unary_datacopy_zero_flag_init<
+              LLKOperand<Format, Shape>::descriptor,
+              DST_ACCUM_MODE,
+              dcopy,
+              bcast_type>()));
     }
 }
 

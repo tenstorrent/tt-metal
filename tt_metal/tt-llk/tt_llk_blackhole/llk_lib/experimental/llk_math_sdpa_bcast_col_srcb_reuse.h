@@ -286,5 +286,6 @@ inline void _llk_math_sdpa_bcast_col_srcb_reuse_init_(const std::uint32_t num_fa
 
     hal_lib::enable_src_dvalid_clear();
 
+    ckernel::math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     hal_lib::reset_counters_abd_f();
 }

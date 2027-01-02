@@ -64,6 +64,7 @@ inline void llk_math_top32_rm_configure_mop([[maybe_unused]] const std::uint32_t
 
     if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
     {
+        ckernel::math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
         mop::program(mop::loop(outerloop, mop::loop(innerloop, hal_lib::top32_rm::SRCA_8_ROWS_TO_DEST_BY_ADD)));
     }
     else

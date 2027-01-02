@@ -173,5 +173,6 @@ inline void _llk_math_generalized_moe_gate_eltwise_binary_init_(const std::uint3
 
     hal_lib::enable_src_dvalid_clear();
 
+    ckernel::math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     hal_lib::reset_counters_abd_f();
 }

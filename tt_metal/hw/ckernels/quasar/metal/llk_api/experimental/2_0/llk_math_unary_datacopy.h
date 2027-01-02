@@ -41,7 +41,11 @@ inline void llk_math_eltwise_unary_datacopy_init() {
 }
 
 /** @brief Quasar has no Src zero-substitution flag to program for a copy: nothing to do. */
-template <ckernel::experimental::LLKMemDescriptor DESC, bool is_fp32_dest_acc_en = false>
+template <
+    ckernel::experimental::LLKMemDescriptor DESC,
+    bool is_fp32_dest_acc_en = false,
+    DataCopyType type = DataCopyType::A2D,
+    BroadcastType src_b_bcast_type = BroadcastType::NONE>
 inline void llk_math_eltwise_unary_datacopy_zero_flag_init() {}
 
 /** @brief Copy the SrcA tile (or with a broadcast the SrcB tile) into Dest tile `dst_index`. */

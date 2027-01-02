@@ -97,7 +97,8 @@ ALWI void copy_block(LLKOperand<Format, Shape> src, std::uint32_t start_itile, s
  * Blackhole: any format whose register format is not 32-bit. A 32-bit register format (Float32 at fp32 Dest, Int32,
  * UInt32) does not fit the 19-bit SrcA and is rejected at compile time: use copy_direct_to_dest_init.
  * fp8 (Fp8_e4m3 / Lf8 e5m2) is supported: the format-driven Src zero-substitution flag is programmed so fp8
- * zeros read back correctly, while other formats (e.g. bf16 -0.0 / 16b-int) keep their residual value.
+ * zeros read back correctly, while other formats (e.g. bf16 -0.0 / 16b-int) keep their residual value. A copy that
+ * runs as ELWADD (32-bit DST, UInt8) runs with the flag clear, as ELW* need.
  * No transpose: use transpose_init / transpose_tile (transpose.h).
  * Sub-32-row (partial-height) block-float tiles are not supported (compile-time rejected).
  *

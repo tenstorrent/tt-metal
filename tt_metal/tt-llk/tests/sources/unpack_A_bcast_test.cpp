@@ -229,8 +229,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
             EXACT_COL_BCAST>(tensor_shape, formats.math);
         if constexpr (!unpack_to_dest && (BROADCAST_TYPE == BroadcastType::ROW || BROADCAST_TYPE == BroadcastType::SCALAR || EXACT_COL_BCAST))
         {
-            // unary_bcast_init's zero-flag step: MOVB2D keeps -0.0 only with the Src zero flag in its preserve state.
-            math::_configure_copy_zero_flag_state_(formats.math);
+            // unary_bcast_init's zero-flag step: MOVB2D keeps -0.0 only with the Src zero flag in its preserve state,
+            // and a copy that runs as ELWADD keeps it clear.
+            _configure_datacopy_b2d_zero_flag_state_<BROADCAST_TYPE, is_fp32_dest_acc_en, EXACT_COL_BCAST>(formats.math);
         }
     };
 

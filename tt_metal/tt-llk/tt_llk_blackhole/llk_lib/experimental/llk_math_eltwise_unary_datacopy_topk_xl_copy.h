@@ -59,6 +59,7 @@ inline void _llk_math_topk_xl_copy_init_([[maybe_unused]] const std::uint32_t ds
     mop::program(mop::loop(1, mop::loop(8, hal_lib::topk_xl_copy::ELWADD_COPY), hal_lib::topk_xl_copy::SETRWC_CLR_AB_SET_AB));
 
     hal_lib::enable_src_dvalid_clear();
+    ckernel::math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     hal_lib::reset_counters_abd_f();
 }
 

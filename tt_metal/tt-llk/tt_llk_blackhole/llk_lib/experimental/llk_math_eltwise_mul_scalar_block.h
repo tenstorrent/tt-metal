@@ -23,6 +23,7 @@ inline void _llk_math_eltwise_mul_scalar_block_init_()
     namespace cfg = hal::cfg;
 
     hal_lib::enable_src_dvalid_clear();
+    ckernel::math::_configure_elw_zero_flag_state_(); // ELW* need the Src zero flag clear
     hal_lib::reset_counters_abd_f();
 }
 
