@@ -20,8 +20,9 @@ Runs the `distributed_multiprocess_tests` executable with various device configu
 - Device pairs: `"0,1"`, `"0,3"`, `"1,2"`, `"2,3"`
 
 ### Usage
+From the repo root:
 ```bash
-./run_visible_devices_mp_tests.sh
+./tests/tt_metal/distributed/multiprocess/run_visible_devices_mp_tests.sh
 ```
 
 ### Prerequisites
