@@ -17,6 +17,8 @@
 
 // Separate block so include sorting keeps it after the headers build.h depends on.
 #include "params.h"
+#include "ckernel_trisc_common.h"
+#include "tensor_shape.h"
 
 // A row wider than one Dest section is untilized in FULL_CT_DIM / BLOCK_CT_DIM column blocks, one Dest section each,
 // as the pack_untilize compute API does.
@@ -28,6 +30,38 @@ static_assert(
 constexpr std::uint32_t NUM_COL_BLOCKS = FULL_CT_DIM / BLOCK_CT_DIM;
 // NARROW_ROW packs FACE_C_DIM datums per tile in each output row, the first face column.
 constexpr std::uint32_t ROW_NUM_DATUMS = NARROW_ROW ? ckernel::FACE_C_DIM : ckernel::TILE_C_DIM;
+
+template <ckernel::DstSync DEST_SYNC, bool EN_32BIT_DEST, std::uint32_t BLOCK_RT, std::uint32_t BLOCK_CT, std::uint32_t FULL_CT = BLOCK_CT>
+constexpr std::uint32_t pack_untilize_section_rows(const ckernel::TensorShape& tensor_shape)
+{
+    if constexpr (FULL_CT != BLOCK_CT)
+    {
+        return 1;
+    }
+    constexpr std::uint32_t bank_rows =
+        (DEST_SYNC == ckernel::DstSync::SyncHalf ? ckernel::trisc::DEST_REGISTER_HALF_SIZE : ckernel::trisc::DEST_REGISTER_FULL_SIZE) >>
+        (EN_32BIT_DEST ? 1 : 0);
+    const std::uint32_t tile_rows  = ckernel::padded_tile_rows(tensor_shape);
+    const std::uint32_t bank_tiles = bank_rows / tile_rows;
+    const std::uint32_t max_tiles  = (bank_tiles < ckernel::MOP_LOOP_LEN_MAX) ? bank_tiles : ckernel::MOP_LOOP_LEN_MAX;
+    std::uint32_t max_rows         = max_tiles / BLOCK_CT;
+    if (max_rows > BLOCK_RT)
+    {
+        max_rows = BLOCK_RT;
+    }
+    if (max_rows == 0)
+    {
+        max_rows = 1;
+    }
+    for (std::uint32_t rows = max_rows; rows > 1; rows--)
+    {
+        if (BLOCK_RT % rows == 0)
+        {
+            return rows;
+        }
+    }
+    return 1;
+}
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -80,17 +114,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = ckernel::trisc::BFD_ID_UNP0;
 
-        // compute_kernel_hw_startup configures both unpackers; pack_untilize_init then inits a one-tile unpack.
+        // compute_kernel_hw_startup configures both unpackers; pack_untilize_init then inits an unpack of one Dest section (section_tiles tiles).
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape_A);
+        const std::uint32_t section_tiles    = rows_per_section * BLOCK_CT_DIM;
         if constexpr (unpack_to_dest)
         {
             _llk_unpack_dest_init_();
-            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape_A);
+            _llk_unpack_unary_operand_to_dest_init_(bfd_unpack, tensor_shape_A, section_tiles);
         }
         else
         {
-            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, 1 /*num_tiles*/);
+            _llk_unpack_unary_operand_init_<SELECTED_UNPACKER, false /*transpose*/, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape_A, section_tiles);
         }
         PROFILER_SYNC();
     }
@@ -117,26 +153,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
-        else if constexpr (unpack_to_dest)
+        else if constexpr (unpack_to_dest && FULL_CT_DIM != BLOCK_CT_DIM)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    // Unpack one block at a time for double-buffering with packer (SyncHalf).
-                    // Writing all tiles at once would cause pack's section done ZEROACC to wipe
-                    // subsequent blocks after packing the first one.
-                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                    for (std::uint32_t col_block = 0; col_block < NUM_COL_BLOCKS; col_block++)
                     {
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
                             _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
                         }
-                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
-                        {
-                            _llk_unpack_unary_operand_to_dest_tile_(
-                                block_rt * FULL_CT_DIM + block_c * BLOCK_CT_DIM + block_ct /*l1_tile_idx*/, block_ct /*dst_tile_idx*/, tensor_shape_A);
-                        }
+                        _llk_unpack_unary_operand_to_dest_tile_(
+                            block_rt * FULL_CT_DIM + col_block * BLOCK_CT_DIM /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tensor_shape_A);
                         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                         {
                             _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
@@ -145,16 +175,73 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
             }
         }
-        else
+        else if constexpr (unpack_to_dest)
+        {
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape_A);
+            if (rows_per_section == BLOCK_RT_DIM)
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                    }
+                    _llk_unpack_unary_operand_to_dest_tile_(0 /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tensor_shape_A);
+                    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                    {
+                        _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                    }
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt += rows_per_section)
+                    {
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                        }
+                        _llk_unpack_unary_operand_to_dest_tile_(block_rt * BLOCK_CT_DIM /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tensor_shape_A);
+                        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+                        {
+                            _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                        }
+                    }
+                }
+            }
+        }
+        else if constexpr (FULL_CT_DIM != BLOCK_CT_DIM)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                // pack_untilize_block unpacks one tile at a time, row by row.
                 for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt++)
                 {
-                    for (std::uint32_t tile_ct = 0; tile_ct < FULL_CT_DIM; tile_ct++)
+                    for (std::uint32_t col_block = 0; col_block < NUM_COL_BLOCKS; col_block++)
                     {
-                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * FULL_CT_DIM + tile_ct /*l1_tile_idx*/, tensor_shape_A);
+                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * FULL_CT_DIM + col_block * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape_A);
+                    }
+                }
+            }
+        }
+        else
+        {
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape_A);
+            if (rows_per_section == BLOCK_RT_DIM)
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    _llk_unpack_unary_operand_<SELECTED_UNPACKER>(0 /*l1_tile_idx*/, tensor_shape_A);
+                }
+            }
+            else
+            {
+                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                {
+                    for (std::uint32_t block_rt = 0; block_rt < BLOCK_RT_DIM; block_rt += rows_per_section)
+                    {
+                        _llk_unpack_unary_operand_<SELECTED_UNPACKER>(block_rt * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape_A);
                     }
                 }
             }
@@ -203,7 +290,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
         if constexpr (!unpack_to_dest)
         {
-            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape);
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+            _llk_math_eltwise_unary_datacopy_init_<DataCopyType::A2D, is_fp32_dest_acc_en>(tensor_shape, rows_per_section * BLOCK_CT_DIM);
         }
         PROFILER_SYNC();
     }
@@ -228,45 +316,36 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
             else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
             {
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+                const std::uint32_t total_sections   = LOOP_FACTOR * (BLOCK_RT_DIM / rows_per_section) * (FULL_CT_DIM / BLOCK_CT_DIM);
+                for (std::uint32_t section = 0; section < total_sections; section++)
                 {
-                    for (std::uint32_t block = 0; block < BLOCK_RT_DIM * NUM_COL_BLOCKS; block++)
-                    {
-                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
-                        {
-                            _llk_math_eltwise_unary_datacopy_(block_ct);
-                        }
-                    }
+                    _llk_math_eltwise_unary_datacopy_(0 /*tile_idx*/);
                 }
             }
             else
             {
-                for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+                const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+                const std::uint32_t total_sections   = LOOP_FACTOR * (BLOCK_RT_DIM / rows_per_section) * (FULL_CT_DIM / BLOCK_CT_DIM);
+                for (std::uint32_t section = 0; section < total_sections; section++)
                 {
-                    for (std::uint32_t block = 0; block < BLOCK_RT_DIM * NUM_COL_BLOCKS; block++)
-                    {
-                        _llk_math_wait_for_dest_available_();
-                        for (std::uint32_t block_ct = 0; block_ct < BLOCK_CT_DIM; block_ct++)
-                        {
-                            _llk_math_eltwise_unary_datacopy_(block_ct);
-                        }
-                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                    }
+                    _llk_math_wait_for_dest_available_();
+                    _llk_math_eltwise_unary_datacopy_(0 /*tile_idx*/);
+                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
-            // Math owns each Dest section and lends it to the unpack-to-dest copy, one per column block.
-            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            // Math owns each Dest section and lends it to the unpack-to-dest copy.
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+            const std::uint32_t total_sections   = LOOP_FACTOR * (BLOCK_RT_DIM / rows_per_section) * NUM_COL_BLOCKS;
+            for (std::uint32_t section = 0; section < total_sections; section++)
             {
-                for (std::uint32_t block = 0; block < BLOCK_RT_DIM * NUM_COL_BLOCKS; block++)
-                {
-                    _llk_math_wait_for_dest_available_();
-                    _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                    _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
-                    _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
-                }
+                _llk_math_wait_for_dest_available_();
+                _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
+                _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
+                _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }
         }
         PROFILER_SYNC();
@@ -320,8 +399,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         }
 
+        const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+        const std::uint32_t mop_rt_dim       = NARROW_ROW ? 1 : _llk_pack_untilize_mop_rt_dim_<FULL_CT_DIM, BLOCK_CT_DIM>(tensor_shape, rows_per_section);
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW, ROW_NUM_DATUMS>(bfd_pack, tensor_shape, static_cast<DataFormat>(formats.pack_dst));
+        _llk_pack_untilize_init_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW, ROW_NUM_DATUMS>(
+            bfd_pack, tensor_shape, static_cast<DataFormat>(formats.pack_dst), NARROW_ROW ? 1 : mop_rt_dim);
         PROFILER_SYNC();
     }
     {
@@ -334,33 +416,67 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+            const std::uint32_t mop_rt_dim       = NARROW_ROW ? 1 : _llk_pack_untilize_mop_rt_dim_<FULL_CT_DIM, BLOCK_CT_DIM>(tensor_shape, rows_per_section);
             // No dest-dvalid section_done: WH/BH isolate packs without math handshake.
+            for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
+            {
+                for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y += rows_per_section)
+                {
+                    if (!NARROW_ROW && mop_rt_dim > 1)
+                    {
+                        _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape, mop_rt_dim);
+                    }
+                    else
+                    {
+                        for (std::uint32_t r = 0; r < rows_per_section; r++)
+                        {
+                            for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                            {
+                                _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(
+                                    r * BLOCK_CT_DIM /*dest_idx*/, (y + r) * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        else if constexpr (FULL_CT_DIM != BLOCK_CT_DIM)
+        {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
                 {
-                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                    for (std::uint32_t col_block = 0; col_block < NUM_COL_BLOCKS; col_block++)
                     {
-                        // Each block is produced in alternating banks (SyncHalf).
-                        // Read from dest_idx 0; section_done zeroes the current bank
-                        // and switches the packer to the other bank.
-                        _llk_pack_untilize_<NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_packer_wait_for_math_done_();
+                        _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external + col_block * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
+                        _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
                     }
                 }
             }
         }
         else
         {
+            const std::uint32_t rows_per_section = pack_untilize_section_rows<dest_sync, is_fp32_dest_acc_en, BLOCK_RT_DIM, BLOCK_CT_DIM, FULL_CT_DIM>(tensor_shape);
+            const std::uint32_t mop_rt_dim       = NARROW_ROW ? 1 : _llk_pack_untilize_mop_rt_dim_<FULL_CT_DIM, BLOCK_CT_DIM>(tensor_shape, rows_per_section);
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
-                for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y++)
+                for (std::uint32_t y = 0; y < BLOCK_RT_DIM; y += rows_per_section)
                 {
-                    for (std::uint32_t block_c = 0; block_c < NUM_COL_BLOCKS; block_c++)
+                    _llk_packer_wait_for_math_done_();
+                    if (mop_rt_dim > 1)
                     {
-                        _llk_packer_wait_for_math_done_();
-                        _llk_pack_untilize_<NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external + block_c * BLOCK_CT_DIM /*l1_tile_idx*/, tensor_shape);
-                        _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                        _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(0 /*dest_idx*/, y * y_stride_external /*l1_tile_idx*/, tensor_shape, mop_rt_dim);
                     }
+                    else
+                    {
+                        for (std::uint32_t r = 0; r < rows_per_section; r++)
+                        {
+                            _llk_pack_untilize_<FULL_CT_DIM, BLOCK_CT_DIM, NARROW_ROW>(r * BLOCK_CT_DIM /*dest_idx*/, (y + r) * y_stride_external /*l1_tile_idx*/, tensor_shape);
+                        }
+                    }
+                    _llk_pack_dest_semaphore_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
