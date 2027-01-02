@@ -118,6 +118,13 @@ NLPConcatHeadsDeviceOperation::spec_return_value_t NLPConcatHeadsDeviceOperation
 
     if (args.output_mem_config.is_sharded()) {
         tt::tt_metal::ShardSpec shard_spec = input_tensor.shard_spec().value();
+        // Output specs are built before validate_on_program_cache_miss runs, so the shard height check it makes has to
+        // be made here too: a shard shorter than one head gives heads_per_shard = 0 and a division by zero below.
+        TT_FATAL(
+            shard_spec.shape[0] % input_tensor.padded_shape()[-2] == 0,
+            "Input tensor shard height ({}) must be divisible by padded height ({})",
+            shard_spec.shape[0],
+            input_tensor.padded_shape()[-2]);
         uint32_t heads_per_shard = shard_spec.shape[0] / input_tensor.padded_shape()[-2];
         shard_spec.shape = {shard_spec.shape[0] / heads_per_shard, shard_spec.shape[1] * heads_per_shard};
         auto mem_config = tt::tt_metal::MemoryConfig(
