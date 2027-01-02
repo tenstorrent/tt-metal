@@ -830,6 +830,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
             "writer_tiled_out_2d_mcast_receiver_conv_weights_tiled_col_to_rm_blocks.cpp";
     } else if (is_conv_1d_depthwise_conv) {
         // 1D Depthwise Conv (height sharded)
+        TT_FATAL(
+            !untilize_out && !fused_activation.has_value(),
+            "The 1D depthwise conv kernel writes tiles only and fuses no activation");
         compute_kernel = "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/compute_depthwise_conv1d.cpp";
         reader_kernel = "ttnn/cpp/ttnn/operations/conv/conv2d/device/kernels/reader_depthwise_conv1d.cpp";
     } else {
