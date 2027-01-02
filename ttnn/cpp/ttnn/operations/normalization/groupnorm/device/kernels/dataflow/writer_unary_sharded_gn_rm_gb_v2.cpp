@@ -85,6 +85,10 @@ void kernel_main() {
     const uint32_t gamma_tile_start_id = get_arg(args::gamma_tile_start_id);
     const uint32_t beta_tile_start_id = get_arg(args::beta_tile_start_id);
     const uint32_t input_mask_tile_start_id = get_arg(args::input_mask_tile_start_id);
+#ifdef GN_SPLIT_GROUPS
+    // (start, width) of each channel segment on this core, in processing order.
+    const auto split_segments = get_arg(args::split_segments);
+#endif
 
 #ifdef PAD_CORRECTION
     // Non-tile-aligned H*W: input_mask still carries only the row-0-only column selector; the row
@@ -157,7 +161,19 @@ void kernel_main() {
             // row-0-only column-selector tiles per (batch, group).
             dfb_input_mask.reserve_back(mask_tiles_per_group);
             uint32_t l1_write_addr_input_mask = dfb_input_mask.get_write_ptr();
-#if defined(MASK_SYNTHESIZE)
+#if defined(MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
+            // Groups that span channel cores (#40280): segment i of this core = channels [start, start + width),
+            // split_segments[2i] and split_segments[2i + 1].
+            tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
+                l1_write_addr_input_mask,
+                split_segments[2 * i] % MASK_TILE_W,
+                split_segments[(2 * i) + 1],
+                block_w,
+                input_mask_single_tile_size_bytes,
+                MASK_TILE_W,
+                tt::tt_metal::groupnorm::BF16_ONE,
+                tt::tt_metal::groupnorm::BF16_ZERO);
+#elif defined(MASK_SYNTHESIZE)
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
                 l1_write_addr_input_mask,
                 mask_row_offset,
@@ -186,7 +202,18 @@ void kernel_main() {
 #if defined(FUSE_NEGATIVE_MASK)
             dfb_input_negative_mask.reserve_back(block_w);
             uint32_t l1_write_addr_input_negative_mask = dfb_input_negative_mask.get_write_ptr();
-#if defined(NEGATIVE_MASK_SYNTHESIZE)
+#if defined(NEGATIVE_MASK_SYNTHESIZE) && defined(GN_SPLIT_GROUPS)
+            // Segment i's negative mask: 0s on [start, start + width), 1s elsewhere.
+            tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
+                l1_write_addr_input_negative_mask,
+                split_segments[2 * i] % MASK_TILE_W,
+                split_segments[(2 * i) + 1],
+                block_w,
+                input_negative_mask_single_tile_size_bytes,
+                MASK_TILE_W,
+                tt::tt_metal::groupnorm::BF16_ZERO,
+                tt::tt_metal::groupnorm::BF16_ONE);
+#elif defined(NEGATIVE_MASK_SYNTHESIZE)
             // Negative mask: same start_stride as positive mask but inverted
             // fill values (1s outside the group, 0s inside).
             tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(

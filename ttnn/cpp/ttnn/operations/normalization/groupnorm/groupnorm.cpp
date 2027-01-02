@@ -111,6 +111,22 @@ bool needs_negative_mask_overlap(
         program_config.output_layout != Layout::ROW_MAJOR) {
         return false;
     }
+    // Groups that span channel cores: the sharded factory rejects these settings before it builds the split layout.
+    // Leave them to it. The CB sizing below builds the split layout, so it could fail first on a different reason, and
+    // ROW_MAJOR and TILE input would then report different errors for the same setting.
+    const auto& shard_spec = input_tensor.shard_spec().value();
+    const auto& padded_shape = input_tensor.padded_shape();
+    const uint32_t W = padded_shape[3];
+    const uint32_t per_core_N = shard_spec.shape[1];
+    if (ttnn::prim::groupnorm_sharded_splits_groups(W, per_core_N, num_groups, per_core_N == W)) {
+        const uint32_t num_batches = padded_shape[0];
+        const uint32_t num_shards_r = padded_shape[2] * num_batches / shard_spec.shape[0];
+        const uint32_t num_cores_per_batch = num_batches > num_shards_r ? 1 : num_shards_r / num_batches;
+        if (shard_spec.orientation != tt::tt_metal::ShardOrientation::ROW_MAJOR || input_mask.has_value() ||
+            num_cores_per_batch < 2 || input_tensor.logical_shape()[3] != W) {
+            return false;
+        }
+    }
 
     auto* device = input_tensor.device();
     const auto& allocator = device->allocator();
