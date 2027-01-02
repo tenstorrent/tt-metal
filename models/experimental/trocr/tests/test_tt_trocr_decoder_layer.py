@@ -61,3 +61,25 @@ def test_trocr_decoder_layer_inference(device, pcc, reset_seeds):
             logger.warning("TrOCRDecoderLayer Failed!")
 
         assert passing, f"TrOCRDecoderLayer output does not meet PCC requirement {pcc}."
+
+
+def test_decoder_layer_loads_cross_attention_affine(monkeypatch):
+    from types import SimpleNamespace
+
+    from models.experimental.trocr.tt import trocr_decoder_layer
+
+    monkeypatch.setattr(trocr_decoder_layer, "TtTrOCRAttention", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trocr_decoder_layer, "Linear", lambda *args: None)
+    monkeypatch.setattr(trocr_decoder_layer, "torch_to_tt_tensor_rm", lambda tensor, *args, **kwargs: tensor)
+    config = SimpleNamespace(
+        hidden_size=2, decoder_attention_heads=1, is_decoder=True, cross_attention_hidden_size=2, decoder_ffn_dim=2
+    )
+    names = ["self_attn_layer_norm", "encoder_attn_layer_norm", "fc1", "fc2", "final_layer_norm"]
+    state_dict = {
+        f"layer.{name}.{param}": torch.full((2,), 2 * index + offset)
+        for index, name in enumerate(names)
+        for offset, param in enumerate(("weight", "bias"))
+    }
+    layer = trocr_decoder_layer.TtTrOCRDecoderLayer(config, base_address="layer", state_dict=state_dict)
+    torch.testing.assert_close(layer.encoder_attn_layer_norm_weight, state_dict["layer.encoder_attn_layer_norm.weight"])
+    torch.testing.assert_close(layer.encoder_attn_layer_norm_bias, state_dict["layer.encoder_attn_layer_norm.bias"])
