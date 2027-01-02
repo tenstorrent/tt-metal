@@ -89,38 +89,15 @@ void kernel_main() {
             if (col_offset == row_length) {
                 read_indices = true;
                 col_offset = 0;
-                if (offset == tile_height * tile_height) {
+                // Row of the index tile this row sat in; the next row is in the same tile column unless the tile ends.
+                uint32_t next_row = (face >= 2 ? face_size : 0) + (offset % face_hw) / face_size + 1;
+                if (next_row == tile_height) {
                     curr_tile++;
                     offset = 0;
                 } else {
                     curr_tile -= (tiles_per_row - 1);
-                    if (face % 2 == 0) {
-#if defined ONLY_ONE_FACE_COLUMN
-                        // In this case, we need to ignore face 1 and face 3.
-                        // If we are in the last row of face 0, we need to jump to the start of face 2
-                        // If we are in the last row of face 2, we need to jump to the start of next tile (face 0 of
-                        // next tile)
-                        if (face == 0) {
-                            uint32_t last_column_face_0 = (offset - (face_hw - face_size));
-                            if (last_column_face_0 < (face_size)) {
-                                offset += face_hw;
-                            }
-                            offset += face_size;
-                        } else {
-                            uint32_t last_column_face_2 = (offset - (face_hw * 3 - face_size));
-                            if (last_column_face_2 < (face_size)) {
-                                offset = 0;
-                                curr_tile++;
-                            } else {
-                                offset += face_size;
-                            }
-                        }
-#else
-                        offset += face_size;
-#endif
-                    } else {
-                        offset -= face_size * (face_size - 1);
-                    }
+                    offset =
+                        next_row < face_size ? next_row * face_size : 2 * face_hw + (next_row - face_size) * face_size;
                 }
             } else if (face % 2 == 0) {
                 offset += face_hw;
