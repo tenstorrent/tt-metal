@@ -1285,3 +1285,83 @@ def test_embedding_bf8_tile_weight_rejects_bf8_row_major_output(device, expect_e
     weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
     with expect_error(RuntimeError, "Can only typecast output embeddings when producing TILE_LAYOUT output"):
         ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=ttnn.bfloat8_b)
+
+
+@pytest.mark.parametrize(
+    "indices_layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["rm_indices", "tile_indices"]
+)
+@pytest.mark.parametrize(
+    "indices_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_indices", "dram_indices"]
+)
+@pytest.mark.parametrize(
+    "weights_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_weights", "dram_weights"]
+)
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+def test_embedding_narrow_row_major_weights_any_placement(
+    device, indices_layout, indices_memory, weights_memory, embedding_dim
+):
+    # Weight rows narrower than the DRAM alignment must keep it in the staging buffer, wherever the indices are (#61666).
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 64, (32, 288))
+    torch_weights = torch.rand(64, embedding_dim, dtype=torch.bfloat16)
+    indices = ttnn.from_torch(
+        torch_indices, dtype=ttnn.uint32, layout=indices_layout, device=device, memory_config=indices_memory
+    )
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=weights_memory)
+    output = ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))
+
+
+def _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim):
+    """L1 indices, DRAM weights and an L1 output shard, whose rows are only L1 aligned. Returns the output, expected."""
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 2, (2, 128))
+    torch_weights = torch.rand(2, embedding_dim, dtype=torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(3, 0))})
+    shard_spec = ttnn.ShardSpec(shard_grid, (64, embedding_dim), ttnn.ShardOrientation.ROW_MAJOR)
+    output = ttnn.embedding(
+        ttnn.from_torch(torch_indices, dtype=ttnn.uint32, device=device, memory_config=ttnn.L1_MEMORY_CONFIG),
+        ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG),
+        padding_idx=0 if embeddings_type == ttnn.EmbeddingsType.PADDED else None,
+        embeddings_type=embeddings_type,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
+    )
+    expected = torch.nn.functional.embedding(torch_indices, torch_weights)
+    return ttnn.to_torch(output).reshape(expected.shape), expected
+
+
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_embedding_narrow_binary_height_sharded_output(device, embedding_dim):
+    # BINARY rows are copied from the reader's L1 cache, so they need no more than the shard's L1 alignment.
+    output, expected = _narrow_height_sharded_embedding(device, ttnn.EmbeddingsType.BINARY, embedding_dim)
+    assert_equal(expected, output)
+
+
+@pytest.mark.parametrize("embeddings_type", [ttnn.EmbeddingsType.GENERIC, ttnn.EmbeddingsType.PADDED])
+@pytest.mark.parametrize("embedding_dim", [8, 24, 32])
+@pytest.mark.requires_grid_size((4, 1))
+def test_embedding_narrow_dram_rows_reject_height_sharded_output(device, embeddings_type, embedding_dim, expect_error):
+    # These rows are read from DRAM straight into the shard, so they need the DRAM alignment. Only 32 wide rows have it.
+    if embedding_dim == 32:
+        output, expected = _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
+        assert_equal(expected, output)
+        return
+    with expect_error(RuntimeError, "apart to keep each"):
+        _narrow_height_sharded_embedding(device, embeddings_type, embedding_dim)
+
+
+@pytest.mark.parametrize(
+    "indices_memory", [ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG], ids=["l1_indices", "dram_indices"]
+)
+@pytest.mark.parametrize("embedding_dim", [262145, 262160, 524289])
+def test_embedding_row_major_chunked_partial_last_chunk(device, indices_memory, embedding_dim):
+    # Rows over the staging budget are copied in chunks; the last one is just the rest of the row, not aligned.
+    torch.manual_seed(0)
+    torch_indices = torch.randint(0, 4, (2, 96))
+    torch_weights = torch.rand(4, embedding_dim, dtype=torch.bfloat16)
+    indices = ttnn.from_torch(torch_indices, dtype=ttnn.uint32, device=device, memory_config=indices_memory)
+    weights = ttnn.from_torch(torch_weights, dtype=ttnn.bfloat16, device=device)
+    output = ttnn.embedding(indices, weights, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    assert_equal(torch.nn.functional.embedding(torch_indices, torch_weights), ttnn.to_torch(output))

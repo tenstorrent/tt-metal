@@ -90,7 +90,14 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
 
     tt::DataFormat weights_data_format = tt::tt_metal::datatype_to_dataformat_converter(weights.dtype());
 
-    uint32_t rounded_weight_page_size = tt::align(weight_page_size, alignment);
+    // The reader reads each weight row into a buffer whose entries are this far apart, so they have to keep each
+    // row as aligned as it is in the weight buffer (#61666); the index buffer's alignment alone is smaller when the
+    // indices are in L1 and the weights in DRAM. BINARY rows all come from the reader's L1 cache, so into an output
+    // shard, where this is also the distance between the output's rows, they keep the index buffer's alignment.
+    const bool rows_from_l1_into_shard = output_sharded && embeddings_type == EmbeddingsType::BINARY;
+    const uint32_t weight_row_alignment =
+        rows_from_l1_into_shard ? alignment : std::max<uint32_t>(alignment, weights.mesh_buffer().alignment());
+    uint32_t rounded_weight_page_size = tt::align(weight_page_size, weight_row_alignment);
 
     constexpr uint32_t max_l1_budget_bytes = 1024 * 1024;  // 1MB budget for embedding output staging
     // Count double buffering inside the budget. Applying it afterwards asks for twice the budget.
@@ -105,10 +112,12 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     uint32_t last_chunk_size;
     bool use_chunked = !output_sharded && rounded_weight_page_size * buffering_size > max_l1_budget_bytes;
     if (use_chunked) {
-        chunk_size = ((max_l1_budget_bytes / buffering_size) / alignment) * alignment;
-        chunk_size = std::max(chunk_size, alignment);
+        chunk_size = ((max_l1_budget_bytes / buffering_size) / weight_row_alignment) * weight_row_alignment;
+        chunk_size = std::max(chunk_size, weight_row_alignment);
         num_chunks = (rounded_weight_page_size + chunk_size - 1) / chunk_size;
-        last_chunk_size = rounded_weight_page_size - (num_chunks - 1) * chunk_size;
+        // The row's own bytes, without the rounding: the writer writes this much to the output, whose rows can be less
+        // aligned. It is never 0, as chunk_size is a multiple of the alignment that the row is rounded up to.
+        last_chunk_size = weight_page_size - ((num_chunks - 1) * chunk_size);
     } else {
         chunk_size = rounded_weight_page_size;
         num_chunks = 1;
@@ -149,20 +158,23 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     // -----------------------------------------------------------------------
     // Dataflow buffers
     // -----------------------------------------------------------------------
-    // The output's total size has to divide evenly by the per-row stride. The two are derived from
-    // different alignments, the stride from the index buffer's and the sharded total from the output
-    // shard's own, so they can disagree.
-    TT_FATAL(
-        out_dfb_total_size % chunk_size == 0,
-        "Embedding output staging buffer size {} B must be divisible by its entry size {} B",
-        out_dfb_total_size,
-        chunk_size);
-
     if (output_sharded) {
         // The reader gathers its rows straight into the output shard, one chunk_size-strided row per
         // output row, through a LocalTensorAccessor on the output tensor; there is no staging buffer
-        // and no writer kernel. Nothing on the device bounds those writes, so check here that this
-        // core's rows fit in the shard.
+        // and no writer kernel. The stride comes from the index and weight buffers' alignments and the
+        // distance between the shard's rows from the output buffer's, so they can differ. Nothing on the
+        // device checks where the rows land.
+        const auto output_row_size = output.mesh_buffer().aligned_page_size();
+        TT_FATAL(
+            chunk_size == output_row_size,
+            "Embedding writes its rows straight into the output shard, whose rows are {} B apart, but it needs them {} "
+            "B "
+            "apart to keep each {} B weight row {} B aligned. Use weights and indices in L1, or rows that are a "
+            "multiple of that alignment",
+            output_row_size,
+            chunk_size,
+            weight_page_size,
+            weight_row_alignment);
         TT_FATAL(
             num_blocks_per_core_group_1 * chunk_size <= out_dfb_total_size,
             "Embedding sharded output: {} rows of {} B do not fit in the {} B output shard",
