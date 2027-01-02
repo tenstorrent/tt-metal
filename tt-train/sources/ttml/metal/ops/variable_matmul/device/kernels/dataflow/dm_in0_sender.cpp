@@ -58,9 +58,9 @@ void kernel_main() {
     const auto out_accessor = TensorAccessor(out_args, get_arg_val<uint32_t>(out_addr_rt_arg_idx), out_tile_size);
 
     // Variable-M: read actual M values from runtime args (after output address).
-    // OFFSET_ROW_MODE overrides M_tiles and M_blocks_per_core from on-device offsets.
+    // OFFSET_ROW_MODE overrides M_tiles, padded_M_tiles and M_blocks_per_core from on-device offsets.
     uint32_t M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 1);
-    const uint32_t padded_M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 2);
+    uint32_t padded_M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 2);
     uint32_t M_blocks_per_core = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 3);
     // Read-at-offset support — the parent-stride runtime args are read only when use_offset is set
     // (the if-constexpr keeps them out of the no-offset compile variant). Row and K offsets are
@@ -110,7 +110,12 @@ void kernel_main() {
         // Contract: offsets must be tile-aligned — the windows below are addressed at tile
         // granularity (offset / 32), so a non-multiple-of-32 offset would alias the wrong tile.
         ASSERT(row_start % 32U == 0U && row_end % 32U == 0U);
+        // The pair is a range of the parent buffer: it starts before it ends, and each mode below checks that it
+        // ends inside the buffer.
+        ASSERT(row_start <= row_end);
 #ifdef OFFSET_ROW_MODE
+        // The output parent has the input's rows (the host checks it), so this bounds the writes too.
+        ASSERT(row_end / 32U <= parent_M_tiles_stride);
         const uint32_t in0_idx = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 9);
         const uint32_t actual_eff_M = (row_end - row_start) / 32U;
         // Empty-expert (actual=0) → M_blocks_per_core=0 (loop skipped). Still clamp M_tiles
@@ -132,6 +137,9 @@ void kernel_main() {
         M_start_tile = per_core * in0_idx;
         M_end_tile = per_core * (in0_idx + 1U);
         M_blocks_per_core = (per_core + M_block_tiles - 1U) / M_block_tiles;
+        // The host padded its expected M, which only picks the grid's orientation and may be below the real M, so
+        // the padded M follows the real one (at least one tile per core, for the clamped M_tiles of an empty range).
+        padded_M_tiles = (per_core > 0U ? per_core : 1U) * kAxisCores;
         // Publish (M_start, M_end, M_blocks_per_core) to compute via cb_ctrl.
         CircularBuffer cb_ctrl(tt::CBIndex::c_8);
         cb_ctrl.reserve_back(1U);
@@ -142,6 +150,7 @@ void kernel_main() {
         cb_ctrl.push_back(1U);
 #endif  // OFFSET_ROW_MODE
 #ifdef OFFSET_K_MODE
+        ASSERT(row_end / 32U <= parent_K_tiles_stride);
         in0_k_offset_tiles = row_start / 32U;
         K_tiles = (row_end - row_start) / 32U;
         CircularBuffer cb_ctrl(tt::CBIndex::c_8);

@@ -58,9 +58,9 @@ void kernel_main() {
     const auto out_accessor = TensorAccessor(out_args, get_arg_val<uint32_t>(out_addr_rt_arg_idx), out_tile_size);
 
     // Variable-M: read actual M values from runtime args (after output address).
-    // OFFSET_ROW_MODE overrides M_tiles and M_blocks_per_core from on-device offsets.
+    // OFFSET_ROW_MODE overrides M_tiles, padded_M_tiles and M_blocks_per_core from on-device offsets.
     uint32_t M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 1);
-    const uint32_t padded_M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 2);
+    uint32_t padded_M_tiles = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 2);
     uint32_t M_blocks_per_core = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 3);
     // Row and K offsets are initialized to 0 here and overwritten below from offsets[start..start+2].
     uint32_t out_row_offset_tiles = 0U;
@@ -105,6 +105,9 @@ void kernel_main() {
         // Contract: offsets must be tile-aligned — the windows below are addressed at tile
         // granularity (offset / 32), so a non-multiple-of-32 offset would alias the wrong tile.
         ASSERT(row_start % 32U == 0U && row_end % 32U == 0U);
+        // The pair is a range of the parent buffer: it starts before it ends. In OFFSET_ROW_MODE dm_in0_sender,
+        // which runs on every core and has the parent's row count, checks that it ends inside the buffer.
+        ASSERT(row_start <= row_end);
 #ifdef OFFSET_ROW_MODE
         {
             const uint32_t in0_idx = get_arg_val<uint32_t>(out_addr_rt_arg_idx + 8);
@@ -125,9 +128,12 @@ void kernel_main() {
             M_start_tile = per_core * in0_idx;
             M_end_tile = per_core * (in0_idx + 1U);
             M_blocks_per_core = (per_core + M_block_tiles - 1U) / M_block_tiles;
+            // As in dm_in0_sender: the padded M follows the real M, not the host's expected M.
+            padded_M_tiles = (per_core > 0U ? per_core : 1U) * kAxisCores;
         }
 #endif  // OFFSET_ROW_MODE
 #ifdef OFFSET_K_MODE
+        ASSERT(row_end / 32U <= parent_K_tiles_stride_in1);
         // in1 owns its K offset; dm_in0 owns the cb_ctrl publish for compute.
         in1_k_offset_tiles = row_start / 32U;
         K_tiles = (row_end - row_start) / 32U;
