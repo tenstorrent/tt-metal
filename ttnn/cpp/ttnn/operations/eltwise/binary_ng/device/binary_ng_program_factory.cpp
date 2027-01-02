@@ -2010,6 +2010,8 @@ ttnn::device_operation::ProgramArtifacts BinaryNgDeviceOperation::ProgramFactory
         });
     }
 
+    // Row-major row broadcast: the reader keeps the broadcast page in L1. Each core pays that page rounded up to a
+    // power of two, at most 16 KiB. Larger pages get no scratchpad and are read from their buffer for every row block.
     const uint32_t rm_row_cache_bytes = operation_attributes.rm_row_bcast_cache_size;
     if (rm_row_cache_bytes != 0) {
         reader_defines["ROW_BCAST_CACHE_BYTES"] = std::to_string(rm_row_cache_bytes);
