@@ -42,7 +42,8 @@ AllocatorImpl::AllocatorImpl(const AllocatorConfig& alloc_config) :
     view_(std::make_unique<Allocator>(this)),
     tracking_enabled_(trace_allocation_tracking_enabled()),
     traceback_capture_enabled_(tracking_enabled_ && trace_allocation_diagnostics_enabled()),
-    skip_program_cache_(trace_allocation_skip_program_cache_enabled()) {
+    skip_program_cache_(trace_allocation_skip_program_cache_enabled()),
+    overlap_only_(trace_allocation_tracking_mode() == TraceAllocationTrackingMode::Overlap) {
     // Aggregate allocation queries need every tracking-enabled allocator, even
     // when traceback diagnostics are disabled.
     if (tracking_enabled_) {
@@ -190,10 +191,11 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
         allocated_buffers_.insert(buffer);
+        const DeviceAddr first_address = buffer->impl().per_core_addresses_.at(cores[0]);
         if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
-            this->record_allocation_if_unsafe(buffer);
+            this->record_allocation_if_unsafe(buffer, first_address);
         }
-        return buffer->impl().per_core_addresses_.at(cores[0]);
+        return first_address;
     }
 
     switch (buffer_type) {
@@ -287,8 +289,10 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
         }
     }
     allocated_buffers_.insert(buffer);
-    if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
-        this->record_allocation_if_unsafe(buffer);
+    if (tracking_enabled_ && (!unsafe_tracked_ids_by_manager_and_trace_.empty() || !capturing_footprints_.empty()))
+        [[unlikely]] {
+        this->record_trace_footprint(buffer, address);
+        this->record_allocation_if_unsafe(buffer, address);
     }
     return address;
 }
@@ -407,6 +411,20 @@ bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address)
     return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
         return buffer->unique_id() == unique_id && buffer->address() == address;
     });
+}
+
+std::vector<std::pair<DeviceAddr, size_t>> AllocatorImpl::get_l1_buffers_below(DeviceAddr end) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<DeviceAddr, size_t>> buffers;
+    for (const Buffer* buffer : allocated_buffers_) {
+        const auto& impl = buffer->impl();
+        // A buffer another thread is still allocating has no address yet.
+        if (impl.buffer_type_ == BufferType::L1 && !impl.per_core_allocation_ &&
+            impl.allocation_status_ == BufferImpl::AllocationStatus::ALLOCATED && impl.address_ < end) {
+            buffers.emplace_back(impl.address_, impl.unique_id_);
+        }
+    }
+    return buffers;
 }
 
 uint32_t AllocatorImpl::get_num_banks(const BufferType& buffer_type) const {

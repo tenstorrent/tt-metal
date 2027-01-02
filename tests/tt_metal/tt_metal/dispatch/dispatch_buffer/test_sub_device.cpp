@@ -13,16 +13,20 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <string>
 #include <thread>
 #include <variant>
 #include <vector>
 
+#include <fmt/format.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "command_queue_fixture.hpp"
 #include "gtest/gtest.h"
 #include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include "llrt.hpp"
 #include <tt_stl/span.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
@@ -571,5 +575,73 @@ TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerTagsLazyProgramBuffers
     }
 
     distributed::trace_allocation_tracker::unregister_active_trace(mesh_device.get(), trace_id);
+}
+
+// MeshCommandQueue::enqueue_trace is public, and the queue is where every replay is checked: a direct call is refused
+// while an L1 buffer allocated after the capture sits in the trace's circular buffers, always, and while a buffer
+// allocated after the capture is alive, with TT_METAL_TRACE_ALLOC_TRACKING=1.
+TEST_F(UnitMeshCQSingleCardFixture, TraceAllocationTrackerChecksDirectQueueReplay) {
+    auto mesh_device = devices_[0];
+    auto& cq = mesh_device->mesh_command_queue(0);
+
+    // Its only L1 is a circular buffer, which sits at the bottom of L1.
+    constexpr uint32_t cb_page_size = 2048;
+    const CoreRange core({0, 0}, {0, 0});
+    Program program = CreateProgram(*mesh_device);
+    CreateCircularBuffer(
+        program,
+        core,
+        CircularBufferConfig(32 * cb_page_size, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, cb_page_size));
+    CreateKernel(
+        program,
+        "tests/tt_metal/tt_metal/test_kernels/dataflow/blank.cpp",
+        core,
+        DataMovementConfig{.processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default});
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh_device->shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/true);
+
+    const auto trace_id = mesh_device->begin_mesh_trace(cq);
+    distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
+    mesh_device->end_mesh_trace(cq, trace_id);
+
+    auto expect_refused = [&](const std::string& message) {
+        try {
+            cq.enqueue_trace(trace_id, /*blocking=*/true);
+            ADD_FAILURE() << "Expected the replay to be refused with: " << message;
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find(message), std::string::npos)
+                << "Expected: " << message << "\nGot: " << e.what();
+        }
+    };
+
+    // Fill L1 from the top until the allocator runs out at the bottom, over the circular buffer.
+    constexpr uint32_t page_size = 16 * 1024;
+    const distributed::ReplicatedBufferConfig l1_size = {
+        .size = page_size * mesh_device->allocator()->get_num_banks(BufferType::L1)};
+    const distributed::DeviceLocalBufferConfig l1_config = {
+        .page_size = page_size, .buffer_type = BufferType::L1, .bottom_up = false};
+    std::vector<std::shared_ptr<distributed::MeshBuffer>> l1_buffers;
+    try {
+        while (l1_buffers.size() < 4096) {
+            l1_buffers.push_back(distributed::MeshBuffer::create(l1_size, l1_config, mesh_device.get()));
+        }
+    } catch (const std::exception&) {
+    }
+    ASSERT_FALSE(l1_buffers.empty());
+    expect_refused(fmt::format("Replaying trace {} would overwrite the L1 buffer at", *trace_id));
+    l1_buffers.clear();
+    cq.enqueue_trace(trace_id, /*blocking=*/true);
+
+    if (trace_allocation_tracking_mode() == TraceAllocationTrackingMode::All) {
+        auto late = distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = page_size},
+            distributed::DeviceLocalBufferConfig{.page_size = page_size, .buffer_type = BufferType::DRAM},
+            mesh_device.get());
+        expect_refused(fmt::format("allocated after its capture:\n  buffer {}\n", late->unique_id().value()));
+        late->deallocate();
+        cq.enqueue_trace(trace_id, /*blocking=*/true);
+    }
+    mesh_device->release_mesh_trace(trace_id);
 }
 }  // namespace tt::tt_metal

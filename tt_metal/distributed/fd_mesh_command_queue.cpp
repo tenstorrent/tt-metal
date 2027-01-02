@@ -494,7 +494,9 @@ void FDMeshCommandQueue::enqueue_mesh_workload(
         auto& trace_node = trace_nodes_.back();
         bool use_prefetcher_cache =
             mesh_workload.impl().get_finalized_metadata().max_program_kernels_sizeB <= this->prefetcher_cache_sizeB_;
+        DeviceAddr static_l1_region_end = 0;
         for (auto& [device_range, program] : mesh_workload.get_programs()) {
+            static_l1_region_end = std::max(static_l1_region_end, program.impl().lockstep_static_l1_region_end());
             trace_node.trace_nodes.push_back(std::pair<MeshCoordinateRange, TraceNode>(
                 device_range,
                 program_dispatch::create_trace_node(program.impl(), mesh_device_, num_workers, use_prefetcher_cache)));
@@ -507,6 +509,11 @@ void FDMeshCommandQueue::enqueue_mesh_workload(
         }
         trace_node.multicast_go_signals = mcast_go_signals;
         trace_node.sub_device_id = sub_device_id;
+        // Replay rewrites these circular buffers without the L1 check this enqueue ran; replay checks against this.
+        if (static_l1_region_end != 0) {
+            auto& l1_limit = trace_ctx_->static_l1_replay_limit[sub_device_id];
+            l1_limit = std::max(l1_limit, static_l1_region_end);
+        }
         return;
     }
 
@@ -1823,8 +1830,19 @@ void FDMeshCommandQueue::write_go_signal_sequences_to_unused_sub_grids(
 void FDMeshCommandQueue::enqueue_trace(const MeshTraceId& trace_id, bool blocking) {
     auto lock = lock_api_function_();
     TT_FATAL(!trace_id_.has_value(), "Trace replay is not supported during trace capture.");
-    in_use_ = true;
     auto trace_inst = mesh_device_->get_mesh_trace(trace_id);
+    TT_FATAL(
+        trace_inst != nullptr,
+        "Trace instance {} must exist on Mesh device {}'s active sub-device manager {}",
+        *trace_id,
+        mesh_device_->id(),
+        *mesh_device_->get_active_sub_device_manager_id());
+    // Every trace replay comes through here, from MeshDevice::replay_mesh_trace or from a direct caller, so the replay
+    // is checked here, under the same API lock as the submission and before anything is sent.
+    auto& device_impl = mesh_device_->impl();
+    device_impl.verify_trace_replay(trace_id, *trace_inst->desc);
+    device_impl.replay_tensor_prefetcher_requests(trace_id);
+    in_use_ = true;
     submit_replay_buffer(trace_inst->desc->descriptors, trace_inst->desc->sub_device_ids, *trace_inst->mesh_buffer);
     if (blocking) {
         this->finish_nolock();
