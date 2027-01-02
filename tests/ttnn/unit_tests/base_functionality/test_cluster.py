@@ -11,31 +11,49 @@ import pytest
 import ttnn
 
 
-def test_cluster_get_cluster_type():
+def test_cluster_get_cluster_type(default_context_process):
     """Test getting cluster type returns a valid enum value"""
-    cluster_type = ttnn.cluster.get_cluster_type()
+    print(
+        default_context_process(
+            """
+            import pytest
+            import ttnn
 
-    # Verify it's a ClusterType enum instance
-    assert hasattr(cluster_type, "name"), "Expected cluster_type to be an enum with name attribute"
-    assert hasattr(cluster_type, "value"), "Expected cluster_type to be an enum with value attribute"
+            with pytest.warns(FutureWarning, match="ttnn.cluster.get_cluster_type is deprecated"):
+                cluster_type = ttnn.cluster.get_cluster_type()
 
-    # Verify string representation works
-    str_repr = str(cluster_type)
-    assert "ClusterType" in str_repr, f"Unexpected string representation: {str_repr}"
+            # Verify it's a ClusterType enum instance
+            assert hasattr(cluster_type, "name"), "Expected cluster_type to be an enum with name attribute"
+            assert hasattr(cluster_type, "value"), "Expected cluster_type to be an enum with value attribute"
 
-    print(f"Detected cluster type: {cluster_type}")
+            # Verify string representation works
+            str_repr = str(cluster_type)
+            assert "ClusterType" in str_repr, f"Unexpected string representation: {str_repr}"
+
+            print(f"Detected cluster type: {cluster_type}")
+            """
+        )
+    )
 
 
-def test_cluster_serialize_descriptor():
+# ttnn.cluster.serialize_cluster_descriptor() still reads the process-default context until
+# MetalEnv.serialize_cluster_descriptor() lands in follow-up branch vlad/metalenv-serialize-cluster-descriptor.
+def test_cluster_serialize_descriptor(default_context_process):
     """Test cluster descriptor serialization"""
-    try:
-        descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
-        assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
-        assert len(descriptor_path) > 0, "Expected non-empty path"
-        print(f"Cluster descriptor saved to: {descriptor_path}")
-    except Exception as e:
-        # Non-critical, might not be available in all environments
-        pytest.skip(f"Cluster descriptor serialization not available: {e}")
+    print(
+        default_context_process(
+            """
+            import os
+            import ttnn
+
+            descriptor_path = ttnn.cluster.serialize_cluster_descriptor()
+            assert isinstance(descriptor_path, str), "Expected string path from serialize_cluster_descriptor"
+            assert len(descriptor_path) > 0, "Expected non-empty path"
+            assert os.path.isfile(descriptor_path), f"Expected serialized file at {descriptor_path}"
+            print(f"Cluster descriptor saved to: {descriptor_path}")
+            """
+        )
+    )
 
 
 def _has_no_access(address, size):

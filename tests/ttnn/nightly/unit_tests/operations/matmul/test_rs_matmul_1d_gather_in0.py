@@ -10,7 +10,7 @@ import torch
 import itertools
 import os
 
-from conftest import is_6u
+from tt_py_test_utils_common.utility_functions import run_for_6u, skip_for_6u
 from tt_py_test_utils_common.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.demos.llama3_70b_galaxy.tt.model_config import LlamaOptimizations
 
@@ -608,7 +608,7 @@ def run_multi_core_matmul_1d(
     mesh_device.reset_sub_device_stall_group()
 
 
-@pytest.mark.skipif(is_6u(), reason="This test is not for 6U devices")
+@skip_for_6u("This test is not for 6U devices")
 @pytest.mark.skipif(is_blackhole(), reason="Test suite for WH only")
 @pytest.mark.parametrize("has_bias", [False], ids=["no_bias"])
 @pytest.mark.parametrize(
@@ -728,7 +728,7 @@ def test_tg_matmul_1d_ring_llama_with_rs_perf(
     )
 
 
-@pytest.mark.skipif(not is_6u(), reason="This test is only for 6U devices")
+@run_for_6u("This test is only for 6U devices")
 @pytest.mark.skipif(is_blackhole(), reason="Test suite for WH only")
 @pytest.mark.parametrize("has_bias", [False], ids=["no_bias"])
 @pytest.mark.parametrize(

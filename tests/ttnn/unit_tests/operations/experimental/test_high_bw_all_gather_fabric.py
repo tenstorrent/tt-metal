@@ -18,6 +18,7 @@ import os
 import pytest
 import torch
 import ttnn
+from tt_py_test_utils_common.utility_functions import skip_by_num_devices
 
 EMULE = bool(os.environ.get("TT_METAL_EMULE_MODE"))
 FAST_DISPATCH_ONLY = pytest.mark.skipif(EMULE, reason="trace capture / sub-device managers need fast dispatch")
@@ -39,16 +40,28 @@ def _device_params(fabric_config, payload):
     }
 
 
-def _system_mesh():
-    n = ttnn.get_num_devices()
-    return {4: (2, 2), 8: (2, 4), 32: (8, 4)}.get(n, (1, n))
+_BOX_MESHES = {4: (2, 2), 8: (2, 4), 32: (8, 4)}
+
+
+def _system_meshes():
+    """The mesh of each known box, each run only on that box, and the system mesh on any other."""
+    params = [
+        pytest.param(shape, marks=skip_by_num_devices(lambda num, n=n: num != n, f"{shape} needs {n} chips"))
+        for n, shape in _BOX_MESHES.items()
+    ]
+    known = set(_BOX_MESHES)
+    return params + [
+        pytest.param(
+            None, id="system_mesh", marks=skip_by_num_devices(lambda num: num in known, "a known box opens its mesh")
+        )
+    ]
 
 
 TORUS_6K = pytest.param(_device_params(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, 6144), id="torus_xy_6k")
 FABRIC_2D_6K = pytest.param(_device_params(ttnn.FabricConfig.FABRIC_2D, 6144), id="fabric_2d_6k")
 TORUS_14K = pytest.param(_device_params(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, 14336), id="torus_xy_14k")
 
-MESH = pytest.mark.parametrize("mesh_device", [_system_mesh()], indirect=True)
+MESH = pytest.mark.parametrize("mesh_device", _system_meshes(), indirect=True)
 LAYOUTS = pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
 INPUT_MEMORY = pytest.mark.parametrize("nd_sharded", [False, True], ids=["interleaved", "nd_sharded"])
 
@@ -179,7 +192,7 @@ def test_num_links(mesh_device, num_links, cluster_axis, layout):
     _check(out, host, f"num_links {num_links}")
 
 
-@pytest.mark.skipif(ttnn.get_num_devices() < 32, reason="the 4x4 cylinder is a submesh of a Galaxy (8x4)")
+@skip_by_num_devices(lambda num_devices: num_devices < 32, "the 4x4 cylinder is a submesh of a Galaxy (8x4)")
 @pytest.mark.parametrize("device_params", [TORUS_6K], indirect=True)
 @MESH
 @pytest.mark.parametrize("num_links", [None, 2], ids=["all_links", "2_links"])

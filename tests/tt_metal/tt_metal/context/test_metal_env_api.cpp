@@ -65,6 +65,7 @@ TEST(MetalEnv, OnePhysicalMultipleMock) {
 TEST(MetalEnv, EnvQueries) {
     MetalEnv env;
     EXPECT_NO_THROW(env.get_num_pcie_devices());
+    EXPECT_NE(env.get_cluster_type(), ClusterType::INVALID);
     const auto props = env.get_device_properties();
     EXPECT_NO_THROW(props.arch());
     EXPECT_NO_THROW(props.arch_name());
@@ -81,6 +82,7 @@ TEST(MetalEnv, EnvQueries) {
 TEST(MetalEnv, EnvQueriesMock) {
     MetalEnv env({.mock_cluster_desc_path = experimental::get_mock_cluster_desc_name(tt::ARCH::BLACKHOLE, 2)});
     EXPECT_EQ(env.get_num_pcie_devices(), 2);
+    EXPECT_NE(env.get_cluster_type(), ClusterType::INVALID);
     const auto props = env.get_device_properties();
     EXPECT_EQ(props.arch(), tt::ARCH::BLACKHOLE);
     EXPECT_NO_THROW(props.node_local_mem_size());

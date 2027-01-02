@@ -61,7 +61,8 @@ def main():
     outputs = model(inputs)
 
     device_id = 0
-    device = ttnn.open_device(device_id=device_id)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
 
     parameters = preprocess_model(
         model_name=model_name,
@@ -78,7 +79,7 @@ def main():
 
     ttnn.tracer.visualize(ttnn_output_as_torch, file_name="bert_model_trace.svg")
 
-    ttnn.close_device(device)
+    ttnn.close_mesh_device(device)
 
 
 if __name__ == "__main__":

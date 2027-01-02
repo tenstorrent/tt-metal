@@ -185,6 +185,9 @@ private:
 
     // Device info captured at track time (keyed by device_id)
     std::unordered_map<uint32_t, nlohmann::json> captured_device_info;
+    // Cluster descriptor YAML captured from the first live tracked device so report generation
+    // after device close never needs to touch (or implicitly create) the process-default context.
+    std::string captured_cluster_descriptor_;
     // (device_id, sub_device_manager_id) pairs whose partition this capture has already recorded
     std::set<std::pair<uint32_t, uint64_t>> captured_sub_device_managers;
     // Whether this capture has already warned about a program it could not place

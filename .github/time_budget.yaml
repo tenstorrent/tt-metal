@@ -87,7 +87,7 @@ ttnn:
     wh_llmbox_civ2: 40
     sim_wh_n150: 835  # eltwise 4 -> 6 groups, +2 x 40 min
     sim_bh_p150: 820  # eltwise 4 -> 6 groups, +2 x 40 min
-    sim_quasar: 131  # tier-1 single-device ops split into three jobs, 18+24 -> 14+12+24 min
+    sim_quasar: 136  # tier-1 single-device ops split into three jobs, 18+24 -> 14+12+24 min; split ttnn quasar data movement out of resnet50 ops into its own 5 min job
   unit:
     wh_llmbox: 50
     wh_galaxy: 125

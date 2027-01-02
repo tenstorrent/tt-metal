@@ -108,20 +108,36 @@ def _axes_id(axes):
     return "-".join(f"{k}={name(v)}" for k, v in sorted(axes.items()))
 
 
+def _ring_mock_shape(tp_axis):
+    for shape, axis in ring_mock_meshes():
+        if axis == tp_axis:
+            return shape
+    pytest.skip(f"no ring mock mesh for tp_axis={tp_axis} on this cluster")
+
+
+def _ring_mock_1xN():
+    return _ring_mock_shape(1)
+
+
+def _ring_mock_Nx1():
+    return _ring_mock_shape(0)
+
+
 def _cells():
     cases = []
     keys = list(AXES)
     for inputs in INPUTS:
         for values in itertools.product(*(AXES[k] for k in keys)):
             axes = dict(zip(keys, values))
-            if cell_feasible(inputs, axes) is not None:
-                continue
             cases.append(pytest.param(inputs, axes, id=f"{_shape_id(inputs)}-{_axes_id(axes)}"))
     return cases
 
 
 @pytest.mark.parametrize("inputs,axes", _cells())
 def test_indexer_fused(inputs, axes, mesh_device):
+    reason = cell_feasible(inputs, axes, tuple(mesh_device.shape))
+    if reason is not None:
+        pytest.skip(reason)
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
 
@@ -133,7 +149,7 @@ _RING_MOCK_CASES = [
 
 def _ring_mock_cells():
     cases = []
-    for mesh_shape, tp_axis in ring_mock_meshes():
+    for mesh_shape_fn, shape_id, tp_axis in ((_ring_mock_1xN, "1xN", 1), (_ring_mock_Nx1, "Nx1", 0)):
         for inputs, variant in _RING_MOCK_CASES:
             for num_links in (1, 2):
                 axes = {
@@ -145,16 +161,14 @@ def _ring_mock_cells():
                     "sp_axis": 1 - tp_axis,
                     "num_links": num_links,
                 }
-                if cell_feasible(inputs, axes, mesh_shape) is not None:
-                    continue
-                fast = mesh_shape[1] > 1 and num_links == 2
+                fast = tp_axis == 1 and num_links == 2
                 cases.append(
                     pytest.param(
-                        mesh_shape,
+                        mesh_shape_fn,
                         inputs,
                         axes,
                         marks=[pytest.mark.post_commit] if fast else [],
-                        id=f"{mesh_shape[0]}x{mesh_shape[1]}-{_shape_id(inputs)}-{_axes_id(axes)}",
+                        id=f"{shape_id}-{_shape_id(inputs)}-{_axes_id(axes)}",
                     )
                 )
     return cases
@@ -162,44 +176,61 @@ def _ring_mock_cells():
 
 @pytest.mark.parametrize("mesh_shape,inputs,axes", _ring_mock_cells())
 def test_ring_mock(mesh_shape, inputs, axes, mesh_device):
-    assert tuple(mesh_device.shape) == tuple(mesh_shape)
+    resolved_shape = mesh_shape()
+    reason = cell_feasible(inputs, axes, resolved_shape)
+    if reason is not None:
+        pytest.skip(reason)
+    assert tuple(mesh_device.shape) == tuple(resolved_shape)
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
+
+
+def _production_cell(inputs, variant):
+    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    meshes.sort(key=lambda m: expected_topology(tp_axis_of(m[1]), m[0]) != ttnn.Topology.Ring)  # a TP ring first
+    for mesh_shape, sp_axis in meshes:
+        axes = {
+            "dtype": ttnn.bfloat16,
+            "weight_dtype": ttnn.bfloat8_b,
+            "layout": ttnn.TILE_LAYOUT,
+            "variant": variant,
+            "fp32_dest_acc_en": True,
+            "sp_axis": sp_axis,
+            "num_links": 2,
+        }
+        if cell_feasible(inputs, axes, mesh_shape) is None:
+            return mesh_shape, axes
+    pytest.skip("no feasible production cell on this cluster")
+
+
+def _production_mesh_shape_kimi():
+    return _production_cell(*_RING_MOCK_CASES[0])[0]
+
+
+def _production_mesh_shape_glm():
+    return _production_cell(*_RING_MOCK_CASES[1])[0]
 
 
 def _production_payload_cells():
     """Each model's production cell (bfloat8_b weights, fp32 DEST, 2 links, a TP ring of 4 where the box closes one)
     at its production fabric payload: Kimi K3.1's 7,168 B splits each 8 KB k entry into two packets."""
-    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
-    meshes.sort(key=lambda m: expected_topology(tp_axis_of(m[1]), m[0]) != ttnn.Topology.Ring)  # a TP ring first
-    cases = []
-    for model, (inputs, variant) in zip(("kimi_k3_1", "glm_5_3"), _RING_MOCK_CASES):
-        for mesh_shape, sp_axis in meshes:
-            axes = {
-                "dtype": ttnn.bfloat16,
-                "weight_dtype": ttnn.bfloat8_b,
-                "layout": ttnn.TILE_LAYOUT,
-                "variant": variant,
-                "fp32_dest_acc_en": True,
-                "sp_axis": sp_axis,
-                "num_links": 2,
-            }
-            if cell_feasible(inputs, axes, mesh_shape) is None:
-                shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
-                cases.append(
-                    pytest.param(
-                        mesh_shape,
-                        model_fabric_payload(model),
-                        inputs,
-                        axes,
-                        id=f"{model}-{shape_id}-{_axes_id(axes)}",
-                    )
-                )
-                break
-    return cases
+    return [
+        pytest.param(
+            mesh_shape_fn,
+            model_fabric_payload(model),
+            inputs,
+            variant,
+            id=model,
+        )
+        for model, mesh_shape_fn, (inputs, variant) in (
+            ("kimi_k3_1", _production_mesh_shape_kimi, _RING_MOCK_CASES[0]),
+            ("glm_5_3", _production_mesh_shape_glm, _RING_MOCK_CASES[1]),
+        )
+    ]
 
 
-@pytest.mark.parametrize("mesh_shape,fabric_payload,inputs,axes", _production_payload_cells())
-def test_production_payload(mesh_shape, fabric_payload, inputs, axes, mesh_device):
+@pytest.mark.parametrize("mesh_shape,fabric_payload,inputs,variant", _production_payload_cells())
+def test_production_payload(mesh_shape, fabric_payload, inputs, variant, mesh_device):
+    _, axes = _production_cell(inputs, variant)
     assert ttnn._ttnn.fabric.get_tt_fabric_max_payload_size_bytes() == fabric_payload
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
@@ -214,10 +245,10 @@ OTHER_FABRICS = [
 
 def _fabric_cells():
     """Each model's 640-row cell (2 links) under every other 2D fabric, on the system mesh and the box's TP rings."""
-    meshes = [(None, sp_axis) for sp_axis in (0, 1)] + [(m, 1 - tp_axis) for m, tp_axis in ring_mock_meshes()]
+    meshes = [(None, "system", 0), (None, "system", 1), (_ring_mock_1xN, "1xN", 0), (_ring_mock_Nx1, "Nx1", 1)]
     cases = []
     for fabric in OTHER_FABRICS:
-        for mesh_shape, sp_axis in meshes:
+        for mesh_shape, shape_id, sp_axis in meshes:
             for inputs, variant in _RING_MOCK_CASES:
                 axes = {
                     "dtype": ttnn.bfloat16,
@@ -228,9 +259,6 @@ def _fabric_cells():
                     "sp_axis": sp_axis,
                     "num_links": 2,
                 }
-                if cell_feasible(inputs, axes, mesh_shape) is not None:
-                    continue
-                shape_id = "system" if mesh_shape is None else f"{mesh_shape[0]}x{mesh_shape[1]}"
                 cases.append(
                     pytest.param(
                         fabric,
@@ -245,6 +273,9 @@ def _fabric_cells():
 
 @pytest.mark.parametrize("fabric_config,mesh_shape,inputs,axes", _fabric_cells())
 def test_fabric_config(fabric_config, mesh_shape, inputs, axes, mesh_device):
+    reason = cell_feasible(inputs, axes, tuple(mesh_device.shape))
+    if reason is not None:
+        pytest.skip(reason)
     assert ttnn.get_fabric_config(mesh_device) == fabric_config
     run_indexer_fused(inputs, mesh_device=mesh_device, **axes)
 
@@ -270,12 +301,22 @@ def _tp4_cell():
     return None
 
 
-def _rows_cells():
+def _tp4_mesh_shape():
     tp4 = _tp4_cell()
     if tp4 is None:
-        return []
-    mesh_shape, sp_axis = tp4
-    return [pytest.param(mesh_shape, sp_axis, model, id=model) for model in _ROWS_MODELS]
+        pytest.skip("no TP=4 group on this cluster")
+    return tp4[0]
+
+
+def _tp4_sp_axis():
+    tp4 = _tp4_cell()
+    if tp4 is None:
+        pytest.skip("no TP=4 group on this cluster")
+    return tp4[1]
+
+
+def _rows_cells():
+    return [pytest.param(_tp4_mesh_shape, model, id=model) for model in _ROWS_MODELS]
 
 
 def _rows_axes(model, sp_axis):
@@ -290,9 +331,10 @@ def _rows_axes(model, sp_axis):
     }
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis,model", _rows_cells())
-def test_rows_per_chip_limit(mesh_shape, sp_axis, model, mesh_device):
+@pytest.mark.parametrize("mesh_shape,model", _rows_cells())
+def test_rows_per_chip_limit(mesh_shape, model, mesh_device):
     """The largest accepted size, where L1 is tightest, over the whole chunk schedule."""
+    sp_axis = _tp4_sp_axis()
     run_indexer_fused(
         _inputs(ROWS_LIMIT[model], _ROWS_MODELS[model][0]),
         mesh_device=mesh_device,
@@ -304,10 +346,11 @@ def test_rows_per_chip_limit(mesh_shape, sp_axis, model, mesh_device):
 ROWS_BEYOND = {"kimi_k3_1": 10240, "glm_5_3": 8448}
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis,model", _rows_cells())
-def test_rows_beyond_one_block(mesh_shape, sp_axis, model, mesh_device):
+@pytest.mark.parametrize("mesh_shape,model", _rows_cells())
+def test_rows_beyond_one_block(mesh_shape, model, mesh_device):
     """Twice the one-block limit, with the row blocks left to the op (it takes the fewest that fit), over the whole
     chunk schedule."""
+    sp_axis = _tp4_sp_axis()
     run_indexer_fused(
         _inputs(ROWS_BEYOND[model], _ROWS_MODELS[model][0]),
         mesh_device=mesh_device,
@@ -316,15 +359,9 @@ def test_rows_beyond_one_block(mesh_shape, sp_axis, model, mesh_device):
 
 
 def _row_block_cells():
-    tp4 = _tp4_cell()
-    if tp4 is None:
-        return []
-    mesh_shape, sp_axis = tp4
     # The TP group of 4 under FABRIC_CONFIG and, where that rings it, also as a line under FABRIC_2D: the ports' row-block
     # protocol differs between the two.
-    fabrics = [FABRIC_CONFIG]
-    if expected_topology(tp_axis_of(sp_axis), mesh_shape) == ttnn.Topology.Ring:
-        fabrics.append(ttnn.FabricConfig.FABRIC_2D)
+    fabrics = [FABRIC_CONFIG, ttnn.FabricConfig.FABRIC_2D]
     # (model, rows per SP chip, row blocks), each against the blocks the op picks itself (one up to ROWS_LIMIT): Kimi
     # K3.1 at 5120 rows has 4 rows per A cell and 40 per TP rank (2 blocks of 2 rows; 8 blocks of 1 row, the last four
     # with none); GLM-5.3 at 3840 has 3 and 30 (2 blocks of 2 and 1 rows; 6 blocks of 1 row, the last three with
@@ -340,8 +377,7 @@ def _row_block_cells():
     return [
         pytest.param(
             fabric,
-            mesh_shape,
-            sp_axis,
+            _tp4_mesh_shape,
             model,
             rows,
             blocks,
@@ -352,11 +388,17 @@ def _row_block_cells():
     ]
 
 
-@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,model,rows,row_blocks", _row_block_cells())
-def test_row_blocks(fabric_config, mesh_shape, sp_axis, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,model,rows,row_blocks", _row_block_cells())
+def test_row_blocks(fabric_config, mesh_shape, model, rows, row_blocks, mesh_device):
     """row_blocks > 1 against the row blocks the op picks (one up to ROWS_LIMIT) on the same inputs, over the chunk
     schedule: q, head weights and the cache are bit-identical (a row's arithmetic does not depend on the blocks), and
     match the reference."""
+    tp4_shape, sp_axis = _tp4_cell()
+    if (
+        fabric_config == ttnn.FabricConfig.FABRIC_2D
+        and expected_topology(tp_axis_of(sp_axis), tp4_shape) != ttnn.Topology.Ring
+    ):
+        pytest.skip("TP group of 4 is already a line under FABRIC_CONFIG")
     case = IndexerCase(_inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis))
     for chunk in range(len(case.schedule)):
         case.load_chunk(chunk)
@@ -377,9 +419,10 @@ def test_row_blocks(fabric_config, mesh_shape, sp_axis, model, rows, row_blocks,
 
 
 @pytest.mark.trace_region
-@pytest.mark.parametrize("fabric_config,mesh_shape,sp_axis,model,rows,row_blocks", _row_block_cells()[1:2])
-def test_row_blocks_trace_replay(fabric_config, mesh_shape, sp_axis, model, rows, row_blocks, mesh_device):
+@pytest.mark.parametrize("fabric_config,mesh_shape,model,rows,row_blocks", _row_block_cells()[1:2])
+def test_row_blocks_trace_replay(fabric_config, mesh_shape, model, rows, row_blocks, mesh_device):
     """A call in row blocks captured once and replayed over the chunk schedule (as test_trace_replay)."""
+    sp_axis = _tp4_sp_axis()
     case = IndexerCase(_inputs(rows, _ROWS_MODELS[model][0]), mesh_device=mesh_device, **_rows_axes(model, sp_axis))
     output = case.call(row_blocks=row_blocks)
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
@@ -406,7 +449,27 @@ _REGRESSION_AXES = dict(
     fp32_dest_acc_en=True,
     num_links=1,
 )
-REGRESSION_SP_AXES = [a for a in (0, 1) if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}) is None]
+REGRESSION_SP_AXES = [0, 1]
+FIRST_REGRESSION_SP_AXIS = ["first"]
+
+
+@pytest.fixture
+def sp_axis(request, mesh_device):
+    mesh_shape = tuple(mesh_device.shape)
+    param = request.param
+    if param == "first":
+        feasible = [
+            a
+            for a in (0, 1)
+            if cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": a}, mesh_shape) is None
+        ]
+        if not feasible:
+            pytest.skip("no feasible sp_axis on this cluster")
+        return feasible[0]
+    reason = cell_feasible(REGRESSION_INPUTS, {**_REGRESSION_AXES, "sp_axis": param}, mesh_shape)
+    if reason is not None:
+        pytest.skip(reason)
+    return param
 
 
 def _regression_case(mesh_device, sp_axis, **extras):
@@ -427,7 +490,7 @@ def _weights(case, output):
     return device_torch(output[1], case.mesh_shape)
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 def test_tp_partials_exact(sp_axis, mesh_device):
     """hidden on device (s, t) is s + 1 in its first 32 columns (zero elsewhere) and weights_proj on TP rank t is
     t + 1 in its first 32 rows, so every head weight of SP chip s is exactly 32 * (s + 1) * (1 + 2 + .. + G), an
@@ -452,7 +515,7 @@ def test_tp_partials_exact(sp_axis, mesh_device):
         assert bad == 0, f"device ({r},{c}): {bad}/{actual.numel()} head weights differ from {expected}"
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 def test_weights_row_ownership(sp_axis, mesh_device):
     """Only TP rank 0 contributes: its hidden row m is one-hot at column m // 32 and at column 32 + m % 32, and
     weights_proj row j < 8 holds 32 * j, row 32 + i holds i, so the head weights of row m are exactly m. TP rank t
@@ -480,7 +543,7 @@ def test_weights_row_ownership(sp_axis, mesh_device):
         assert bad == 0, f"device ({r},{c}) (TP rank {t}): {bad}/{actual.numel()} head weights in the wrong place"
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 def test_query_head_split(sp_axis, mesh_device):
     """qr row i is one-hot at column i % 4 and wq_b column block h (head h's D columns) holds 4h + j in row j < 4, so
     q[h, i, :] is exactly 4h + i % 4 (<= 127: exact in bfloat8_b, every 16-value block constant). Heads out of order,
@@ -505,7 +568,7 @@ def test_query_head_split(sp_axis, mesh_device):
         assert bad == 0, f"device ({rr},{c}): {bad}/{actual.numel()} query values differ from the head encoding"
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 @pytest.mark.parametrize("slot,layer", [(s, l) for s in range(NUM_USERS) for l in range(NUM_LAYERS)])
 def test_cache_slot_addressing(slot, layer, sp_axis, mesh_device):
     """The first chunk written into every (slot, layer) of the cache lands there and nowhere else (check_cache holds
@@ -515,7 +578,7 @@ def test_cache_slot_addressing(slot, layer, sp_axis, mesh_device):
     case.check(case.call(), 0, before)
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 @pytest.mark.parametrize("fidelity", [ttnn.MathFidelity.HiFi3, ttnn.MathFidelity.HiFi4], ids=["hifi3", "hifi4"])
 def test_math_fidelity(fidelity, sp_axis, mesh_device):
     """The higher fidelities the op accepts (HiFi2 is the default the rest of the suite runs)."""
@@ -527,14 +590,14 @@ def test_math_fidelity(fidelity, sp_axis, mesh_device):
     )
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_rotation_orthogonal(sp_axis, mesh_device):
     """A random orthogonal rotation: not symmetric, unlike the Hadamard, so a transposed or ignored rotation fails."""
     axes = {**_REGRESSION_AXES, "variant": "rope_hadamard", "sp_axis": sp_axis}
     run_indexer_fused(REGRESSION_INPUTS, mesh_device=mesh_device, extras={"rotation": "orthogonal"}, **axes)
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
     """Every 4th key row with a variance near a non-default epsilon (1e-4): an epsilon the kernel dropped or replaced
     would normalize those rows differently."""
@@ -546,7 +609,7 @@ def test_epsilon_reaches_layernorm(sp_axis, mesh_device):
     )
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 def test_deterministic(sp_axis, mesh_device):
     """The same call three times is bit-identical on every device: q, head weights and the cache (no race between
     the projections and the transport, no stale landing data from the previous call)."""
@@ -564,7 +627,7 @@ def test_deterministic(sp_axis, mesh_device):
                 assert torch.equal(a[dev], b[dev]), f"device {dev}: {name} differs between identical calls"
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_ready_semaphore_shared(sp_axis, mesh_device):
     """One ready_semaphore serves calls of different shapes in any order (every call returns it to zero, and every
     call sets up its own counters and mailbox), and a second semaphore on the same mesh gets its own program."""
@@ -579,7 +642,7 @@ def test_ready_semaphore_shared(sp_axis, mesh_device):
     b.check(b.call(), 0, before)
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_default_num_links(sp_axis, mesh_device):
     """num_links omitted: the op takes the usable links up to 2 and runs."""
     case = _regression_case(mesh_device, sp_axis)
@@ -588,10 +651,11 @@ def test_default_num_links(sp_axis, mesh_device):
     case.check(case.call(), 0, before)
 
 
-_DIRECT_TP4 = [cell for cell in [_tp4_cell()] if cell is not None]
+_DIRECT_TP4 = [_tp4_mesh_shape]
 
 
-def _direct_query_case(mesh_device, sp_axis, variant):
+def _direct_query_case(mesh_device, variant):
+    sp_axis = _tp4_sp_axis()
     # Two BF16 SSMax terms per row. The projected queries already include the rotation on NoPE layers.
     case = IndexerCase(
         _inputs(640, (1536, 2, 4096)),
@@ -612,12 +676,12 @@ def _direct_query_case(mesh_device, sp_axis, variant):
     return case, projected
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis", _DIRECT_TP4)
+@pytest.mark.parametrize("mesh_shape", _DIRECT_TP4, ids=["tp4"])
 @pytest.mark.parametrize("fabric_config", [FABRIC_CONFIG, ttnn.FabricConfig.FABRIC_2D])
 @pytest.mark.parametrize("variant", ["nope_hadamard", "rope_hadamard"])
-def test_projected_q(mesh_shape, sp_axis, fabric_config, variant, mesh_device):
+def test_projected_q(mesh_shape, fabric_config, variant, mesh_device):
     """Check scaled Q, weights and rotated K across five blocks, including a new Q address on a cache hit."""
-    case, projected = _direct_query_case(mesh_device, sp_axis, variant)
+    case, projected = _direct_query_case(mesh_device, variant)
     case.load_chunk(2)  # continuation at a non-chunk-aligned offset
     # Keep both allocations live so the cached program must patch the address.
     inputs = [(q, create_ttnn_input_tensor(q, mesh_device, dtype=ttnn.bfloat16)) for q in (projected, -projected)]
@@ -632,10 +696,10 @@ def test_projected_q(mesh_shape, sp_axis, fabric_config, variant, mesh_device):
                 assert mesh_device.num_program_cache_entries() == entries
 
 
-@pytest.mark.parametrize("mesh_shape,sp_axis", _DIRECT_TP4)
-def test_projected_q_alias_view(mesh_shape, sp_axis, mesh_device, expect_error):
+@pytest.mark.parametrize("mesh_shape", _DIRECT_TP4, ids=["tp4"])
+def test_projected_q_alias_view(mesh_shape, mesh_device, expect_error):
     """An output view has a distinct buffer object but would overwrite unread query blocks."""
-    case, projected = _direct_query_case(mesh_device, sp_axis, "nope_hadamard")
+    case, projected = _direct_query_case(mesh_device, "nope_hadamard")
     q = create_ttnn_input_tensor(projected, mesh_device, dtype=ttnn.bfloat16)
     alias = ttnn.experimental.alias_view(q, ttnn.Shape(list(case.shapes["q"])), ttnn.bfloat8_b, check_slices=False)
     with expect_error(ValueError, "must not share a buffer"):
@@ -769,7 +833,7 @@ def _refusals():
 
 
 @pytest.mark.post_commit
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 @pytest.mark.parametrize("modify,error,message", _refusals())
 def test_refusal(modify, error, message, sp_axis, mesh_device, expect_error):
     """Inputs outside the support contract are refused before anything runs."""
@@ -780,7 +844,7 @@ def test_refusal(modify, error, message, sp_axis, mesh_device, expect_error):
 
 
 @pytest.mark.post_commit
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
     """NoPE with 96 heads needs 6 q tiles per Q core in one fp32 DEST row: refused, not a kernel compile error."""
     inputs = ((1, 1, 256, 1792), (1536, 96 * 128))
@@ -789,7 +853,7 @@ def test_refusal_nope_wide_heads(sp_axis, mesh_device, expect_error):
 
 
 @pytest.mark.post_commit
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_refusal_rope_table_short(sp_axis, mesh_device, expect_error):
     """Host-int positions past the RoPE tables' end are refused: the reader would read past them."""
     case = IndexerCase(
@@ -800,7 +864,7 @@ def test_refusal_rope_table_short(sp_axis, mesh_device, expect_error):
         case.call(positions=(case.slot, kv, kv + case.chunk_global))
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_refusal_rope_wide_head_weights(sp_axis, mesh_device, expect_error):
     """160 heads give a row 5 head-weight tiles, past one fp32 DEST subblock: refused, not a device assert."""
     inputs = ((1, 1, 256, 1536), (2048, 160 * 128))
@@ -810,7 +874,7 @@ def test_refusal_rope_wide_head_weights(sp_axis, mesh_device, expect_error):
 
 
 @pytest.mark.trace_region
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_trace_replay(sp_axis, mesh_device):
     """Production prefill captures the op once and replays it for every chunk, changing only the contents of the
     hidden / qr buffers and the three position tensors. Capture on the first chunk, then replay the whole schedule:
@@ -855,23 +919,22 @@ def test_trace_replay(sp_axis, mesh_device):
 _SCALAR_AXES = {**_REGRESSION_AXES, "num_links": 2}
 
 
-def _scalar_cells():
-    """One cell per variant (nope: Kimi K3.1 dims, rope_hadamard: GLM-5.3 dims), on the first SP axis this mesh runs."""
-    cells = []
-    for inputs, variant in ((_inputs(256, _K31), "nope"), (_inputs(256, _GLM), "rope_hadamard")):
-        sp_axes = [
-            a for a in (0, 1) if cell_feasible(inputs, {**_SCALAR_AXES, "variant": variant, "sp_axis": a}) is None
-        ]
-        if sp_axes:
-            cells.append(pytest.param(inputs, variant, sp_axes[0], id=f"{variant}-sp{sp_axes[0]}"))
-    return cells
+SCALAR_CELLS = [
+    pytest.param(_inputs(256, _K31), "nope", id="nope"),
+    pytest.param(_inputs(256, _GLM), "rope_hadamard", id="rope_hadamard"),
+]
 
 
-SCALAR_CELLS = _scalar_cells()
-
-
-def _scalar_case(mesh_device, inputs, variant, sp_axis):
-    return IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axis, **{**_SCALAR_AXES, "variant": variant})
+def _scalar_case(mesh_device, inputs, variant):
+    mesh_shape = tuple(mesh_device.shape)
+    sp_axes = [
+        a
+        for a in (0, 1)
+        if cell_feasible(inputs, {**_SCALAR_AXES, "variant": variant, "sp_axis": a}, mesh_shape) is None
+    ]
+    if not sp_axes:
+        pytest.skip(f"no feasible sp_axis for {variant} on this cluster")
+    return IndexerCase(inputs, mesh_device=mesh_device, sp_axis=sp_axes[0], **{**_SCALAR_AXES, "variant": variant})
 
 
 def _snapshot(case, output):
@@ -889,12 +952,12 @@ def _assert_equal(a, b, what):
 
 
 @pytest.mark.post_commit
-@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS)
-def test_scalar_positions(inputs, variant, sp_axis, mesh_device):
+@pytest.mark.parametrize("inputs,variant", SCALAR_CELLS)
+def test_scalar_positions(inputs, variant, mesh_device):
     """Positions as ints against the same positions as tensors, over the chunk schedule, on two cases with the same
     data: q, head weights and the cache bit-identical (the same rows written), and the int calls match the reference."""
-    by_tensor = _scalar_case(mesh_device, inputs, variant, sp_axis)
-    by_int = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    by_tensor = _scalar_case(mesh_device, inputs, variant)
+    by_int = _scalar_case(mesh_device, inputs, variant)
     for chunk in range(len(by_tensor.schedule)):
         by_tensor.load_chunk(chunk)
         by_int.load_chunk(chunk)
@@ -906,12 +969,12 @@ def test_scalar_positions(inputs, variant, sp_axis, mesh_device):
 
 
 @pytest.mark.post_commit
-@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS)
-def test_hidden_states_in_l1(inputs, variant, sp_axis, mesh_device):
+@pytest.mark.parametrize("inputs,variant", SCALAR_CELLS)
+def test_hidden_states_in_l1(inputs, variant, mesh_device):
     """hidden_states L1 interleaved, as GLM-5.3's chunked attn_norm leaves it: the op reads it in place (no copy to
     DRAM first) and every chunk of the schedule matches the reference. Not compared bit for bit with a DRAM call: the
     L1 input takes L1 from the op's budget, so the blocking (and with it the accumulation order) may differ."""
-    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    case = _scalar_case(mesh_device, inputs, variant)
     case.tt_hidden = ttnn.to_memory_config(case.tt_hidden, ttnn.L1_MEMORY_CONFIG)
     assert case.tt_hidden.memory_config().buffer_type == ttnn.BufferType.L1
     for chunk in range(len(case.schedule)):
@@ -923,12 +986,12 @@ def test_hidden_states_in_l1(inputs, variant, sp_axis, mesh_device):
             ttnn.deallocate(t)
 
 
-@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
-def test_scalar_positions_program_cache(inputs, variant, sp_axis, mesh_device):
+@pytest.mark.parametrize("inputs,variant", SCALAR_CELLS[:1])
+def test_scalar_positions_program_cache(inputs, variant, mesh_device):
     """Every chunk of the schedule, positions as ints: one program for all of them (the values are out of the key), and
     each call writes its own chunk's rows (a cache hit that kept the previous call's values would write the next chunk
     at the last chunk's positions)."""
-    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    case = _scalar_case(mesh_device, inputs, variant)
     entries = None
     for chunk in range(len(case.schedule)):
         case.load_chunk(chunk)
@@ -943,11 +1006,11 @@ def test_scalar_positions_program_cache(inputs, variant, sp_axis, mesh_device):
 
 
 @pytest.mark.trace_region
-@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
-def test_scalar_positions_trace_replay(inputs, variant, sp_axis, mesh_device):
+@pytest.mark.parametrize("inputs,variant", SCALAR_CELLS[:1])
+def test_scalar_positions_trace_replay(inputs, variant, mesh_device):
     """A call with int positions captured and replayed: the replay writes the captured positions' rows and matches the
     eager call bit for bit."""
-    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    case = _scalar_case(mesh_device, inputs, variant)
     eager = case.call(scalar=True)  # compiles outside the capture; its outputs are reused
     expected = (device_torch(eager[0], case.mesh_shape), device_torch(eager[1], case.mesh_shape), case.read_cache())
     tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
@@ -963,11 +1026,11 @@ def test_scalar_positions_trace_replay(inputs, variant, sp_axis, mesh_device):
         ttnn.release_trace(mesh_device, tid)
 
 
-@pytest.mark.parametrize("inputs,variant,sp_axis", SCALAR_CELLS[:1])
-def test_scalar_positions_allocate_no_dram(inputs, variant, sp_axis, mesh_device):
+@pytest.mark.parametrize("inputs,variant", SCALAR_CELLS[:1])
+def test_scalar_positions_allocate_no_dram(inputs, variant, mesh_device):
     """Calls with new int positions every time (as an eager runtime sees new prompt lengths) leave DRAM where it was
     once their outputs are freed."""
-    case = _scalar_case(mesh_device, inputs, variant, sp_axis)
+    case = _scalar_case(mesh_device, inputs, variant)
     for t in case.call(scalar=True):  # compile; the program's own allocations, if any, happen here
         ttnn.deallocate(t)
     dram = _allocated(mesh_device, ttnn.BufferType.DRAM)
@@ -983,7 +1046,7 @@ def _allocated(mesh_device, buffer_type):
 
 
 @pytest.mark.l1_small
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES[:1])
+@pytest.mark.parametrize("sp_axis", FIRST_REGRESSION_SP_AXIS, indirect=True)
 def test_calls_keep_no_l1(sp_axis, mesh_device):
     """A call allocates nothing but its DRAM outputs: its counters, mailbox and exchange buffers are the program's
     own, so L1 is where it was once the outputs are freed, call after call. The ready_semaphore sits in L1_SMALL, as a
@@ -1005,7 +1068,7 @@ def _placements(t):
     return [repr(p) for p in t.tensor_topology().placements()]
 
 
-@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES)
+@pytest.mark.parametrize("sp_axis", REGRESSION_SP_AXES, indirect=True)
 def test_output_topology(sp_axis, mesh_device):
     """The outputs carry the labels of the ops the stem replaces: q that of linear(qr, wq_b), the head weights that of
     matmul_reduce_scatter_prefill(hidden_states, weights_proj) scattering the rows (dim 2) over the TP axis."""

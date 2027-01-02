@@ -8976,7 +8976,7 @@ def _l1_tensor_on(mesh_device):
     ids=["plain", "detailed_buffers", "detailed_buffers_destroyed"],
 )
 def test_capture_survives_a_device_opened_and_closed_inside_it(
-    restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
+    metal_env_provider, restored_detailed_buffer_tracing, tmp_path, detailed_buffer_tracing, destroy_device
 ):
     """The report fixture's capture wraps the whole test, so a test that opens and closes its own device does so inside
     it. Opening a device puts its memory tracker above the capture on the processor stack, and closing it leaves the
@@ -8986,7 +8986,7 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(
     if detailed_buffer_tracing:
         ttnn.graph.enable_detailed_buffer_tracing()
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         mesh_device_id = mesh_device.id()
         tensor = _l1_tensor_on(mesh_device)
@@ -9010,14 +9010,14 @@ def test_capture_survives_a_device_opened_and_closed_inside_it(
 
 @pytest.mark.parametrize("destroy_first", [False, True], ids=["first_closed", "first_destroyed"])
 def test_capture_reads_a_device_opened_after_another_closed_inside_it(
-    restored_detailed_buffer_tracing, tmp_path, destroy_first
+    metal_env_provider, restored_detailed_buffer_tracing, tmp_path, destroy_first
 ):
     """A device closed inside a detailed capture stays in its list of devices, closed or, once destroyed, expired.
     Allocating, running an operation and ending the capture after that must skip it and still read the device opened
     after it."""
     ttnn.graph.enable_detailed_buffer_tracing()
     ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
-    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    first = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         first_id = first.id()
         first_tensor = _l1_tensor_on(first)
@@ -9028,7 +9028,7 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(
         del first
         gc.collect()
 
-    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+    second = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=metal_env_provider.env())
     try:
         second_id = second.id()
         tensor = _l1_tensor_on(second)
@@ -9051,7 +9051,7 @@ def test_capture_reads_a_device_opened_after_another_closed_inside_it(
     assert {buffer["device_id"] for buffer in after_relu} == {second_id}
 
 
-def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stack):
+def test_capture_survives_a_closed_device_collected_inside_it(metal_env_provider, owned_capture_stack):
     """A closed device whose program cache outlives it, freed by a garbage collection during a capture.
 
     The root conftest's device fixture sets device.cache_entries_counter = CacheEntriesCounter(device), a reference
@@ -9065,7 +9065,7 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
     gc_was_enabled = gc.isenabled()
     gc.disable()  # keep the cycle alive until the capture is active
     try:
-        device = ttnn.CreateDevice(0)
+        device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[0], env=metal_env_provider.env())
         try:
             device.cache_entries_counter = CacheEntriesCounter(device)
             counter = weakref.ref(device.cache_entries_counter)
@@ -9073,7 +9073,7 @@ def test_capture_survives_a_closed_device_collected_inside_it(owned_capture_stac
             b = ttnn.add(a, a)
             del a, b
         finally:
-            ttnn.close_device(device)
+            ttnn.close_mesh_device(device)
         del device
         assert counter() is not None, "the cycle should keep the closed device until the collection"
         ttnn.graph.begin_graph_capture()
@@ -9172,3 +9172,51 @@ def test_multihost_graph_report(request):
             f"no tensor argument summarized as mesh_coords=all {num_devices}; first one: "
             f"{tensor_arguments[0] if tensor_arguments else None}"
         )
+
+
+def test_graph_report_after_closing_metal_env_mesh_keeps_cluster_descriptor(tmp_path, monkeypatch):
+    """Ending a graph capture after closing a MetalEnv mesh succeeds and keeps cluster_descriptor without leaking temp files."""
+    umd_tmp = tmp_path / "umd_tmp"
+    umd_tmp.mkdir()
+    monkeypatch.setenv("TMPDIR", str(umd_tmp))
+    report_path = tmp_path / "after_close.json"
+    env = ttnn.MetalEnv(mock_cluster_desc_path="wormhole_N150.yaml")
+    ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)
+    try:
+        mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)
+        try:
+            x = ttnn.from_torch(
+                torch.zeros((32, 32), dtype=torch.bfloat16),
+                layout=ttnn.TILE_LAYOUT,
+                device=mesh,
+            )
+            del x
+        finally:
+            ttnn.close_mesh_device(mesh)
+    finally:
+        # env is still alive here, while the mesh-owned MetalContext was destroyed by close_mesh_device.
+        ttnn.graph.end_graph_capture_to_file(str(report_path))
+
+    report = json.loads(report_path.read_text())
+    assert report.get("cluster_descriptor"), "expected cluster_descriptor captured while the device was open"
+    assert list(umd_tmp.glob("umd_*")) == [], "graph capture should not serialize cluster descriptors to temp files"
+
+
+def test_host_only_graph_report_does_not_initialize_default_context(tmp_path):
+    """Ending a host-only graph capture with no live context does not implicitly create the default context."""
+    import subprocess
+
+    report_path = tmp_path / "host_only.json"
+    script = (
+        "import json, pathlib, ttnn\n"
+        f"report_path = pathlib.Path({str(report_path)!r})\n"
+        "ttnn.graph.begin_graph_capture(ttnn.graph.RunMode.NORMAL)\n"
+        "ttnn.graph.end_graph_capture_to_file(str(report_path))\n"
+        "report = json.loads(report_path.read_text())\n"
+        "assert 'cluster_descriptor' not in report, report.keys()\n"
+        "env = ttnn.MetalEnv(mock_cluster_desc_path='wormhole_N150.yaml')\n"
+        "mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(1, 1), env=env)\n"
+        "ttnn.close_mesh_device(mesh)\n"
+    )
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"

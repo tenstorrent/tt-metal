@@ -28,6 +28,8 @@ import os
 import re
 from contextlib import nullcontext as oom_guard
 
+from tt_py_test_utils_common.metal_env_provider import shared_provider
+
 indexer_fused = ttnn.experimental.indexer_fused
 
 
@@ -76,8 +78,11 @@ def tp_axis_of(sp_axis):
 
 @functools.lru_cache(maxsize=1)
 def system_mesh_shape():
-    """(rows, cols) of the live system mesh, read without opening a device."""
-    shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+    """(rows, cols) of the live system mesh, read without opening a device.
+
+    The test cells are parametrized on it, so it is first read at collection, before any fixture runs. It comes from
+    the MetalEnv of the shared provider, which the tests then open their devices in."""
+    shape = ttnn._ttnn.multi_device.SystemMeshDescriptor(shared_provider().current()).shape()
     return tuple(shape[i] for i in range(shape.dims()))
 
 

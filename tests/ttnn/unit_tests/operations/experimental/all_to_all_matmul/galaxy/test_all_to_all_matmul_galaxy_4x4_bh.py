@@ -63,32 +63,28 @@ def layout():
 
 
 @pytest.fixture(scope="module")
-def mesh_device():
+def mesh_device(metal_env_provider):
     dims = layout()
     if dims not in FABRIC:
         pytest.skip("needs TT_MESH_GRAPH_DESC_PATH naming a 4x4 Galaxy descriptor (see run_galaxy_4x4.sh)")
     from tt_py_test_utils_common.device_params import get_updated_device_params
+    from tt_py_test_utils_common.metal_env_provider import fabric_request
 
-    params = get_updated_device_params({"trace_region_size": 1 << 20})
+    env = metal_env_provider.env(
+        fabric_request(
+            FABRIC[dims], reliability_mode=ttnn.FabricReliabilityMode.STRICT_INIT, router_config=fwd.router_config()
+        )
+    )
+    params = get_updated_device_params({"trace_region_size": 1 << 20}, env)
     params.pop("require_exact_physical_num_devices", None)
     params.pop("fabric_config", None)
     params.pop("fabric_router_config", None)
-    ttnn.set_fabric_config(
-        FABRIC[dims],
-        ttnn.FabricReliabilityMode.STRICT_INIT,
-        None,
-        ttnn.FabricTensixConfig.DISABLED,
-        ttnn.FabricUDMMode.DISABLED,
-        ttnn.FabricManagerMode.DEFAULT,
-        fwd.router_config(),
-    )
-    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), **params)
+    mesh = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(*MESH), env=env, **params)
     try:
         yield mesh
     finally:
         barrier()
         ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
 
 
 def barrier():

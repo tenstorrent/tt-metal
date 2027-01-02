@@ -24,6 +24,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from tt_py_test_utils_common.utility_functions import run_for_n_dev
 
 from tests.ttnn.nightly.unit_tests.operations.experimental.indexer_score.test_indexer_score import (
     assert_pooled_match,
@@ -76,7 +77,7 @@ DRAM = ttnn.DRAM_MEMORY_CONFIG
 
 pytestmark = [
     pytest.mark.skipif(not ttnn.device.is_blackhole(), reason="indexer_score is Blackhole-only"),
-    pytest.mark.skipif(ttnn.get_num_devices() != 4, reason="needs an exact 4-device Blackhole box"),
+    run_for_n_dev(4, "needs an exact 4-device Blackhole box"),
 ]
 
 
@@ -404,18 +405,18 @@ T4 = QB_HISTORY + CHUNK4  # 28160 all-gathered keys
 
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic_rotated"])
-def test_indexer_score_full_mesh_2x2_accuracy_placement_and_cache_reuse(block_cyclic):
+def test_indexer_score_full_mesh_2x2_accuracy_placement_and_cache_reuse(metal_env_provider, block_cyclic):
     """Run the complete physical 2x2 QuietBox as one four-rank direct-neighbor snake."""
-    if ttnn.get_num_devices() != 4:
+    if metal_env_provider.current().get_num_available_devices() != 4:
         pytest.skip("2x2 full-mesh indexer coverage requires an exact four-device physical mesh")
-    _run_full_mesh_accuracy_case((2, 2), block_cyclic=block_cyclic)
+    _run_full_mesh_accuracy_case(metal_env_provider, (2, 2), block_cyclic=block_cyclic)
 
 
 @pytest.mark.parametrize("block_cyclic", [False, True], ids=["contiguous", "block_cyclic"])
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_ring4_fused_4d(case_id, heads, block_cyclic):
+def test_indexer_score_ring4_fused_4d(metal_env_provider, case_id, heads, block_cyclic):
     """SP-only ring-of-4 fused op on a directly-opened (1,4) mesh, checked vs the per-SP reference."""
-    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((1, RING4))
+    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(metal_env_provider, (1, RING4))
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK4, T4, seed=42)
         k_host = _to_slab(k_nat, RING4, CHUNK4) if block_cyclic else k_nat
@@ -460,7 +461,7 @@ def test_indexer_score_ring4_fused_4d(case_id, heads, block_cyclic):
 
 @pytest.mark.requires_host_iommu
 @pytest.mark.parametrize("heads", [4, 32])
-def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(heads):
+def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(metal_env_provider, heads):
     """Reference-check the production BFP8 bank-owned path on a true QuietBox Ring.
 
     The large BFP8 K capacity exercises the bank-owned schedule's midpoint/completion protocol. Two runtime
@@ -475,7 +476,7 @@ def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(heads
     k_capacity = 256 * 1024
     kv_lens = (56320, 112640)
     mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(
-        (sp, 1), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+        metal_env_provider, (sp, 1), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     )
     try:
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, k_capacity, seed=4343)
@@ -556,7 +557,7 @@ def test_indexer_score_ring4_true_ring_bfp8_bank_owned_reference_cache_hit(heads
 
 
 @pytest.mark.requires_host_iommu
-def test_indexer_score_ring4_small_capacity_has_no_empty_lane_deadlock():
+def test_indexer_score_ring4_small_capacity_has_no_empty_lane_deadlock(metal_env_provider):
     """Keep every multicast participant productive when one shard has fewer KC units than the full grid.
 
     Eleven query groups force multiple phases while eighteen KC units per shard require reduced nonempty lane
@@ -571,7 +572,7 @@ def test_indexer_score_ring4_small_capacity_has_no_empty_lane_deadlock():
     assert (k_capacity // sp + 10 * 32 - 1) // (10 * 32) == 18
 
     mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(
-        (sp, 1), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+        metal_env_provider, (sp, 1), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     )
     try:
         q_g, k_nat, w_g = _global_inputs(heads, chunk_global, k_capacity, seed=4444)
@@ -650,14 +651,14 @@ SPTP_GEOMETRY = dict(sp=SP2, tp=TP2, sp_axis=SP2_AXIS, tp_axis=TP2_AXIS)
 
 
 @pytest.mark.parametrize("tp_sharded", [False, True], ids=["control", "tp_sharded"])
-def test_indexer_score_sptp_tp_sharded_kv_repro_4d(tp_sharded):
+def test_indexer_score_sptp_tp_sharded_kv_repro_4d(metal_env_provider, tp_sharded):
     """Score a TP-inner reconstructed K cache on a QuietBox SP2 x TP2 mesh."""
     chunk_local = CHUNK_SPTP // SP2
     assert chunk_local == 640
     assert chunk_local // TP2 == 320
     assert K_CHUNK_SPTP // 32 == 10
 
-    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((SP2, TP2))
+    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(metal_env_provider, (SP2, TP2))
     try:
         q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
             mesh, CHUNK_SPTP, seed=45, chunk_global=CHUNK_SPTP, **SPTP_GEOMETRY
@@ -685,7 +686,7 @@ def test_indexer_score_sptp_tp_sharded_kv_repro_4d(tp_sharded):
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d():
+def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d(metal_env_provider):
     """QuietBox coverage for a valid TP stripe after an invalid one and runtime-scalar cache reuse."""
     chunk_global = CHUNK_SPTP // 2
     chunk_local = chunk_global // SP2
@@ -695,7 +696,7 @@ def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d()
     # columns are invalid [40,45) and its last five map to valid keys [5,10).
     assert (k_capacity // (SP2 * TP2)) // 32 == 15
 
-    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((SP2, TP2))
+    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(metal_env_provider, (SP2, TP2))
     try:
         q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
             mesh, k_capacity, seed=46, chunk_global=chunk_global, **SPTP_GEOMETRY
@@ -736,7 +737,7 @@ def test_indexer_score_sptp_tp_sharded_multislab_partial_prefix_cache_reuse_4d()
         close_mesh_ccl(mesh)
 
 
-def test_indexer_score_ring_partial_readiness_4d():
+def test_indexer_score_ring_partial_readiness_4d(metal_env_provider):
     """Score a partial prefix while a four-rank SP-only ring advances its readiness state."""
     sp, tp = 4, 1
     sp_axis, tp_axis = 1, 0
@@ -746,7 +747,7 @@ def test_indexer_score_ring_partial_readiness_4d():
     kv_len = 960
 
     mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(
-        (tp, sp), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
+        metal_env_provider, (tp, sp), fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY
     )
     try:
         q_g, k_nat, w_g, q_dev, k_local, k_gathered, w_dev = sptp_inputs(
@@ -785,14 +786,14 @@ def test_indexer_score_ring_partial_readiness_4d():
 
 
 @pytest.mark.parametrize("case_id, heads", QB_CASES, ids=QB_IDS)
-def test_indexer_score_sptp_fused_4d(case_id, heads):
+def test_indexer_score_sptp_fused_4d(metal_env_provider, case_id, heads):
     """2D SP×TP fused op on a (2,2) mesh: sp=2 ring × tp=2 query seq sub-shard. Block-cyclic K (SP-sharded +
     TP-replicated, so the AG is unchanged); each device's causal diagonal starts at
     history + sp_rank*Sq_sp + tp_rank*Sq_dev -- proving the fused path threads the TP sub-offset into the score.
     Slab-aligned (no straddle); checked vs the per-(sp,tp) reference."""
     chunk_local = CHUNK_SPTP // SP2  # per-SP-shard chunk == QB_SQ (640); per-device query rows = 320
     chunk_start = QB_HISTORY  # slab-aligned (QB_HISTORY % CHUNK_SPTP == 0) -> no straddle
-    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl((SP2, TP2))
+    mesh, ccl_semaphores, subdevice_id, stall_group = _open_ccl(metal_env_provider, (SP2, TP2))
     try:
         q_g, k_nat, w_g = _global_inputs(heads, CHUNK_SPTP, T_SPTP, seed=42)
         k_bc = _to_slab(k_nat, SP2, CHUNK_SPTP)  # block-cyclic physical layout the reader inverts

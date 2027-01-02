@@ -20,10 +20,12 @@ def main():
                 }
             )
 
+    env = ttnn.MetalEnv()
     dev = ttnn.open_mesh_device(
         ttnn.MeshShape(1, 1),
+        env=env,
         l1_small_size=24576,
-        dispatch_core_config=ttnn.DispatchCoreConfig(ttnn.DispatchCoreType.WORKER),
+        dispatch_core_type=ttnn.DispatchCoreType.WORKER,
     )
     h = ttnn.device.RegisterProgramRealtimeProfilerCallback(collect_records)
     try:

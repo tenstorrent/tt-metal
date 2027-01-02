@@ -5,8 +5,13 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
+
+namespace tt::tt_metal {
+class IDevice;
+}  // namespace tt::tt_metal
 
 namespace tt::tt_metal::distributed {
 class MeshDevice;
@@ -32,5 +37,8 @@ AsicID get_chip_unique_id_from_fabric_node_id(
 // Convenience overload mirroring the (mesh_id, chip_id) form a FabricNodeId is built from.
 AsicID get_chip_unique_id_from_fabric_node_id(
     const tt::tt_metal::distributed::MeshDevice& mesh_device, uint32_t mesh_id, uint32_t chip_id);
+
+// Serialize the cluster descriptor of the context owning `device` to a YAML string.
+std::string serialize_cluster_descriptor(const IDevice& device);
 
 }  // namespace tt::tt_metal::internal

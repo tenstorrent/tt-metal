@@ -7,7 +7,8 @@ import torch
 import ttnn
 
 device_id = 0
-device = ttnn.open_device(device_id=device_id)
+env = ttnn.MetalEnv()
+device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=env)
 
 torch_input_tensor_a = torch.rand(2048, 2048, dtype=torch.float32)
 torch_input_tensor_b = torch.rand(2048, 2048, dtype=torch.float32)
@@ -33,4 +34,4 @@ ttnn.deallocate(input_tensor_b)
 torch_output_tensor = ttnn.to_torch(output_tensor)
 ttnn.deallocate(output_tensor)
 
-ttnn.close_device(device)
+ttnn.close_mesh_device(device)

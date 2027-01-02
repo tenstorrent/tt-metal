@@ -27,6 +27,7 @@ struct MetalEnvDescriptor {
     bool is_mock_device() const { return mock_cluster_desc_path.has_value() && !mock_cluster_desc_path->empty(); }
 };
 
+enum class ClusterType : std::uint8_t;
 class MetalEnvImpl;
 
 // A MetalEnv provides an interface for the runtime environment to access a homogeneous cluster of Tenstorrent devices.
@@ -70,6 +71,10 @@ public:
 
     /// @return Number of available devices in this environment.
     uint32_t get_num_available_devices() const;
+
+    /// @return The type of the cluster this environment is bound to. Unlike GetClusterType(), this never reaches the
+    /// process-default context.
+    ClusterType get_cluster_type() const;
 
     /// @return Hardware properties of the devices in this environment. The returned object is a non-owning view
     /// and is valid only while this MetalEnv is alive.

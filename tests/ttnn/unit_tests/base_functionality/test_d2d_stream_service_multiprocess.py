@@ -37,9 +37,10 @@ RECEIVER_RANK = 1
 def run_d2d_multiprocess_example():
     # Route data over Ethernet between meshes; the distributed context auto-initializes
     # when the mesh device is opened (no explicit init needed).
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    env = ttnn.MetalEnv()
+    env.configure_fabric(ttnn.FabricConfig.FABRIC_2D)
     mesh_shape = ttnn.MeshShape(4, 4)
-    device = ttnn.open_mesh_device(mesh_shape=mesh_shape)
+    device = ttnn.open_mesh_device(mesh_shape=mesh_shape, env=env)
 
     if not ttnn.distributed_context_is_initialized():
         raise ValueError("Distributed context not initialized")

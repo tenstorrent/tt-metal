@@ -26,6 +26,8 @@ import pytest
 
 from tools.tracy.common import PROFILER_ARTIFACTS_DIR, PROFILER_BIN_DIR, TT_METAL_HOME
 
+pytestmark = pytest.mark.usefixtures("metal_env_released")
+
 
 def _workload_bin() -> Path:
     """CI builds into ``build`` (build-artifact.yaml passes ``--build-dir build``); a local build_metal.sh run

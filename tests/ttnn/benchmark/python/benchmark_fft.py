@@ -265,7 +265,8 @@ def _compute_energy_ratio(wh_energy_j: Optional[float], cpu_energy_j: Optional[f
 
 
 def _open_device():
-    device = ttnn.open_device(device_id=0)
+    env = ttnn.MetalEnv()
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=env)
     device.enable_program_cache()
     return device
 
@@ -630,7 +631,7 @@ def main():
                 if r is not None:
                     results.append(r)
     finally:
-        ttnn.close_device(device)
+        ttnn.close_mesh_device(device)
 
     if not results:
         print("No results collected.")

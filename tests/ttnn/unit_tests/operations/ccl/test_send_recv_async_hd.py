@@ -718,7 +718,7 @@ def _reserve_l1(mesh_device, core_coord, num_bytes, per_core=False):
     return tensor, tensor.buffer_address()
 
 
-# Per-core tensors need the hybrid allocator, which ttnn.open_device() only takes from the environment.
+# Per-core tensors need the hybrid allocator, which opening a device only takes from the environment.
 _PER_CORE = pytest.mark.parametrize(
     "per_core",
     [

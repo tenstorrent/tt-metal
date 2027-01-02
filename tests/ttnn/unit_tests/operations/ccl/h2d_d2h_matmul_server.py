@@ -103,7 +103,7 @@ def main() -> int:
     h2d_socket = None
     d2h_socket = None
     try:
-        mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+        mesh_device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), env=ttnn.MetalEnv())
 
         device_coord = ttnn.MeshCoordinate(0, 0)
         h2d_core = ttnn.MeshCoreCoord(device_coord, ttnn.CoreCoord(0, 0))

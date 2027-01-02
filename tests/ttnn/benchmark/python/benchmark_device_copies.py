@@ -19,6 +19,17 @@ import pytest
 DEFAULT_DTYPE = ttnn.bfloat16
 DEFAULT_LAYOUT = ttnn.TILE_LAYOUT
 DEFAULT_TENSOR_SIZE = (8096, 8096)
+# Covers up to a 32-chip host without claiming a MetalEnv at import time; unavailable IDs skip in the device fixture.
+DEVICE_IDS = range(32)
+
+
+@pytest.fixture
+def device(metal_env, device_id):
+    if device_id >= metal_env.get_num_available_devices():
+        pytest.skip(f"device {device_id} is not available")
+    device = ttnn.open_mesh_device(ttnn.MeshShape(1, 1), physical_device_ids=[device_id], env=metal_env)
+    yield device
+    ttnn.close_mesh_device(device)
 
 
 @pytest.mark.parametrize(
@@ -28,11 +39,10 @@ DEFAULT_TENSOR_SIZE = (8096, 8096)
     [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
 )
 @pytest.mark.parametrize("dtype", [(torch.bfloat16, ttnn.float32), (torch.float32, ttnn.bfloat16)])
-@pytest.mark.parametrize("device_id", ttnn.get_device_ids())
-def test_benchmark_from_torch_with_format_conversion(benchmark, to_layout, dtype, device_id):
+@pytest.mark.parametrize("device_id", DEVICE_IDS)
+def test_benchmark_from_torch_with_format_conversion(benchmark, to_layout, dtype, device_id, device):
     from_dtype, to_dtype = dtype
 
-    device = ttnn.open_device(device_id=device_id)
     torch_tensor = torch.rand(DEFAULT_TENSOR_SIZE, dtype=from_dtype)
 
     def run():
@@ -48,11 +58,10 @@ def test_benchmark_from_torch_with_format_conversion(benchmark, to_layout, dtype
     [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT],
 )
 @pytest.mark.parametrize("dtype", [(ttnn.bfloat16, torch.float32), (ttnn.float32, torch.bfloat16)])
-@pytest.mark.parametrize("device_id", ttnn.get_device_ids())
-def test_benchmark_to_torch(benchmark, from_layout, dtype, device_id):
+@pytest.mark.parametrize("device_id", DEVICE_IDS)
+def test_benchmark_to_torch(benchmark, from_layout, dtype, device_id, device):
     from_dtype, to_dtype = dtype
 
-    device = ttnn.open_device(device_id=device_id)
     ttnn_tensor = ttnn.rand(DEFAULT_TENSOR_SIZE, dtype=from_dtype, layout=from_layout, device=device)
 
     def run():
@@ -62,9 +71,8 @@ def test_benchmark_to_torch(benchmark, from_layout, dtype, device_id):
     benchmark(run)
 
 
-@pytest.mark.parametrize("device_id", ttnn.get_device_ids())
-def test_benchmark_from_device(benchmark, device_id):
-    device = ttnn.open_device(device_id=device_id)
+@pytest.mark.parametrize("device_id", DEVICE_IDS)
+def test_benchmark_from_device(benchmark, device_id, device):
     ttnn_tensor = ttnn.rand(DEFAULT_TENSOR_SIZE, dtype=DEFAULT_DTYPE, layout=DEFAULT_LAYOUT, device=device)
 
     def run():
@@ -74,9 +82,8 @@ def test_benchmark_from_device(benchmark, device_id):
     benchmark(run)
 
 
-@pytest.mark.parametrize("device_id", ttnn.get_device_ids())
-def test_benchmark_copy_host_to_device_tensor(benchmark, device_id):
-    device = ttnn.open_device(device_id=device_id)
+@pytest.mark.parametrize("device_id", DEVICE_IDS)
+def test_benchmark_copy_host_to_device_tensor(benchmark, device_id, device):
     ttnn_tensor = ttnn.rand(DEFAULT_TENSOR_SIZE, dtype=DEFAULT_DTYPE, layout=DEFAULT_LAYOUT, device=device)
     host_tensor = ttnn.allocate_tensor_on_host(ttnn_tensor.spec, device)
 
@@ -87,9 +94,8 @@ def test_benchmark_copy_host_to_device_tensor(benchmark, device_id):
     benchmark(run)
 
 
-@pytest.mark.parametrize("device_id", ttnn.get_device_ids())
-def test_benchmark_copy_device_to_host_tensor(benchmark, device_id):
-    device = ttnn.open_device(device_id=device_id)
+@pytest.mark.parametrize("device_id", DEVICE_IDS)
+def test_benchmark_copy_device_to_host_tensor(benchmark, device_id, device):
     device_tensor = ttnn.rand(DEFAULT_TENSOR_SIZE, dtype=DEFAULT_DTYPE, layout=DEFAULT_LAYOUT, device=device)
     host_tensor = ttnn.allocate_tensor_on_host(device_tensor.spec, device)
 

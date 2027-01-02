@@ -111,13 +111,19 @@ def dtype_id(ttnn_dtype) -> str:
 
 # Kernel config buffer size used when LLK asserts are on.
 LLK_ASSERT_KERNEL_CONFIG_SIZE = 100 * 1024
+_LLK_ASSERT_DEVICE_PARAMS = object()
 
 
-def llk_assert_device_params():
-    if not is_llk_assert_enabled():
-        return {}
-    # These size the device that is about to open, so there is no device to ask yet.
-    return {"worker_l1_size": ttnn.device.get_max_worker_l1_unreserved_size() - LLK_ASSERT_KERNEL_CONFIG_SIZE}
+@pytest.fixture
+def device_params(request, metal_env_provider):
+    param = getattr(request, "param", {})
+    if param is _LLK_ASSERT_DEVICE_PARAMS:
+        if not is_llk_assert_enabled():
+            return {}
+        # Resolve at setup time rather than collection time so --collect-only never constructs a MetalEnv.
+        max_l1 = metal_env_provider.current().get_device_properties().max_worker_node_local_mem_unreserved_size
+        return {"worker_l1_size": max_l1 - LLK_ASSERT_KERNEL_CONFIG_SIZE}
+    return dict(param)
 
 
 # UINT32 only wraps-tested at exponents 0 and 1, where results stay below 2^31 and round-trip through torch.int32;
@@ -232,7 +238,7 @@ def test_pow_int_rejects_row_major_for_nontrivial_exponent(device, expect_error)
         ttnn.pow(tt_input, 2)
 
 
-@pytest.mark.parametrize("device_params", [llk_assert_device_params()], ids=["l1"], indirect=True)
+@pytest.mark.parametrize("device_params", [_LLK_ASSERT_DEVICE_PARAMS], ids=["l1"], indirect=True)
 @pytest.mark.parametrize("ttnn_dtype, exponent", FULL_RANGE_CASES)
 def test_pow_int_full_range_wraps(ttnn_dtype, exponent, device):
     torch_input = random_full_range_input(DEFAULT_SHAPE, ttnn_dtype)

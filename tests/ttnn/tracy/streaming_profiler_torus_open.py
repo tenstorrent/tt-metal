@@ -9,7 +9,8 @@ import ttnn
 
 router_config = ttnn.FabricRouterConfig()
 router_config.max_packet_payload_size_bytes = 8192
-ttnn.set_fabric_config(
+env = ttnn.MetalEnv()
+env.configure_fabric(
     ttnn.FabricConfig.FABRIC_2D_TORUS_Y,
     ttnn.FabricReliabilityMode.STRICT_INIT,
     None,
@@ -18,6 +19,6 @@ ttnn.set_fabric_config(
     ttnn.FabricManagerMode.DEFAULT,
     router_config,
 )
-mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 2))
+mesh_device = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(4, 2), env=env)
 print("TORUS_OPEN_OK", flush=True)
 ttnn.close_mesh_device(mesh_device)

@@ -47,9 +47,10 @@ def test_all_gather_2d_fabric(
     mem_config_ag,
     enable_trace,
     num_iters,
+    metal_env_provider,
 ):
     # Reshape mesh_device to match its default MeshGraphDescriptor device_topology to prevent hang
-    system_mesh_desc = ttnn._ttnn.multi_device.SystemMeshDescriptor()
+    system_mesh_desc = ttnn._ttnn.multi_device.SystemMeshDescriptor(metal_env_provider.current())
     bh_2d_mesh_device.reshape(system_mesh_desc.local_shape())
 
     run_all_gather_impl(
