@@ -9,11 +9,73 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <type_traits>
 #include <vector>
+
+#include <tt-metalium/data_formats/float8.hpp>
 
 #include "impl/data_format/mx_common.hpp"
 
 namespace {
+
+TEST(Float8E4M3, DefaultConstructionProducesPositiveZero) {
+    // A trivial default constructor can leave the byte uninitialized.
+    ASSERT_FALSE(std::is_trivially_default_constructible_v<float8_e4m3>);
+    float8_e4m3 value;
+    EXPECT_EQ(value.to_bits(), 0x00);
+}
+
+TEST(Float8E4M3, BitPatterns) {
+    for (unsigned bits = 0; bits < 256; ++bits) {
+        SCOPED_TRACE(bits);
+        const auto encoded = float8_e4m3::from_bits(static_cast<uint8_t>(bits));
+        EXPECT_EQ(encoded.to_bits(), bits);
+        const float decoded = encoded;
+        const unsigned magnitude = bits & 0x7F;
+        if (magnitude == 0x7F) {
+            EXPECT_TRUE(std::isnan(decoded));
+        } else if (magnitude < 0x08) {
+            EXPECT_EQ(decoded, 0.0f);
+            EXPECT_EQ(std::signbit(decoded), (bits & 0x80) != 0);
+        } else {
+            EXPECT_TRUE(std::isfinite(decoded));
+            EXPECT_EQ(float8_e4m3(decoded).to_bits(), bits);
+        }
+    }
+}
+
+TEST(Float8E4M3, SaturatesAndEncodesNaN) {
+    for (float value : {448.0f, 480.0f, 1e9f, std::numeric_limits<float>::infinity()}) {
+        SCOPED_TRACE(value);
+        EXPECT_EQ(float8_e4m3(value).to_bits(), 0x7E);
+        EXPECT_EQ(float8_e4m3(-value).to_bits(), 0xFE);
+    }
+    EXPECT_EQ(float8_e4m3(std::numeric_limits<float>::quiet_NaN()).to_bits(), 0x7F);
+}
+
+TEST(Float8E4M3, RoundsTiesToEvenAndFlushesTinyValues) {
+    EXPECT_EQ(float8_e4m3(1.0625f).to_bits(), 0x38);
+    EXPECT_EQ(float8_e4m3(1.1875f).to_bits(), 0x3A);
+    for (float value : {0x1p-7f, std::numeric_limits<float>::denorm_min()}) {
+        EXPECT_EQ(float8_e4m3(value).to_bits(), 0x00);
+        EXPECT_EQ(float8_e4m3(-value).to_bits(), 0x80);
+    }
+}
+
+TEST(Float8E4M3, PacksLeastSignificantByteFirst) {
+    const uint32_t packed = pack_four_float8_e4m3_into_uint32(
+        float8_e4m3::from_bits(0x01),
+        float8_e4m3::from_bits(0x23),
+        float8_e4m3::from_bits(0x45),
+        float8_e4m3::from_bits(0x67));
+    EXPECT_EQ(packed, 0x67452301u);
+    const auto unpacked = unpack_uint32_vec_into_float8_e4m3_vec({packed});
+    ASSERT_EQ(unpacked.size(), 4);
+    EXPECT_EQ(unpacked[0].to_bits(), 0x01);
+    EXPECT_EQ(unpacked[1].to_bits(), 0x23);
+    EXPECT_EQ(unpacked[2].to_bits(), 0x45);
+    EXPECT_EQ(unpacked[3].to_bits(), 0x67);
+}
 
 using tt::tt_metal::mx::convert_from_mxfp_elem_bits;
 using tt::tt_metal::mx::convert_to_mxfp_elem_bits;
