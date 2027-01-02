@@ -28,7 +28,7 @@ from __future__ import annotations
 from collections import defaultdict
 
 from .. import registry
-from ..factbase import FactBase
+from ..factbase import FactBase, ev_name
 from .base import Check, Finding
 
 
@@ -89,6 +89,7 @@ class CfgWordOverlap(Check):
                     "thread": thr,
                     "field": field,
                     "file": fact["file"],
+                    "label": fact.get("label"),
                     "line": fact.get("line", 0),
                     "function": fact.get("function", "?"),
                     "how": how,
@@ -397,7 +398,9 @@ class CfgWordOverlap(Check):
 
     @staticmethod
     def _w_ev(w: dict, what: str = "") -> str:
-        base = f'{w["file"].split("/")[-1]}:{w.get("line", 0)} [{w["thread"]}] {w["field"]} ({w["how"]})'
+        base = (
+            f'{ev_name(w)}:{w.get("line", 0)} [{w["thread"]}] {w["field"]} ({w["how"]})'
+        )
         return f"{base} {what}" if what else base
 
     def _unresolved(self, fact: dict, field: str) -> Finding:

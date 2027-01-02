@@ -30,6 +30,11 @@ It prints the report, writes it under `~/.cache/tt-llk-perf-compare/reports/…`
 non-zero when a regression is found. `--dry-run` shows what it would measure (and what is
 already cached) without running a sweep — cheap, use it to confirm the refs first.
 
+To measure on the LLK perf CI instead of this machine, or to bisect which commit made perf
+unstable between CI runs, use `perf_bisect.py` in the same directory (see its `--help`). It
+pushes temporary `perf-bisect/*` branches and dispatches two `llk-perf.yaml` runs per commit,
+so get the user's approval first; its `cleanup` action deletes the branches you pushed.
+
 ## Inputs to collect from the user (ask only what you cannot infer)
 - **test** (required): the perf test module, e.g. `perf_matmul`. One test per run.
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.

@@ -21,7 +21,8 @@
 //   functions       every function definition + its source range
 //   pointer_writes  assignments through a subscript/deref lvalue, with the
 //                   PROVENANCE of the base pointer (the name of the function or
-//                   variable that produced it) — the registry maps that name to
+//                   variable, or "Class::member" of a pointer-to-volatile data
+//                   member, that produced it) — the registry maps that name to
 //                   a write kind (cfg32/cfg16/regfile_gpr/...)
 //   pointer_reads   a volatile-pointer READ inside a loop (the hand-rolled busy-
 //                   poll of a remotely-written L1 flag) — consumed by the
@@ -29,7 +30,14 @@
 //   calls           every call: callee name, callee source text (so template
 //                   args like cfg_reg_rmw_tensix<FIELD> survive), first arg text,
 //                   arg count, and for a member call the receiver expr + its type
-//                   (recv/recv_type — the object/method CB/NoC/Semaphore API)
+//                   (recv/recv_type — the object/method CB/NoC/Semaphore API).
+//   hal_call        a call of a HAL or helper-namespace function in LLK code that is not
+//                   part of a constant expression, an object of a HAL class that does
+//                   something when made or destroyed, and a use of a HAL macro (`acts`: a
+//                   function that cannot be evaluated as a constant)
+//   hal_effects, hal_reached   what those calls do, see hal_effects.h
+//   unparsed        a line of LLK code that uses the HAL in a statement that clang dropped
+//                   because of an error: it is in no other fact
 //   macros          macro expansions: every FUNCTION-LIKE macro, PLUS the
 //                   object-like instruction macros (TTI_NOP/TTI_SFPNOP/...) and
 //                   *_RMW field aliases (see MacroPass) — name + full text (args
@@ -48,9 +56,13 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <set>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
+#include "clang/AST/APValue.h"
 #include "clang/AST/ASTConsumer.h"
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/ExprCXX.h"
@@ -64,7 +76,9 @@
 #include "clang/Tooling/CommonOptionsParser.h"
 #include "clang/Tooling/Tooling.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MemoryBuffer.h"
 #include "llvm/Support/raw_ostream.h"
 
 using namespace clang;
@@ -79,17 +93,28 @@ static llvm::cl::opt<std::string> PathFilter(
                    "(default: " DEFAULT_PATH_FILTER ")"),
     llvm::cl::init(DEFAULT_PATH_FILTER),
     llvm::cl::cat(ToolCat));
+static llvm::cl::opt<std::string> HalDir(
+    "hal-dir",
+    llvm::cl::desc("Path part of the HAL headers, whose functions are run at each call from LLK code"),
+    llvm::cl::init("/llk_lib/hal/"),
+    llvm::cl::cat(ToolCat));
+static llvm::cl::opt<std::string> HalNs("hal-ns", llvm::cl::desc("Namespace of the HAL"), llvm::cl::init("hal"), llvm::cl::cat(ToolCat));
+static llvm::cl::opt<std::string> HelperNs(
+    "helper-ns",
+    llvm::cl::desc("Namespace of LLK helpers over the HAL, whose calls are listed as HAL calls are"),
+    llvm::cl::init("hal_lib"),
+    llvm::cl::cat(ToolCat));
 static llvm::cl::opt<std::string> ArchTag("arch", llvm::cl::desc("Architecture tag echoed into the JSON"), llvm::cl::init(""), llvm::cl::cat(ToolCat));
 
 namespace
 {
 
-// A raw fact. `family` distinguishes the five fact families; the remaining fields
+// A raw fact. `family` distinguishes the fact families; the remaining fields
 // are populated as relevant per family (empty otherwise). Keeping one struct
 // keeps ordering/attribution uniform.
 struct Fact
 {
-    std::string family; // "function" | "pointer_write" | "call" | "macro" | "pointer_read"
+    std::string family; // "function" | "pointer_write" | "call" | "macro" | "pointer_read" | "opcode_value" | "unparsed"
     std::string file;
     unsigned line   = 0;
     unsigned off    = 0;        // file offset of the (spelling) location
@@ -98,13 +123,14 @@ struct Fact
     std::string name;           // function name / callee ident / macro name
     std::string text;           // macro full text / callee source text
     std::string op;             // pointer_write: assignment operator ("=", "|=", ...)
-    std::string provenanceKind; // pointer_write: "call" | "var" | "cast" | "unresolved"
+    std::string provenanceKind; // pointer_write: "call" | "var" | "member" | "cast" | "unresolved"
     std::string producer;       // pointer_write: init-callee name / var name / cast text
     std::string indexText;      // pointer_write: subscript index expression
     std::string arg0;           // call: first argument source text
     int argc = -1;              // call: explicit argument count (disambiguates overloads)
     std::string recv;           // call: member-call receiver expr text (e.g. "cb_buf")
     std::string recvType;       // call: member-call receiver TYPE name (e.g. "CircularBuffer")
+    llvm::json::Object detail;  // hal_effects: its members (see hal_effects.h)
 };
 
 struct State
@@ -112,6 +138,10 @@ struct State
     SourceManager *SM     = nullptr;
     const LangOptions *LO = nullptr;
     std::vector<Fact> facts;
+    std::vector<SourceLocation> errors;                   // where clang reported one, in any file
+    std::set<std::pair<std::string, unsigned>> halMacros; // where LLK code uses a macro of the HAL
+    std::vector<std::pair<unsigned, unsigned>> skipped;   // ranges of the main file that #if leaves out
+    bool hasHal = false;                                  // the arch of the parsed file has a HAL
 
     // Function ranges collected first, used to attribute every other fact to its
     // enclosing function.
@@ -151,6 +181,13 @@ std::string srcText(const State &S, SourceRange R)
     return Lexer::getSourceText(CharSourceRange::getTokenRange(R), *S.SM, *S.LO).str();
 }
 
+} // namespace
+
+#include "hal_effects.h"
+
+namespace
+{
+
 // ---- Preprocessor pass: recover macro invocations the AST loses -------------
 // TTI_*/TT_*/SEM*/... macros' names+args are gone by the time the AST exists. We
 // record every FUNCTION-LIKE macro expansion AND the object-like INSTRUCTION macros
@@ -168,6 +205,14 @@ class MacroPass : public PPCallbacks
 public:
     explicit MacroPass(State &s) : S(s)
     {
+    }
+
+    void SourceRangeSkipped(SourceRange Range, SourceLocation) override
+    {
+        if (S.SM->isInMainFile(Range.getBegin()))
+        {
+            S.skipped.emplace_back(S.SM->getFileOffset(Range.getBegin()), S.SM->getFileOffset(Range.getEnd()));
+        }
     }
 
     void MacroExpands(const Token &NameTok, const MacroDefinition &MD, SourceRange Range, const MacroArgs *) override
@@ -203,6 +248,19 @@ public:
         if (opcodeValue && (NameTok.getLocation().isMacroID() || nm == "TT_OP"))
         {
             return;
+        }
+        // A macro of the HAL used in LLK code is a HAL call too.
+        const SourceLocation Use = NameTok.getLocation();
+        Fact m;
+        if (Use.isFileID() && MI->getDefinitionLoc().isValid() && isHalFile(S.SM->getFilename(MI->getDefinitionLoc())) &&
+            inScope(S, Use, m.file, m.line, m.off) && !isHalFile(m.file))
+        {
+            S.halMacros.emplace(m.file, m.off);
+            m.family = "hal_call";
+            m.name   = nm.str();
+            m.text   = srcText(S, Range);
+            m.endOff = S.SM->getFileOffset(S.SM->getSpellingLoc(Range.getEnd()));
+            S.facts.push_back(std::move(m));
         }
         // Capture function-like macros AND object-like INSTRUCTION macros
         // (TTI_NOP, TTI_TRNSPSRCA/B, TTI_SFPNOP, … carry no args but ARE real
@@ -296,6 +354,26 @@ class Visitor : public RecursiveASTVisitor<Visitor>
         return false;
     }
 
+    // (base, index text) of a subscript. getBase()/getIdx() tell the two apart by
+    // the integer type of the index, so for a type-dependent index they come back
+    // SWAPPED; `ptr[i]` is the only form in use, so take the left side then.
+    std::pair<const Expr *, std::string> subscript(const ArraySubscriptExpr *ASE)
+    {
+        const bool dep  = ASE->getLHS()->isTypeDependent() || ASE->getRHS()->isTypeDependent();
+        const Expr *Idx = dep ? ASE->getRHS() : ASE->getIdx();
+        return {dep ? ASE->getLHS() : ASE->getBase(), srcText(S, Idx->getSourceRange())};
+    }
+
+    // Is the pointer what a HAL call returned, directly or through a variable?
+    static bool comesFromHal(const Expr *E)
+    {
+        E              = E->IgnoreParenCasts();
+        const auto *R  = dyn_cast<DeclRefExpr>(E);
+        const auto *VD = R ? dyn_cast<VarDecl>(R->getDecl()) : nullptr;
+        const auto *CE = dyn_cast<CallExpr>(VD && VD->getInit() ? VD->getInit()->IgnoreParenCasts() : E);
+        return CE && isHalName(calledName(CE));
+    }
+
     void provenance(const Expr *Base, std::string &kind, std::string &producer)
     {
         const Expr *E = Base->IgnoreParenImpCasts();
@@ -319,9 +397,27 @@ class Visitor : public RecursiveASTVisitor<Visitor>
                 producer = VD->getNameAsString();
             }
         }
+        // A pointer data member of the enclosing object (`words_[i] = v`), named by its
+        // class. Restricted to a pointer-to-volatile (MMIO) member: a member array is a
+        // plain in-memory table.
+        if (const auto *ME = dyn_cast<MemberExpr>(E))
+        {
+            const auto *F = dyn_cast<FieldDecl>(ME->getMemberDecl());
+            if (F && isa<CXXThisExpr>(ME->getBase()->IgnoreParenImpCasts()) && F->getType()->isPointerType() &&
+                F->getType()->getPointeeType().isVolatileQualified())
+            {
+                kind     = "member";
+                producer = F->getParent()->getNameAsString() + "::" + F->getNameAsString();
+            }
+        }
     }
 
 public:
+    // What hal_effects.h runs: the definitions in this file.
+    std::vector<FunctionDecl *> functions;
+    // The names that the namespaces of the HAL have here.
+    std::set<std::string> halNames {HalNs, HelperNs};
+
     explicit Visitor(State &s) : S(s)
     {
     }
@@ -355,7 +451,113 @@ public:
         f.endOff = fr.e;
         f.name   = fr.name;
         S.facts.push_back(std::move(f));
+        if (llkSource(FD))
+        {
+            functions.push_back(FD);
+        }
         return true;
+    }
+
+    // Is this LLK source of the file being parsed? Each file is parsed on its own too, so a
+    // definition from an #include is run there.
+    bool llkSource(const Decl *D) const
+    {
+        const SourceLocation L = S.SM->getSpellingLoc(D->getLocation());
+        return S.SM->isInMainFile(L) && !isHalFile(S.SM->getFilename(L));
+    }
+
+    bool VisitNamespaceAliasDecl(NamespaceAliasDecl *A)
+    {
+        if (isHalName(A->getNamespace()->getQualifiedNameAsString() + "::"))
+        {
+            halNames.insert(A->getNameAsString());
+        }
+        return true;
+    }
+
+    // Where the main file names the HAL, or a variable of a HAL type, as far as clang kept it.
+    std::set<unsigned> mentions;
+    std::set<std::string> halVariables;
+
+    void mention(SourceLocation L)
+    {
+        L = S.SM->getSpellingLoc(L);
+        if (S.SM->isInMainFile(L))
+        {
+            mentions.insert(S.SM->getFileOffset(L));
+        }
+    }
+
+    bool TraverseNestedNameSpecifierLoc(NestedNameSpecifierLoc N)
+    {
+        if (N)
+        {
+            mention(N.getBeginLoc());
+        }
+        return RecursiveASTVisitor::TraverseNestedNameSpecifierLoc(N);
+    }
+
+    bool VisitMemberExpr(MemberExpr *E)
+    {
+        mention(E->getBeginLoc());
+        return true;
+    }
+
+    bool VisitDeclRefExpr(DeclRefExpr *E)
+    {
+        mention(E->getBeginLoc());
+        return true;
+    }
+
+    // clang drops a statement or a whole function with an error in it, and goes on. Every use
+    // of the HAL in the text that is not in what it kept is reported.
+    void listLostUses()
+    {
+        const FileID Main            = S.SM->getMainFileID();
+        const llvm::StringRef buffer = S.SM->getBufferData(Main);
+        Fact f;
+        unsigned at;
+        if (!inScope(S, S.SM->getLocForStartOfFile(Main), f.file, f.line, at) || isHalFile(f.file))
+        {
+            return;
+        }
+        Lexer Raw(Main, S.SM->getBufferOrFake(Main), *S.SM, *S.LO);
+        std::vector<Token> tokens;
+        Token T;
+        bool directive = false;
+        while (!Raw.LexFromRawLexer(T))
+        {
+            const unsigned off = S.SM->getFileOffset(T.getLocation());
+            directive          = T.isAtStartOfLine() ? T.is(tok::hash) : directive;
+            const bool skipped = llvm::any_of(S.skipped, [off](const auto &range) { return range.first <= off && off < range.second; });
+            if (!directive && !skipped)
+            {
+                tokens.push_back(T);
+            }
+        }
+        unsigned last = 0;
+        for (std::size_t i = 0; i + 1 < tokens.size(); ++i)
+        {
+            const bool after = i && tokens[i - 1].isOneOf(tok::coloncolon, tok::period, tok::arrow);
+            const bool root  = after && tokens[i - 1].is(tok::coloncolon) && (i < 2 || tokens[i - 2].isNot(tok::raw_identifier));
+            if (tokens[i].isNot(tok::raw_identifier) || (after && !root) ||
+                (i && tokens[i - 1].is(tok::raw_identifier) && tokens[i - 1].getRawIdentifier() == "namespace"))
+            {
+                continue;
+            }
+            const std::string name = tokens[i].getRawIdentifier().str();
+            const bool scope       = tokens[i + 1].is(tok::coloncolon) && halNames.count(name);
+            const bool object      = tokens[i + 1].is(tok::period) && halVariables.count(name);
+            f.off                  = S.SM->getFileOffset(tokens[root ? i - 1 : i].getLocation());
+            f.line                 = S.SM->getLineNumber(Main, f.off);
+            if ((scope || object) && !mentions.count(f.off) && f.line != last)
+            {
+                last     = f.line;
+                f.family = "unparsed";
+                f.text   = buffer.substr(buffer.rfind('\n', f.off) + 1).split('\n').first.trim().str();
+                S.facts.push_back(f);
+            }
+        }
     }
 
     bool VisitBinaryOperator(BinaryOperator *BO)
@@ -369,8 +571,7 @@ public:
         std::string indexText;
         if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(lhs))
         {
-            base      = ASE->getBase();
-            indexText = srcText(S, ASE->getIdx()->getSourceRange());
+            std::tie(base, indexText) = subscript(ASE);
         }
         else if (const auto *UO = dyn_cast<UnaryOperator>(lhs))
         {
@@ -392,6 +593,10 @@ public:
         f.op        = BinaryOperator::getOpcodeStr(BO->getOpcode()).str();
         f.indexText = indexText;
         provenance(base, f.provenanceKind, f.producer);
+        if (comesFromHal(base))
+        {
+            f.detail["from_hal"] = true;
+        }
         if (f.producer.empty())
         {
             // Provenance didn't resolve to a named producer (template-dependent
@@ -530,6 +735,83 @@ public:
             f.recvType = recvTypeFromText(f.recv);
         }
         S.facts.push_back(std::move(f));
+        // One of a function that cannot be a constant is made at run time, or not at all.
+        const auto *O  = dyn_cast<OverloadExpr>(CE->getCallee()->IgnoreParenImpCasts());
+        const Decl *To = O && O->decls_begin() != O->decls_end() ? (*O->decls_begin())->getUnderlyingDecl() : CE->getCalleeDecl();
+        const auto *TF = To ? To->getAsFunction() : nullptr;
+        listHalCall(calledName(CE), CE->getSourceRange(), TF && !TF->isConstexpr() && isHalFile(S.SM->getFilename(TF->getLocation())));
+        return true;
+    }
+
+    // Inside a constant expression, which cannot have an effect.
+    int constantDepth = 0;
+
+    template <typename F>
+    bool asConstant(bool constant, F traverse)
+    {
+        constantDepth += constant;
+        const bool r = traverse();
+        constantDepth -= constant;
+        return r;
+    }
+
+    bool TraverseVarDecl(VarDecl *VD)
+    {
+        // A constant lambda is code that runs when it is called.
+        const bool lambda = VD->getInit() && isa<LambdaExpr>(VD->getInit()->IgnoreImplicit());
+        return asConstant(VD->isConstexpr() && !lambda, [&] { return RecursiveASTVisitor::TraverseVarDecl(VD); });
+    }
+
+    bool TraverseTemplateArgumentLoc(const TemplateArgumentLoc &A)
+    {
+        const bool lambda = A.getArgument().getKind() == TemplateArgument::Expression && isa<LambdaExpr>(A.getSourceExpression()->IgnoreImplicit());
+        return asConstant(!lambda, [&] { return RecursiveASTVisitor::TraverseTemplateArgumentLoc(A); });
+    }
+
+    bool TraverseStaticAssertDecl(StaticAssertDecl *D)
+    {
+        return asConstant(true, [&] { return RecursiveASTVisitor::TraverseStaticAssertDecl(D); });
+    }
+
+    // Everything in LLK code that runs HAL code, so that what hal_effects.h did not reach is
+    // known: calls, and objects of a class that does something when made or destroyed.
+    void listHalCall(const std::string &name, SourceRange R, bool acts = false)
+    {
+        Fact f;
+        if (constantDepth || !isHalName(name) || !inScope(S, R.getBegin(), f.file, f.line, f.off) || isHalFile(f.file))
+        {
+            return;
+        }
+        f.family = "hal_call";
+        f.name   = name;
+        f.text   = srcText(S, R).substr(0, 200);
+        f.endOff = S.SM->getFileOffset(S.SM->getSpellingLoc(R.getEnd()));
+        if (acts)
+        {
+            f.detail["acts"] = true;
+        }
+        S.facts.push_back(std::move(f));
+    }
+
+    bool VisitVarDecl(VarDecl *VD)
+    {
+        if (isHalName(typeName(VD->getType())))
+        {
+            halVariables.insert(VD->getNameAsString());
+        }
+        if (!isa<ParmVarDecl>(VD) && isActiveHalClass(VD->getType()))
+        {
+            listHalCall(typeName(VD->getType()), VD->getSourceRange());
+        }
+        return true;
+    }
+
+    bool VisitCXXTemporaryObjectExpr(CXXTemporaryObjectExpr *E)
+    {
+        if (isActiveHalClass(E->getType()))
+        {
+            listHalCall(typeName(E->getType()), E->getSourceRange());
+        }
         return true;
     }
 
@@ -584,8 +866,7 @@ public:
         std::string indexText;
         if (const auto *ASE = dyn_cast<ArraySubscriptExpr>(sub))
         {
-            base      = ASE->getBase();
-            indexText = srcText(S, ASE->getIdx()->getSourceRange());
+            std::tie(base, indexText) = subscript(ASE);
         }
         else if (const auto *UO = dyn_cast<UnaryOperator>(sub))
         {
@@ -647,9 +928,8 @@ public:
     {
     }
 
-    void HandleTranslationUnit(ASTContext &Ctx) override
+    void HandleTranslationUnit(ASTContext &) override
     {
-        S.parseErrors = Ctx.getDiagnostics().getClient()->getNumErrors();
         // Attribute non-function facts to their enclosing function.
         for (auto &f : S.facts)
         {
@@ -663,13 +943,13 @@ public:
             }
         }
         llvm::json::Array arr;
-        for (const auto &f : S.facts)
+        for (auto &f : S.facts)
         {
-            llvm::json::Object o;
-            o["family"] = f.family;
-            o["file"]   = f.file;
-            o["line"]   = (std::int64_t)f.line;
-            o["off"]    = (std::int64_t)f.off;
+            llvm::json::Object o = std::move(f.detail);
+            o["family"]          = f.family;
+            o["file"]            = f.file;
+            o["line"]            = (std::int64_t)f.line;
+            o["off"]             = (std::int64_t)f.off;
             if (!f.function.empty())
             {
                 o["function"] = f.function;
@@ -682,7 +962,7 @@ public:
             {
                 o["text"] = f.text;
             }
-            if (f.family == "function")
+            if (f.endOff)
             {
                 o["end_off"] = (std::int64_t)f.endOff;
             }
@@ -720,6 +1000,82 @@ public:
     }
 };
 
+// Notes where clang reports an error.
+class ErrorPlaces : public DiagnosticConsumer
+{
+    State &S;
+    std::unique_ptr<DiagnosticConsumer> Next;
+
+public:
+    ErrorPlaces(State &s, std::unique_ptr<DiagnosticConsumer> next) : S(s), Next(std::move(next))
+    {
+    }
+
+    void BeginSourceFile(const LangOptions &LO, const Preprocessor *PP) override
+    {
+        Next->BeginSourceFile(LO, PP);
+    }
+
+    void EndSourceFile() override
+    {
+        Next->EndSourceFile();
+    }
+
+    void HandleDiagnostic(DiagnosticsEngine::Level Level, const Diagnostic &Info) override
+    {
+        DiagnosticConsumer::HandleDiagnostic(Level, Info);
+        Next->HandleDiagnostic(Level, Info);
+        if (Level >= DiagnosticsEngine::Error && Info.hasSourceManager())
+        {
+            S.errors.push_back(S.SM->getExpansionLoc(Info.getLocation()));
+        }
+    }
+};
+
+// clang rejects a lambda that names a constexpr object of its function in a template
+// argument (`[] { f<row>(); }`) when it has no capture default; sfpi-gcc accepts it, and the
+// HAL code is written that way. So such a lambda is parsed as `[&]`, in memory only: the
+// characters come out of the white space after it, which keeps every offset and line.
+static void allowConstantsInLambdas(State &S, llvm::StringRef mainFile)
+{
+    SourceManager &SM    = *S.SM;
+    const std::size_t at = mainFile.find(PathFilter);
+    const std::size_t to = at == llvm::StringRef::npos ? at : mainFile.find('/', at);
+    if (to == llvm::StringRef::npos || !llvm::sys::fs::is_directory(mainFile.take_front(to) + HalDir))
+    {
+        return;
+    }
+    S.hasHal = true;
+    std::error_code EC;
+    for (llvm::sys::fs::recursive_directory_iterator I(mainFile.take_front(to), EC), E; I != E && !EC; I.increment(EC))
+    {
+        const auto File = SM.getFileManager().getOptionalFileRef(I->path());
+        auto Text       = llvm::MemoryBuffer::getFile(I->path());
+        if (!File || !Text || !llvm::StringRef(I->path()).ends_with(".h"))
+        {
+            continue;
+        }
+        std::string s = (*Text)->getBuffer().str();
+        bool changed  = false;
+        for (std::size_t end = s.find("]\n"); end != std::string::npos; end = s.find("]\n", end + 1))
+        {
+            // `[a, b]` at the end of a line, not after a name (a subscript).
+            const std::size_t open = s.find_last_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_, ", end - 1);
+            const std::size_t n    = open + 1 == end ? 1 : 3;
+            if (open != std::string::npos && open > 0 && s[open] == '[' && s[open - 1] == ' ' && s.compare(end + 2, n, std::string(n, ' ')) == 0)
+            {
+                s.erase(end + 2, n);
+                s.insert(open + 1, n == 1 ? "&" : "&, ");
+                changed = true;
+            }
+        }
+        if (changed)
+        {
+            SM.overrideFileContents(*File, llvm::MemoryBuffer::getMemBufferCopy(s, I->path()));
+        }
+    }
+}
+
 class Action : public ASTFrontendAction
 {
     State St;
@@ -730,6 +1086,8 @@ public:
         St    = State {};
         St.SM = &CI.getSourceManager();
         St.LO = &CI.getLangOpts();
+        CI.getDiagnostics().setClient(new ErrorPlaces(St, CI.getDiagnostics().takeClient()), true);
+        allowConstantsInLambdas(St, getCurrentFile());
         CI.getPreprocessor().addPPCallbacks(std::make_unique<MacroPass>(St));
         return true;
     }
@@ -739,18 +1097,36 @@ public:
         St.SM = &CI.getSourceManager();
         St.LO = &CI.getLangOpts();
 
-        class Run : public ASTConsumer
+        class Run : public SemaConsumer
         {
             State &S;
+            Sema *Sem = nullptr;
 
         public:
             explicit Run(State &s) : S(s)
             {
             }
 
+            void InitializeSema(Sema &s) override
+            {
+                Sem = &s;
+            }
+
+            void ForgetSema() override
+            {
+                Sem = nullptr;
+            }
+
             void HandleTranslationUnit(ASTContext &Ctx) override
             {
-                Visitor(S).TraverseDecl(Ctx.getTranslationUnitDecl());
+                Visitor V(S);
+                V.TraverseDecl(Ctx.getTranslationUnitDecl());
+                S.parseErrors = Ctx.getDiagnostics().getClient()->getNumErrors();
+                if (S.hasHal)
+                {
+                    V.listLostUses();
+                    HalEffects(S, *Sem).run(V.functions);
+                }
                 Emit(S).HandleTranslationUnit(Ctx);
             }
         };

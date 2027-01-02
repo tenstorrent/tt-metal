@@ -35,35 +35,14 @@ Examples:
 /run-test perf_matmul_quasar.py --arch quasar --perf --perf-counters
 ```
 
-## Arguments
+`bash .claude/scripts/run_test.sh --help` describes every option and exit code. Read it before
+you use an option that is not in the examples. What is easy to get wrong:
 
-- `<test_file>` — required, e.g. `test_sfpu_square_trisc3_quasar.py`
-- `--arch <arch>` — `quasar`, `blackhole`, `wormhole`. Required unless inferable (see below)
-- `--count` — collect the selected variants through the runner without
-  compiling or opening a device. Reports compile-producer and consumer pytest
-  item counts; stdout remains the producer integer for scripts. For normal
-  functional tests these are the deduplicated ELF and full runtime-variant
-  counts. Under `--perf`, each item expands over its `run_types`, so actual ELF
-  builds and launches are the reported item counts multiplied by the number
-  of run types.
-  Mutually exclusive with `--compile-only`, `--rerun`, and `--no-split`. It
-  counts the whole module; `--perf` and `--op` apply, but `--k` and `--test-id`
-  do not narrow count
-- `--k <expr>` — pytest `-k` filter (applied to both compile-producer and consumer so the two phases stay aligned). It matches substrings and ignores case: `Int32` also selects `UInt32`
-- `--test-id <id>` — one variant, as `<test_file>::<function>[<id>]` (single-quotes/brackets safe). The IDs are in the output of a `count` run
-- `--op <op>` — with `--perf`, keep only SFPU sweep variants for that `MathOperation` name (repeatable; applied to count, compile and consumer)
-- `--maxfail <N>` — stop after N failures (default 10, or no limit with `--perf`; 0 means no limit)
-- `--rerun` — skip compile, simulate only. Uses the ELFs of the last compile, which deletes all earlier ones, so select only variants that it built
-- `--compile-only` — compile-producer only, no simulate
-- `--no-split` — combined compile+run in one pytest invocation (issue-solver tests)
-- `--timeout <secs>` — pytest timeout ceiling (default 600)
-- `--speed-of-light` — compile runtime parameters as constants (the build the nightly `LLK perf` run measures; the PR and merge perf gates build without it)
-- `--perf` — perf sweep matching each architecture's CI assert mode: `TT_LLK_DISABLE_ASSERTS=1` for Wormhole/Blackhole and `=0` for Quasar, plus `-m perf` (`--mode perf` for SFPU sweep modules) and `--dist loadgroup -n 15` for the silicon consumer. Unlike CI the local runner does not stop at the first failure (no compile `-x`, no default `--maxfail`). Asserts-on and asserts-off builds have distinct ELF variant IDs, so `simulate` cannot reuse the other kind. A module or `--k` with no perf variants exits 4. Prints a `RUN_LLK_TESTS_PERF_REPORT` line naming `perf_data/runs/<tag>` before the verdict; a non-PASS consumer marks it partial. See `perf-report` for validating a PASS result
-- `--run-tag <tag>` / `--keep-runs <N>` — perf report directory name and retention (`PERF_RUN_TAG`, `PERF_KEEP_RUNS`; `--keep-runs 0` keeps all); need `--perf`. Tags match `[A-Za-z0-9][A-Za-z0-9._-]*` and are single-use
-- `--consumer-jobs <N>` — silicon consumer parallelism (default 15; 0 is serial); needs `--perf`
-- `--perf-counters` / `--dump-perf-counters` — counter report (a separate report kind); need `--perf`
-- `--keep-asserts` — keep `LLK_ASSERT` in a `--perf` build (already the Quasar default; differs from Wormhole/Blackhole CI)
-- `--progress` — manual-debug aid: emit a `[progress] <phase>: elapsed=Ns, last_output=Ns ago` line to stderr every 30s during compile and simulate. Off by default; pass when you suspect a hang and want to see whether a phase is alive but slow vs. truly stuck. Pair with `--progress-interval <secs>` to tune.
+- `--k Int32` also selects `UInt32`: the filter matches substrings and ignores case.
+- `--rerun` uses the ELFs of the last compile, which deletes all earlier ones.
+- `--maxfail` is 10 unless you pass `--perf`. Use `--maxfail 0` to see every failure.
+- `--count` counts the whole file; `--k` and `--test-id` do not narrow it.
+- Run perf tests with `--perf`, and not together with functional tests.
 
 ## Arch Inference
 
@@ -89,11 +68,12 @@ changing and on the last result. Work from the tt-llk root.
      test -x .venv/bin/pytest && test -f sfpi/sfpi.version')
    ```
 
-2. **Run the script**, with the output in a file, because a sweep prints thousands of lines:
+2. **Run the script**, with the output in a file, because a sweep prints thousands of lines.
+   Give the file a name of your own; other sessions use `/tmp` too:
 
    ```bash
    bash .claude/scripts/run_test.sh <command> --worktree "$PWD" --arch <arch> \
-       --test <test_file> [options] > /tmp/llk-run.log 2>&1; echo "exit $?"
+       --test <test_file> [options] > /tmp/llk-run-<name>.log 2>&1; echo "exit $?"
    ```
 
    | Asked for | `<command>` |
@@ -104,7 +84,7 @@ changing and on the last result. Work from the tt-llk root.
    | `--no-split` | `run --no-split` |
    | `--count` | `count` |
 
-   The other options above are passed on unchanged. Run a small selection in the
+   All other options are passed on unchanged. Run a small selection in the
    foreground; it takes seconds. A full sweep can take up to 30 minutes and can wait 15 more
    for the lock: start it as a background task and continue with other work, or set the tool
    timeout high enough. The run is over when the shell command returns. Do not start a second
@@ -113,13 +93,13 @@ changing and on the last result. Work from the tt-llk root.
 3. **Read the result.** The verdict alone is not enough:
 
    ```bash
-   grep -aE 'RUN_LLK_TESTS|ERROR:|=====.* in [0-9.]+s' /tmp/llk-run.log
+   grep -aE 'RUN_LLK_TESTS|ERROR:|=====.* in [0-9.]+s' /tmp/llk-run-<name>.log
    ```
 
    `run` prints two pytest summaries. The first is the compile phase, where "passed" means
    compiled; only the last is from the card or simulator. Compare its passed and skipped
-   counts with what you meant to test. A PASS in which everything was skipped tested nothing. For failures, read the `= FAILURES =` section of
-   the file.
+   counts with what you meant to test. A PASS in which everything was skipped tested nothing.
+   For failures, read the `= FAILURES =` section of the file.
 
 | Exit | Verdict | What to do |
 |---|---|---|
@@ -127,11 +107,10 @@ changing and on the last result. Work from the tt-llk root.
 | 1 | FAIL | Read the failing variants, then debug with `debug-kernel` |
 | 2 | COMPILE_FAIL | Read the first compiler error, then debug with `debug-kernel` |
 | 3 | ENV_ERROR | Missing environment, or the lock was not free in time. Fix the cause before a retry |
-| 4 | BAD_ARGS | Fix the invocation named in the `ERROR:` line. With `--perf` also: no perf variants selected, or a reused `--run-tag` |
+| 4 | BAD_ARGS | Fix what the `ERROR:` line names: the invocation, a selection without variants, a reused `--run-tag`, or `simulate` for variants that were not compiled |
 | 5 | HANG | Read the `RUN_LLK_TESTS_HANG` block. The script has already killed the run and, on silicon, reset the card. Rerun only after changing something: the same hang comes back |
 
-`count` prints no verdict; report both the ELF and the runtime totals. `compile` returns
-pytest's own exit code.
+`count` prints no verdict; report both the ELF and the runtime totals.
 
 With `--perf`, report the directory from the `RUN_LLK_TESTS_PERF_REPORT` line. `partial`
 there means it is not a valid report. PASS does not mean the numbers are plausible: check
@@ -144,7 +123,8 @@ their error, and what you did not run.
 
 When `run_test.sh` detects a silicon hang (exit 5), after killing the
 consumer tree and before resetting the device, it runs `.claude/scripts/llk_triage.py`.
-Output appears in the `RUN_LLK_TESTS_HANG` block as:
+For a parallel `--perf` consumer it scans the core of every worker and reports
+the unfinished ones. Output appears in the `RUN_LLK_TESTS_HANG` block as:
 
 ```
 --- llk-triage ---
@@ -165,6 +145,9 @@ Kernel threads past entry, not yet complete: Math (stuck @ 0x...)
 === END LLK TRIAGE ===
 --- end llk-triage ---
 ```
+
+The cores can already be in reset when triage connects (`in_reset=True`, no PC), as in
+hangs provoked on a Blackhole card. Then only the mailboxes tell which thread did not finish.
 
 Standalone use (e.g., to inspect a wedged device manually):
 

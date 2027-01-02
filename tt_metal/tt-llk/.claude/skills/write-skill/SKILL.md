@@ -40,8 +40,13 @@ Write only what an agent would get wrong, or have to search for, without the tex
   confused with it, say which cases belong there.
 - **Body:** the steps in order, the commands, and what to do when a step fails. Give the
   reason for a rule that looks arbitrary.
-- **One owner per fact.** Everywhere else, point to the owner by file and section name.
-  Repeat only a one-line warning whose absence could do damage.
+- **One owner per fact.** Everywhere else, point to the owner. Repeat only a one-line warning
+  whose absence could do damage.
+- **References:** link a Markdown file in this repository as `[text](relative/path.md)`,
+  relative to the file you are writing, and name the section in the text: see
+  "Reconfig Escape" in [common-errors.md](../../references/common-errors.md). Write source
+  files, scripts and directories in backticks, with the path from the tt-llk or repository
+  root. The checker in step 5 finds both when they are dead; a bare file name it cannot check.
 - **Name the architectures** a statement holds for, unless you checked it on Wormhole,
   Blackhole and Quasar. Constants, file names and test layout often differ.
 - **Scripts are the truth.** Do not describe what a script prints, returns or resets
@@ -93,6 +98,9 @@ contradict each other, ask. If nobody can answer, leave the text and report the 
 ```bash
 python3 .claude/skills/write-skill/scripts/check_skills.py
 ```
+
+The pre-commit hook `llk-skills-check` runs it when a file in `.claude/` or `.cursor/` changes.
+Deleting or renaming a file elsewhere does not trigger the hook, so run it yourself then.
 
 It finds dead links, unlisted skills, and dead file paths in `backticks` that start with a
 known directory such as `tests/` or `tt_metal/`. It does not check code blocks, section names

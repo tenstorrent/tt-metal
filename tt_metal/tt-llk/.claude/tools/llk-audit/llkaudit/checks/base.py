@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 
-from ..factbase import FactBase
+from ..factbase import FactBase, ev_name
 
 
 @dataclass
@@ -60,4 +60,4 @@ class Check:
     # convenience for subclasses
     @staticmethod
     def _ev(fact: dict, what: str) -> str:
-        return f'{fact["file"].split("/")[-1]}:{fact.get("line","?")}: {what}'
+        return f'{ev_name(fact)}:{fact.get("line","?")}: {what}'

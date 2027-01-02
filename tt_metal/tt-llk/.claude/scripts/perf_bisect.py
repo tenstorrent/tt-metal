@@ -53,6 +53,9 @@ PERF_PATHS = [
     "tt_metal/tt-llk",
     "tt_metal/hw/ckernels",
     "tt_metal/hw/inc",
+    "tt_metal/hostdevcommon",
+    "tt_metal/sfpi-info.sh",
+    "tt_metal/sfpi-version",
 ]
 
 # Below this, a difference between two commits is background, not a change.
@@ -140,11 +143,13 @@ def patch_maxschedchunk(body, value):
 def patch_stable_groups(sha, count, env):
     """Group every test by a stable hash of its node id, for --dist loadgroup.
 
-    The anchor is the hook's first body line, not its signature, so the call
-    lands INSIDE the function. An earlier version anchored on the signature and
-    inserted the helper above it — defined, never called, no markers applied,
-    and --dist loadgroup silently scheduled one test at a time instead.
+    The call becomes the first line of the hook's body. Since #59022 the hook is
+    a wrapper, and xdist reads the markers inside its `yield`, so a call placed
+    after the `yield` would be too late: --dist loadgroup would silently schedule
+    one test at a time instead.
     """
+    import re
+
     helper = (
         "def _stable_xdist_groups(config, items):\n"
         '    """Assign every test to a group from a stable hash of its node id.\n'
@@ -166,20 +171,19 @@ def patch_stable_groups(sha, count, env):
         '        item.add_marker(pytest.mark.xdist_group(f"perfgrp{bucket}"))\n'
         "\n"
         "\n"
-        "def pytest_collection_modifyitems(config, items):\n"
-        "    _stable_xdist_groups(config, items)\n"
-        "    _select_tests_by_op(config, items)"
-    )
-
-    anchor = (
-        "def pytest_collection_modifyitems(config, items):\n"
-        "    _select_tests_by_op(config, items)"
     )
 
     body = git("show", f"{sha}:{LLK_PLUGIN}")
-    if anchor not in body:
-        raise RuntimeError("llk_pytest_plugin: collection hook body not found")
-    body = body.replace(anchor, helper, 1)
+    # The decorator is part of the match, so the helper lands above it.
+    body, n = re.subn(
+        r"^(?:@pytest\.hookimpl\([^\n]*\)\n)?"
+        r"def pytest_collection_modifyitems\(config, items\):\n",
+        lambda m: helper + m.group(0) + "    _stable_xdist_groups(config, items)\n",
+        body,
+        flags=re.MULTILINE,
+    )
+    if n != 1:
+        raise RuntimeError(f"llk_pytest_plugin: {n} collection hooks found, not 1")
 
     # The defect this replaces was a definition with no call, which fails
     # silently. Check both halves, and that the marker is really applied.
@@ -273,11 +277,12 @@ def patch_run_count(sha, count, env):
 
 
 def patch_run_types(sha, names, env):
-    """Measure only the named run types, e.g. `L1_TO_L1`.
+    """Measure only the named run types, e.g. `L1_TO_L1`, on a commit whose
+    harness has no LLK_PERF_RUN_TYPES knob (patch_runner sets it on the others).
 
-    Older commits have no LLK_PERF_RUN_TYPES knob, so the filter goes straight
-    into PerfConfig: its run configs keep only the named types, and a test left
-    with none is skipped rather than measured with an empty list.
+    The filter goes straight into PerfConfig: its run configs keep only the named
+    types, and a test left with none is skipped rather than measured with an
+    empty list.
     """
     wanted = sorted({n.strip() for n in names.split(",") if n.strip()})
     edits = [
@@ -379,6 +384,14 @@ def patch_runner(
             f"PERF_STABLE_GROUPS={stable_groups} pytest $PYTEST_RUN_EXTRA",
             1,
         )
+        # xdist appends the group to the consumer's node ids, so the consumer
+        # would find no recorded durations and split differently from the
+        # producer. Without the file both passes split by the module cost table.
+        body = body.replace(
+            "mkdir -p perf_data",
+            "export LLK_SPLIT_DURATIONS=\nmkdir -p perf_data",
+            1,
+        )
     if dist is not None:
         # LoadScheduling hands the next chunk to whoever is free, so the partition
         # moves with worker timing. A scope-based mode assigns whole files, and
@@ -407,8 +420,19 @@ def patch_runner(
             f"export PERF_RUN_COUNT={run_count}\nmkdir -p perf_data",
             1,
         )
+    if run_types is not None:
+        # The workflow sets this too, so it has to be overridden here. Commits
+        # without the knob ignore it and get patch_run_types instead.
+        body = body.replace(
+            "mkdir -p perf_data",
+            f'export LLK_PERF_RUN_TYPES="{run_types}"\nmkdir -p perf_data',
+            1,
+        )
     if workers is not None:
-        body = re.sub(r"-n \d+", f"-n {workers}", body)
+        # Since #61361 the compile pass takes its count from $COMPILE_WORKERS.
+        body, n = re.subn(r'-n (?:\d+|"\$COMPILE_WORKERS")', f"-n {workers}", body)
+        if n != 2:
+            raise RuntimeError(f"runner: expected -n on 2 passes, patched {n}")
     if test_filter is not None:
         body = body.replace(
             '-m "perf and not accuracy"',
@@ -475,7 +499,9 @@ def force_non_sol(
     if run_count is not None:
         how["run_count"] = patch_run_count(sha, run_count, env)
     run_types = runner_opts.get("run_types") if runner_opts else None
-    if run_types:
+    if run_types and "LLK_PERF_RUN_TYPES" in git("show", f"{sha}:{PERF_CORE}"):
+        how["run_types"] = f"LLK_PERF_RUN_TYPES={run_types}"
+    elif run_types:
         if run_count is not None:
             raise RuntimeError("--run-types and --run-count both patch core.py")
         how["run_types"] = patch_run_types(sha, run_types, env)
@@ -862,6 +888,23 @@ def assert_non_sol(*roots, sol=False):
 # --- the verdict ------------------------------------------------------------
 
 
+def without_min_columns(root, dest):
+    """Copy a side's CSVs without the min() columns --run-count adds.
+
+    The compare knows mean() and std() only and would take min() for part of a
+    point's identity, so every point whose min() moved would match nothing.
+    """
+    import pandas as pd
+
+    shutil.rmtree(dest, ignore_errors=True)
+    for f in pathlib.Path(root).rglob("*.csv"):
+        out = dest / f.relative_to(root)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        df = pd.read_csv(f, low_memory=False)
+        df.loc[:, ~df.columns.str.startswith("min(")].to_csv(out, index=False)
+    return dest
+
+
 def compare(module, left, right, out_dir):
     """Run the gate's own compare over every run type, fires broken out by type."""
     import pandas as pd
@@ -869,7 +912,9 @@ def compare(module, left, right, out_dir):
     out_dir = pathlib.Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     report = out_dir / "report.md"
-    subprocess.run(
+    points = out_dir / "report.points.csv"
+    points.unlink(missing_ok=True)  # never read an earlier compare's points
+    r = subprocess.run(
         [
             sys.executable,
             str(module),
@@ -887,9 +932,8 @@ def compare(module, left, right, out_dir):
         capture_output=True,
         text=True,
     )
-    points = out_dir / "report.points.csv"
     if not points.exists():
-        raise RuntimeError(f"no points written; see {report}")
+        raise RuntimeError(f"no points written:\n{(r.stderr or r.stdout)[-2000:]}")
 
     df = pd.read_csv(points, low_memory=False)
     fired = (df["delta_pct"].abs() > THRESHOLD * 100) & (
@@ -909,10 +953,18 @@ def compare_module(ref, work_dir="."):
     """The compare script, taken from one fixed ref so the rule never varies.
 
     Written under the work directory, never the tree, so a bisect run leaves no
-    stray file next to the sources it is measuring.
+    stray file next to the sources it is measuring. The script finds the schema
+    catalog relative to itself, so both keep their places under tt-llk.
     """
-    target = pathlib.Path(work_dir) / "compare_module.py"
-    target.parent.mkdir(parents=True, exist_ok=True)
+    root = pathlib.Path(work_dir) / "compare_module"
+    target = root / "perf/regression_compare.py"
+    catalog = "tests/python_tests/helpers/perf/test_schemas.py"
+    for p in (target, root / catalog):
+        p.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        (root / catalog).write_text(git("show", f"{ref}:tt_metal/tt-llk/{catalog}"))
+    except RuntimeError:
+        pass  # a ref from before the catalog has a script that does not read it
     for path in (
         "tt_metal/tt-llk/perf/regression_compare.py",
         "tt_metal/tt-llk/.claude/scripts/perf_regression_compare.py",
@@ -959,6 +1011,9 @@ def measure(sha, args, state):
         f"\n=== {key}  {git('log', '-1', '--format=%ad', '--date=short', sha)}  {subject}"
     )
 
+    # Before the dispatch: a bad --compare-ref must not cost two CI runs.
+    module = compare_module(args.compare_ref, args.work_dir)
+
     run_ids = [int(r) for r in args.use_runs.split(",")] if args.use_runs else None
     if run_ids:
         print(f"  reusing run ids: {run_ids}")
@@ -984,7 +1039,8 @@ def measure(sha, args, state):
         sides.append(side)
 
     assert_non_sol(*sides, sol=bool(getattr(args, "sol", False)))
-    module = compare_module(args.compare_ref, args.work_dir)
+    if getattr(args, "run_count", None) is not None:
+        sides = [without_min_columns(s, work / f"{s.name}-no-min") for s in sides]
     result = compare(module, sides[0], sides[1], work / "compare")
     result.update(
         commit=sha,
@@ -1085,16 +1141,19 @@ def bisect(args, state):
 
 
 def cleanup():
-    out = sh(
-        "gh",
-        "api",
-        f"repos/{REPO}/branches?per_page=100",
-        "--jq",
-        f'.[].name | select(startswith("{BRANCH_PREFIX}"))',
-    )
-    for branch in out.split():
-        git("push", f"git@github.com:{REPO}.git", "--delete", branch, check=False)
-        print(f"  deleted {branch}")
+    """Delete the branches you pushed; other people bisect under the same prefix."""
+    url = f"git@github.com:{REPO}.git"
+    me = git("config", "user.email")
+    others = 0
+    for line in git("ls-remote", url, f"refs/heads/{BRANCH_PREFIX}*").splitlines():
+        head, ref = line.split()
+        # A head that is not in this clone was not pushed from it.
+        if git("log", "-1", "--format=%ce", head, check=False) != me:
+            others += 1
+            continue
+        git("push", url, "--delete", ref)
+        print(f"  deleted {ref.removeprefix('refs/heads/')}")
+    print(f"  left {others} branch(es) not committed by {me}")
 
 
 def main(argv=None):
@@ -1108,7 +1167,7 @@ def main(argv=None):
     ap.add_argument("--work-dir", default="perf_bisect_work")
     ap.add_argument(
         "--compare-ref",
-        default="nstojictt/llk-perf-gate-slack-notify",
+        default="origin/main",
         help="ref to take the compare module from; one fixed rule for every point",
     )
     ap.add_argument(
@@ -1173,8 +1232,8 @@ def main(argv=None):
     ap.add_argument(
         "--run-types",
         help="measure only these run types (comma list of PerfRunType names, "
-        "e.g. L1_TO_L1). Patched into PerfConfig, so it works on commits that "
-        "predate the LLK_PERF_RUN_TYPES knob",
+        "e.g. L1_TO_L1). Set through LLK_PERF_RUN_TYPES, or patched into "
+        "PerfConfig on commits that predate that knob",
     )
     ap.add_argument(
         "--arch",

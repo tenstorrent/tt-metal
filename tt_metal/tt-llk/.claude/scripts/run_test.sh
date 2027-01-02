@@ -1,15 +1,19 @@
 #!/bin/bash
-# run_test.sh — centralised LLK test runner for codegen agents.
+# run_test.sh — centralised LLK test runner for AI agents.
 #
 # Encapsulates the two-step compile-then-simulate flow, flock-based simulator
 # serialisation, and temp-file lifecycle so agents never have to manage any of
 # that themselves. Stale simulation hosts are killed by SimulationServer.
 #
 # Usage:
-#   run_test.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [OPTIONS]
+#   run_test.sh <COMMAND> --worktree DIR --arch ARCH --test FILE [FILE ...] [OPTIONS]
 #
 # Commands:
-#   count     Count test variants (collection-only; outputs integer to stdout)
+#   count     Count the variants of whole files, without compiling or opening a
+#             device; --k and --test-id do not narrow it. Prints the compile
+#             (ELF) item count to stdout, and both that and the consumer
+#             (runtime) item count, with all test IDs, to stderr. With --perf
+#             each item still expands over its run types.
 #   compile   Run compile-producer step (parallel, no flock needed)
 #   simulate  Run the consumer step (flock-serialised; serial, except --perf
 #             on silicon, which uses --dist loadgroup -n <consumer-jobs>).
@@ -20,14 +24,17 @@
 #   --worktree DIR    Absolute path to the LLK working directory
 #                     (contains tests/ and tt_llk_<arch>/ as direct children)
 #   --arch     ARCH   Target architecture (quasar, blackhole, ...)
-#   --test     FILE   Test file name, e.g. test_sfpu_square_trisc3_quasar.py
+#   --test     FILE   Test file name, e.g. test_sfpu_square_trisc3_quasar.py. More
+#                     file names may follow it; all run with the same options.
 #
 # Optional:
 #   --maxfail  N      Stop after N failures (simulate/run; default: 10, or no limit
 #                     with --perf). 0 means no limit; use it for verification.
-#   --k        EXPR   pytest -k filter expression
-#   --op       OP     SFPU op filter for --perf sweeps (pytest --op; repeatable)
-#   --test-id  ID     Full parametrize ID for a single variant run
+#   --k        EXPR   pytest -k filter, applied to compile and simulate alike. Matches
+#                     substrings and ignores case: Int32 also selects UInt32.
+#   --op       OP     SFPU op filter for --perf sweeps, a MathOperation name (pytest
+#                     --op; repeatable; applies to count too)
+#   --test-id  ID     A single variant, as FILE::FUNCTION[ID]; count prints the IDs
 #                     (single-quotes, brackets, commas are safe — no escaping needed)
 #   --port     PORT   Deprecated, ignored
 #   --timeout  SECS   pytest --timeout ceiling (default: 600)
@@ -38,7 +45,8 @@
 #   --lock-timeout N  Seconds to wait for the lock (default: 900)
 #   --sim-path PATH   Override TT_UMD_SIMULATOR_PATH
 #                     (default: /proj_sw/user_dev/$USER/tt-umd-simulators/build/emu-<arch>-1x3)
-#   --speed-of-light  Pass pytest --speed-of-light (compile-time formats / SOL path).
+#   --speed-of-light  Compile the runtime parameters as constants. The nightly LLK perf
+#                     run measures this build; the PR and merge perf gates do not.
 #   --perf            Perf sweep with CI's build: selects -m perf (and
 #                     --mode perf for SFPU sweep modules), sets
 #                     TT_LLK_DISABLE_ASSERTS=1 for Wormhole/Blackhole and =0
@@ -55,7 +63,8 @@
 #   --run-tag  TAG    Perf report directory name, perf_data/runs/<TAG>
 #                     (sets PERF_RUN_TAG; default local-<utc timestamp>-<pid>;
 #                     an existing report directory is refused, again under the
-#                     lock, which only serialises runs sharing that lock)
+#                     lock, which only serialises runs sharing that lock).
+#                     Must match [A-Za-z0-9][A-Za-z0-9._-]*
 #   --keep-runs N     Perf run directories to retain (sets PERF_KEEP_RUNS;
 #                     default 10; 0 keeps all). Raise it for A/B or repeat series.
 #   --consumer-jobs N Silicon consumer parallelism in --perf mode (default: 15,
@@ -64,7 +73,9 @@
 #   --dump-perf-counters
 #                     Also write raw counter values (<module>.counters.csv).
 #   --keep-asserts    In --perf mode, keep LLK_ASSERT compiled in. This is the
-#                     Quasar default and differs from Wormhole/Blackhole CI.
+#                     Quasar default and differs from Wormhole/Blackhole CI. ELFs
+#                     with and without asserts are distinct, so simulate cannot
+#                     reuse the other kind.
 #   --no-split        Skip compile-producer step; run pytest --run-simulator without
 #                     --compile-consumer (combined compile+run in one pytest invocation).
 #                     Use for issue-solver tests that don't pre-build ELFs.
@@ -87,11 +98,11 @@
 # Exit codes:
 #   0  All tests passed (or count written to stdout successfully)
 #   1  One or more tests failed
-#   2  Compile step failed. 'run' always maps to 2; 'compile' returns pytest's
-#      own code, which is 2 (-x under xdist), or 1 with --perf (no -x)
+#   2  Compile step failed (from compile and run)
 #   3  Environment error (flock timeout, venv missing)
-#   4  Usage / validation error (missing required options). With --perf also:
-#      an invalid or already used --run-tag, or no perf variants selected
+#   4  Usage / validation error (missing required options), no variants
+#      selected, or selected variants that were not compiled. With --perf also
+#      an invalid or already used --run-tag
 #   5  Hang detected by watchdog. Both modes watch the consumer's stdout
 #      cadence via a heartbeat file's mtime; if it goes quiet past the per-mode
 #      threshold (QSR=120s, silicon=300s) the watchdog kills the consumer tree.
@@ -144,7 +155,7 @@ shift 2>/dev/null || true
 
 WORKTREE=""
 ARCH=""
-TEST_FILE=""
+TEST_FILES=()
 MAXFAIL="10"
 MAXFAIL_SET="false"
 K_FILTER=""
@@ -175,7 +186,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --worktree)      WORKTREE="$2";      shift 2 ;;
     --arch)          ARCH="$2";          shift 2 ;;
-    --test)          TEST_FILE="$2";     shift 2 ;;
+    --test)          TEST_FILES+=("$2"); shift 2 ;;
     --maxfail)       MAXFAIL="$2"; MAXFAIL_SET="true"; shift 2 ;;
     --k)             K_FILTER="$2";      shift 2 ;;
     --op)            OP_FILTERS+=("$2"); shift 2 ;;
@@ -203,10 +214,14 @@ while [[ $# -gt 0 ]]; do
       _print_help
       exit 0
       ;;
-    *)
+    -*)
       echo "ERROR: Unknown option: $1" >&2
       echo "Run with --help for usage." >&2
       exit 4
+      ;;
+    *)
+      TEST_FILES+=("$1")
+      shift
       ;;
   esac
 done
@@ -219,13 +234,22 @@ _vlog() {
   fi
 }
 
+# The test files as one comma-separated label for messages.
+_test_label() {
+  local joined
+  [[ ${#TEST_FILES[@]} -eq 0 ]] && return 0
+  printf -v joined '%s, ' "${TEST_FILES[@]}"
+  printf '%s' "${joined%, }"
+}
+
 # Validate required args and derive VENV, TEST_DIR, SIM_PATH.
 # Sets these as script-global variables; exits on any problem.
 _validate() {
   local errors=0
   [[ -z "$WORKTREE"  ]] && { echo "ERROR: --worktree is required" >&2; ((errors++)); }
   [[ -z "$ARCH"      ]] && { echo "ERROR: --arch is required"     >&2; ((errors++)); }
-  [[ -z "$TEST_FILE" ]] && { echo "ERROR: --test is required"     >&2; ((errors++)); }
+  [[ ${#TEST_FILES[@]} -eq 0 ]] && { echo "ERROR: --test is required" >&2; ((errors++)); }
+  [[ -n "$TEST_ID" && ${#TEST_FILES[@]} -gt 1 ]] && { echo "ERROR: --test-id takes exactly one test file" >&2; ((errors++)); }
   [[ $errors -gt 0 ]] && exit 4
 
   VENV="${WORKTREE}/tests/.venv"
@@ -247,12 +271,17 @@ _validate() {
     echo "ERROR: test directory not found: ${TEST_DIR}" >&2
     exit 3
   fi
-  if [[ ! -f "${TEST_DIR}/${TEST_FILE}" ]]; then
-    echo "ERROR: test file not found: ${TEST_DIR}/${TEST_FILE}" >&2
-    echo "       Hint: blackhole/wormhole tests live at tests/python_tests/," >&2
-    echo "             quasar tests live at tests/python_tests/quasar/." >&2
-    exit 3
-  fi
+  local test_file
+  for test_file in "${TEST_FILES[@]}"; do
+    if [[ ! -f "${TEST_DIR}/${test_file}" ]]; then
+      echo "ERROR: test file not found: ${TEST_DIR}/${test_file}" >&2
+      echo "       Hint: blackhole/wormhole tests live at tests/python_tests/," >&2
+      echo "             quasar tests live at tests/python_tests/quasar/." >&2
+      exit 3
+    fi
+  done
+  # pytest prints Quasar IDs relative to python_tests/, but runs in quasar/ here.
+  [[ "$ARCH" == "quasar" ]] && TEST_ID="${TEST_ID#quasar/}"
 
   if [[ -z "$SIM_PATH" ]]; then
     SIM_PATH="/proj_sw/user_dev/${USER}/tt-umd-simulators/build/emu-${ARCH}-1x3"
@@ -319,10 +348,10 @@ _validate() {
   fi
 }
 
-# pytest exit 5 means nothing was collected. Under --perf that is a module or
-# --k with no perf variants, not a hang or a compile failure.
-_no_perf_variants() {
-  echo "ERROR: no perf variants selected in ${TEST_FILE}${K_FILTER:+ with --k '${K_FILTER}'}${OP_FILTERS[*]:+ with --op ${OP_FILTERS[*]}}${TEST_ID:+ (--test-id)}" >&2
+# pytest exit 5 means nothing was collected: the module, --k or --op selects no
+# variants. That is a bad selection, not a hang or a compile failure.
+_no_variants() {
+  echo "ERROR: no $([[ "$PERF" == "true" ]] && echo "perf ")variants selected in $(_test_label)${K_FILTER:+ with --k '${K_FILTER}'}${OP_FILTERS[*]:+ with --op ${OP_FILTERS[*]}}${TEST_ID:+ (--test-id)}" >&2
 }
 
 # pytest selection and report flags shared by every phase of a --perf run, so
@@ -414,6 +443,18 @@ _kill_tree() {
   kill -9 "$pid" 2>/dev/null || true
 }
 
+# Kill what _kill_tree cannot reach: descendants that were reparented when their
+# parent died. They are found by the token the consumer script exported, so
+# another run (other arch, other worktree) is never touched.
+_kill_stragglers() {
+  local token="$1" environ_file pid
+  for environ_file in /proc/[0-9]*/environ; do
+    grep -qzxF "LLK_RUN_TEST_TOKEN=${token}" "$environ_file" 2>/dev/null || continue
+    pid="${environ_file#/proc/}"
+    kill -9 "${pid%/environ}" 2>/dev/null || true
+  done
+}
+
 # Emit a single-line outcome marker at the very end of a phase so callers
 # (especially AI agents) can identify what happened by
 # tailing the output instead of scanning the full pytest stream. Goes to
@@ -430,7 +471,8 @@ _emit_verdict() {
     5) verdict="HANG" ;;
     *) verdict="EXIT_${exit_code}" ;;
   esac
-  echo "=== RUN_LLK_TESTS_VERDICT === ${verdict} (exit ${exit_code}, phase=${phase}, test=${TEST_FILE}, arch=${ARCH})" >&2
+  echo >&2 # the output before may not end in a newline
+  echo "=== RUN_LLK_TESTS_VERDICT === ${verdict} (exit ${exit_code}, phase=${phase}, test=$(_test_label), arch=${ARCH})" >&2
 }
 
 # Record why the watchdog tripped. Just the reason line — actual device
@@ -462,7 +504,7 @@ _run_llk_triage() {
   (
     # shellcheck disable=SC1091
     source "${VENV}/bin/activate"
-    timeout 60 python3 "$triage_script" --arch "$ARCH" 2>&1
+    timeout 60 python3 "$triage_script" --arch "$ARCH" "$@" 2>&1
   ) >&2 || true
   echo "--- end llk-triage ---" >&2
 }
@@ -537,9 +579,17 @@ _watchdog_silicon() {
 # Collection logs and a labeled ELF/runtime summary go to stderr so callers can
 # still capture the ELF count: ELF_COUNT=$(run_test.sh count ...)
 
+# The N of pytest's "N tests collected" or "N/M tests collected (.. deselected)".
+# It is not the last line: libraries can print warnings when Python exits.
+_collected_count() {
+  local count
+  count=$(printf '%s\n' "$1" | grep -oE '^[0-9]+(/[0-9]+)? tests? collected' | tail -1 | grep -oE '^[0-9]+')
+  echo "${count:-0}"
+}
+
 _do_count() {
   _validate
-  _vlog "count: ${TEST_FILE} (arch=${ARCH})"
+  _vlog "count: $(_test_label) (arch=${ARCH})"
 
   _perf_pytest_args
   local -a solflag=()
@@ -551,7 +601,7 @@ _do_count() {
     source "${VENV}/bin/activate"
     cd "${TEST_DIR}"
     CHIP_ARCH="${ARCH}" pytest --compile-producer --co -q ${solflag+"${solflag[@]}"} \
-      ${PERF_PYTEST_ARGS+"${PERF_PYTEST_ARGS[@]}"} "${TEST_FILE}" 2>&1
+      ${PERF_PYTEST_ARGS+"${PERF_PYTEST_ARGS[@]}"} "${TEST_FILES[@]}" 2>&1
   ) || producer_exit=$?
 
   runtime_exit=0
@@ -562,7 +612,7 @@ _do_count() {
     source "${VENV}/bin/activate"
     cd "${TEST_DIR}"
     RUNNER_TEMP="${runtime_tmp}" LLK_HARDWARE_FREE=1 CHIP_ARCH="${ARCH}" pytest --co -q ${solflag+"${solflag[@]}"} \
-      ${PERF_PYTEST_ARGS+"${PERF_PYTEST_ARGS[@]}"} "${TEST_FILE}" 2>&1
+      ${PERF_PYTEST_ARGS+"${PERF_PYTEST_ARGS[@]}"} "${TEST_FILES[@]}" 2>&1
   ) || runtime_exit=$?
 
   printf '%s\n' "${producer_output}" >&2
@@ -578,12 +628,9 @@ _do_count() {
     return "$runtime_exit"
   fi
 
-  # Last non-blank line looks like "N tests collected" or "N test collected".
-  local producer_last producer_count runtime_last runtime_count
-  producer_last=$(printf '%s\n' "${producer_output}" | grep -v '^[[:space:]]*$' | tail -1)
-  producer_count=$(printf '%s' "${producer_last}" | grep -oE '^[0-9]+' || echo "0")
-  runtime_last=$(printf '%s\n' "${runtime_output}" | grep -v '^[[:space:]]*$' | tail -1)
-  runtime_count=$(printf '%s' "${runtime_last}" | grep -oE '^[0-9]+' || echo "0")
+  local producer_count runtime_count
+  producer_count=$(_collected_count "$producer_output")
+  runtime_count=$(_collected_count "$runtime_output")
   echo "=== RUN_LLK_TESTS_COUNT === elf=${producer_count} runtime=${runtime_count}" >&2
   echo "${producer_count}"
 }
@@ -594,7 +641,7 @@ _do_count() {
 
 _do_compile() {
   _validate
-  _vlog "compile: ${TEST_FILE} (arch=${ARCH}, -n ${JOBS}${K_FILTER:+, -k '${K_FILTER}'}$([[ "$SPEED_OF_LIGHT" == true ]] && echo ', sol'))"
+  _vlog "compile: $(_test_label) (arch=${ARCH}, -n ${JOBS}${K_FILTER:+, -k '${K_FILTER}'}$([[ "$SPEED_OF_LIGHT" == true ]] && echo ', sol'))"
 
   # The two-phase flow requires compile and simulate to filter to the same set:
   # simulate's --compile-consumer reads per-variant artifacts that producer
@@ -605,9 +652,9 @@ _do_compile() {
   if [[ -n "$TEST_ID" ]]; then
     pytest_args=("$TEST_ID")
   elif [[ -n "$K_FILTER" ]]; then
-    pytest_args=(-k "$K_FILTER" "$TEST_FILE")
+    pytest_args=(-k "$K_FILTER" "${TEST_FILES[@]}")
   else
-    pytest_args=("$TEST_FILE")
+    pytest_args=("${TEST_FILES[@]}")
   fi
   [[ "$SPEED_OF_LIGHT" == "true" ]] && pytest_args=(--speed-of-light "${pytest_args[@]}")
   _perf_pytest_args
@@ -654,14 +701,13 @@ _do_compile() {
     wait "$progress_pid" 2>/dev/null || true
   fi
 
-  if [[ "$PERF" == "true" ]]; then
-    if [[ $compile_exit -eq 5 ]]; then
-      _no_perf_variants
-      return 4
-    fi
-  fi
-
-  return "$compile_exit"
+  # pytest's own codes are not this script's: 5 is an empty selection, 4 a bad
+  # selection, and any other failure is a failed compile.
+  case "$compile_exit" in
+    0|4) return "$compile_exit" ;;
+    5)   _no_variants; return 4 ;;
+    *)   echo "ERROR: compile step failed (pytest exit ${compile_exit})" >&2; return 2 ;;
+  esac
 }
 
 # ── simulate ──────────────────────────────────────────────────────────────────
@@ -673,33 +719,34 @@ _do_compile() {
 _do_simulate() {
   _validate
   if [[ "$MODE" == "simulator" ]]; then
-    _vlog "consume: ${TEST_FILE} (arch=${ARCH}, mode=simulator)"
+    _vlog "consume: $(_test_label) (arch=${ARCH}, mode=simulator)"
   else
-    _vlog "consume: ${TEST_FILE} (arch=${ARCH}, mode=hardware)"
+    _vlog "consume: $(_test_label) (arch=${ARCH}, mode=hardware)"
   fi
 
   # Remove temp scripts left by runs that died before their trap fired
-  find /tmp -maxdepth 1 \( -name 'llk_run_sim_*.sh' -o -name 'llk_run_sim_*.sh.tag-taken' \) -mmin +60 -delete 2>/dev/null || true
+  find /tmp -maxdepth 1 -name 'llk_run_sim_*' -mmin +60 -delete 2>/dev/null || true
 
   # Write the pytest invocation to a temp file so that:
   #   1. flock can use "flock LOCK bash SCRIPT" without inline quoting nightmares
   #   2. TEST_ID values (single-quotes, brackets, commas) are literal, not shell-expanded
-  local sim_script hang_log heartbeat
+  local sim_script hang_log heartbeat junit
   local report_dir="${PERF_REPORT_DIR}" tag_taken
   sim_script=$(mktemp /tmp/llk_run_sim_XXXXXX.sh)
   tag_taken="${sim_script}.tag-taken"
+  junit="${sim_script}.junit.xml"
   hang_log=$(mktemp /tmp/llk_hang_XXXXXX.log)
   heartbeat=$(mktemp /tmp/llk_heartbeat_XXXXXX.log)
   : >"$hang_log"
   : >"$heartbeat"
   # Trap ensures temp files are removed even on SIGTERM / SIGINT
-  trap 'rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}"' EXIT INT TERM
+  trap 'rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}" "${junit}"' EXIT INT TERM
 
   # Build the pytest flags string.
   # Simulator mode adds --run-simulator; hardware mode targets silicon directly.
   # --no-split: run combined (no prior compile step needed, no --compile-consumer).
   # Default (split): requires a prior compile-producer run; passes --compile-consumer.
-  local pytest_flags="--timeout=${TIMEOUT} -rN"
+  local pytest_flags="--timeout=${TIMEOUT} -rN --junitxml=${junit}"
   if [[ "$MODE" == "simulator" ]]; then
     pytest_flags="${pytest_flags} --run-simulator"
   fi
@@ -715,18 +762,16 @@ _do_simulate() {
     fi
   fi
 
-  # Determine the test target (file, -k filter, or single variant by ID)
-  local pytest_target
+  # The test target: a single variant by ID, or the files with an optional -k
+  # filter. %q keeps quotes, brackets and spaces literal in the script.
+  local -a target=("${TEST_FILES[@]}")
   if [[ -n "$TEST_ID" ]]; then
-    # printf '%q' produces bash-safe quoting even for IDs with single-quotes
-    printf -v pytest_target '%q' "${TEST_ID}"
+    target=("$TEST_ID")
   elif [[ -n "$K_FILTER" ]]; then
-    local quoted_k
-    printf -v quoted_k '%q' "${K_FILTER}"
-    pytest_target="-k ${quoted_k} '${TEST_FILE}'"
-  else
-    pytest_target="'${TEST_FILE}'"
+    target=(-k "$K_FILTER" "${TEST_FILES[@]}")
   fi
+  local pytest_target
+  printf -v pytest_target '%q ' "${target[@]}"
 
   # Write the consumer script. Simulator mode sets the TT_UMD_SIMULATOR_PATH
   # env var; hardware mode skips it since BH/WH run against silicon directly.
@@ -736,6 +781,7 @@ _do_simulate() {
   {
     printf '#!/bin/bash\n'
     printf 'set -u\n\n'
+    printf 'export LLK_RUN_TEST_TOKEN=%q\n' "${sim_script}"
     printf 'source %q\n' "${VENV}/bin/activate"
     printf 'cd %q\n\n' "${TEST_DIR}"
     if [[ "$PERF" == "true" ]]; then
@@ -765,55 +811,55 @@ _do_simulate() {
 
   _vlog "Acquiring ${MODE} lock: ${LOCKFILE} (timeout=${LOCK_TIMEOUT}s)"
 
-  # Use fd-based flock so we can distinguish lock-timeout (exit 3) from test
-  # failure (exit 1). The subshell scopes the fd so it closes automatically.
+  # This shell takes the lock, before the watchdog starts, and keeps it until
+  # the hang cleanup is done. The watchdog must not count the wait for the lock
+  # as a hang, and the cleanup must not kill or reset the run that is next in
+  # the queue. The consumer inherits the fd, so the device stays locked while
+  # any consumer process lives.
+  exec 9>>"${LOCKFILE}"
+  if ! flock --nonblock 9; then
+    echo "Waiting for the ${MODE} lock ${LOCKFILE} (up to ${LOCK_TIMEOUT}s)..." >&2
+    if ! flock --timeout "${LOCK_TIMEOUT}" 9; then
+      echo "ERROR: Could not acquire ${MODE} lock ${LOCKFILE} after ${LOCK_TIMEOUT}s" >&2
+      echo "       Another agent is likely running on arch=${ARCH}. Retry or check for stale locks." >&2
+      exec 9>&-
+      rm -f "${sim_script}" "${hang_log}" "${heartbeat}"
+      return 3
+    fi
+  fi
+  _vlog "Lock acquired; running ${MODE}"
+  touch "$heartbeat"
+
   # Consumer is backgrounded so the watchdog runs concurrently; `wait` gives
   # us pytest's exit code. Output is tee'd through the heartbeat file so the
   # silicon watchdog has an mtime signal to poll. LOG_DIR adds an extra tee
   # target without disturbing the heartbeat path.
   local sim_exit consumer_pid watchdog_pid=""
+  local -a tee_files=("${heartbeat}")
   if [[ -n "$LOG_DIR" ]]; then
     mkdir -p "$LOG_DIR"
-    (
-      exec 9>>"${LOCKFILE}"
-      if ! flock --timeout "${LOCK_TIMEOUT}" 9; then
-        echo "ERROR: Could not acquire ${MODE} lock ${LOCKFILE} after ${LOCK_TIMEOUT}s" >&2
-        echo "       Another agent is likely running on arch=${ARCH}. Retry or check for stale locks." >&2
-        exit 3
-      fi
-      _vlog "Lock acquired; running ${MODE}"
-      bash "${sim_script}"
-    ) > >(tee -a "${heartbeat}" "${LOG_DIR}/run.log") 2> >(tee -a "${heartbeat}" "${LOG_DIR}/run.log" >&2) &
-    consumer_pid=$!
-  else
-    (
-      exec 9>>"${LOCKFILE}"
-      if ! flock --timeout "${LOCK_TIMEOUT}" 9; then
-        echo "ERROR: Could not acquire ${MODE} lock ${LOCKFILE} after ${LOCK_TIMEOUT}s" >&2
-        echo "       Another agent is likely running on arch=${ARCH}. Retry or check for stale locks." >&2
-        exit 3
-      fi
-      _vlog "Lock acquired; running ${MODE}"
-      bash "${sim_script}"
-    ) > >(tee -a "${heartbeat}") 2> >(tee -a "${heartbeat}" >&2) &
-    consumer_pid=$!
+    tee_files+=("${LOG_DIR}/run.log")
   fi
+  (
+    bash "${sim_script}"
+  ) > >(tee -a "${tee_files[@]}") 2> >(tee -a "${tee_files[@]}" >&2) &
+  consumer_pid=$!
 
   # Spawn the appropriate watchdog. Picked by MODE rather than ARCH so future
   # simulator/silicon arches inherit the right behaviour automatically.
   if [[ "$MODE" == "simulator" ]]; then
-    _watchdog_emu "$consumer_pid" "$hang_log" "$heartbeat" &
+    _watchdog_emu "$consumer_pid" "$hang_log" "$heartbeat" 9>&- &
     watchdog_pid=$!
     _vlog "Watchdog: emu-${ARCH} heartbeat monitor (stall=${HANG_STALL_QUASAR}s, poll=${HANG_POLL_SECS}s)"
   else
-    _watchdog_silicon "$consumer_pid" "$hang_log" "$heartbeat" &
+    _watchdog_silicon "$consumer_pid" "$hang_log" "$heartbeat" 9>&- &
     watchdog_pid=$!
     _vlog "Watchdog: silicon stdout-cadence (stall=${HANG_STALL_SILICON}s, poll=${HANG_POLL_SECS}s)"
   fi
 
   local progress_pid=""
   if [[ "$PROGRESS_ENABLED" == "true" ]]; then
-    _progress_ticker "$consumer_pid" "$heartbeat" "simulate" &
+    _progress_ticker "$consumer_pid" "$heartbeat" "simulate" 9>&- &
     progress_pid=$!
   fi
 
@@ -824,9 +870,20 @@ _do_simulate() {
   kill "$watchdog_pid" 2>/dev/null || true
   wait "$watchdog_pid" 2>/dev/null || true
 
-  if [[ "$PERF" == "true" && $sim_exit -eq 5 && ! -s "$hang_log" ]]; then
-    _no_perf_variants
+  if [[ $sim_exit -eq 5 && ! -s "$hang_log" ]]; then
+    _no_variants
     sim_exit=4
+  elif [[ $sim_exit -eq 2 ]]; then
+    sim_exit=1 # xdist reports a --maxfail stop as "interrupted"; 2 is COMPILE_FAIL here
+  fi
+
+  # The harness skips a variant that was never compiled, so without this check a
+  # consumer that ran nothing would pass. Every compile run deletes the previous ELFs.
+  local not_compiled
+  not_compiled=$(grep -oF 'message="no ELFs: ' "$junit" 2>/dev/null | wc -l)
+  if [[ "$not_compiled" -gt 0 ]]; then
+    echo "ERROR: ${not_compiled} selected variant(s) did not run, because they have no ELFs. Compile them first, with the same options." >&2
+    [[ $sim_exit -eq 0 ]] && sim_exit=4
   fi
 
   if [[ -n "$progress_pid" ]]; then
@@ -857,18 +914,19 @@ _do_simulate() {
     if [[ "$MODE" == "simulator" ]]; then
       pkill -9 -f "emu-${ARCH}" 2>/dev/null || true
     else
-      # Reparented pytest descendants (PPID=1 after the parent subshell
-      # died) aren't reachable from _kill_tree, so pattern-kill them by
-      # cmdline before tt-smi -r. If a stale pytest survives the reset
-      # holding the device, the NEXT run's consumer phase hangs on device
-      # acquisition and looks like "tt-smi -r didn't work" — it did, but
-      # there was nothing to reset to.
-      pkill -9 -f "pytest.*--compile-consumer" 2>/dev/null || true
+      # A stale pytest that survives the reset keeps holding the device, and the
+      # NEXT run then hangs on device acquisition.
+      _kill_stragglers "$sim_script"
       # LLK-specific triage runs HERE: the consumer's ttexalens session
-      # was released by _kill_tree + the safety-net pkill, but the Tensix
+      # was released by _kill_tree + _kill_stragglers, but the Tensix
       # is still wedged. A fresh ttexalens session can now read mailbox /
       # RISC state. After triage, tt-smi -r fully resets the device.
-      _run_llk_triage
+      # Parallel consumers run one worker per core, so look at every worker's.
+      local -a triage_args=()
+      if [[ "$PERF" == "true" && "$CONSUMER_JOBS" -gt 0 ]]; then
+        triage_args=(--workers "$CONSUMER_JOBS")
+      fi
+      _run_llk_triage ${triage_args+"${triage_args[@]}"}
       echo "Resetting device (tt-smi -r)..." >&2
       tt-smi -r >&2 || echo "WARNING: tt-smi -r failed" >&2
     fi
@@ -878,8 +936,9 @@ _do_simulate() {
 
   local tag_was_taken=false
   [[ -e "$tag_taken" ]] && tag_was_taken=true
-  rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}"
+  rm -f "${sim_script}" "${hang_log}" "${heartbeat}" "${tag_taken}" "${junit}"
   trap - EXIT INT TERM
+  exec 9>&-
 
   if [[ "$PERF" == "true" ]]; then
     if [[ "$tag_was_taken" == "true" ]]; then
@@ -903,16 +962,10 @@ _do_simulate() {
 
 _do_run() {
   _validate
-  _vlog "run ($([ "$NO_SPLIT" = true ] && echo combined || echo compile+simulate)): ${TEST_FILE} (arch=${ARCH})"
+  _vlog "run ($([ "$NO_SPLIT" = true ] && echo combined || echo compile+simulate)): $(_test_label) (arch=${ARCH})"
 
   if [[ "$NO_SPLIT" == "false" ]]; then
-    _do_compile
-    local compile_exit=$?
-    [[ $compile_exit -eq 4 ]] && return 4
-    if [[ $compile_exit -ne 0 ]]; then
-      echo "ERROR: compile step failed (exit ${compile_exit})" >&2
-      return 2
-    fi
+    _do_compile || return $?
   fi
 
   _do_simulate

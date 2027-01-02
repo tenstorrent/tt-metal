@@ -13,6 +13,8 @@ byte offset for every fact), which is deterministic.
 from __future__ import annotations
 
 import json
+import os
+from collections import defaultdict
 from dataclasses import dataclass
 from typing import Iterable
 
@@ -38,6 +40,30 @@ class Function:
         return file == self.file and self.begin_off <= off <= self.end_off
 
 
+def file_labels(paths: Iterable[str]) -> dict[str, str]:
+    """{path: the name evidence lines give it}: the basename, or for files that share
+    one the shortest path tail no other of them ends with (`hal/pack.h`, `cfg/pack.h`),
+    so a name in a finding always means one file."""
+    groups = defaultdict(set)
+    for p in paths:
+        groups[os.path.basename(p)].add(p)
+    out = {}
+    for base, same in groups.items():
+        for p in same:
+            parts, n = p.split("/"), 1
+            while n < len(parts) and any(
+                q != p and q.split("/")[-n:] == parts[-n:] for q in same
+            ):
+                n += 1
+            out[p] = "/".join(parts[-n:]) if len(same) > 1 else base
+    return out
+
+
+def ev_name(fact: dict) -> str:
+    """The name of a fact's file in an evidence line (see file_labels)."""
+    return fact.get("label") or os.path.basename(fact["file"])
+
+
 class FactBase:
     def __init__(self, arch: str, facts: list[dict], parse_errors: int = 0):
         self.arch = arch
@@ -50,6 +76,11 @@ class FactBase:
                 clean.append(f)
             else:
                 dropped += 1
+        # Facts of a file whose basename is not unique carry its label.
+        self.labels = file_labels({f["file"] for f in clean})
+        for f in clean:
+            if self.labels[f["file"]] != os.path.basename(f["file"]):
+                f["label"] = self.labels[f["file"]]
         self.facts = clean
         self.parse_errors = parse_errors + dropped
         #: {NAME_ADDR32: int} resolved from cfg_defines.h; set by the CLI when a
@@ -144,6 +175,10 @@ class FactBase:
         for o in objects:
             parse_errors += o.get("parse_errors", 0)
             for f in o.get("facts", []):
+                # `hal/cfg/../pack.h` and `hal/pack.h` are one file, seen through two
+                # #include spellings.
+                if isinstance(f, dict) and isinstance(f.get("file"), str):
+                    f["file"] = os.path.normpath(f["file"])
                 k = cls._dedup_key(f)
                 prev = seen.get(k)
                 if prev is None:
@@ -211,6 +246,14 @@ class FactBase:
         fb = cls.from_objects(arch, objs)
         fb.parse_errors += stream_errors
         return fb
+
+    def add_facts(self, facts: list[dict]) -> None:
+        """Add derived facts (hal.lower). They carry the `function` of the call they
+        come from, so no attribution is redone; they define no functions."""
+        for f in facts:
+            if self.labels.get(f["file"], "") != os.path.basename(f["file"]):
+                f["label"] = self.labels[f["file"]]
+        self.facts.extend(facts)
 
     # -- queries --------------------------------------------------------------
     def family(self, fam: str) -> list[dict]:

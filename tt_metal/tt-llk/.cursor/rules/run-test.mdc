@@ -7,10 +7,4 @@ description: Use when running LLK tests.
 
 ## Workflow
 
-Read `.claude/skills/run-test/SKILL.md` and follow it. Two things differ in Cursor:
-
-- Use `.cursor/scripts/run_test.sh`. It takes several files (`--test a.py b.py`, not with
-  `--test-id`; run perf tests alone).
-- That script has no hang watchdog, no verdict line and no `--progress`. A hung kernel is
-  `TENSIX TIMED OUT` in a normal failure (exit 1), and the card is not reset: run `tt-smi -r`
-  before the next run.
+Read `.claude/skills/run-test/SKILL.md` and follow it.
