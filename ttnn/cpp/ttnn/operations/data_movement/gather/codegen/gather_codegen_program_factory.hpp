@@ -40,11 +40,20 @@ constexpr uint32_t gather_output_dfb_tiles(uint32_t Wt_index) {
     return Wt_index > kGatherWriteBatchTiles ? Wt_index : kGatherWriteBatchTiles;
 }
 
-// Whether the row-buffered kernel's three DFBs (Wt_input + 1 + gather_output_dfb_tiles(Wt_index) tile
-// pages, the SAME depths the Interleaved/Tiled factories allocate) fit the device's real per-core SRAM
-// budget.
+// Size of the "needed" DFB entry the Interleaved and Streaming factories bind for a narrow index, or 0 when they
+// do not bind it. With one index tile per row whose valid entries can reference at most half of the row's input
+// tiles, the reader marks one bit per input tile the index tile uses and the writer reads only those tiles.
+uint32_t gather_needed_mask_bytes(const GatherCodegenParams& attributes, const Tensor& input_tensor);
+
+// Whether the row-buffered kernel's DFBs (Wt_input + 1 + gather_output_dfb_tiles(Wt_index) tile pages, the
+// SAME depths the Interleaved/Tiled factories allocate, plus needed_mask_bytes) fit the device's real per-core
+// SRAM budget.
 bool gather_interleaved_fits_l1(
-    const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input, uint32_t Wt_index);
+    const Tensor& input_tensor,
+    const Tensor& input_index_tensor,
+    uint32_t Wt_input,
+    uint32_t Wt_index,
+    uint32_t needed_mask_bytes);
 
 // Whether the SHALLOWEST plan any gather factory can be built with fits per-core SRAM. Every other
 // plan scales down to this one (streaming's input DFB bottoms out at two pages), so a call this
@@ -63,7 +72,8 @@ bool gather_min_plan_fits_l1(const Tensor& input_tensor, const Tensor& input_ind
 // block the SRAM left over by the fixed index and output pages affords, capped at the row); the depth
 // returned here is the row spread evenly over that count, which keeps the scan count while dropping
 // the tail-block padding re-reads the writer would otherwise issue.
-uint32_t gather_streaming_chunk_tiles(const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input);
+uint32_t gather_streaming_chunk_tiles(
+    const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input, uint32_t needed_mask_bytes);
 
 // Row-buffered: full Wt_input row resident in L1 (kernels/gather_reader.cpp, gather_writer.cpp).
 struct GatherCodegenProgramFactoryInterleaved {

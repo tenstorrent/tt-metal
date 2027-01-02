@@ -11,10 +11,12 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
 #include "gather_codegen_device_operation.hpp"
@@ -173,6 +175,29 @@ DataflowBufferSpec make_tile_dfb(const DFBSpecName& dfb_name, const Tensor& tens
     };
 }
 
+// The reader produces one "needed" entry per index tile and the writer consumes it (see
+// gather_needed_mask_bytes). Both kernels take read_needed_only and look the binding up with get_token_if_present.
+void bind_needed_mask(
+    ProgramSpec& spec, const KernelSpecName& reader, const KernelSpecName& writer, uint32_t needed_mask_bytes) {
+    if (needed_mask_bytes == 0) {
+        return;
+    }
+    const DFBSpecName NEEDED_DFB{"needed"};
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = NEEDED_DFB,
+        .entry_size = needed_mask_bytes,
+        .num_entries = 1,
+        .data_format_metadata = tt::DataFormat::UInt32,
+    });
+    for (auto& kernel : spec.kernels) {
+        if (kernel.unique_id == reader) {
+            kernel.dfb_bindings.push_back(ProducerOf(NEEDED_DFB, "needed"));
+        } else if (kernel.unique_id == writer) {
+            kernel.dfb_bindings.push_back(ConsumerOf(NEEDED_DFB, "needed"));
+        }
+    }
+}
+
 }  // namespace
 
 GatherGeometry compute_gather_geometry(const Tensor& input_tensor, const Tensor& input_index_tensor) {
@@ -201,16 +226,34 @@ GatherGeometry compute_gather_geometry(const Tensor& input_tensor, const Tensor&
     return GatherGeometry{Ht, Wt_input, Wt_index, index_valid_h_last, index_valid_w_last, index_ht_per_batch};
 }
 
+uint32_t gather_needed_mask_bytes(const GatherCodegenParams& attributes, const Tensor& input_tensor) {
+    if (attributes.Wt_index != 1) {
+        return 0;
+    }
+    // valid_h is tile_height for every tile-row but the last of each batch.
+    const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
+    const uint32_t max_rows = attributes.index_ht_per_batch == 1 ? attributes.index_valid_h_last : tile_height;
+    if (2 * max_rows * attributes.index_valid_w_last > attributes.Wt_input) {
+        return 0;
+    }
+    const uint32_t mask_bytes = ((attributes.Wt_input + 31) / 32) * sizeof(uint32_t);
+    return tt::round_up(mask_bytes, tt::tt_metal::hal::get_l1_alignment());
+}
+
 bool gather_interleaved_fits_l1(
-    const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input, uint32_t Wt_index) {
+    const Tensor& input_tensor,
+    const Tensor& input_index_tensor,
+    uint32_t Wt_input,
+    uint32_t Wt_index,
+    uint32_t needed_mask_bytes) {
     // Output dtype always equals input dtype (compute_output_specs) and this predicate is only ever
     // consulted for the non-sharded DRAM-interleaved scope supported_by_codegen() admits, so the
     // output tile's aligned page size equals the input tensor's.
     const uint64_t input_page = input_tensor.buffer()->aligned_page_size();
     const uint64_t index_page = input_index_tensor.buffer()->aligned_page_size();
     const uint64_t output_page = input_page;
-    const uint64_t footprint =
-        static_cast<uint64_t>(Wt_input) * input_page + index_page + gather_output_dfb_tiles(Wt_index) * output_page;
+    const uint64_t footprint = static_cast<uint64_t>(Wt_input) * input_page + index_page +
+                               gather_output_dfb_tiles(Wt_index) * output_page + needed_mask_bytes;
     // Every term is checked, with no short-circuit for a narrow row: the gathered axis is the one
     // axis whose index extent is NOT bounded by the input extent, so a narrow row with a very wide
     // index would clear any Wt_input floor while its gather_output_dfb_tiles(Wt_index)-deep output DFB does not fit,
@@ -234,12 +277,13 @@ bool gather_min_plan_fits_l1(const Tensor& input_tensor, const Tensor& input_ind
     return 2 * input_page + index_page + output_page <= gather_static_l1(input_tensor);
 }
 
-uint32_t gather_streaming_chunk_tiles(const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input) {
+uint32_t gather_streaming_chunk_tiles(
+    const Tensor& input_tensor, const Tensor& input_index_tensor, uint32_t Wt_input, uint32_t needed_mask_bytes) {
     const uint64_t usable_l1 = gather_usable_l1(input_tensor);
     const uint64_t input_page = input_tensor.buffer()->aligned_page_size();
     const uint64_t index_page = input_index_tensor.buffer()->aligned_page_size();
     // Output dtype always equals input dtype, same as gather_interleaved_fits_l1's reasoning.
-    const uint64_t fixed_pages = index_page + input_page;
+    const uint64_t fixed_pages = index_page + input_page + needed_mask_bytes;
     const uint64_t affordable = usable_l1 > fixed_pages ? (usable_l1 - fixed_pages) / input_page : 0;
     // Deepest block L1 affords, capped at the row. Two is the floor (it keeps the reader's DRAM
     // reads overlapping its scan when L1 is too tight for more) and is what
@@ -279,6 +323,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
 
     auto* device = in_t.device();
     const auto split = split_gather_work(*device, attributes.sub_core_grids, geometry.Ht);
+    const uint32_t needed_mask_bytes = gather_needed_mask_bytes(attributes, in_t);
 
     const uint32_t tile_width = in_t.tensor_spec().tile().get_width();
     const uint32_t tile_height = in_t.tensor_spec().tile().get_height();
@@ -355,6 +400,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
                 {"index_valid_h_last", geometry.index_valid_h_last},
                 {"index_valid_w_last", geometry.index_valid_w_last},
                 {"index_ht_per_batch", geometry.index_ht_per_batch},
+                {"read_needed_only", needed_mask_bytes != 0 ? 1u : 0u},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "tile_width", "tile_height", "core_id"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
@@ -394,10 +440,12 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryInterleaved:
                 {"num_cores", split.num_cores},
                 {"OUT_DFB_DEPTH", gather_output_dfb_tiles(geometry.Wt_index)},
                 {"WRITE_BATCH", kGatherWriteBatchTiles},
+                {"read_needed_only", needed_mask_bytes != 0 ? 1u : 0u},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "core_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     });
+    bind_needed_mask(spec, READER, WRITER, needed_mask_bytes);
 
     spec.work_units.push_back(WorkUnitSpec{
         .name = "main",
@@ -629,7 +677,8 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryStreaming::c
 
     const uint32_t tile_width = in_t.tensor_spec().tile().get_width();
     const uint32_t tile_height = in_t.tensor_spec().tile().get_height();
-    const uint32_t chunk_tiles = gather_streaming_chunk_tiles(in_t, index_t, geometry.Wt_input);
+    const uint32_t needed_mask_bytes = gather_needed_mask_bytes(attributes, in_t);
+    const uint32_t chunk_tiles = gather_streaming_chunk_tiles(in_t, index_t, geometry.Wt_input, needed_mask_bytes);
 
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
@@ -708,6 +757,7 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryStreaming::c
                 {"index_valid_w_last", geometry.index_valid_w_last},
                 {"index_ht_per_batch", geometry.index_ht_per_batch},
                 {"chunk_tiles", chunk_tiles},
+                {"read_needed_only", needed_mask_bytes != 0 ? 1u : 0u},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "tile_width", "tile_height", "core_id"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
@@ -747,10 +797,12 @@ ttnn::device_operation::ProgramArtifacts GatherCodegenProgramFactoryStreaming::c
                 {"Wt_index", geometry.Wt_index},
                 {"num_cores", split.num_cores},
                 {"chunk_tiles", chunk_tiles},
+                {"read_needed_only", needed_mask_bytes != 0 ? 1u : 0u},
             },
         .runtime_arg_schema = {.runtime_arg_names = {"core_loop_count", "core_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
     });
+    bind_needed_mask(spec, READER, WRITER, needed_mask_bytes);
 
     spec.work_units.push_back(WorkUnitSpec{
         .name = "main",

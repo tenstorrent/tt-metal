@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Gather writer (BRISC): dual-RISC pattern.
-// 1) Reads full input data row (Wt_input tiles) from DRAM into dfb::input.
+// 1) Reads full input data row (Wt_input tiles) from DRAM into dfb::input, or with
+//    read_needed_only just the tiles the reader's "needed" mask sets.
 // 2) Writes completed output tiles from dfb::output to DRAM.
 //
 // This runs on BRISC while the reader (NCRISC) reads index tiles and does
@@ -18,6 +19,7 @@
 #include "api/dataflow/noc.h"
 #include "experimental/kernel_args.h"
 #include <cstdint>
+#include <optional>
 
 void kernel_main() {
     // Runtime args
@@ -49,12 +51,41 @@ void kernel_main() {
     DataflowBuffer input_buffer(dfb::input);
     DataflowBuffer output_buffer(dfb::output);
 
+    // Same host flag as the reader: each row then reads just the input tiles its "needed" mask sets.
+    // The reader never touches the other slots of the row.
+    constexpr bool read_needed_only = get_arg(args::read_needed_only) != 0;
+    std::optional<DataflowBufferAnyPattern> needed_buffer;
+    if constexpr (read_needed_only) {
+        needed_buffer.emplace(*dfb::get_token_if_present<"needed">());
+    }
+
     for (uint32_t core_loop = 0; core_loop < core_loop_count; core_loop++) {
         const uint32_t h = core_loop * num_cores + core_id;
 
-        // --- Phase 1: Read full input data row (Wt_input tiles) from DRAM ---
+        // --- Phase 1: Read the input data row (Wt_input tiles, or the masked ones) from DRAM ---
         // Batched: issue READ_BATCH reads before barrier
         uint32_t tiles_read = 0;
+        if constexpr (read_needed_only) {
+            needed_buffer->wait_front(1);
+            const volatile tt_l1_ptr uint32_t* mask =
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(needed_buffer->get_read_ptr());
+            input_buffer.reserve_back(Wt_input);
+            for (uint32_t m = 0; m < (Wt_input + 31) / 32; ++m) {
+                for (uint32_t bits = mask[m]; bits != 0; bits &= bits - 1) {
+                    const uint32_t w = (m << 5) + __builtin_ctz(bits);
+                    noc.async_read(
+                        input_accessor,
+                        input_buffer,
+                        input_tile_bytes,
+                        {.page_id = h * Wt_input + w, .offset_bytes = 0},
+                        {.offset_bytes = w * input_tile_bytes});
+                }
+            }
+            noc.async_read_barrier();
+            input_buffer.push_back(Wt_input);
+            needed_buffer->pop_front(1);
+            tiles_read = Wt_input;
+        }
         while (tiles_read < Wt_input) {
             uint32_t batch = (Wt_input - tiles_read < READ_BATCH) ? (Wt_input - tiles_read) : READ_BATCH;
             input_buffer.reserve_back(batch);

@@ -23,7 +23,12 @@ GatherCodegenDeviceOperation::program_factory_t GatherCodegenDeviceOperation::se
     const auto& input_tensor = tensor_args.input_tensor;
     const auto& input_index_tensor = tensor_args.input_index_tensor;
 
-    if (gather_interleaved_fits_l1(input_tensor, input_index_tensor, attributes.Wt_input, attributes.Wt_index)) {
+    if (gather_interleaved_fits_l1(
+            input_tensor,
+            input_index_tensor,
+            attributes.Wt_input,
+            attributes.Wt_index,
+            gather_needed_mask_bytes(attributes, input_tensor))) {
         auto* device = input_tensor.device();
         const auto grid_size = device->compute_with_storage_grid_size();
         const uint32_t max_cores = grid_size.x * grid_size.y;
@@ -57,11 +62,13 @@ ttsl::hash::hash_t GatherCodegenDeviceOperation::compute_program_hash(
     const auto factory = select_program_factory(attributes, tensor_args);
     // Only the streaming plan's DFB depth varies with the budget; the other two factories size their
     // DFBs from the tensor specs alone, which the default traversal already discriminates.
-    const uint32_t chunk_tiles =
-        std::holds_alternative<GatherCodegenProgramFactoryStreaming>(factory)
-            ? gather_streaming_chunk_tiles(
-                  tensor_args.input_tensor, tensor_args.input_index_tensor, attributes.Wt_input)
-            : 0;
+    const uint32_t chunk_tiles = std::holds_alternative<GatherCodegenProgramFactoryStreaming>(factory)
+                                     ? gather_streaming_chunk_tiles(
+                                           tensor_args.input_tensor,
+                                           tensor_args.input_index_tensor,
+                                           attributes.Wt_input,
+                                           gather_needed_mask_bytes(attributes, tensor_args.input_tensor))
+                                     : 0;
     // Mirrors the default key and appends to it, rather than naming fields explicitly, so no
     // discrimination the default traversal makes is dropped here by omission.
     return ttsl::hash::hash_objects_with_default_seed(
