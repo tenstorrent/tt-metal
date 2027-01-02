@@ -917,23 +917,34 @@ void H2DSocketImpl::barrier(std::optional<uint32_t> timeout_ms) {
     bytes_acked_ = bytes_acked_value;
 }
 
+void H2DSocketImpl::copy_to_fifo(void* data, uint32_t num_bytes) {
+    // The FIFO is a ring of fifo_curr_size_ bytes, so a multi-page write can continue at its start.
+    const uint32_t head_bytes = std::min(num_bytes, fifo_curr_size_ - write_ptr_);
+    const uint32_t tail_bytes = num_bytes - head_bytes;
+    auto* src = static_cast<uint8_t*>(data);
+    if (h2d_mode_ == H2DMode::HOST_PUSH) {
+        ScopedHostTransfer transfer_stats(transfer_stats_, HostTransferCategory::SocketPush, num_bytes);
+        pcie_writer(src, head_bytes, aligned_data_buf_start_ + write_ptr_);
+        if (tail_bytes > 0) {
+            pcie_writer(src + head_bytes, tail_bytes, aligned_data_buf_start_);
+        }
+        tt_driver_atomics::sfence();
+    } else {
+        auto* fifo = reinterpret_cast<uint8_t*>(host_buffer_.get());
+        std::memcpy(fifo + write_ptr_, src, head_bytes);
+        std::memcpy(fifo, src + head_bytes, tail_bytes);
+        this->count_staged_bytes(num_bytes);
+    }
+}
+
 void H2DSocketImpl::write(void* data, uint32_t num_pages) {
     validate_host_socket_access(rank_owns_endpoint_, recv_core_);
     TT_FATAL(page_size_ > 0, "Page size must be set before writing.");
     uint32_t num_bytes = num_pages * page_size_;
     TT_FATAL(num_bytes <= fifo_curr_size_, "Cannot write more pages than the socket FIFO size.");
-    auto data_addr = aligned_data_buf_start_ + write_ptr_;
     this->reserve_bytes(num_bytes);
 
-    if (h2d_mode_ == H2DMode::HOST_PUSH) {
-        ScopedHostTransfer transfer_stats(transfer_stats_, HostTransferCategory::SocketPush, num_bytes);
-        pcie_writer(data, num_bytes, data_addr);
-        tt_driver_atomics::sfence();
-    } else {
-        uint32_t* data_ptr = host_buffer_.get() + (write_ptr_ / sizeof(uint32_t));
-        std::memcpy(data_ptr, data, num_bytes);
-        this->count_staged_bytes(num_bytes);
-    }
+    this->copy_to_fifo(data, num_bytes);
     this->push_bytes(num_bytes);
     this->notify_receiver();
 }
@@ -957,16 +968,7 @@ bool H2DSocketImpl::try_write(void* data, uint32_t num_pages) {
         }
     }
 
-    auto data_addr = aligned_data_buf_start_ + write_ptr_;
-    if (h2d_mode_ == H2DMode::HOST_PUSH) {
-        ScopedHostTransfer transfer_stats(transfer_stats_, HostTransferCategory::SocketPush, num_bytes);
-        pcie_writer(data, num_bytes, data_addr);
-        tt_driver_atomics::sfence();
-    } else {
-        uint32_t* data_ptr = host_buffer_.get() + (write_ptr_ / sizeof(uint32_t));
-        std::memcpy(data_ptr, data, num_bytes);
-        this->count_staged_bytes(num_bytes);
-    }
+    this->copy_to_fifo(data, num_bytes);
     this->push_bytes(num_bytes);
     this->notify_receiver();
     return true;

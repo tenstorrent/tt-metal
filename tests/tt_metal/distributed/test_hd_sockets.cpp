@@ -53,7 +53,8 @@ void drive_h2d_socket(
     std::size_t page_size,
     std::size_t data_size,
     uint32_t num_iterations,
-    const MeshCoreCoord& recv_core) {
+    const MeshCoreCoord& recv_core,
+    uint32_t pages_per_write = 1) {
     input_socket.set_page_size(page_size);
 
     TT_FATAL(data_size % page_size == 0, "Data size must be a multiple of page size");
@@ -100,12 +101,19 @@ void drive_h2d_socket(
     auto recv_core_virtual = mesh_device->worker_core_from_logical_core(recv_core.core_coord);
     uint32_t page_size_words = page_size / sizeof(uint32_t);
 
-    // Write a single page at a time
+    // Write pages_per_write pages at a time
     const auto& cluster = MetalContext::instance().get_cluster();
     for (int i = 0; i < num_iterations; i++) {
         std::iota(src_vec.begin(), src_vec.end(), i);
-        for (uint32_t j = 0; j < num_writes; j++) {
-            input_socket.write(src_vec.data() + (j * page_size_words), 1);
+        for (uint32_t j = 0; j < num_writes; j += pages_per_write) {
+            uint32_t* src = src_vec.data() + (j * page_size_words);
+            const uint32_t pages = std::min(pages_per_write, num_writes - j);
+            if (pages_per_write == 1 || j % (2 * pages_per_write) == 0) {
+                input_socket.write(src, pages);
+            } else {
+                while (!experimental::detail::try_write(input_socket, src, pages)) {
+                }
+            }
         }
         input_socket.barrier();
         std::vector<uint32_t> recv_data_readback(data_size / sizeof(uint32_t));
@@ -746,6 +754,25 @@ TEST_F(HDSocketFixture, H2DSocket) {
             // On most hosts, page size is 4K, so this should lead to 5 pages being allocated on the host.
             test_h2d_socket(
                 mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
+        }
+    }
+}
+
+using H2DSocketSingleDeviceFixture = MeshDevice1x1Fixture;
+
+TEST_F(H2DSocketSingleDeviceFixture, H2DSocketMultiPageWriteAcrossFifoEnd) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    // A FIFO of 4 pages written 3 pages at a time: most writes continue at the start of the FIFO. The second size is
+    // not a multiple of the page size, so the ring ends half a page before the FIFO does.
+    constexpr uint32_t kPageSize = 1024;
+    constexpr uint32_t kDataSize = 12 * kPageSize;
+    const MeshCoreCoord recv_core(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
+        for (const uint32_t fifo_size : {4 * kPageSize, 4 * kPageSize + kPageSize / 2}) {
+            auto input_socket = H2DSocket(mesh_device_, recv_core, BufferType::L1, fifo_size, h2d_mode);
+            drive_h2d_socket(mesh_device_, input_socket, kPageSize, kDataSize, 4, recv_core, 3);
         }
     }
 }
