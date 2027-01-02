@@ -21,7 +21,13 @@ endif()
 # Avoid hard failures on hosts without invariant TSC.
 set(TRACY_TIMER_FALLBACK ON)
 
-add_subdirectory(tracy)
+block()
+    if(NOT ENABLE_TRACY)
+        # The stub client must not propagate ROCm headers or definitions to its consumers.
+        set(CMAKE_DISABLE_FIND_PACKAGE_rocprofiler-sdk TRUE)
+    endif()
+    add_subdirectory(tracy)
+endblock()
 
 # TracyClient is linked unconditionally by libtt_metal and several installed tools. With
 # TRACY_ENABLE=OFF it is still built (as a no-op stub) and still baked into those binaries as a
