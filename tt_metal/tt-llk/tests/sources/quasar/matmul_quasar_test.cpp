@@ -53,6 +53,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // MATMUL_TILE_MODE unpacks one A tile and one B tile per call, as the per-tile matmul_tiles path does.
     const std::uint32_t call_ct_dim = MATMUL_TILE_MODE ? 1 : CT_DIM;
     const std::uint32_t call_rt_dim = MATMUL_TILE_MODE ? 1 : rt_block;
+    // Streamed-operand tile grouping (shared with production llk_api); both threads must agree on it.
+    const std::uint8_t tile_group = ckernel::trisc::matmul_effective_tile_group_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(
+        CT_DIM, rt_block, tensor_shape_A, tensor_shape_B, ENABLE_DIRECT_INDEXING || ENABLE_2X_FORMAT || UNPACK_TRANSPOSE_FACES || MATMUL_TILE_MODE);
 
     {
         START_PERF_MEASURE("INIT")
@@ -65,7 +68,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_B>(static_cast<DataFormat>(formats.unpack_A_dst));
         _llk_unpack_hw_configure_<ckernel::p_unpacr::UNP_A>(static_cast<DataFormat>(formats.unpack_B_dst));
 
-        _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, call_ct_dim, call_rt_dim, KT_DIM, tensor_shape_A, tensor_shape_B);
+        _llk_unpack_matmul_init_<UNPACK_TRANSPOSE_FACES>(bfd_a, bfd_b, call_ct_dim, call_rt_dim, KT_DIM, tensor_shape_A, tensor_shape_B, tile_group);
         PROFILER_SYNC();
     }
     {
@@ -76,7 +79,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             const std::uint32_t calls = MATMUL_TILE_MODE ? rt_block * CT_DIM : 1;
-            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim);
+            _perf_unpack_matmul_mock<PERF_RUN_TYPE>(
+                LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim, 1 /*num_blocks*/, tile_group);
         }
         else
         {
@@ -175,6 +179,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // MATMUL_TILE_MODE configures a 1x1 block and writes each output tile at its own Dest index.
     const std::uint32_t call_ct_dim = MATMUL_TILE_MODE ? 1 : CT_DIM;
     const std::uint32_t call_rt_dim = MATMUL_TILE_MODE ? 1 : rt_block;
+    // Streamed-operand tile grouping (shared with production llk_api); both threads must agree on it.
+    const std::uint8_t tile_group = ckernel::trisc::matmul_effective_tile_group_<static_cast<ckernel::MathFidelity>(MATH_FIDELITY)>(
+        CT_DIM, rt_block, tensor_shape_A, tensor_shape_B, ENABLE_DIRECT_INDEXING || ENABLE_2X_FORMAT || UNPACK_TRANSPOSE_FACES || MATMUL_TILE_MODE);
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
     {
@@ -197,7 +204,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         // ENABLE_DIRECT_INDEXING selects the DI variant (MVMULDI with explicit indices) vs
         // the auto-increment-addr_mod MVMUL variant.
         _llk_math_matmul_init_<(ckernel::MathFidelity)MATH_FIDELITY, ENABLE_DIRECT_INDEXING, ENABLE_2X_FORMAT>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), call_ct_dim, call_rt_dim, tensor_shape_A, tensor_shape_B);
+            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), call_ct_dim, call_rt_dim, tensor_shape_A, tensor_shape_B, tile_group);
         PROFILER_SYNC();
     }
     {
@@ -208,16 +215,28 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
             const std::uint32_t calls = MATMUL_TILE_MODE ? rt_block * CT_DIM : 1;
-            _perf_math_matmul_mock<PERF_RUN_TYPE>(LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim);
+            _perf_math_matmul_mock<PERF_RUN_TYPE>(
+                LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks * calls, call_rt_dim, KT_DIM, call_ct_dim, 1 /*num_blocks*/, tile_group);
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR * REPEAT_BLOCKS * dest_blocks; loop++)
             {
                 _llk_math_matmul_set_dest_base_();
-                for (std::uint32_t i = 0; i < KT_DIM; i++)
+                // tile_group == 1 (32x32 tiles) keeps the literal-1 call so the grouping math folds away.
+                if (tile_group == 1)
                 {
-                    matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
+                    for (std::uint32_t i = 0; i < KT_DIM; i++)
+                    {
+                        matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
+                    }
+                }
+                else
+                {
+                    for (std::uint32_t i = 0; i < KT_DIM; i++)
+                    {
+                        _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(CT_DIM, rt_block, tile_group);
+                    }
                 }
             }
         }
@@ -228,9 +247,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 _llk_math_wait_for_dest_available_();
                 _llk_math_matmul_set_dest_base_();
-                for (std::uint32_t i = 0; i < KT_DIM; i++)
+                // tile_group == 1 (32x32 tiles) keeps the literal-1 call so the grouping math folds away.
+                if (tile_group == 1)
                 {
-                    matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
+                    for (std::uint32_t i = 0; i < KT_DIM; i++)
+                    {
+                        matmul_kt_step<false /*SET_DEST_BASE*/>(CT_DIM, rt_block);
+                    }
+                }
+                else
+                {
+                    for (std::uint32_t i = 0; i < KT_DIM; i++)
+                    {
+                        _llk_math_matmul_block_<false /*SET_DEST_BASE*/>(CT_DIM, rt_block, tile_group);
+                    }
                 }
                 _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
             }

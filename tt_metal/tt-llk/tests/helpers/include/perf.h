@@ -622,7 +622,8 @@ inline void _perf_unpack_to_dest_handshakes(const std::uint32_t tiles = 1)
 #endif
 
 template <PerfRunType RUN_TYPE>
-inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
+inline void _perf_unpack_matmul_mock(
+    std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1, std::uint32_t tile_group = 1)
 {
 #if defined(ARCH_WORMHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
@@ -683,11 +684,12 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
                  *   SRCA, SRCB * RT_DIM, SRCA, SRCB * RT_DIM, ...
                  */
 
+                const std::uint32_t reload_groups = reload_loop / tile_group;
                 for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter++)
                 {
                     _perf_unpack_set_valid(reuse_reg);
 
-                    for (std::uint32_t i = 0; i < reload_loop; i++)
+                    for (std::uint32_t i = 0; i < reload_groups; i++)
                     {
                         _perf_unpack_set_valid(reload_reg);
                     }
@@ -699,7 +701,8 @@ inline void _perf_unpack_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt
 }
 
 template <PerfRunType RUN_TYPE>
-inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1)
+inline void _perf_math_matmul_mock(
+    std::uint32_t loop_factor, std::uint32_t rt_dim, std::uint32_t kt_dim, std::uint32_t ct_dim, std::uint32_t num_blocks = 1, std::uint32_t tile_group = 1)
 {
 #if defined(ARCH_WORMHOLE)
     if constexpr (perf_mock_mop<RUN_TYPE>())
@@ -760,9 +763,10 @@ inline void _perf_math_matmul_mock(std::uint32_t loop_factor, std::uint32_t rt_d
                  *  SRCB * RT_DIM, SRCA, SRCB * RT_DIM, SRCA, ...
                  */
 
+                const std::uint32_t reload_groups = reload_loop / tile_group;
                 for (std::uint32_t reuse_iter = 0; reuse_iter < reuse_loop; reuse_iter++)
                 {
-                    for (std::uint32_t i = 0; i < reload_loop; i++)
+                    for (std::uint32_t i = 0; i < reload_groups; i++)
                     {
                         _perf_math_clear_valid(reload_reg);
                     }

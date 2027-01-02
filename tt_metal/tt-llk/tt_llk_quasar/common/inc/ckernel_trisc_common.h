@@ -76,6 +76,94 @@ constexpr std::uint32_t NUM_WORDS_TILE_CNT      = 8;
 constexpr bool HAS_MXFP4_2X_SRC_FORMAT = MATH_ROWS == 8;
 constexpr bool HAS_INT8_2X_SRC_FORMAT  = MATH_ROWS == 4;
 
+/**
+ * @brief Returns the streamed-operand tile group size for Quasar 8-row FPU matmul MOPs.
+ *
+ * Groups multiple small streamed tiles into a single SrcA/SrcB bank to cut dvalid handoffs and
+ * interleave MVMULs across distinct Dest rows:
+ * - Single-face 16x16 x 16x16 (both reuse_a with ct_dim >= rt_dim and symmetric rt_dim > ct_dim
+ *   when ct_dim <= 3 so Dest stride fits the 6-bit RWC field): returns 4 when the streamed dim is
+ *   divisible by 4, else 2 when divisible by 2 (valid under both LoFi and HiFi).
+ * - Tiny SrcB (face_r_dim <= MATH_ROWS, 1x2 faces) x 32x16 SrcA with reuse_a and even ct_dim: returns 2 (HiFi only).
+ * - Wide 16x32 SrcB (FACE_R_DIM, 1x2 faces) x 32x16 SrcA with reuse_a and even ct_dim: returns 2 (HiFi only).
+ * Otherwise returns 1 (ungrouped). Narrow-FPU builds (MATH_ROWS != 8) always return 1.
+ *
+ * @param ct_dim: Output columns in tiles
+ * @param rt_dim: Output rows in tiles
+ * @param src_b_shape: Input 0 (SrcB) tile shape
+ * @param src_a_shape: Input 1 (SrcA) tile shape
+ * @return 1, 2, or 4 tiles per streamed bank
+ * @note Callers with LoFi should use @ref matmul_effective_tile_group_ (which keeps grouping only for single-face 16x16).
+ */
+constexpr std::uint8_t matmul_tile_group_size_(
+    const std::uint32_t ct_dim, const std::uint32_t rt_dim, const TensorShape src_b_shape, const TensorShape src_a_shape)
+{
+    constexpr std::uint8_t TILE_GROUP_ONE  = 1;
+    constexpr std::uint8_t TILE_GROUP_TWO  = 2;
+    constexpr std::uint8_t TILE_GROUP_FOUR = 4;
+
+    if constexpr (MATH_ROWS != 8)
+    {
+        return TILE_GROUP_ONE;
+    }
+
+    const bool tiny_b = src_b_shape.face_r_dim <= MATH_ROWS && src_b_shape.num_faces_r_dim == 1 && src_b_shape.num_faces_c_dim == 2;
+    const bool full_a = src_a_shape.face_r_dim == FACE_R_DIM && src_a_shape.num_faces_r_dim == 2 && src_a_shape.num_faces_c_dim == 1;
+    const bool wide_b = src_b_shape.face_r_dim == FACE_R_DIM && src_b_shape.num_faces_r_dim == 1 && src_b_shape.num_faces_c_dim == 2;
+    const bool one_face_b = src_b_shape.face_r_dim == FACE_R_DIM && src_b_shape.total_num_faces() == 1;
+    const bool one_face_a = src_a_shape.face_r_dim == FACE_R_DIM && src_a_shape.total_num_faces() == 1;
+    if (one_face_b && one_face_a)
+    {
+        if (ct_dim >= rt_dim)
+        {
+            if (ct_dim % TILE_GROUP_FOUR == 0)
+            {
+                return TILE_GROUP_FOUR;
+            }
+            if (ct_dim % TILE_GROUP_TWO == 0)
+            {
+                return TILE_GROUP_TWO;
+            }
+        }
+        else if (ct_dim <= 3)
+        {
+            if (rt_dim % TILE_GROUP_FOUR == 0)
+            {
+                return TILE_GROUP_FOUR;
+            }
+            if (rt_dim % TILE_GROUP_TWO == 0)
+            {
+                return TILE_GROUP_TWO;
+            }
+        }
+    }
+    return ((tiny_b || wide_b) && full_a && ct_dim >= rt_dim && ct_dim % TILE_GROUP_TWO == 0) ? TILE_GROUP_TWO : TILE_GROUP_ONE;
+}
+
+/**
+ * @brief Effective matmul tile group size after applying fidelity and format exclusions.
+ *
+ * Under LoFi, only the single-face 16x16 path retains grouping (4 or 2 tiles/bank); tiny/wide
+ * 2-face-K shapes disable grouping under LoFi and enable it under HiFi2-4. 2x-format, direct-indexing,
+ * and transpose callers pass @p disable_grouping = true.
+ */
+template <MathFidelity FIDELITY>
+constexpr std::uint8_t matmul_effective_tile_group_(
+    const std::uint32_t ct_dim,
+    const std::uint32_t rt_dim,
+    const TensorShape& src_b_shape,
+    const TensorShape& src_a_shape,
+    const bool disable_grouping = false)
+{
+    if (disable_grouping)
+    {
+        return 1;
+    }
+    const std::uint8_t raw = matmul_tile_group_size_(ct_dim, rt_dim, src_b_shape, src_a_shape);
+    const bool one_face    = (src_b_shape.face_r_dim == FACE_R_DIM && src_b_shape.total_num_faces() == 1 && src_a_shape.face_r_dim == FACE_R_DIM && src_a_shape.total_num_faces() == 1);
+    return (FIDELITY == MathFidelity::LoFi && !one_face) ? 1 : raw;
+}
+
 struct tile_counter_t
 {
     std::uint32_t reserved0                    : 32;

@@ -508,6 +508,231 @@ inline void _llk_math_matmul_mop_config_(
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
+/**
+ * @brief Phase-major two-tile schedule for a 16-row SrcB face (two FPU row groups per face, one row of faces, two K faces).
+ *
+ * Per fidelity phase, eight MVMULs as (tile, K, row group): (t0,K0,g0) (t0,K0,g1) (t1,K0,g0) (t1,K0,g1)
+ * (t0,K1,g0) (t0,K1,g1) (t1,K1,g0) (t1,K1,g1). SrcA rows: t0 K0/K1 = 0/16, t1 K0/K1 = 32/48. SrcB rows: K0 = 0/8, K1 = 16/24.
+ * Dest rows: t0 = 0/8, t1 = 16/24. The same Dest rows recur four MVMULs apart instead of back to back.
+ * Seven MVMULs are replayed; the closing one comes from the MOP.
+ */
+inline void _llk_math_matmul_tile_group_setup_two_row_groups_(const MathFidelitySchedule fidelity, const std::uint8_t tile_group)
+{
+    // Next row group of the same face: SrcB and Dest move down eight rows.
+    addr_mod_t {
+        .srca = {.incr = 0, .clr = 0, .cr = 0},
+        .srcb = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+        .dest = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_0);
+
+    // Next tile (same K face): SrcB rewinds one row group (6-bit wrap), SrcA moves one tile, Dest moves down eight rows.
+    addr_mod_t {
+        .srca = {.incr = 32, .clr = 0, .cr = 0},
+        .srcb = {.incr = static_cast<std::uint8_t>(0x3F & (64 - ELTWISE_MATH_ROWS)), .clr = 0, .cr = 0},
+        .dest = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_1);
+
+    // (t1,K0,g1) -> (t0,K1,g0): SrcA rewinds via cr+16 (0 -> 16), SrcB 8 -> 16, Dest returns to the group base.
+    addr_mod_t {
+        .srca = {.incr = MAX_FACE_R_DIM, .clr = 0, .cr = 1},
+        .srcb = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 1},
+    }
+        .set(ADDR_MOD_2);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = fidelity.phase_increment, .clr = 0},
+    }
+        .set(ADDR_MOD_4);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = static_cast<std::uint16_t>(tile_group * 2 * ELTWISE_MATH_ROWS), .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_5);
+
+    load_replay_buf<24, 7>(
+        []
+        {
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_2, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+        });
+
+    constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+    constexpr std::uint32_t tile_done_mvmul  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0);
+    ckernel_template temp(1, fidelity.phase_count, TT_OP_REPLAY(24, 7, 0, 0, 0, 0), phase_done_mvmul);
+    temp.set_last_outer_loop_instr(tile_done_mvmul);
+    temp.program_bank0_sw_cntl(instrn_buffer);
+}
+
+/**
+ * @brief Phase-major four-tile schedule for 16x16 SrcB and SrcA (one face, two FPU row groups, one K face).
+ *
+ * Single-face 16x16 grouped setup for tile_group == 2 or 4 (both reuse_a and symmetric rt_dim > ct_dim).
+ * Replays (2 * tile_group - 1) MVMULs across (tile, row group) pairs; the closing MVMUL comes from the MOP.
+ */
+inline void _llk_math_matmul_tile_group_setup_one_face_(
+    const MathFidelitySchedule fidelity, const std::uint8_t tile_group, const bool reuse_a, const std::uint8_t ct_dim)
+{
+    const std::uint16_t tile_dest_stride = static_cast<std::uint16_t>((reuse_a ? 1u : ct_dim) * MAX_FACE_R_DIM);
+    // (tN,g0) -> (tN,g1): SrcB and Dest move down one row group.
+    addr_mod_t {
+        .srca = {.incr = 0, .clr = 0, .cr = 0},
+        .srcb = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+        .dest = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_0);
+
+    // (tN,g1) -> (tN+1,g0): advance the streamed source (SrcA if reuse_a, else SrcB) to the next packed tile.
+    addr_mod_t {
+        .srca = {.incr = static_cast<std::uint8_t>(reuse_a ? MAX_FACE_R_DIM : 0), .clr = 0, .cr = 0},
+        .srcb = {.incr = static_cast<std::uint8_t>(reuse_a ? (0x3F & (64 - ELTWISE_MATH_ROWS)) : ELTWISE_MATH_ROWS), .clr = 0, .cr = 0},
+        .dest = {.incr = static_cast<std::uint16_t>(tile_dest_stride - ELTWISE_MATH_ROWS), .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_1);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = fidelity.phase_increment, .clr = 0},
+    }
+        .set(ADDR_MOD_4);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = static_cast<std::uint16_t>(tile_group * tile_dest_stride), .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_5);
+
+    const std::uint32_t replay_len = static_cast<std::uint32_t>(2 * tile_group - 1);
+    if (tile_group == 4)
+    {
+        load_replay_buf<24, 7>(
+            []
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            });
+    }
+    else
+    {
+        load_replay_buf<24, 3>(
+            []
+            {
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            });
+    }
+
+    constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+    const std::uint32_t tile_done_mvmul      = TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_5, 0);
+    ckernel_template temp(1, fidelity.phase_count, TT_OP_REPLAY(24, replay_len, 0, 0, 0, 0), phase_done_mvmul);
+    temp.set_last_outer_loop_instr(tile_done_mvmul);
+    temp.program_bank0_sw_cntl(instrn_buffer);
+}
+
+/**
+ * @brief Programs the phase-major two-tile matmul schedule (see @ref matmul_tile_group_size_).
+ *
+ * SrcA holds [t0 K0, t0 K1, t1 K0, t1 K1] at rows 0/16/32/48 and SrcB holds the tiny K faces at rows 0/8.
+ * Dispatches grouped matmul setups: single-face 16x16 (tile_group 2 or 4, symmetric reuse_a / rt > ct),
+ * 16-row SrcB two-row-group (tile_group 2), or tiny SrcB (<= 8 rows, tile_group 2) replaying 3 MVMULs.
+ *
+ * @param fidelity: Resolved source-format phase schedule.
+ * @param tile_group: Streamed tiles per MOP launch (2 or 4).
+ * @param src_b_shape: Input 0 (SrcB) tile shape.
+ * @param src_a_shape: Input 1 (SrcA) tile shape.
+ * @param ct_dim: Output columns in tiles.
+ * @param rt_dim: Output rows in tiles.
+ */
+inline void _llk_math_matmul_tile_group_setup_(
+    const MathFidelitySchedule fidelity,
+    const std::uint8_t tile_group,
+    const TensorShape& src_b_shape,
+    const TensorShape& src_a_shape,
+    const std::uint8_t ct_dim,
+    const std::uint8_t rt_dim)
+{
+    const bool one_face = (src_b_shape.face_r_dim == 16 && src_b_shape.total_num_faces() == 1 && src_a_shape.face_r_dim == 16 && src_a_shape.total_num_faces() == 1);
+    if (one_face)
+    {
+        _llk_math_matmul_tile_group_setup_one_face_(fidelity, tile_group, ct_dim >= rt_dim, ct_dim);
+        return;
+    }
+    if (src_b_shape.face_r_dim > ELTWISE_MATH_ROWS)
+    {
+        _llk_math_matmul_tile_group_setup_two_row_groups_(fidelity, tile_group);
+        return;
+    }
+
+    // (t0,K0) -> (t1,K0) and (t0,K1) -> (t1,K1): next tile's face, next Dest row group.
+    addr_mod_t {
+        .srca = {.incr = 32, .clr = 0, .cr = 0},
+        .srcb = {.incr = 0, .clr = 0, .cr = 0},
+        .dest = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+    }
+        .set(ADDR_MOD_0);
+
+    // (t1,K0) -> (t0,K1): SrcA rewinds via cr+16 (0 -> 16), SrcB moves to K1, Dest returns to the group base.
+    addr_mod_t {
+        .srca = {.incr = MAX_FACE_R_DIM, .clr = 0, .cr = 1},
+        .srcb = {.incr = ELTWISE_MATH_ROWS, .clr = 0, .cr = 0},
+        .dest = {.incr = 0, .clr = 0, .cr = 1},
+    }
+        .set(ADDR_MOD_1);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = fidelity.phase_increment, .clr = 0},
+    }
+        .set(ADDR_MOD_4);
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = static_cast<std::uint16_t>(tile_group * ELTWISE_MATH_ROWS), .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_5);
+
+    load_replay_buf<24, 3>(
+        []
+        {
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+        });
+
+    constexpr std::uint32_t phase_done_mvmul = TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0);
+    constexpr std::uint32_t tile_done_mvmul  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0);
+    ckernel_template temp(1, fidelity.phase_count, TT_OP_REPLAY(24, 3, 0, 0, 0, 0), phase_done_mvmul);
+    temp.set_last_outer_loop_instr(tile_done_mvmul);
+    temp.program_bank0_sw_cntl(instrn_buffer);
+}
+
 template <std::uint32_t SRC_B, std::uint32_t SRC_A, std::uint32_t DEST, std::uint32_t NUM_ROWS = FACE_R_DIM>
 inline void _llk_math_matmul_di_emit_face_()
 {
@@ -617,6 +842,7 @@ inline void _llk_math_matmul_di_mop_config_(const MathFidelitySchedule fidelity,
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
  * @param src_b_shape: Input 0/SrcB tile shape.
  * @param src_a_shape: Input 1/SrcA tile shape.
+ * @param tile_group: Output tiles per MOP launch (see @ref matmul_tile_group_size_); pass the same value to @ref _llk_math_matmul_block_ and the unpack init.
  * @note On the unpack thread, pair with @ref _llk_unpack_matmul_init_ (T0); on the pack thread, pair with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_math_matmul_tile_ or @ref _llk_math_matmul_block_ runs the configured matmul with matching template args.
  * @note Pass the source register formats: init lowers the fidelity to the highest one they can use and skips phases they cannot use.
@@ -630,7 +856,8 @@ inline void _llk_math_matmul_init_(
     const std::uint8_t ct_dim,
     const std::uint8_t rt_dim,
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
-    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
+    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE,
+    const std::uint8_t tile_group = 1)
 {
     const auto fidelity = math_fidelity_schedule<MATH_FIDELITY_TYPE>(src_a_format, src_b_format);
     if constexpr (ENABLE_DIRECT_INDEXING || ENABLE_2X_FORMAT)
@@ -643,6 +870,7 @@ inline void _llk_math_matmul_init_(
 
     if constexpr (ENABLE_DIRECT_INDEXING)
     {
+        LLK_ASSERT(tile_group == 1, "direct-indexing matmul does not support tile_group > 1");
         _llk_math_matmul_di_addrmod_(fidelity, ct_dim, rt_dim);
         _llk_math_matmul_di_mop_config_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim);
         _set_tile_shape_idx_gpr_(NUM_FACES * MAX_FACE_R_DIM);
@@ -650,8 +878,18 @@ inline void _llk_math_matmul_init_(
     else
     {
         const _llk_math_matmul_execution_geometry_t geometry = _llk_math_matmul_execution_geometry_(ct_dim, rt_dim, src_b_shape, src_a_shape);
-        _llk_math_matmul_addrmod_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
-        _llk_math_matmul_mop_config_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
+        if (tile_group > 1)
+        {
+            LLK_ASSERT(
+                tile_group == matmul_tile_group_size_(ct_dim, rt_dim, src_b_shape, src_a_shape) && !ENABLE_2X_FORMAT,
+                "unsupported matmul tile group");
+            _llk_math_matmul_tile_group_setup_(fidelity, tile_group, src_b_shape, src_a_shape, ct_dim, rt_dim);
+        }
+        else
+        {
+            _llk_math_matmul_addrmod_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
+            _llk_math_matmul_mop_config_<ENABLE_2X_FORMAT>(fidelity, ct_dim, rt_dim, geometry);
+        }
         _set_tile_shape_idx_gpr_(geometry.dst_rows_per_tile);
     }
 
@@ -704,12 +942,13 @@ inline void _llk_math_matmul_set_dest_base_()
  * uses the Dest base last written.
  * @param ct_dim: Number of tiles in the column dimension for a matrix multiply
  * @param rt_dim: Number of tiles in the row dimension for a matrix multiply
+ * @param tile_group: Streamed tiles per bank (1, 2, or 4); must match math and unpack init
  * @note Call @ref _llk_math_matmul_init_ with matching template args before this function.
  * @note With SET_DEST_BASE = false, call @ref _llk_math_matmul_set_dest_base_ once per output block, then run
  * the kt_dim steps back to back with no other Dest-writing op in between.
  */
 template <bool SET_DEST_BASE = true>
-inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
+inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim, const std::uint8_t tile_group = 1)
 {
     // Tile index zero has the same address for every destination shape. A caller that loops over
     // kt_dim may pass SET_DEST_BASE = false after programming the base once per output block
@@ -727,7 +966,12 @@ inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
 
     // The reused operand is cleared once per reuse row. Peel the last tile of each row so the
     // steady-state loop is just the MOP launch (no per-tile compare/branch between MOPs).
-    const std::uint32_t rut_body = rut_dim - 1;
+    // tile_group is 1, 2 or 4: shift instead of a software divide (RV32 has no hardware divider).
+    LLK_ASSERT(
+        tile_group == 1 || ((tile_group == 2 || tile_group == 4) && rut_dim >= tile_group && (rut_dim & (tile_group - 1)) == 0),
+        "matmul block tile_group must be 1, or 2/4 dividing the streamed dimension");
+    const std::uint32_t rut_groups = (tile_group == 1) ? rut_dim : ((tile_group == 2) ? (rut_dim >> 1) : (rut_dim >> 2));
+    const std::uint32_t rut_body   = rut_groups - 1;
     for (std::uint32_t t = 0; t < t_dim; t++)
     {
         for (std::uint32_t rut = 0; rut < rut_body; rut++)

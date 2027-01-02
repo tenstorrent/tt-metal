@@ -111,20 +111,31 @@ inline std::uint32_t _llk_unpack_matmul_src_tile_scale_(const TensorShape tensor
  * @param buf_desc_id: Buffer descriptor ID in the unpacker BFD table.
  * @param tensor_shape: Shape of the operand tile.
  * @param advance_to_next_tile: Advances the source counter past the final hardware tile.
+ * @param tiles_per_group: Number of streamed tiles packed into one Src bank (1, 2, or 4).
+ * @param src_tile_stride: L1 tile stride between consecutive grouped tiles.
  * @return Number of instructions recorded.
  */
 template <std::uint32_t UNP_SEL, bool TRANSPOSE_EN = false>
 inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
-    const std::uint32_t replay_start, const std::uint32_t buf_desc_id, const TensorShape tensor_shape, const bool advance_to_next_tile)
+    const std::uint32_t replay_start,
+    const std::uint32_t buf_desc_id,
+    const TensorShape tensor_shape,
+    const bool advance_to_next_tile,
+    const std::uint32_t tiles_per_group = 1,
+    const std::uint32_t src_tile_stride = 1)
 {
     static_assert(UNP_SEL == p_unpacr::UNP_A || UNP_SEL == p_unpacr::UNP_B, "Matmul operands must unpack to SrcA or SrcB");
     static_assert(!TRANSPOSE_EN || UNP_SEL == p_unpacr::UNP_A, "Only SrcA can be transposed");
 
-    const std::uint32_t num_hw_tiles    = _llk_unpack_matmul_src_tile_scale_(tensor_shape);
+    const std::uint32_t hw_per_tile     = _llk_unpack_matmul_src_tile_scale_(tensor_shape);
+    const std::uint32_t num_hw_tiles    = hw_per_tile * tiles_per_group;
     const bool needs_src_clear          = tensor_shape.face_r_dim < MAX_FPU_ROWS;
     const std::uint32_t dst_face_stride = tensor_shape.face_r_dim <= MAX_FPU_ROWS ? (MAX_FPU_ROWS / tensor_shape.face_r_dim) : 1;
+    const bool emit_stride_inc          = (!TRANSPOSE_EN && src_tile_stride > 1 && hw_per_tile == 1);
 
-    const std::uint32_t replay_len = TRANSPOSE_EN ? 1 + NUM_FACES + advance_to_next_tile : 1 + needs_src_clear + num_hw_tiles;
+    const std::uint32_t replay_len = TRANSPOSE_EN
+                                         ? 1 + NUM_FACES + advance_to_next_tile
+                                         : 1 + needs_src_clear + num_hw_tiles + (emit_stride_inc ? tiles_per_group : 0u);
 
     load_replay_buf(
         replay_start,
@@ -132,7 +143,7 @@ inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
         false /*exec_while_loading*/,
         0 /*set_mutex*/,
         0 /*last*/,
-        [buf_desc_id, num_hw_tiles, needs_src_clear, dst_face_stride, advance_to_next_tile]
+        [buf_desc_id, num_hw_tiles, needs_src_clear, dst_face_stride, advance_to_next_tile, emit_stride_inc, src_tile_stride]
         {
             TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, 0);
 
@@ -173,6 +184,10 @@ inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
                     {
                         TT_UNPACR1_TILE_INC(dst_tile_inc, src_tile_inc, buf_desc_id, set_dvalid);
                     }
+                    if (emit_stride_inc)
+                    {
+                        TT_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, UNP_SEL, src_tile_stride - 1);
+                    }
                 }
             }
         });
@@ -192,6 +207,7 @@ inline std::uint32_t _llk_unpack_matmul_load_tile_replay_(
  * @param kt_dim: Number of tiles along the contraction dimension.
  * @param src_b_shape: Input 0/SrcB tile shape.
  * @param src_a_shape: Input 1/SrcA tile shape.
+ * @param tile_group: Streamed tiles packed per Src bank (1, 2, or 4).
  */
 template <bool TRANSPOSE_EN = false>
 inline void _llk_unpack_matmul_variable_tile_mop_config_(
@@ -201,18 +217,23 @@ inline void _llk_unpack_matmul_variable_tile_mop_config_(
     const std::uint8_t rt_dim,
     const std::uint32_t kt_dim,
     const TensorShape src_b_shape,
-    const TensorShape src_a_shape)
+    const TensorShape src_a_shape,
+    const std::uint32_t tile_group = 1)
 {
     const bool reuse_a = ct_dim >= rt_dim;
+    LLK_ASSERT(
+        tile_group == 1 || (reuse_a ? (ct_dim % tile_group == 0) : (rt_dim % tile_group == 0)),
+        "matmul tile grouping requires the streamed dimension to be divisible by tile_group");
     const std::uint32_t reuse_replay_len =
         reuse_a ? _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false /* TRANSPOSE_EN */>(0, buf_desc_id_0, src_b_shape, false)
                 : _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_A, TRANSPOSE_EN>(0, buf_desc_id_1, src_a_shape, false);
     const std::uint32_t stream_replay_len =
-        reuse_a ? _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_A, TRANSPOSE_EN>(reuse_replay_len, buf_desc_id_1, src_a_shape, true)
-                : _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false /* TRANSPOSE_EN */>(reuse_replay_len, buf_desc_id_0, src_b_shape, true);
+        reuse_a ? _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_A, TRANSPOSE_EN>(reuse_replay_len, buf_desc_id_1, src_a_shape, true, tile_group)
+                : _llk_unpack_matmul_load_tile_replay_<p_unpacr::UNP_B, false /* TRANSPOSE_EN */>(
+                      reuse_replay_len, buf_desc_id_0, src_b_shape, true, tile_group, tile_group > 1 ? kt_dim : 1u);
     const std::uint32_t stream_replay = TT_OP_REPLAY(reuse_replay_len, stream_replay_len, 0, 0, 0, 0);
 
-    if (!reuse_a && kt_dim > 1)
+    if (!reuse_a && tile_group == 1 && kt_dim > 1)
     {
         const std::uint32_t stream_tile_inc   = _llk_unpack_matmul_src_tile_scale_(src_b_shape) * (kt_dim - 1);
         const std::uint32_t stream_inc_instrn = TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, stream_tile_inc);
@@ -222,7 +243,7 @@ inline void _llk_unpack_matmul_variable_tile_mop_config_(
     }
     else
     {
-        ckernel_template temp(1, reuse_a ? ct_dim : rt_dim, stream_replay);
+        ckernel_template temp(1, reuse_a ? ct_dim / tile_group : rt_dim / tile_group, stream_replay);
         temp.set_start_op(TT_OP_REPLAY(0, reuse_replay_len, 0, 0, 0, 0));
         temp.program_bank0_sw_cntl(instrn_buffer);
     }
@@ -247,6 +268,7 @@ inline void _llk_unpack_matmul_variable_tile_mop_config_(
  * @param kt_dim: Number of tiles in the common dimension between input0 and input1 of the matrix multiply.
  * @param src_b_shape: Input 0/SrcB tile shape. Default is a full 32x32 tile.
  * @param src_a_shape: Input 1/SrcA tile shape. Default is a full 32x32 tile.
+ * @param tile_group: Streamed tiles (SrcA when reuse_a, else SrcB) unpacked into one source bank per MOP launch (see @ref matmul_tile_group_size_). Must match the math init.
  * @note On the math thread, pair with @ref _llk_math_matmul_init_ (T1); on the pack thread, pair with @ref _llk_pack_init_ (T2).
  * @note @ref _llk_unpack_matmul_ is the matching execute call on this thread.
  */
@@ -258,13 +280,17 @@ inline void _llk_unpack_matmul_init_(
     const std::uint8_t rt_dim,
     const std::uint32_t kt_dim,
     const TensorShape src_b_shape = DEFAULT_TENSOR_SHAPE,
-    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE)
+    const TensorShape src_a_shape = DEFAULT_TENSOR_SHAPE,
+    const std::uint32_t tile_group = 1)
 {
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_NO_WRITE_RMW, 0);
     cfg_rmw(THCON_UNPACKER0_REG1_UNPACK_STRIDE_ROW_MASK1_RMW, 0);
     LLK_ASSERT(!TRANSPOSE_EN || src_a_shape.total_num_faces() == NUM_FACES, "matmul SrcA transpose requires a full four-face SrcA operand");
     LLK_ASSERT(validate_matmul_tensor_shapes_(src_b_shape, src_a_shape), "unsupported SrcB/SrcA TensorShape pair for matmul");
+    LLK_ASSERT(
+        tile_group == 1 || (!TRANSPOSE_EN && tile_group == ckernel::trisc::matmul_tile_group_size_(ct_dim, rt_dim, src_b_shape, src_a_shape)),
+        "unsupported matmul unpack tile_group");
 
     cfg_rmw(THCON_UNPACKER0_REG0_TRANSPOSE_RMW, TRANSPOSE_EN);
     cfg_rmw(THCON_UNPACKER1_REG0_TRANSPOSE_RMW, 0);
@@ -280,7 +306,7 @@ inline void _llk_unpack_matmul_init_(
     }
     else
     {
-        _llk_unpack_matmul_variable_tile_mop_config_<TRANSPOSE_EN>(buf_desc_id_0, buf_desc_id_1, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape);
+        _llk_unpack_matmul_variable_tile_mop_config_<TRANSPOSE_EN>(buf_desc_id_0, buf_desc_id_1, ct_dim, rt_dim, kt_dim, src_b_shape, src_a_shape, tile_group);
     }
 }
 
