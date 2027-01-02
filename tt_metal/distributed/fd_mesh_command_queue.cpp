@@ -11,6 +11,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
+#include "multihost/run_and_agree.hpp"
 #include <tt-metalium/mesh/allocator.hpp>
 #include <algorithm>
 #include <array>
@@ -1057,15 +1058,13 @@ void FDMeshCommandQueue::finish(ttsl::Span<const SubDeviceId> sub_device_ids) {
     ZoneScopedN("FDMeshCommandQueue::finish");
     ReleasedWorkloads released;
     auto lock = lock_api_function_();
-    this->finish_nolock(sub_device_ids);
+    // Across all active hosts of the mesh: a device failure on one throws on all.
+    multihost::run_and_agree(*active_distributed_context_, [&] {
+        this->finish_nolock(sub_device_ids);
 
-    {
         TTZoneScopedDN(RT_PROFILER, "RealtimeProfilerSyncCheck");
         mesh_device_->impl().trigger_realtime_profiler_sync_check();
-    }
-
-    // Barrier across all active hosts of the mesh
-    active_distributed_context_->barrier();
+    });
 
     this->release_held_workloads_nolock(released, buffer_dispatch::select_sub_device_ids(mesh_device_, sub_device_ids));
 }

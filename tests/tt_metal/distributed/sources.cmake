@@ -27,6 +27,7 @@ set(DISTRIBUTED_UNIT_TEST_SOURCES
     test_mesh_trace.cpp
     test_thread_pool.cpp
     test_dispatch_context.cpp
+    test_run_and_agree.cpp
     test_single_host_context.cpp
     utils.cpp
 )

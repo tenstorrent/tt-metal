@@ -64,6 +64,7 @@
 #include <internal/service/service_core_manager.hpp>
 #include "impl/dispatch/kernel_config/tensor_prefetcher.hpp"
 #include "distributed/sd_mesh_command_queue.hpp"
+#include "distributed/multihost/run_and_agree.hpp"
 #include "tools/profiler/tt_metal_tracy.hpp"
 #include "common/env_lib.hpp"
 
@@ -1524,23 +1525,28 @@ void MeshDeviceImpl::drain_held_workloads_nolock(ReleasedWorkloads& released) {
     // Neither caller has waited for these workloads: switching sub-device managers drains only the stall group, and
     // not at all on the last command queue, and quiesce's wait_for_completion does nothing in slow dispatch.
     // Wait locally only on queues that actually hold workloads so unused queues stay idle (in_use_ stays false).
-    bool any_held = false;
-    for (auto& command_queue : mesh_command_queues_) {
-        if (command_queue->has_held_workloads_nolock()) {
-            command_queue->wait_for_held_workloads_nolock();
-            any_held = true;
+    const auto wait_locally = [this] {
+        for (auto& command_queue : mesh_command_queues_) {
+            if (command_queue->has_held_workloads_nolock()) {
+                command_queue->wait_for_held_workloads_nolock();
+            }
         }
-    }
+    };
+    const bool any_held = std::ranges::any_of(
+        mesh_command_queues_, [](const auto& command_queue) { return command_queue->has_held_workloads_nolock(); });
     // Skip the cross-host barrier when no workloads are held: active ranks hold and reclaim uncached workloads in
     // lockstep, so checking `any_held` avoids paying an MPI barrier on every sub-device manager switch on the normal
     // cached path.
     if (!any_held) {
         return;
     }
-    // On a mesh that spans active hosts, barrier after local waits so every active host frees lockstep allocations
-    // together once all ranks' devices have finished the held workloads.
+    // On a mesh that spans active hosts, meet them after the local waits so every active host frees lockstep
+    // allocations together once all ranks' devices have finished the held workloads. A device failure on one throws on
+    // all.
     if (!local_devices_.empty() && active_distributed_context_ != nullptr && *active_distributed_context_->size() > 1) {
-        active_distributed_context_->barrier();
+        multihost::run_and_agree(*active_distributed_context_, wait_locally);
+    } else {
+        wait_locally();
     }
     for (auto& command_queue : mesh_command_queues_) {
         command_queue->take_held_workloads_nolock(released);
