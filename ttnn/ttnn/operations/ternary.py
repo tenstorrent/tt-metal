@@ -81,8 +81,10 @@ def _golden_function_where(predicate, true_value, false_value, *args, **kwargs):
             if torch.is_tensor(false_value)
             else predicate.dtype
         )
-        true_value = true_value.to(torch.int64) if torch.is_tensor(true_value) else true_value
-        false_value = false_value.to(torch.int64) if torch.is_tensor(false_value) else false_value
+        if torch.is_tensor(true_value) and integer_golden.is_unsigned_dtype(true_value.dtype):
+            true_value = true_value.to(torch.int64)
+        if torch.is_tensor(false_value) and integer_golden.is_unsigned_dtype(false_value.dtype):
+            false_value = false_value.to(torch.int64)
         result = torch.where(condition, true_value, false_value)
         return result.to(output_dtype)
     else:
