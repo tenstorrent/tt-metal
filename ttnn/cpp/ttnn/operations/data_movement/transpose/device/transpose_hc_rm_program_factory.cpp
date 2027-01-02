@@ -138,8 +138,12 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
                                                                                 : num_sticks_per_core_group_2;
 
     const auto* src0_buffer = &input_tensor.mesh_buffer();
-    uint32_t aligned_page = std::max(src0_buffer->aligned_page_size(), dst_buffer->aligned_page_size());
-    auto stick_size = std::max(W * input_tensor.element_size(), aligned_page);
+    // Each kernel moves a row with its own tensor's aligned page (the whole row when it spans several shard pages).
+    // The DFB slot holds the larger of the two.
+    const uint32_t row_bytes = W * input_tensor.element_size();
+    const uint32_t read_size = std::max<uint32_t>(row_bytes, src0_buffer->aligned_page_size());
+    const uint32_t write_size = std::max<uint32_t>(row_bytes, dst_buffer->aligned_page_size());
+    const uint32_t stick_size = std::max(read_size, write_size);
 
     ProgramSpec spec{.name = "transpose_hc_rm"};
 
@@ -153,9 +157,8 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = INPUT, .spec = input_tensor.tensor_spec()});
     spec.tensor_parameters.push_back(TensorParameter{.unique_id = OUTPUT, .spec = output_tensor.tensor_spec()});
 
-    // The legacy factory also emitted `N` and an `aligned_page_size` on each kernel. Neither kernel
-    // ever read them (each one's TensorAccessorArgs boundary sat past those slots), so they carried
-    // no behavior and are not re-emitted here.
+    // The legacy factory also emitted `N` on the reader, which never used it, so it is not re-emitted here. Each
+    // kernel gets its own tensor's transfer size (read_size_bytes, write_size_bytes) besides the DFB slot size.
     spec.kernels.push_back(KernelSpec{
         .unique_id = READER,
         .source = "ttnn/cpp/ttnn/operations/data_movement/transpose/device/kernels/dataflow/"
@@ -166,7 +169,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
             .endpoint_type = DFBEndpointType::PRODUCER,
         }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "src"}},
-        .compile_time_args = {{"H", H}, {"C", C}, {"W_size_bytes", stick_size}},
+        .compile_time_args = {{"H", H}, {"C", C}, {"W_size_bytes", stick_size}, {"read_size_bytes", read_size}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"num_sticks_per_core_read", "num_read_per_barrier", "start_id", "curr_c", "curr_h", "curr_n"}},
@@ -183,7 +186,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
             .endpoint_type = DFBEndpointType::CONSUMER,
         }},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
-        .compile_time_args = {{"W_size_bytes", stick_size}},
+        .compile_time_args = {{"W_size_bytes", stick_size}, {"write_size_bytes", write_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_sticks_per_core_read", "num_read_per_barrier", "start_id"}},
         .hw_config = create_writer_datamovement_config(),
     });

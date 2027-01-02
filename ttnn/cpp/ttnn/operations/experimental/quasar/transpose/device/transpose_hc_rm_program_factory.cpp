@@ -70,8 +70,12 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
     const uint32_t num_sticks = num_sticks_per_core_group_1 > num_sticks_per_core_group_2 ? num_sticks_per_core_group_1
                                                                                           : num_sticks_per_core_group_2;
 
-    const uint32_t aligned_page = std::max(src0_buffer->aligned_page_size(), dst_buffer->aligned_page_size());
-    const uint32_t stick_size = std::max(W * input_tensor.element_size(), aligned_page);
+    // Each kernel moves a row with its own tensor's aligned page (the whole row when it spans several shard pages).
+    // The DFB slot holds the larger of the two.
+    const uint32_t row_bytes = W * input_tensor.element_size();
+    const uint32_t read_size = std::max<uint32_t>(row_bytes, src0_buffer->aligned_page_size());
+    const uint32_t write_size = std::max<uint32_t>(row_bytes, dst_buffer->aligned_page_size());
+    const uint32_t stick_size = std::max(read_size, write_size);
 
     // ------------------------------------------------------------------------
     // DataflowBufferSpec (legacy CB c_0, normal/non-borrowed).
@@ -99,8 +103,8 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
     };
 
     // ------------------------------------------------------------------------
-    // Reader: streams transposed sticks into cb_in0 (c_0). W_size_bytes == stick_size.
-    // (The legacy unused aligned_page_size CTA slot is dropped under named args.)
+    // Reader: streams transposed sticks into cb_in0 (c_0). W_size_bytes == stick_size; each stick is read with
+    // read_size_bytes, the input's own transfer size.
     // ------------------------------------------------------------------------
     KernelSpec reader_spec{
         .unique_id = READER_KERNEL,
@@ -108,7 +112,8 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = CB_IN0, .accessor_name = "cb_in0", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT_TENSOR, .accessor_name = "src"}},
-        .compile_time_args = {{"N", N}, {"H", H}, {"C", C}, {"W_size_bytes", stick_size}},
+        .compile_time_args =
+            {{"N", N}, {"H", H}, {"C", C}, {"W_size_bytes", stick_size}, {"read_size_bytes", read_size}},
         .runtime_arg_schema =
             {.runtime_arg_names =
                  {"num_sticks_per_core_read", "num_read_per_barrier", "start_id", "curr_c", "curr_h", "curr_n"}},
@@ -124,7 +129,7 @@ ttnn::device_operation::ProgramArtifacts TransposeHCRMProgramFactory::create_pro
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = CB_IN0, .accessor_name = "cb_out0", .endpoint_type = DFBEndpointType::CONSUMER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT_TENSOR, .accessor_name = "dst"}},
-        .compile_time_args = {{"W_size_bytes", stick_size}},
+        .compile_time_args = {{"W_size_bytes", stick_size}, {"write_size_bytes", write_size}},
         .runtime_arg_schema = {.runtime_arg_names = {"num_sticks_per_core_read", "num_read_per_barrier", "start_id"}},
         .hw_config = ttnn::create_writer_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };

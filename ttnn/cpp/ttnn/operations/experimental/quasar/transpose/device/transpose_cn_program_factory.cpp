@@ -5,8 +5,11 @@
 #include "transpose_utils.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
 
+#include <algorithm>
+
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -86,10 +89,14 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
     spec.name = "transpose_cn";
 
     // Single DFB shared by the reader (producer) and writer (consumer): the legacy
-    // c_0 CB. entry_size = stick_size (one page), num_entries = 2 (double buffer).
+    // c_0 CB, num_entries = 2 (double buffer).
+    // A row-major slot is filled from the input and drained to the output, so each slot starts on both buffers'
+    // alignment: a NoC transfer needs its source and destination at the same offset within that alignment.
+    const uint32_t entry_size =
+        row_major ? tt::round_up(stick_size, std::max(src0_buffer->alignment(), dst_buffer->alignment())) : stick_size;
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = CN_CB,
-        .entry_size = stick_size,
+        .entry_size = entry_size,
         .num_entries = num_input_pages,
         .data_format_metadata = cb_data_format,
     });

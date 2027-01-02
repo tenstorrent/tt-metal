@@ -4,11 +4,14 @@
 #include "transpose_cn_program_factory.hpp"
 #include "transpose_utils.hpp"
 
+#include <algorithm>
+
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 
 using namespace tt::constants;
@@ -63,9 +66,14 @@ ttnn::device_operation::ProgramArtifacts TransposeCNProgramFactory::create_progr
 
     ProgramSpec spec{.name = "transpose_cn"};
 
+    // A row-major slot is filled from the input and drained to the output, so each slot starts on both buffers'
+    // alignment: a NoC transfer needs its source and destination at the same offset within that alignment.
+    const uint32_t entry_size =
+        row_major ? tt::round_up(stick_size, std::max(src0_buffer->alignment(), dst_buffer->alignment())) : stick_size;
+
     spec.dataflow_buffers.push_back(DataflowBufferSpec{
         .unique_id = IN0,
-        .entry_size = stick_size,
+        .entry_size = entry_size,
         .num_entries = num_input_pages,
         .data_format_metadata = dfb_data_format,
     });

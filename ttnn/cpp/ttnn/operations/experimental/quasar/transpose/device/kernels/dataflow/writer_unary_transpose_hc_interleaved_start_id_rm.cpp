@@ -16,6 +16,7 @@ void kernel_main() {
     uint32_t start_id = get_arg(args::start_id);
 
     constexpr uint32_t W_size_bytes = get_arg(args::W_size_bytes);
+    constexpr uint32_t write_size_bytes = get_arg(args::write_size_bytes);
 
     const uint32_t stick_size_bytes = W_size_bytes;
 
@@ -33,7 +34,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < num_read_per_barrier; ++i) {
             // Restored native sharded multi-page split (see common.hpp helper).
             tt::data_movement::common::noc_async_write_sharded(
-                noc, cb_read_ptr + l1_read_offset, s, i_stick, 0, stick_size_bytes);
+                noc, cb_read_ptr + l1_read_offset, s, i_stick, 0, write_size_bytes);
             l1_read_offset += stick_size_bytes;
             i_stick += 1;
         }
