@@ -21,10 +21,14 @@ on:
 
 jobs:
   auto-retry:
-    runs-on: ubuntu-slim
+    # Only runs of this repository: a run from a fork pull request is never re-run.
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.head_repository.full_name == github.repository }}
+    # The short-lived token step does not work on ubuntu-slim.
+    runs-on: ubuntu-latest
     permissions:
       contents: read
-      actions: write # read the failed run and re-run its failed jobs
+      actions: read # read the failed run; the re-run uses the short-lived token below
+      id-token: write # sign-in for the short-lived token of the re-run step
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
         timeout-minutes: 20
@@ -76,10 +80,21 @@ jobs:
           fi
 
           echo "should-continue=$should_continue" >> "$GITHUB_OUTPUT"
+      # GitHub no longer lets github.token start runs in this repository. The re-run gets a
+      # short-lived token with actions write on tt-metal (it can also start, cancel and delete
+      # other runs). Only the step "Re-run failed jobs" uses it; it is revoked right after.
+      - name: Get the retry-post-commit-actions token
+        id: retry_post_commit_actions_token
+        if: ${{ steps.determine-should-continue.outputs.should-continue == 'true' }}
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: retry-post-commit
+          github-token: retry-post-commit-actions
       - name: Re-run failed jobs
         if: ${{ steps.determine-should-continue.outputs.should-continue == 'true' }}
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.retry_post_commit_actions_token.outputs.token }}
         run: |
           echo "Re-running jobs here"
           # gh api /repos/tenstorrent/tt-metal/actions/runs/${{ steps.get-run-id-and-attempt.outputs.run-id }}/timing
@@ -87,3 +102,13 @@ jobs:
             -H "Accept: application/vnd.github+json" \
             -H "X-GitHub-Api-Version: 2022-11-28" \
             /repos/tenstorrent/tt-metal/actions/runs/${{ steps.get-run-id-and-attempt.outputs.run-id }}/rerun-failed-jobs
+      - name: Revoke the retry-post-commit-actions token
+        if: always() && steps.retry_post_commit_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.retry_post_commit_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."

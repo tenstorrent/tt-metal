@@ -38,11 +38,12 @@ on:
     # dev testing and builds for beginning of work week
     - cron: "0 0 * * *"
 
+# No id-token: write here. A job that signs in with OIDC names it at job level, so that
+# no other job of this file can get the short-lived tokens of the release dispatch.
 permissions:
   contents: write
   packages: write
   actions: write
-  id-token: write
   checks: read
 
 # =============================================================================
@@ -94,14 +95,23 @@ jobs:
           fetch-depth: 0
       - name: Set default release-type for cron job
         id: set-release-type
+        env:
+          # Free text from the dispatch form: read through env and checked before it goes to GITHUB_ENV.
+          INPUT_RELEASE_TYPE: ${{ inputs.release-type }}
         run: |
           if [[ "${{ github.event_name }}" == "schedule" ]]; then
             echo "Cron job detected, setting default release-type to 'dev'"
             echo "RELEASE_TYPE=dev" >> "$GITHUB_ENV"
             echo "Using release-type: dev"
           else
-            echo "RELEASE_TYPE=${{ inputs.release-type }}" >> "$GITHUB_ENV"
-            echo "Using release-type: ${{ inputs.release-type }}"
+            case "$INPUT_RELEASE_TYPE" in
+              dev|rc|prod) ;;
+              *)
+                echo "Invalid release-type. Must be one of 'dev', 'rc', or 'prod'."
+                exit 1 ;;
+            esac
+            echo "RELEASE_TYPE=${INPUT_RELEASE_TYPE}" >> "$GITHUB_ENV"
+            echo "Using release-type: ${INPUT_RELEASE_TYPE}"
           fi
       - name: Get is-release-candidate and tag-type
         id: get-is-release-candidate-and-tag-type
@@ -149,6 +159,13 @@ jobs:
 
   create-tag:
     needs: release-precheck
+    # The called workflow signs in with OIDC for its tag token. The rest is the workflow-level set.
+    permissions:
+      contents: write
+      packages: write
+      actions: write
+      id-token: write
+      checks: read
     uses: tenstorrent/tt-metal/.github/workflows/release-verify-or-create-tag.yaml@main
     secrets: inherit
     with:
@@ -162,6 +179,13 @@ jobs:
 
   build-test-publish:
     needs: [create-tag, release-precheck]
+    # The called workflow asks for id-token: write (exabox jobs, AWS OIDC). The rest is the workflow-level set.
+    permissions:
+      contents: write
+      packages: write
+      actions: write
+      id-token: write
+      checks: read
     uses: ./.github/workflows/release-build-test-publish.yaml
     secrets: inherit
     strategy:
@@ -667,6 +691,12 @@ jobs:
     runs-on: ubuntu-latest
     #Only run on schedule or main branch pushes
     if: ${{ github.event_name == 'schedule' || github.ref == 'refs/heads/main' }}
+    # Only this job names the environment, so only it can get the RC dispatch token.
+    # Deployment branch rule of the environment: main only.
+    environment: release-rc-dispatch
+    permissions:
+      contents: read # check out stable and its tags
+      id-token: write # sign-in for the short-lived token of the RC dispatch
     steps:
       - name: Checkout stable branch
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -732,8 +762,11 @@ jobs:
           echo "latest-release-version=$latestReleaseVersion" >> "$GITHUB_OUTPUT"
       - name: Check for new commits since latest release
         id: check-new-commits
+        env:
+          # A release tag name. Through env, never into the shell text.
+          LATEST_RELEASE_VERSION: ${{ steps.get-latest-release.outputs.latest-release-version }}
         run: |
-          latestReleaseVersion="${{ steps.get-latest-release.outputs.latest-release-version }}"
+          latestReleaseVersion="$LATEST_RELEASE_VERSION"
           echo "Latest release version: $latestReleaseVersion"
 
           # Get the commit hash of the latest release tag
@@ -763,23 +796,42 @@ jobs:
             echo "No new commits found since latest release"
             echo "has-new-commits=false" >> "$GITHUB_OUTPUT"
           fi
+      # GitHub no longer lets github.token start runs in this repository. The dispatch gets a
+      # short-lived token with actions write on tt-metal (it can also start, cancel and delete
+      # other runs). It works only in the scheduled run on main. Only the step "Trigger RC
+      # release workflow" uses it; it is revoked right after.
+      - name: Get the release-rc-dispatch-actions token
+        id: release_rc_dispatch_actions_token
+        if: ${{ steps.check-new-commits.outputs.has-new-commits == 'true' }}
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: release-rc-dispatch
+          github-token: release-rc-dispatch-actions
       - name: Trigger RC release workflow
         #This is only run if there are new commits on stable
         if: ${{ steps.check-new-commits.outputs.has-new-commits == 'true' }}
-        uses: benc-uk/workflow-dispatch@v1
-        with:
-          workflow: package-and-release.yaml
-          # github.token is enough: this workflow grants actions: write, and
-          # workflow_dispatch is one of the two events the built-in token may raise.
-          token: ${{ github.token }}
-          ref: stable
-          inputs: |
-            {
-              "release-type": "rc",
-              "dry-run": "${{ inputs.dry-run || 'false' }}",
-              "tests-yaml-gist-url": "${{ inputs.tests-yaml-gist-url || '' }}",
-              "ops-test-categories": "${{ inputs.ops-test-categories || '' }}"
-            }
+        env:
+          GH_TOKEN: ${{ steps.release_rc_dispatch_actions_token.outputs.token }}
+          DRY_RUN: ${{ inputs.dry-run || 'false' }}
+          TESTS_YAML_GIST_URL: ${{ inputs.tests-yaml-gist-url || '' }}
+          OPS_TEST_CATEGORIES: ${{ inputs.ops-test-categories || '' }}
+        run: |
+          gh workflow run package-and-release.yaml --repo "$GITHUB_REPOSITORY" --ref stable \
+            -f release-type=rc \
+            -f dry-run="$DRY_RUN" \
+            -f tests-yaml-gist-url="$TESTS_YAML_GIST_URL" \
+            -f ops-test-categories="$OPS_TEST_CATEGORIES"
+      - name: Revoke the release-rc-dispatch-actions token
+        if: always() && steps.release_rc_dispatch_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.release_rc_dispatch_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."
       - name: Log no action needed
         if: ${{ steps.check-new-commits.outputs.has-new-commits == 'false' }}
         run: |
@@ -787,7 +839,8 @@ jobs:
 
   trigger-prod-after-rc-success:
     needs: [build-test-publish, release-precheck, create-tag, blaze-merge-gate]
-    runs-on: ubuntu-slim
+    # The short-lived token step does not work on ubuntu-slim.
+    runs-on: ubuntu-latest
     if: >-
       ${{ !cancelled()
           && needs.release-precheck.outputs.tag-type == 'rc'
@@ -795,24 +848,50 @@ jobs:
           && needs.build-test-publish.result == 'success'
           && needs.create-tag.result == 'success'
           && (needs.blaze-merge-gate.result == 'success' || (github.ref != 'refs/heads/main' && needs.blaze-merge-gate.result == 'skipped')) }}
+    # Only this job names the environment, so only it can get the prod dispatch token.
+    # Deployment branch rule of the environment: stable only.
+    environment: release-prod-dispatch
+    permissions:
+      id-token: write # sign-in for the short-lived token of the prod dispatch
     steps:
       - name: Wait for RC workflow completion
+        env:
+          VERSION: ${{ needs.create-tag.outputs.version }}
         run: |
           echo "RC build-test-publish completed successfully"
-          echo "RC was built on tag: ${{ needs.create-tag.outputs.version }}"
+          echo "RC was built on tag: ${VERSION}"
           echo "Preparing to trigger prod release workflow on the same commit"
-      - name: Trigger prod release workflow on same commit
-        uses: benc-uk/workflow-dispatch@v1
+      # GitHub no longer lets github.token start runs in this repository. The dispatch gets a
+      # short-lived token with actions write on tt-metal (it can also start, cancel and delete
+      # other runs). It works only in a manually started run on stable (the RC run). Only the
+      # step "Trigger prod release workflow on same commit" uses it; it is revoked right after.
+      - name: Get the release-prod-dispatch-actions token
+        id: release_prod_dispatch_actions_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
         with:
-          workflow: package-and-release.yaml
-          # github.token is enough: this workflow grants actions: write, and
-          # workflow_dispatch is one of the two events the built-in token may raise.
-          token: ${{ github.token }}
-          ref: ${{ needs.create-tag.outputs.version }}
-          inputs: |
-            {
-              "release-type": "prod",
-              "dry-run": "${{ inputs.dry-run || 'false' }}",
-              "tests-yaml-gist-url": "${{ inputs.tests-yaml-gist-url || '' }}",
-              "ops-test-categories": "${{ inputs.ops-test-categories || '' }}"
-            }
+          role: release-prod-dispatch
+          github-token: release-prod-dispatch-actions
+      - name: Trigger prod release workflow on same commit
+        env:
+          GH_TOKEN: ${{ steps.release_prod_dispatch_actions_token.outputs.token }}
+          VERSION: ${{ needs.create-tag.outputs.version }}
+          DRY_RUN: ${{ inputs.dry-run || 'false' }}
+          TESTS_YAML_GIST_URL: ${{ inputs.tests-yaml-gist-url || '' }}
+          OPS_TEST_CATEGORIES: ${{ inputs.ops-test-categories || '' }}
+        run: |
+          gh workflow run package-and-release.yaml --repo "$GITHUB_REPOSITORY" --ref "$VERSION" \
+            -f release-type=prod \
+            -f dry-run="$DRY_RUN" \
+            -f tests-yaml-gist-url="$TESTS_YAML_GIST_URL" \
+            -f ops-test-categories="$OPS_TEST_CATEGORIES"
+      - name: Revoke the release-prod-dispatch-actions token
+        if: always() && steps.release_prod_dispatch_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.release_prod_dispatch_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."

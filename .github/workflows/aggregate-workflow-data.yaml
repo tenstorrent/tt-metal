@@ -343,7 +343,7 @@ jobs:
     if: ${{ always() && github.event.inputs.skip-slack != 'true' && needs.analyze-data.result == 'success' && needs.analyze-data.outputs.has_regressions == 'true' && needs.handle-failures.outputs.slack_notification_status == 'success' }}
     runs-on: ubuntu-latest
     permissions:
-      actions: write
+      id-token: write # sign-in for the short-lived token of the regression-analysis dispatch
       contents: read
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2 cachew: keep
@@ -359,14 +359,36 @@ jobs:
         with:
           name: workflow-regression-notification-inputs
           path: ${{ github.workspace }}/regression-notification-inputs
+      # GitHub no longer lets GITHUB_TOKEN start runs in this repository. The
+      # dispatch gets a short-lived token with actions write on tt-metal (it can
+      # also start, cancel and delete other runs). It works only in the scheduled
+      # run on main. The action uses it only for the regression-analysis.yml
+      # dispatches; it is revoked right after.
+      - name: Get the regression-dispatch-actions token
+        id: regression_dispatch_actions_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: regression-dispatch
+          github-token: regression-dispatch-actions
       - name: Trigger regression-analysis for regressed jobs
         uses: ./.github/actions/trigger-regression-analysis-for-regressions
         with:
           regressed_workflows_path: ${{ github.workspace }}/regression-notification-inputs/regressed-workflows.json
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          github_token: ${{ steps.regression_dispatch_actions_token.outputs.token }}
           slack_ts: ${{ needs.handle-failures.outputs.slack_ts }}
           slack_ts_map: ${{ needs.handle-failures.outputs.slack_ts_map }}
           slack_channel_id: ${{ github.event.inputs.slack-channel-id || secrets.FULL_CI_TRIAGE_CHANNEL }}
           slack_bot_token: ${{ secrets.SLACK_BOT_TOKEN }}
           send-slack-message: true
           max_dispatches: ${{ github.event.inputs.max-regression-analysis-dispatches || '' }}
+      - name: Revoke the regression-dispatch-actions token
+        if: always() && steps.regression_dispatch_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.regression_dispatch_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."

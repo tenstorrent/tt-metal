@@ -34,10 +34,11 @@ jobs:
           || startsWith(github.event.comment.body, '/llk-sfpu-test ')
           || startsWith(github.event.comment.body, '/llk-sfpu-test\n')
           || startsWith(github.event.comment.body, '/llk-sfpu-test\r\n'))"
-    runs-on: ubuntu-slim
+    # The short-lived token step does not work on ubuntu-slim.
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      actions: write             # dispatch llk-sfpu-report.yaml
+      id-token: write            # sign-in for the short-lived token that dispatches llk-sfpu-report.yaml
       pull-requests: write       # react to the command, post the "measuring" note
     env:
       GH_TOKEN: ${{ github.token }}
@@ -61,17 +62,18 @@ jobs:
             if ! grep -q "HTTP 404" "$RUNNER_TEMP/err"; then
               cat "$RUNNER_TEMP/err" >&2
               echo "FAILURE_REASON=the workflow could not check your access to this repository" >> "$GITHUB_ENV"
-              echo "::error::Cannot read ${ACTOR}'s access to ${GITHUB_REPOSITORY}"
+              echo "::error::Cannot read the commenter's access to ${GITHUB_REPOSITORY}"
               exit 1
             fi
             level=none
           fi
+          # The log of this public repository shows no login with an access level.
           case "$level" in
             admin|maintain|write)
-              echo "${ACTOR} has ${level} access" ;;
+              echo "The access check passed" ;;
             *)
               echo "FAILURE_REASON=it needs write access to this repository" >> "$GITHUB_ENV"
-              echo "::error::${ACTOR} has ${level} access; /llk-sfpu-test needs write"
+              echo "::error::/llk-sfpu-test needs write access to this repository"
               exit 1 ;;
           esac
 
@@ -128,24 +130,43 @@ jobs:
             echo "base=$base"
           } >> "$GITHUB_OUTPUT"
 
-      # Dispatched with GITHUB_TOKEN: workflow_dispatch is one of the events that
-      # token may still start a run with. The report runs from the default branch,
-      # so a PR cannot change the workflow that measures it.
+      # Pinned now, so a push after the command is reported, not measured.
+      - name: Pin the PR head
+        id: head
+        run: |
+          set -euo pipefail
+          head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"
+          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "FAILURE_REASON=the workflow could not read the PR head" >> "$GITHUB_ENV"
+            exit 1
+          fi
+          echo "sha=$head" >> "$GITHUB_OUTPUT"
+
+      # GitHub no longer lets GITHUB_TOKEN start runs in this repository. The
+      # dispatch gets a short-lived token with actions write on tt-metal (it can
+      # also start, cancel and delete other runs). Only the step "Start the
+      # measurement" uses it; it is revoked right after. The report runs from the
+      # default branch, so a PR cannot change the workflow that measures it.
+      - name: Get the llk-sfpu-command-actions token
+        id: llk_sfpu_command_actions_token
+        timeout-minutes: 10
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: llk-sfpu-command
+          github-token: llk-sfpu-command-actions
+
       - name: Start the measurement
         id: start
         env:
+          GH_TOKEN: ${{ steps.llk_sfpu_command_actions_token.outputs.token }}
+          HEAD_SHA: ${{ steps.head.outputs.sha }}
           OPS: ${{ steps.parse.outputs.ops }}
           ARCH: ${{ steps.parse.outputs.arch }}
           BASE: ${{ steps.parse.outputs.base }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
-          # Pinned now, so a push after the command is reported, not measured.
-          head="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" --jq .head.sha)"
-          if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "FAILURE_REASON=the workflow could not read the PR head" >> "$GITHUB_ENV"
-            exit 1
-          fi
+          head="$HEAD_SHA"
           if ! out="$(gh workflow run llk-sfpu-report.yaml --repo "$GITHUB_REPOSITORY" --ref "$DEFAULT_BRANCH" \
                  -f pr_number="$PR_NUMBER" -f head_sha="$head" -f ops="$OPS" -f arch="$ARCH" \
                  -f base="$BASE" -f post_comment=true 2>&1)"; then
@@ -160,6 +181,17 @@ jobs:
             echo "url=${url:-${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/workflows/llk-sfpu-report.yaml}"
           } >> "$GITHUB_OUTPUT"
           echo "Dispatched the LLK SFPU report for PR #${PR_NUMBER} at ${head:0:12}: ops='${OPS}' arch=${ARCH} base=${BASE}"
+
+      - name: Revoke the llk-sfpu-command-actions token
+        if: always() && steps.llk_sfpu_command_actions_token.outputs.token != ''
+        env:
+          GH_TOKEN: ${{ steps.llk_sfpu_command_actions_token.outputs.token }}
+        run: |
+          curl -fsS --max-time 30 -X DELETE \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/installation/token \
+            || echo "::warning::Token revoke failed; the token expires on its own."
 
       - name: Post the "measuring" note
         continue-on-error: true
