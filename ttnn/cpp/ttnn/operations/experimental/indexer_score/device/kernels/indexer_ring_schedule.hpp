@@ -6,9 +6,38 @@
 
 namespace indexer_ring_schedule {
 
+// Column ports leave a rectangular scoring grid. For ports on the top row,
+// turn the outer query groups sideways and keep the two middle columns
+// upright. Both placements fit 110 scorers on a 12x10 worker grid.
+struct Worker {
+    uint32_t x;
+    uint32_t y;
+};
+
+constexpr Worker worker(bool folded, uint32_t group_rows, uint32_t col, uint32_t row) {
+    if (!folded) {
+        return {col, row};
+    }
+    const uint32_t sideways_cols = 2 * group_rows - 1;
+    if (col < sideways_cols) {
+        return {row < group_rows ? row : row + 2, col + 1};
+    }
+    return {group_rows + col - sideways_cols, row};
+}
+
+// Split DRAM writes across the two NoCs by physical column. For either port
+// placement, give the right side of each group to NoC0. Its reader must use
+// NoC1 to keep linked multicasts separate from writes on the same worker.
+constexpr bool reverse_nocs(bool folded, uint32_t group_rows, uint32_t col, uint32_t row) {
+    const uint32_t x = worker(folded, group_rows, col, row).x;
+    const uint32_t width = 2 * group_rows + 2;
+    const uint32_t group_end = x < group_rows + 2 ? group_rows + 2 : width;
+    return group_end - x <= width / 4;
+}
+
 // Pure host/device iterator over one lane's K units, in arrival order (wave, then unit, then shard of the
 // wave). The shard order is shared by every core; only lane = block + column * num_blocks is per-core.
-// Geometry is compile-time constant in kernels, without specializing on core/rank.
+// A live prefix can reduce units_per_shard at replay time. Physical tile strides stay fixed.
 struct Geometry {
     uint32_t ring_size;
     uint32_t units_per_shard;
@@ -59,67 +88,55 @@ constexpr WaveShape wave_shape(const Geometry& g, uint32_t wave) {
     return {first_shard, wave == 0 || first_shard + 1 == g.ring_size ? 1u : 2u};
 }
 
-// Items (shard units) in one wave. band_count() and Iterator::next() both size waves with this, so the host's
-// band count always matches what the kernels iterate.
-constexpr uint32_t wave_items(const Geometry& g, uint32_t wave) {
-    return g.units_per_shard * wave_shape(g, wave).shards;
-}
-
+// The round robin continues across wave boundaries. Count the assignments once
+// over the whole ring, including one extra band for the first remainder lanes.
 constexpr uint32_t band_count(const Geometry& g, uint32_t lane) {
-    const uint32_t wave_count = g.ring_size / 2 + 1;
-    const uint32_t lane_count = g.num_blocks * g.cols;
-    uint32_t count = 0, base = 0;
-    for (uint32_t wave = 0; wave < wave_count; ++wave) {
-        const uint32_t n = wave_items(g, wave);
-        const uint32_t start = (lane + lane_count - base % lane_count) % lane_count;
-        if (start < n) {
-            count += 1 + (n - 1 - start) / lane_count;
-        }
-        base += n;
-    }
-    return count;
+    const uint32_t lanes = g.num_blocks * g.cols;
+    const uint32_t items = g.ring_size * g.units_per_shard;
+    return items / lanes + (lane < items % lanes);
 }
 
 class Iterator {
 public:
-    constexpr Iterator(Geometry geometry, uint32_t lane) : geometry_(geometry), lane_(lane), idx_(lane) {}
+    constexpr Iterator(Geometry geometry, uint32_t lane) : geometry_(geometry), idx_(lane) {}
+
+    constexpr uint32_t wave() const { return wave_; }
+    constexpr uint32_t ring_direction() const { return ring_direction_; }
 
     // Returns false at exhaustion, including empty lanes. get_shard indexes the
     // ring-arrival order after mapping transport ranks to tensor ranks.
-    template <typename GetShard>
+    template <uint32_t Rings = 1, typename GetShard>
     constexpr bool next(GetShard get_shard, uint32_t& physical_start) {
         const uint32_t wave_count = geometry_.ring_size / 2 + 1;
         const uint32_t lane_count = geometry_.num_blocks * geometry_.cols;
         while (wave_ < wave_count) {
             const WaveShape shape = wave_shape(geometry_, wave_);
-            const uint32_t n = wave_items(geometry_, wave_);
+            const uint32_t n = geometry_.units_per_shard * shape.shards;
             if (idx_ < n) {
                 const uint32_t unit = idx_ / shape.shards;
                 const uint32_t member = idx_ % shape.shards;
-                physical_start =
-                    get_shard(shape.first_shard + member) * geometry_.tiles_per_shard + unit * geometry_.tiles_per_unit;
+                // The consumer's K unit is the gather's band. Each byte of the arrival word
+                // is the source rank in that cycle's order, shared by reader, compute and writer.
+                const uint32_t order = get_shard(shape.first_shard + member);
+                const uint32_t ring = unit % Rings;
+                ring_direction_ = 2 * ring + member;
+                const uint32_t shard = Rings == 1 ? order : (order >> (8 * ring)) & 0xff;
+                physical_start = shard * geometry_.tiles_per_shard + unit * geometry_.tiles_per_unit;
                 idx_ += lane_count;
                 return true;
             }
-            base_ += n;
+            // Carry the distance to the next assigned item into the next wave.
+            idx_ -= n;
             ++wave_;
-            idx_ = (lane_ + lane_count - base_ % lane_count) % lane_count;
         }
         return false;
     }
 
 private:
     Geometry geometry_;
-    uint32_t lane_;
     uint32_t idx_;
-    uint32_t base_ = 0;
     uint32_t wave_ = 0;
+    uint32_t ring_direction_ = 0;
 };
-
-template <uint32_t RingSize, uint32_t KTiles, uint32_t UnitTiles, uint32_t Blocks, uint32_t Cols>
-constexpr Iterator for_lane(uint32_t lane) {
-    constexpr uint32_t shard_tiles = KTiles / RingSize;
-    return Iterator({RingSize, (shard_tiles + UnitTiles - 1) / UnitTiles, shard_tiles, UnitTiles, Blocks, Cols}, lane);
-}
 
 }  // namespace indexer_ring_schedule

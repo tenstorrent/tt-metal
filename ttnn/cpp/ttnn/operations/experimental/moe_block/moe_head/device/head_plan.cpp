@@ -402,6 +402,7 @@ SharedExpertSizing size_shared_expert(
     sizing_args.gate_up_holds_dest = shape.gate_up_holds_dest;
     sizing_args.whole_k_families = layout.whole_k_families;
     sizing_args.segment_steps = layout.segment_steps;
+    sizing_args.nongated = shape.nongated;
     return SharedExpertSizing(sizing_args, scatter);
 }
 
@@ -471,7 +472,9 @@ std::pair<double, Parts> head_cost(
     int64_t gate_up_width = 0;  // (the busiest column's gate / up and latent tiles)
     for (uint32_t column = 0; column < sizing.column_pairs.size(); ++column) {
         gate_up_width = std::max<int64_t>(
-            gate_up_width, 2 * sizing.column_pairs[column] + (shape.latent ? sizing.latent_column_tiles[column] : 0));
+            gate_up_width,
+            (shape.nongated ? 1 : 2) * sizing.column_pairs[column] +
+                (shape.latent ? sizing.latent_column_tiles[column] : 0));
     }
     const int64_t down_width = sizing.max_down_column_tiles;
     const double gate_up_us =

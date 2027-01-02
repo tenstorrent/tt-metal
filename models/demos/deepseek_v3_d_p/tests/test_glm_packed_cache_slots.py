@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from models.demos.common.prefill.adapter import PrefillRunParams
+from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import kv_cache_slots
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
@@ -51,6 +51,13 @@ def test_glm_caches_hold_the_runtime_slots(monkeypatch, forward_chunks, use_trac
     hf_config = SimpleNamespace(index_head_dim=128, indexer_types=["full", "full", "shared", "full"])
     GLM53Adapter().allocate_kv_cache(mesh_device=None, hf_config=hf_config, params=_params(forward_chunks, use_trace))
     assert seen == {"kvpe": slots, "index": slots}
+
+
+@pytest.mark.parametrize("model", ["glm_5_3", "kimi_k3_1"])
+@pytest.mark.parametrize("forward_chunks, use_trace, slots", CASES)
+def test_packed_cache_slots_match_runtime(model, forward_chunks, use_trace, slots):
+    params = _params(forward_chunks, use_trace)
+    assert get_adapter(model).kv_cache_slots(params) == slots
     runtime_slots = TtPrefillRuntimeConfig(
         num_layers=4,
         num_users=NUM_USERS,

@@ -44,7 +44,7 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     topk_rows,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import (
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import (
     INDEXER_CHUNKS,
     ML4_STAGE_4X4,
     indexer_config,

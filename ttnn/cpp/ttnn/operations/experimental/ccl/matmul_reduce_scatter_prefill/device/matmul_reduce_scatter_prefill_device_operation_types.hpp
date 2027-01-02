@@ -32,7 +32,7 @@ struct MatmulReduceScatterPrefillParams {
     uint32_t split_width = 0;
     tt::tt_metal::MemoryConfig split_memory_config;
     // The plan's inputs, not the plan: the solve is a pure function of them (memoized by solve_plan), so the default
-    // program hash over these 16 scalars keys the program exactly, and a hot call neither copies nor hashes the plan's
+    // program hash over these scalars keys the program exactly, and a hot call neither copies nor hashes the plan's
     // per-chip schedules. plan() looks the solved plan up.
     detail::PlanInputs plan_inputs;
 

@@ -105,6 +105,7 @@ inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1
 
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
 inline constexpr const char* kExpertTiles = "expert_tiles";
+inline constexpr const char* kLogitBias = "logit_bias";
 inline constexpr const char* kLogitsPrefixTiles = "logits_prefix_tiles";
 inline constexpr const char* kRouterFold = "router_fold";
 inline constexpr const char* kRouterMathSyncOffset = "router_math_sync_offset";
@@ -121,6 +122,7 @@ inline constexpr const char* kRouteWordsWrapX = "route_words_wrap_x";
 inline constexpr const char* kRouteWordsWrapY = "route_words_wrap_y";
 
 // ---- the shared expert's matmul cores (shared_expert.hpp, the engine's three kernels) ----
+inline constexpr const char* kSharedInputPasses = "shared_input_passes";
 inline constexpr const char* kXSegments = "x_segments";
 inline constexpr const char* kXSegmentSteps = "x_segment_steps";
 inline constexpr const char* kGateUpPasses = "gate_up_passes";

@@ -12,9 +12,9 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
     ttnn::bind_function<"sigmoid_gated_rms_norm", "ttnn.experimental.kda.">(
         mod,
         R"doc(
-        Apply per-head RMS normalization followed by sigmoid gating.
+        Apply a sigmoid or SiLU gate before or after per-head RMS normalization.
 
-        For input head ``h``:
+        By default, for input head ``h``:
 
             normalized = input / sqrt(mean(input², dim=V) + epsilon)
             output = normalized * weight * sigmoid(gate)
@@ -25,9 +25,9 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
         Args:
             input (ttnn.Tensor): Input tensor ``[B*H, T, V]``. Must be an
                 interleaved TILE-layout device tensor with FLOAT32 or BFLOAT16 dtype.
-            gate (ttnn.Tensor): Sigmoid gate ``[B, T, W]`` with ``W >= gate_column_offset + H*V``.
+            gate (ttnn.Tensor): Gate logits ``[B, T, W]`` with ``W >= gate_column_offset + H*V``.
                 Must be an interleaved TILE-layout BFLOAT16 device tensor.
-            weight (ttnn.Tensor): Per-value RMSNorm weight ``[V]``. Must be an
+            weight (ttnn.Tensor): RMSNorm weight ``[V]`` or per-head ``[H, 1, V]``. Must be an
                 interleaved TILE-layout BFLOAT16 device tensor.
             num_heads (int): Number of heads ``H``. The input leading dimension
                 must be divisible by ``H``.
@@ -45,6 +45,8 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
                 be sliced out first. Defaults to 0.
             silu_gate (bool): if true, gate with silu(gate) = gate * sigmoid(gate) instead of
                 sigmoid(gate). Defaults to false.
+            gate_before_norm (bool): Apply the gate to the input before computing
+                RMSNorm. The default multiplies the normalized output by the gate.
 
         Returns:
             ttnn.Tensor: A new TILE-layout tensor with shape ``[B, T, H*V]``.
@@ -64,7 +66,8 @@ void bind_sigmoid_gated_rms_norm(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("output_dtype") = ttnn::DataType::FLOAT32,
         nb::arg("gate_column_offset") = 0,
-        nb::arg("silu_gate") = false);
+        nb::arg("silu_gate") = false,
+        nb::arg("gate_before_norm") = false);
 }
 
 }  // namespace ttnn::operations::experimental::kda::sigmoid_gated_rms_norm::detail

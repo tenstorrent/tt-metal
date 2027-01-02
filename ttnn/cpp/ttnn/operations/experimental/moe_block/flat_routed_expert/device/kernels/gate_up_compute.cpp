@@ -65,9 +65,10 @@ constexpr uint32_t tile_pairs = flat_options::gate_up_tile_pairs;
 constexpr uint32_t ring_blocks =
     flat_options::gate_up_weight_ring_blocks ? flat_options::gate_up_weight_ring_blocks : blocks_per_load;
 constexpr bool half_width = flat_options::half_width_gate_up;
+constexpr bool nongated = get_named_compile_time_arg_val("nongated") != 0;
 constexpr bool units = flat_options::gate_up_units != 0;
 // a row of a weight block (and of DST): this core's gate/up tiles
-constexpr uint32_t row_width = units ? flat_options::gate_up_units : 2 * tile_pairs;
+constexpr uint32_t row_width = units ? flat_options::gate_up_units : (nongated ? tile_pairs : 2 * tile_pairs);
 // the h tiles this core produces per row tile
 constexpr uint32_t h_row_tiles = units ? flat_options::gate_up_units_h_tiles : tile_pairs;
 // row tiles in DST at once: the whole sub-block, or with row passes row_tiles_per_pass
@@ -90,7 +91,12 @@ uint32_t first_unit_offset = 0;
 
 // The DST tile (within a row tile's row_width) that ends up holding this core's h tile `h_tile`: the gate tile of its
 // pair, with half-width units the tile of its first unit.
-FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) { return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset; }
+FORCE_INLINE uint32_t h_tile_dest(uint32_t h_tile) {
+    if constexpr (nongated) {
+        return h_tile;
+    }
+    return h_tile == 0 ? 0 : 2 * h_tile - first_unit_offset;
+}
 
 uint32_t matmul_rows = row_tiles;  // the row tiles the matmul is set up for
 uint32_t col_pass_width = 0;       // the column-pass width the matmul is set up for
@@ -208,7 +214,7 @@ FORCE_INLINE void activate(uint32_t tiles) {
                 unit & 1u)));
         }
     } else {
-        for (uint32_t tile = 0; tile < tiles; tile += 2) {  // the (gate tile, up tile + 1) pair -> tile
+        for (uint32_t tile = 0; tile < tiles; tile += (nongated ? 1 : 2)) {
             expert_activation::tile_pair<activation>(tile);
         }
     }
@@ -290,18 +296,20 @@ FORCE_INLINE void compute_sub_block_in_column_passes(uint32_t first_block, uint3
         }
         tile_regs_wait();
         PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
-        for (uint32_t tile = 0; tile < width; ++tile) {
-            const uint32_t unit = u0 + tile + first_unit_offset;
-            PACK((SFPU_BINARY_CALL(
-                DST_SYNC_MODE,
-                DST_ACCUM_MODE,
-                calculate_glu_faces,
-                (DST_ACCUM_MODE, activation, 8),
-                tile,
-                tile,
-                h_tile_dest(unit / 2) - u0,  // (this pass's DST tile of the unit's h tile)
-                VectorMode::C,
-                unit & 1u)));
+        if constexpr (half_width) {
+            for (uint32_t tile = 0; tile < width; ++tile) {
+                const uint32_t unit = u0 + tile + first_unit_offset;
+                PACK((SFPU_BINARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    calculate_glu_faces,
+                    (DST_ACCUM_MODE, activation, 8),
+                    tile,
+                    tile,
+                    h_tile_dest(unit / 2) - u0,  // (this pass's DST tile of the unit's h tile)
+                    VectorMode::C,
+                    unit & 1u)));
+            }
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         pack_reconfig_data_format(out_cb, h_cb);
@@ -378,7 +386,7 @@ void kernel_main() {
     }
     compute_kernel_hw_startup<SrcOrder::Reverse>(x_cb, weight_cb, out_cb);
     matmul_init(row_tiles);
-    if constexpr (half_width) {  // (every face-wise activation uses SiTU's sigmoid: its init)
+    if constexpr (half_width) {
         PACK((SFPU_BINARY_INIT_FN_NO_ARGS(situ_glu, sfpu::situ_glu_init)));
     } else {
         expert_activation::init<activation>();

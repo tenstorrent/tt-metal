@@ -284,6 +284,12 @@ def _build_device_map(mesh_device, mesh_shape, host_rows: tuple[int, int]) -> li
     return device_map[first:end]
 
 
+def local_device_map(mesh_device) -> dict[tuple[int, int], int]:
+    """Map a stage entirely on this host to its UMD chip IDs for local state readback."""
+    shape = tuple(mesh_device.shape)
+    return {(m, c): u for m, c, u in _build_device_map(mesh_device, shape, (0, shape[0]))}
+
+
 def rank_scoped_device_map_path(path: str, rank: int, num_ranks: int) -> str:
     if num_ranks <= 1:
         return path

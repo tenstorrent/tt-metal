@@ -22,40 +22,25 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/activations.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_compute.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/compute/gate_matmul.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
+
+using namespace kda_relay;
+using namespace kda_relay::config;
 
 namespace ckl = compute_kernel_lib;
 
-constexpr uint32_t cb_ctl = get_compile_time_arg_val(0);  // the reader's chunk counts
-constexpr uint32_t kt = get_compile_time_arg_val(1);
-// The entry correction: the seeds, the chunk terms, their differences and the chunk outputs (FP32).
-constexpr uint32_t cb_seed = get_compile_time_arg_val(2);
-constexpr uint32_t cb_tail = get_compile_time_arg_val(3);
-constexpr uint32_t cb_terms = get_compile_time_arg_val(4);
-constexpr uint32_t cb_diff = get_compile_time_arg_val(5);
-constexpr uint32_t cb_out = get_compile_time_arg_val(6);
-constexpr uint32_t core_chunks = get_compile_time_arg_val(7);
-constexpr bool streamed = get_compile_time_arg_val(8);
-// The gated output norm of each chunk row x: x / sqrt(mean(x^2) + epsilon) * g with g = sigmoid(gate) * weight. The
-// squares, the mean's scaler, 1 / rms, the gate rows (FP32, all of the core's chunks), the weight (row 0 of its tiles)
-// and broadcast down every row, each chunk's g (all in place, one streamed), and the result.
-constexpr uint32_t cb_square = get_compile_time_arg_val(9);
-constexpr uint32_t cb_scaler = get_compile_time_arg_val(10);
-constexpr uint32_t cb_inv_rms = get_compile_time_arg_val(11);
-constexpr uint32_t cb_gate = get_compile_time_arg_val(12);
-constexpr uint32_t cb_weight = get_compile_time_arg_val(13);
-constexpr uint32_t cb_weight_rows = get_compile_time_arg_val(14);
-constexpr uint32_t cb_norm = get_compile_time_arg_val(15);
-constexpr uint32_t cb_gate_factor = get_compile_time_arg_val(16);
-constexpr uint32_t epsilon_bits = get_compile_time_arg_val(17);
-// An FP32 output takes the FP32-accurate sigmoid; a BF16 one needs only the BF16-accurate exp and one reciprocal step.
-constexpr bool fp32_output = get_compile_time_arg_val(18);
-// The output gate x @ W of the core's chunks: K blocks of x and of W, at gate_fidelity.
-constexpr uint32_t cb_gin0 = get_compile_time_arg_val(19);
-constexpr uint32_t cb_gin1 = get_compile_time_arg_val(20);
-constexpr uint32_t gate_kb = get_compile_time_arg_val(21);
-constexpr uint32_t gate_blocks = get_compile_time_arg_val(22);
-constexpr auto gate_fidelity = static_cast<ckernel::MathFidelity>(get_compile_time_arg_val(23));
-constexpr uint32_t state_tiles = kt * kt;
+constexpr bool raw = get_named_compile_time_arg_val("raw_output");
+constexpr uint32_t output_tiles = get_named_compile_time_arg_val("output_tiles");
+static_assert(output_tiles <= vt && (raw || vt == kt));
+constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
+constexpr bool streamed = get_named_compile_time_arg_val("streamed");
+// The raw program has no gate arguments.
+constexpr uint32_t epsilon_bits = raw ? 0 : get_named_compile_time_arg_val("norm_epsilon");
+constexpr bool fp32_output = !raw && get_named_compile_time_arg_val("fp32_output");
+constexpr uint32_t gate_kb = raw ? 0 : get_named_compile_time_arg_val("gate_k_block");
+constexpr uint32_t gate_blocks = raw ? 0 : get_named_compile_time_arg_val("gate_k") / gate_kb;
+constexpr auto gate_fidelity =
+    static_cast<ckernel::MathFidelity>(raw ? 0 : get_named_compile_time_arg_val("gate_fidelity"));
 // A chunk row of the outputs is formed in one DST pass (the op checks K against the DST).
 static_assert(kt <= compute_kernel_lib::DEST_AUTO_LIMIT);
 // The terms buffer holds a chunk row of F(0) at tile row, and of F(I) at fi_offset further: in place, the core's whole
@@ -187,34 +172,38 @@ void correct(uint32_t begin, uint32_t end, uint32_t seed) {
             subtract(0, kt);
             cb_push_back(cb_diff, kt);
             cb_wait_front(cb_diff, kt);
-            gate_factors(1);
+            if constexpr (!raw) {
+                gate_factors(1);
+            }
         }
         const uint32_t row = streamed ? 0 : c * kt;
-        cb_reserve_back(cb_out, kt);
+        cb_reserve_back(cb_out, output_tiles);
         pack_reconfig_data_format(cb_out);
         tile_regs_acquire();
         reconfig_data_format_srca(cb_terms);
         copy_init(cb_terms);
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < output_tiles; ++j) {
             copy_tile(cb_terms, row + j, j);
         }
         reconfig_data_format<SrcOrder::Reverse>(cb_diff, seed);
         matmul_block_init(cb_diff, seed, false, 1, 1, kt);
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < output_tiles; ++j) {
             for (uint32_t k = 0; k < kt; ++k) {
                 matmul_block(cb_diff, seed, row + k, j * kt + k, j, false, 1, 1, kt);
             }
         }
         tile_regs_commit();
         tile_regs_wait();
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < output_tiles; ++j) {
             pack_tile(j, cb_out);
         }
         tile_regs_release();
-        cb_push_back(cb_out, kt);
-        cb_wait_front(cb_out, kt);
-        normalize();
-        cb_pop_front(cb_out, kt);
+        cb_push_back(cb_out, output_tiles);
+        if constexpr (!raw) {
+            cb_wait_front(cb_out, kt);
+            normalize();
+            cb_pop_front(cb_out, kt);
+        }
         if constexpr (streamed) {
             cb_pop_front(cb_terms, terms_tiles);
             cb_pop_front(cb_diff, kt);
@@ -226,19 +215,23 @@ void correct(uint32_t begin, uint32_t end, uint32_t seed) {
 void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_terms, cb_seed, cb_out);
     cb_wait_front(cb_ctl, 1);
-    const uint32_t chunks = read_tile_value(cb_ctl, 0, 0);
-    const uint32_t group_chunks = read_tile_value(cb_ctl, 0, 1);
+    const uint32_t chunks = read_tile_value(cb_ctl, 0, CorrectionControl::chunks);
+    const uint32_t group_chunks = read_tile_value(cb_ctl, 0, CorrectionControl::group_chunks);
     cb_pop_front(cb_ctl, 1);
 
-    kda_gate::matmul<gate_fidelity>(cb_gin0, cb_gin1, cb_gate, core_chunks, kt, gate_kb, gate_blocks);
-    // The norm's weight rows.
-    if (chunks != 0) {
-        cb_wait_front(cb_scaler, 1);
-        broadcast_weight();
+    if constexpr (!raw) {
+        kda_gate::matmul<gate_fidelity>(cb_gin0, cb_gin1, cb_gate, core_chunks, kt, gate_kb, gate_blocks);
+        // The norm's weight rows.
+        if (chunks != 0) {
+            cb_wait_front(cb_scaler, 1);
+            broadcast_weight();
+        }
     }
     // In place, every chunk's g and difference while the seeds are on their way.
     if constexpr (!streamed) {
-        gate_factors(chunks);
+        if constexpr (!raw) {
+            gate_factors(chunks);
+        }
         if (chunks != 0) {
             cb_wait_front(cb_terms, terms_tiles);
             cb_reserve_back(cb_diff, chunks * kt);
@@ -259,7 +252,7 @@ void kernel_main() {
         cb_pop_front(cb_terms, terms_tiles);
         cb_pop_front(cb_diff, chunks * kt);
     }
-    if (chunks != 0) {
+    if (!raw && chunks != 0) {
         cb_pop_front(cb_weight_rows, kt);
         cb_pop_front(cb_scaler, 1);
     }

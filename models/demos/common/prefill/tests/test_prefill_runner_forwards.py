@@ -9,6 +9,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 
@@ -27,6 +28,8 @@ from models.demos.common.prefill.prefill_chunk import (
 from models.demos.common.prefill.runners import prefill_runner as runner
 from models.demos.common.prefill.runners.layer_completion_ring_reader import LayerCompletionRingReader
 from models.demos.common.prefill.runners.stage_layout import StageLayout
+from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case, stage_widths
 
 C, SP, F = 1024, 8, 4
 
@@ -117,11 +120,31 @@ def test_request_id_counts_forwards(loop):
     ]
 
 
-def test_request_loop_returns_each_slots_served_extent(loop):
+@pytest.mark.parametrize("model", ["glm_5_3", "kimi_k3_1", "mistral_large_4"])
+def test_default_output_hook_keeps_last_kv_layer(model, monkeypatch, expect_error):
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * 16,)))
+    calls = []
+    monkeypatch.setattr(output_check, "check_output_finite", lambda *args, **kw: calls.append((args, kw)))
+    get_adapter(model).check_output_finite(1, SimpleNamespace(kvpe=kv), "mesh", cache_num_users=16, slot_extents={})
+    assert calls == [((1, kv, "mesh"), dict(layer=5, num_layers=6, slot_extents={}))]
+    with expect_error(RuntimeError, "no chunk was served"):
+        output_check.report_output_finite(1, 51, {}, 0, 0, 0.1)
+
+
+@pytest.mark.parametrize(
+    "forwards,expected",
+    [
+        (FORWARDS, {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}),
+        ([mixed_continuation(C)], {1: C + 32, 2: 7}),
+    ],
+)
+def test_request_loop_returns_each_slots_served_extent(loop, forwards, expected):
     # What the last rank's output check reads (tt/runners/output_check.py): every slot a real chunk reached, up to its
     # largest end; empty chunk positions of a packed forward reach none.
-    extents = loop(_PackedRuntime(), FORWARDS, supports_packed_forward=True)
-    assert extents == {0: 2 * C, 1: 500, 2: C, 3: C, 4: C, 5: C, 6: 40}
+    assert loop(_PackedRuntime(), forwards, supports_packed_forward=True) == expected
 
 
 MEDIA_REFS = [[MediaRef(0, 100, 150, bytes(32))], [MediaRef(0, 10, 20, bytes(range(32)))]]
@@ -969,3 +992,49 @@ def test_media_needs_the_first_stage_on_one_host(monkeypatch, expect_error):
         runner._check_media_first_stage_hosts(StageLayout((2, 1)))
     monkeypatch.setattr(runner, "MEDIA_MAX_REFS", 0)
     runner._check_media_first_stage_hosts(StageLayout((2, 1)))
+
+
+@pytest.mark.parametrize(
+    "model,width,field",
+    [(name, width, field) for name, width in stage_widths() for field in (None, *get_case(name).OUTPUT_FIELDS)],
+)
+def test_worker_output(model, width, field, monkeypatch, capsys, expect_error):
+    """The adapter must fail the worker and report the same CI verdict on each bad output."""
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    case = get_case(model)
+    extents = {case.STAGE.slots[width] - 1: 1}
+    if field is None:
+        extents[0] = 2561  # A full chunk and a one-token continuation beside the last user slot.
+    state, slots, seen, expected, messages = case.worker_probe(monkeypatch, field, extents, width)
+    error = expect_error(RuntimeError, "are not finite") if field else nullcontext()
+    with np.errstate(over="ignore"), error:
+        get_adapter(model).check_output_finite(
+            1,
+            state,
+            SimpleNamespace(shape=(4, 4)),
+            cache_num_users=slots,
+            slot_extents=extents,
+            chunk_size=2560,
+            sp_axis=0,
+            tp_axis=1,
+        )
+    out = capsys.readouterr().out
+    assert f"[pp rank 1] {output_check.VERDICT} {'FAIL' if field else 'ok'}" in out
+    assert f"slots={dict(sorted(extents.items()))} " in out
+    assert seen == expected
+    for message in messages:
+        assert message in out
+
+
+def test_output_extents(expect_error):
+    from models.demos.deepseek_v3_d_p.tt.runners.output_check import validated_extents
+
+    extents = {15: 51_200}
+    # Models without resident-prefix tracking and a shorter replacement of the same slot.
+    assert validated_extents(object(), extents) == extents
+    assert validated_extents(SimpleNamespace(live_prefixes={15: 1}), extents) == extents
+    for live in ({}, {15: 0}, {15: 51_201}, {14: 50_000}, {15: 50_000, 16: 1}):
+        with expect_error(ValueError, "live prefixes"):
+            validated_extents(SimpleNamespace(live_prefixes=live), extents)

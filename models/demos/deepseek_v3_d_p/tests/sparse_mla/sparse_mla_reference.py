@@ -13,7 +13,7 @@ generation, the per-variant disk cache for reference outputs, and a small weight
 import hashlib
 import os
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import torch
 from loguru import logger
@@ -223,3 +223,30 @@ def run_cpu_reference_chunked(
     )
     _save_chunked_reference(path, result)
     return result
+
+
+class AttentionCase(NamedTuple):
+    """One device chunk and its independent reference, both in logical token order."""
+
+    module: object
+    forward: Callable
+    reference: Callable
+    read_cache: Callable
+    limits: dict
+    projection: tuple = ()
+    recall: tuple = ()
+    k_block: int | None = None
+    length_multiple: int = 1
+    storage: tuple = ()
+
+
+class DispatchCase(NamedTuple):
+    """Stack construction and reference inputs for the two sparse KV transports."""
+
+    stack: Callable
+    chunk: int
+    starts: tuple | list | range
+    inputs: Callable
+    parts: tuple[str, ...]
+    presend: tuple[bool, ...] = ()
+    prefix: tuple | None = None

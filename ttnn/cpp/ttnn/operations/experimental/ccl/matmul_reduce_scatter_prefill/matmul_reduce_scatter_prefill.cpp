@@ -148,7 +148,8 @@ MatmulReduceScatterPrefillParams resolve_params(
     bool use_column_major_ccl,
     uint32_t split_width,
     const std::optional<MemoryConfig>& split_memory_config,
-    bool output_preallocated) {
+    bool output_preallocated,
+    const ttnn::experimental::MatmulReduceScatterPrefillProgramConfig& config) {
     using tt::constants::TILE_HEIGHT;
     using tt::constants::TILE_WIDTH;
 
@@ -204,6 +205,11 @@ MatmulReduceScatterPrefillParams resolve_params(
         "matmul_reduce_scatter_prefill: l1_headroom={} must be smaller than the L1 bank size ({} bytes)",
         headroom,
         l1_bank);
+    const auto& k_block = config.k_block;
+    TT_FATAL(
+        !k_block || (*k_block > 0 && Kt % *k_block == 0),
+        "matmul_reduce_scatter_prefill: k_block must be a positive divisor of {} tiles",
+        Kt);
     detail::PlanInputs plan_inputs{
         .G = G,
         .kind = kind,
@@ -220,6 +226,7 @@ MatmulReduceScatterPrefillParams resolve_params(
         .scatter_dim = canonical_dim,
         .budget = l1_bank - headroom,
         .column_major_ccl = use_column_major_ccl,
+        .k_block = k_block.value_or(0),
     };
     // L1 tensors fill from the top; the CBs (staging included) and an L1 output share the free L1 below them
     const uint64_t out_tiles = static_cast<uint64_t>(Mt) * Nt / G;
@@ -228,13 +235,26 @@ MatmulReduceScatterPrefillParams resolve_params(
                             : split_width == 0  ? l1_output_bytes_per_bank(mesh, out_mem, out_tiles)
                                                 : l1_output_bytes_per_bank(mesh, out_mem, lo_tiles) +
                                                      l1_output_bytes_per_bank(mesh, split_mem, out_tiles - lo_tiles);
-    // the mesh's semaphores and mailbox first, so the measurement sees them; rounded so the plan memo stays small
+    // Measure after allocating mesh resources, even on program-cache hits.
     ensure_mesh_resources(mesh);
-    constexpr uint64_t kLiveL1Granule = 16 * 1024;
-    const uint64_t free_below_live =
-        ttnn::operations::core::available_program_l1_capacity(mesh) / kLiveL1Granule * kLiveL1Granule;
-    plan_inputs.budget = std::min(plan_inputs.budget, free_below_live > output ? free_below_live - output : 0);
-    canonicalize_budget(plan_inputs);
+    const uint64_t available = ttnn::operations::core::available_program_l1_capacity(mesh);
+    if (config.deterministic) {
+        // Live allocations can veto the plan, never change a solver input. Keeping just kb fixed
+        // would still let the resident/streaming decision change the order of a balanced ring.
+        const auto required = detail::solve_plan(plan_inputs).footprint + output;
+        TT_FATAL(
+            required <= available,
+            "matmul_reduce_scatter_prefill: deterministic plan and output need {} bytes per bank, only {} bytes of L1 "
+            "available",
+            required,
+            available);
+    } else {
+        constexpr uint64_t kLiveL1Granule = 16 * 1024;
+        const uint64_t free_below_live = available / kLiveL1Granule * kLiveL1Granule;
+        const uint64_t live_budget = free_below_live > output ? free_below_live - output : 0;
+        plan_inputs.budget = std::min(plan_inputs.budget, live_budget);
+        canonicalize_budget(plan_inputs);
+    }
 
     return MatmulReduceScatterPrefillParams{
         .cluster_axis = static_cast<uint32_t>(cluster_axis),
@@ -267,7 +287,8 @@ Tensor experimental::matmul_reduce_scatter_prefill(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output_tensor,
     const std::optional<uint32_t>& l1_headroom,
-    bool use_column_major_ccl) {
+    bool use_column_major_ccl,
+    const std::optional<MatmulReduceScatterPrefillProgramConfig>& program_config) {
     using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
     const MatmulReduceScatterPrefillParams params = resolve_params(
         input_tensor,
@@ -282,7 +303,8 @@ Tensor experimental::matmul_reduce_scatter_prefill(
         use_column_major_ccl,
         /*split_width=*/0,
         /*split_memory_config=*/std::nullopt,
-        output_tensor.has_value());
+        output_tensor.has_value(),
+        program_config.value_or(MatmulReduceScatterPrefillProgramConfig{}));
     record_last_plan(params);
     return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, output_tensor, params).front();
 }
@@ -299,7 +321,8 @@ std::vector<Tensor> experimental::matmul_reduce_scatter_prefill_split(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<MemoryConfig>& split_memory_config,
     const std::optional<uint32_t>& l1_headroom,
-    bool use_column_major_ccl) {
+    bool use_column_major_ccl,
+    const std::optional<MatmulReduceScatterPrefillProgramConfig>& program_config) {
     using namespace ttnn::operations::experimental::ccl::matmul_reduce_scatter_prefill;
     TT_FATAL(split_width > 0, "matmul_reduce_scatter_prefill_split: split_width must be positive");
     const MatmulReduceScatterPrefillParams params = resolve_params(
@@ -315,7 +338,8 @@ std::vector<Tensor> experimental::matmul_reduce_scatter_prefill_split(
         use_column_major_ccl,
         split_width,
         split_memory_config,
-        /*output_preallocated=*/false);
+        /*output_preallocated=*/false,
+        program_config.value_or(MatmulReduceScatterPrefillProgramConfig{}));
     record_last_plan(params);
     return ttnn::prim::matmul_reduce_scatter_prefill(input_tensor, weight, std::nullopt, params);
 }

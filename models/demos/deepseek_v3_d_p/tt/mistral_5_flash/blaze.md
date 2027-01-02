@@ -1,0 +1,155 @@
+# Blaze and d-gen integration
+
+These are full-worker checks for an idle Galaxy after [block qualification](blocks.md).
+Use the [repository setup](README.md#local-checks). Both ranks and the producer
+must agree on the checkpoint, forward width and service identity. Keep model data
+and exports on private storage.
+
+## Worker contract
+
+- The [F1 manifest](../runners/manifests/mistral_5_flash_4x4.json)
+  sets 78 users and 2,560 tokens per forward. The [F4 manifest](../runners/manifests/mistral_5_flash_4x4_packed.json)
+  sets 77 users and 10,240 tokens. Both use SP4, TP4 and two 26-layer ranks. The launcher
+  resolves the host-specific chip binding. Use a 7,232-byte payload on both stages.
+- The worker advertises 1,064,960 allocated positions per slot. Enforce the
+  1,048,576-token logical limit, 32-token records, zero MTP tokens and all 52
+  layer completions per live chunk. Send three BF16 streams of width 5,632
+  across the stage boundary, together with lane metadata.
+- Require a live owner and a contiguous prefix. Check same-slot packed lanes in
+  order. Leave empty lanes inert. Keep the last 1,536 positions, single-token
+  tails and rotated starts in the boundary suite. Compare live outputs after slot reuse with a fresh slot
+  and verify isolation of other slots. Drain completions before reusing a slot or ending a session.
+  A completion identifies the slot, token range and layers. It has no connection
+  generation. After an unclean disconnect with work outstanding, restart the
+  worker with a fresh service ID before admitting those ranges again.
+- [KV ownership](kv_layout.py) stripes the main and index caches across the
+  16 chips. GDP stores one FP32 carry and three BF16 convolution samples per live head.
+  With N configured users, the descriptor and [migration table](migration.py)
+  expose IDs 0 through N−1. F4 reserves KV slot N for inactive lanes, with no GDP
+  state. The defaults are N=78 for F1 and N=77 for F4. Set `PREFILL_NUM_USERS`
+  to reserve fewer slots. On reconnect, read `capacity.max_slots` from the worker
+  descriptor. See [memory per bank](blocks.md#roofline-and-capacity).
+- Check queued and active cancellation, replacement after retirement, reconnects,
+  request IDs, valid lengths, acknowledgment order and clean shutdown. No cancelled
+  request may complete. Compare returned bytes and the first decoded continuation.
+
+## Shared launcher
+
+Use [run_multirank_pcc.sh](../../../common/prefill/runners/ci/run_multirank_pcc.sh)
+on one Galaxy with the standard Blaze hostfile and a writable summary directory. Leave
+`PREFILL_TTNN_CACHE`, `PREFILL_HF_MODEL` and `PREFILL_TRACE_DIR` unset to select the
+[shared inputs](README.md#shared-weights-and-golden-traces). Only the workers need the
+weights. The producer selects the recording for the requested job.
+
+| Configuration | Shared recording under `golden_traces/` | Check |
+| --- | --- | --- |
+| `sc1_4x4` | `book_model_card_7680` | Compare 116 fields across all 52 layers against the final reference chunk. Each must reach PCC 0.99 and NRMSE at most 0.10. |
+| `sc1_4x4_perf` | `code_debug_1044480` | Time all 408 chunks, drain layer acknowledgements and check finite outputs. |
+
+For a custom accuracy recording, the token IDs in `metadata.json` must match `manifest.json`
+and the requested length exactly. The producer reads the final chunk's layer states
+(`5120-L0.safetensors` through `5120-L51.safetensors` for the default length). A custom performance
+recording needs only `metadata.json` with the full `token_ids` array. The published IDs come
+from retokenizing the GLM 5.3 `code_debug` text with the Flash tokenizer.
+
+Pass `mistral_5_flash` and the configuration as the two arguments. Append
+`--variant packed` for F4. The performance run uses the Mistral Large 4 probes.
+The [14 kW baselines](../../../common/prefill/runners/ci/perf_baselines.json) gate each width
+at all six probes. Each target uses the median of three local Galaxy runs
+per width at 64 slots. The same limits apply at 78 F1 and 77 F4 slots.
+F4 packs four consecutive chunks of one prompt.
+
+| Probe | Tokens through probe | F1 tok/s | F1 TTFT (s) | F1 ms/chunk | F4 tok/s | F4 TTFT (s) | F4 ms/chunk |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| @2k | 2,560 | 47,484 | — | 101.920 | 54,891 | — | 87.828 |
+| @50k | 51,200 | 46,397 | 1.140 | 105.456 | 54,564 | 1.088 | 90.350 |
+| @100k | 102,400 | 44,665 | 2.272 | 110.760 | 52,048 | 2.048 | 95.212 |
+| @252k | 258,560 | 39,870 | 5.999 | 124.384 | 45,917 | 5.412 | 107.614 |
+| @510k | 522,240 | 36,617 | 12.883 | 134.992 | 41,708 | 11.270 | 119.106 |
+| @1020k | 1,044,480 | 32,673 | 27.807 | 154.960 | 37,203 | 24.552 | 137.566 |
+
+Each width has 17 checks. The runner measures window throughput and summed stage time
+per chunk at every probe. It reports cumulative TTFT from the first layer acknowledgment
+at the five probes after the first chunk. All checks use K3.1's two-sided 5% tolerance
+except for throughput and TTFT at @1020k, which retain the tighter 1.5% tolerance.
+A missing or nonfinite measurement fails the gate. Whole-request throughput is
+1,044,480 tokens divided by final TTFT.
+
+## Local two-rank checks
+
+Exercise the two 4×4 stages at both widths. Each transfer checks the three residual
+planes and their metadata, including packed continuations and the last valid position.
+
+```bash
+for suffix in '' _packed; do
+    bash "$launcher" --both "$pkg/tt/runners/manifests/mistral_5_flash_4x4$suffix.json" -- \
+        python -m pytest "$pkg/tests/test_d2d_socket_sync.py::test_d2d_stage_handoff" -sxq
+done
+```
+
+The local `test_embedding_and_readout` case compares the embedding, sampled vocabulary logits and last tile.
+For worker state comparisons, set `PREFILL_TRACE_DIR` to a [recording](../../reference/mistral_5_flash/golden.py)
+with matching checkpoint, token IDs, layer records and exact length.
+
+## Worker, producer and latency
+
+In both shells set `shared` to a writable working directory and `run_id` to a fresh ID.
+Use the shared inputs below or supply overrides. Change the budget to 10,240 for F4.
+
+```bash
+umask 077
+mkdir -p "$shared/$run_id"
+root=/mnt/weka/model-cache/scratch/mistralai/Mistral-5-Flash-Cache
+export PREFILL_TTNN_CACHE="${PREFILL_TTNN_CACHE:-$root/prefill}"
+export PREFILL_TRACE_DIR="${PREFILL_TRACE_DIR:-$root/golden_traces/book_model_card_7680}"
+export PREFILL_MODEL=mistral_5_flash PREFILL_HF_MODEL
+export PREFILL_SP=4 PREFILL_TP=4 PREFILL_CHUNK_SIZE=2560 PREFILL_MAX_SEQ_LEN=1064960
+export PREFILL_FORWARD_TOKENS_BUDGET=2560 PREFILL_USE_TRACE=1 PREFILL_LAYER_ACK_D2H=1
+export PREFILL_H2D_SERVICE_ID="$run_id" PREFILL_LAYER_COMPLETION_RING="/${run_id}_ring"
+export PREFILL_MIGRATION_EXPORT_TO_FILE=1 PREFILL_MIGRATION_TABLE_PATH="$shared/$run_id/kv.pb"
+export PREFILL_MIGRATION_DEVICE_MAP_PATH="$shared/$run_id/mesh.json"
+export PREFILL_CHECK_OUTPUT_FINITE=1
+export PREFILL_MODEL_DESCRIPTOR_PATH="$shared/$run_id/descriptor.json"
+```
+
+Start the worker in the first shell. Wait for both ranks to enter the request loop.
+
+```bash
+manifest="$pkg/tt/runners/manifests/mistral_5_flash_4x4.json"
+if [[ "$PREFILL_FORWARD_TOKENS_BUDGET" == 10240 ]]; then manifest="${manifest%.json}_packed.json"; fi
+worker_env=PREFILL_HF_MODEL,PREFILL_TTNN_CACHE,PREFILL_NUM_USERS,PREFILL_H2D_SERVICE_ID,PREFILL_LAYER_COMPLETION_RING
+worker_env+=,PREFILL_MIGRATION_EXPORT_TO_FILE,PREFILL_MIGRATION_TABLE_PATH,PREFILL_MIGRATION_DEVICE_MAP_PATH
+worker_env+=,PREFILL_MODEL_DESCRIPTOR_PATH,PREFILL_CHECK_OUTPUT_FINITE,TT_D_GEN_HOME
+bash "$launcher" --both "$manifest" --env "$worker_env" -- python -m models.demos.common.prefill.runners.prefill_runner
+```
+
+Use a fresh worker for each producer run that sends shutdown.
+
+```bash
+PREFILL_NUM_USERS=1 PREFILL_PRODUCER_SLOT_TRACES="$PREFILL_TRACE_DIR" PREFILL_SEND_SHUTDOWN=1 \
+PREFILL_PRODUCER_DRAIN_ACKS=1 PREFILL_PRODUCER_CHECK_PCC=1 PREFILL_PRODUCER_MAX_REQUESTS=1 \
+    python -m models.demos.common.prefill.runners.prefill_producer
+```
+
+For throughput, run the shared performance case. Report real tokens through the
+last prefill acknowledgment, including fill and drain. Record setup separately.
+
+## Verify the d-gen boundary
+
+Use the [shared producer test](../../../common/prefill/tests/test_prefill_producer_forwards.py)
+with a fresh worker at the manifest slot count for each width. Unset
+`PREFILL_NUM_USERS` before starting that worker. The test sends shutdown after
+the last completion.
+
+```bash
+PREFILL_LIVE_BOUNDARIES=1 python -m pytest \
+    models/demos/common/prefill/tests/test_prefill_producer_forwards.py::test_live_worker_boundaries \
+    -k "$PREFILL_MODEL" -rs
+```
+
+Verify cancellation and full-depth retirement with a native d-gen client.
+At 410 chunks per user, F1 issues 31,980 forwards. F4 packs 31,570 chunks
+into 7,893 forwards, leaving two inactive lanes at the end. Only live chunks
+generate completions. Drain them before reusing a slot.
+Compare the new prefix with a fresh slot, then verify continuation with the
+decode consumer.

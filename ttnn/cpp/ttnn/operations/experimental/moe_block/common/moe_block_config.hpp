@@ -23,16 +23,16 @@
 
 namespace ttnn::operations::experimental::moe_block {
 
-enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai };
+enum class ExpertActivationKind : uint8_t { Silu, ClampedSilu, Situ, SwigluOai, Relu2Softcap };
 // The router's score of a logit. Softmax: the scores are exp(logits) - the top-K's weights, each score over the picks'
 // sum, are then the softmax over all experts renormalized over the picks, and its top-K the logits' (the softmax's
 // own denominator cancels). The exp is not shifted by the token's largest logit: the weights are the softmax's only
 // while a token's top-K logits stay inside fp32 exp's range, (-87.3, 88.7) - above it a score is inf, below it 0.
-enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax };
+enum class RouterScoreFunc : uint8_t { Sigmoid, SqrtSoftplus, Softmax, SigmoidLogitBias };
 
 struct ExpertActivation {
     ExpertActivationKind kind = ExpertActivationKind::Silu;
-    std::optional<float> limit;        // clamp to +-limit (clamped_silu, swiglu_oai)
+    std::optional<float> limit;        // clamp (clamped_silu, swiglu_oai) or tanh scale (relu2_softcap)
     std::optional<float> alpha;        // swiglu_oai
     std::optional<float> beta;         // situ
     std::optional<float> linear_beta;  // situ
@@ -158,8 +158,9 @@ uint32_t snap_step_bits(float q);  // q: 0 (off) or a power of two in [2^-126, 2
 
 // The experts' GLU activation as the device kernels take it (common/kernels/expert_activation.hpp, the shared and the
 // routed experts alike): its kind as the named compile-time arg kExpertActivationArgName (expert_activation_code: 0
-// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU) and its constants as named compile-time args holding fp32 bit patterns
-// (expert_activation_constant_args; a constant the model leaves unset: default_expert_activation's).
+// SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU squared) and its constants as named compile-time args
+// holding fp32 bit patterns (expert_activation_constant_args; a constant the model leaves unset:
+// default_expert_activation's).
 inline constexpr const char* kExpertActivationArgName = moe_block_expert_activation_names::kKind;
 uint32_t expert_activation_code(ExpertActivationKind kind);
 std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(const ExpertActivation& activation);
@@ -167,8 +168,7 @@ std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(co
 // SiLU limit 10).
 ExpertActivation default_expert_activation(uint32_t code);
 
-// The routed experts' activation code (expert_activation_code). The flat expert takes only the code and builds with
-// the default constants: TT_FATAL on a model whose constants differ, instead of computing another activation.
-uint32_t routed_activation_code(const ExpertActivation& act);
+// Validate the constants supported by the routed expert kernels before planning.
+ExpertActivation checked_routed_activation(const ExpertActivation& act);
 
 }  // namespace ttnn::operations::experimental::moe_block

@@ -16,6 +16,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.tt.kda.config import (
     KDA_CHUNK_SIZE,
     KDA_LOCAL_PREFIX_MEMORY_CONFIG,
+    KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE,
     KDA_OUTPUT_MEMORY_CONFIG,
     KDA_PREP_OUTPUT_BF16_MASK,
     KDA_PREPARATION_L1_BYTES_PER_CORE,
@@ -24,7 +25,7 @@ from models.demos.deepseek_v3_d_p.tt.kda.config import (
     l1_when_it_fits,
     preparation_bytes,
 )
-from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm, RelayChunkScan, SlabEntry
+from models.demos.deepseek_v3_d_p.tt.kda.relay_chunk_scan import OutputNorm, RawOutput, RelayChunkScan, SlabEntry
 
 
 def _group_summary_memory_config(
@@ -113,6 +114,8 @@ def _prepare_chunk_terms(
     gate_scale: float,
     beta_logits_column_offset: int,
     memory_config: ttnn.MemoryConfig,
+    updates_per_token: int = 1,
+    heads_per_group: int = 1,
 ) -> _PreparedChunks:
     # Chunk preparation reads each head's logit column in place from the token-major projection and activates it.
     outputs = ttnn.experimental.kda.prepare_chunk_recurrence(
@@ -125,6 +128,8 @@ def _prepare_chunk_terms(
         memory_config=memory_config,
         compute_kernel_config=compute_config.preparation,
         output_bf16_mask=KDA_PREP_OUTPUT_BF16_MASK,
+        updates_per_token=updates_per_token,
+        heads_per_group=heads_per_group,
         actual_start=actual_start,
         actual_end=actual_end,
         sequence_parallel_axis=sequence_parallel_axis,
@@ -332,7 +337,7 @@ def _scan_sp_chunks(
     actual_end: ttnn.Tensor | None,
     compute_config: _RecurrenceComputeConfig,
     affine_relay: RelayChunkScan,
-    output_norm: OutputNorm,
+    output_norm: OutputNorm | RawOutput,
 ) -> RecurrenceResult:
     """One group per head: the summary writes the packed transform the relay carries (the identity for a rank without a
     head) and each chunk's output terms, from which the relay forms the outputs once it has delivered the rank's entry
@@ -379,6 +384,8 @@ class KDARecurrence:
         value_dim: int,
         batch: int = 1,
         gate_scale: float = 1.0,
+        updates_per_token: int = 1,
+        heads_per_group: int = 1,
     ) -> None:
         # Preparation multiplies the gate by gate_scale before its cumulative sum.
         self._gate_scale = gate_scale
@@ -410,17 +417,38 @@ class KDARecurrence:
             raise ValueError("recurrence local_rows must be positive and divisible by the chunk size")
         if min(batch, heads, key_dim, value_dim) <= 0:
             raise ValueError("recurrence dimensions must be positive")
+        if updates_per_token < 1 or heads_per_group < 1 or heads % heads_per_group:
+            raise ValueError("The update count must be positive and the group size must divide the number of heads")
+        self.updates_per_token = updates_per_token
+        self.heads_per_group = heads_per_group
+        # Bounds and state count updates. The multi-update reader consumes token rows
+        # and pads V to key_dim when forming the square transitions.
+        if updates_per_token > 1:
+            if (
+                batch != 1
+                or heads > ttnn.TILE_SIZE
+                or value_dim > key_dim
+                or local_rows % (updates_per_token * KDA_CHUNK_SIZE)
+            ):
+                raise ValueError(
+                    "Multi-update preparation requires one batch, one tile of heads, V <= K and whole token tiles"
+                )
+        elif heads_per_group != 1:
+            raise ValueError("Head groups require multiple updates per token")
+        tokens = local_rows // updates_per_token
+        key_width = heads * key_dim
+        self._input_shapes = {
+            "q": ttnn.Shape([batch, tokens, key_width]),
+            "k": ttnn.Shape([batch, tokens, key_width * updates_per_token]),
+            "v": ttnn.Shape([batch, tokens, heads * value_dim * updates_per_token]),
+            "gate": ttnn.Shape([batch, tokens, ttnn.TILE_SIZE if updates_per_token > 1 else key_width]),
+        }
+        state_dim = value_dim
+        if updates_per_token > 1:
+            value_dim = key_dim
         self._geometry = _RecurrenceGeometry(
             batch, local_rows, heads, key_dim, value_dim, KDA_CHUNK_SIZE, local_rows // KDA_CHUNK_SIZE
         )
-        # Shapes are compared whole: iterating a ttnn.Shape ends in a C++ exception inside nanobind.
-        key_shape = ttnn.Shape([batch, local_rows, heads * key_dim])
-        self._input_shapes = {
-            "q": key_shape,
-            "k": key_shape,
-            "v": ttnn.Shape([batch, local_rows, heads * value_dim]),
-            "gate": key_shape,
-        }
         self._sequence_parallel_axis = sequence_parallel_axis
         self._sequence_parallel = (
             isinstance(device, ttnn.MeshDevice) and tuple(device.shape)[sequence_parallel_axis] > 1
@@ -438,6 +466,24 @@ class KDARecurrence:
             self._summary_tail = False
             self._summary_memory = _group_summary_memory_config(
                 device, self._summary_tail, batch * heads * self._groups, key_dim, value_dim
+            )
+        # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads
+        # and chunk preparation's DRAM writes.
+        preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
+        grid = device.compute_with_storage_grid_size()
+        if updates_per_token > 1:
+            preparation_budget = KDA_MULTI_UPDATE_PREPARATION_L1_BYTES_PER_CORE.get((grid.x, grid.y), 0)
+        elif self._sequence_parallel:
+            preparation_budget = KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
+        else:
+            preparation_budget = KDA_PREPARATION_L1_BYTES_PER_CORE
+        self.preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
+        terms_in_l1 = self.preparation_memory.buffer_type == ttnn.BufferType.L1
+        if not terms_in_l1:
+            logger.warning(
+                f"KDA chunk terms need {preparation_size // (grid.x * grid.y) // 1024} KiB per core, over the "
+                f"{preparation_budget // 1024} KiB L1 budget; keeping them in DRAM, so chunk "
+                f"preparation and the scan run slower ({heads} heads, {local_rows} rows per device)."
             )
         # With sequence parallelism the SP prefix is a relay along the SP axis: each rank forwards its successor the
         # entry state (the last rank hands the final state to the first), and the first rank multicasts the chunk's
@@ -457,27 +503,14 @@ class KDARecurrence:
                 sequence_parallel_axis=sequence_parallel_axis,
                 batch_heads=batch * heads,
                 key_dim=key_dim,
-                value_dim=value_dim,
+                value_dim=state_dim,
                 num_links=links,
                 local_rows=local_rows,
                 max_cores=program_config.relay_max_cores,
+                # A single compact landing per worker leaves room for the larger multi-update terms.
+                heads_per_relay_core=1 if updates_per_token > 1 and terms_in_l1 else 2,
                 math_fidelity=program_config.affine_prefix_math_fidelity or ttnn.MathFidelity.HiFi3,
             )
-        # Both scans read the chunk terms chunk by chunk; keeping them in L1 when they fit spares those DRAM reads
-        # and chunk preparation's DRAM writes.
-        preparation_size = preparation_bytes(batch * heads, local_rows // KDA_CHUNK_SIZE, key_dim, value_dim)
-        preparation_budget = (
-            KDA_PREPARATION_L1_BYTES_PER_CORE if self._affine_relay is None else KDA_RELAY_PREPARATION_L1_BYTES_PER_CORE
-        )
-        self._preparation_memory = l1_when_it_fits(device, preparation_size, preparation_budget)
-        if self._preparation_memory.buffer_type != ttnn.BufferType.L1:
-            grid = device.compute_with_storage_grid_size()
-            logger.warning(
-                f"KDA chunk terms need {preparation_size // (grid.x * grid.y) // 1024} KiB per core, over the "
-                f"{preparation_budget // 1024} KiB L1 budget; keeping them in DRAM, so chunk "
-                f"preparation and the scan run slower ({heads} heads, {local_rows} rows per device)."
-            )
-        if self._sequence_parallel:
             self._execute = self._run_sp
         elif grouped:
             self._execute = self._run_grouped
@@ -504,8 +537,12 @@ class KDARecurrence:
         beta_shape = beta.shape
         if (
             beta_shape[0] != geometry.batch
-            or beta_shape[1] != geometry.local_rows
+            or beta_shape[1] != self._input_shapes["q"][1]
             or beta_shape[-1] < beta_logits_column_offset + geometry.heads
+            or (
+                self.updates_per_token > 1
+                and (beta_shape[-1] != self.updates_per_token * ttnn.TILE_SIZE or beta_logits_column_offset != 0)
+            )
         ):
             raise ValueError("recurrence beta shape does not match constructed geometry")
         for name, tensor in (("q", q), ("k", k), ("v", v), ("gate", gate)):
@@ -532,7 +569,9 @@ class KDARecurrence:
             sequence_parallel_axis=self._sequence_parallel_axis,
             gate_scale=self._gate_scale,
             beta_logits_column_offset=beta_logits_column_offset,
-            memory_config=self._preparation_memory,
+            memory_config=self.preparation_memory,
+            updates_per_token=self.updates_per_token,
+            heads_per_group=self.heads_per_group,
         )
         # Only chunk preparation reads them; freeing them here lowers L1 use during the scans.
         for tensor in ((q, k, v, gate) if release_inputs else ()) + ((beta,) if release_beta else ()):
@@ -562,7 +601,7 @@ class KDARecurrence:
         beta_logits_column_offset: int,
         release_inputs: bool = False,
         release_beta: bool = False,
-        output_norm: OutputNorm | None = None,
+        output_norm: OutputNorm | RawOutput | None = None,
     ) -> RecurrenceResult:
         """Execute the constructed graph using caller-owned state and chronology.
 
@@ -571,7 +610,7 @@ class KDARecurrence:
         With ``release_inputs`` the recurrence takes ownership of ``q``, ``k``, ``v`` and ``gate``, and with
         ``release_beta`` of ``beta``, and frees them once chunk preparation has read them. A :class:`SlabEntry`
         ``initial_state`` (SP > 1 only) is read and replaced in place. With sequence parallelism the relay applies
-        ``output_norm``, and the output is its token-major result; otherwise the output is [B*H, T, V].
+        the selected output policy (token-major OutputNorm or head-major RawOutput); otherwise the output is [B*H, T, V].
         """
         if (output_norm is not None) != self.applies_output_norm:
             raise ValueError("output_norm is required with sequence parallelism, and only then")
@@ -656,7 +695,7 @@ class KDARecurrence:
         state: ttnn.Tensor | SlabEntry,
         actual_start: ttnn.Tensor,
         actual_end: ttnn.Tensor | None,
-        output_norm: OutputNorm,
+        output_norm: OutputNorm | RawOutput,
     ) -> RecurrenceResult:
         return _scan_sp_chunks(
             prepared,

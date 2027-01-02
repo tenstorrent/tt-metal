@@ -56,7 +56,7 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_positions
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens
 from models.demos.common.prefill.prefill_chunk import INVALID_SLOT, PrefillChunk, validate_chunks
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
@@ -66,6 +66,14 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_xy_device_params,
 )
 from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_transformer_state_dict
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import (
+    chunk_real_rows,
+    forward_input,
+    interleaved_errors,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import pcc as _pcc
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import token_ids, upload_tokens
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.glm_5_3 import packed_forward
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
@@ -82,7 +90,6 @@ from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
 from models.demos.minimax_m3.tt.packed_rows import packed_real_row_mask, packed_routed_pad_rows
-from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
 NUM_LAYERS = 4
 
@@ -301,42 +308,10 @@ def _build(mesh_device, config, device_params, num_links, chunk, num_slots, forw
     return config, transformer, kvpe_cache, index_kv_cache
 
 
-def _token_ids(config, num_users, length):
-    """Distinct deterministic in-vocab ids per user, [length] each."""
-    return [
-        torch.randint(0, config.vocab_size, (length,), generator=torch.Generator().manual_seed(1000 + u))
-        for u in range(num_users)
-    ]
-
-
-def _forward_input(mesh_device, chunks, ids_by_slot, chunk, pad_ids=None):
-    """A forward's tokens in the packed per-chip layout (pack_forward_tokens), SP-sharded on device. A
-    partial chunk's tail and an empty chunk are padded with token 0, or with ``pad_ids`` (one id per pad row)."""
-    sp_axis = SP_AXIS
-    sp = mesh_device.shape[sp_axis]
-    chunk_tokens = []
-    pads = iter(pad_ids.tolist()) if pad_ids is not None else None
-    for c in chunks:
-        real = [] if c.is_empty else ids_by_slot[c.slot_id][c.actual_start : c.actual_end].tolist()
-        pad = [0] * (chunk - len(real)) if pads is None else [next(pads) for _ in range(chunk - len(real))]
-        chunk_tokens.append(real + pad)
-    packed = pack_forward_tokens(chunk_tokens, [c.actual_start for c in chunks], sp)
-    return ttnn.from_torch(
-        torch.tensor(packed, dtype=torch.int64).reshape(sp, 1, len(chunks) * chunk // sp),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ShardTensor2dMesh(
-            mesh_device, mesh_shape=tuple(mesh_device.shape), dims=mesh_shard_dims(0, sp_axis)
-        ),
-    )
-
-
 def _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, ids_by_slot, chunk, pad_ids=None):
     """One forward of ``chunks``; returns the last layer's output on host, [1, len(chunks) * chunk, emb],
     in the packed per-chip row order. A one-chunk forward goes through the regular (non-packed) path."""
-    tt_tokens = _forward_input(mesh_device, chunks, ids_by_slot, chunk, pad_ids)
+    tt_tokens = upload_tokens(mesh_device, chunks, ids_by_slot, chunk, SP_AXIS, pad_ids)
     if len(chunks) == 1 and transformer.forward_chunks == 1:
         c = chunks[0]
         out = transformer.forward(
@@ -363,19 +338,6 @@ def _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, i
     return out[f"layer_{NUM_LAYERS - 1}"].to(torch.float32)
 
 
-def _chunk_real_rows(hidden, k, num_chunks, chunk_obj, sp, chunk_local):
-    """Chunk k's real rows out of a forward's host output (SP-chip-major: chip c holds every chunk's
-    chunk_local rows back to back), as [n_real, emb]."""
-    rows = []
-    positions = rotated_chunk_positions(chunk_obj.actual_start, sp, chunk_local)
-    for c in range(sp):
-        base = (c * num_chunks + k) * chunk_local
-        for r in range(chunk_local):
-            if positions[c][r] < chunk_obj.actual_end:
-                rows.append(hidden[0, base + r])
-    return torch.stack(rows)
-
-
 def _read_user_slots(cache, mesh_device, layers_per_user, num_slots):
     """Per-slot cache rows [layers_per_user, seq_cache, D], in device (shard-major) order. Both sides of
     every comparison are read the same way, so there is nothing to un-rotate."""
@@ -393,11 +355,6 @@ def _read_real_rows(cache, mesh_device, layers_per_user, chunk, lengths):
         [unrotate_cache_layer(rows[s * layers_per_user + l], positions, n) for l in range(layers_per_user)]
         for s, n in enumerate(lengths)
     ]
-
-
-def _pcc(a, b):
-    _, pcc = comp_pcc(a, b)
-    return float(pcc)
 
 
 def _compare_slots(label, kv_slots, idx_slots, pairs, threshold):
@@ -430,7 +387,7 @@ def test_glm_multiuser_interleaved_matches_sequential(variant, config_only, mesh
         mesh_device, config_only, device_params, num_links, chunk, num_slots
     )
     try:
-        ids = _token_ids(config, NUM_USERS, N_CHUNKS * chunk)
+        ids = token_ids(config, NUM_USERS, N_CHUNKS * chunk)
         # Slots 0..N-1 and N..2N-1 hold the same users.
         ids_by_slot = {s: ids[s % NUM_USERS] for s in range(num_slots)}
         logger.info(f"mesh={list(mesh_device.shape)} chunk={chunk} users={NUM_USERS} chunks={N_CHUNKS}")
@@ -439,46 +396,16 @@ def test_glm_multiuser_interleaved_matches_sequential(variant, config_only, mesh
             chunks = [PrefillChunk(slot, c * chunk, (c + 1) * chunk)]
             return _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, ids_by_slot, chunk)
 
-        sequential = {(u, c): run(u, c) for u in range(NUM_USERS) for c in range(N_CHUNKS)}
-        interleaved = {}
-        for c in range(N_CHUNKS):
-            for u in range(NUM_USERS):
-                interleaved[(u, c)] = run(NUM_USERS + u, c)
-
-        failures = []
-        for key, ref in sequential.items():
-            pcc = _pcc(ref, interleaved[key])
-            logger.info(f"[interleaved] user {key[0]} chunk {key[1]} last-layer PCC {pcc:.6f}")
-            if pcc < INTERLEAVED_PCC:
-                failures.append(f"user {key[0]} chunk {key[1]} hidden PCC {pcc:.6f} < {INTERLEAVED_PCC}")
+        failures = interleaved_errors(run, NUM_USERS, N_CHUNKS, INTERLEAVED_PCC, DISTINCT_USERS_MAX_PCC)
         kv_slots = _read_user_slots(kvpe_cache, mesh_device, NUM_LAYERS, num_slots)
         idx_slots = _read_user_slots(index_kv_cache, mesh_device, full_indexer_rank(config, NUM_LAYERS), num_slots)
         failures += _compare_slots(
             "interleaved", kv_slots, idx_slots, [(u, NUM_USERS + u) for u in range(NUM_USERS)], INTERLEAVED_PCC
         )
 
-        # The users must actually differ, or a slot mix-up would pass unnoticed.
-        cross = _pcc(sequential[(0, N_CHUNKS - 1)], sequential[(1, N_CHUNKS - 1)])
-        assert cross < DISTINCT_USERS_MAX_PCC, f"users 0 and 1 produced the same output (PCC {cross:.6f})"
         assert not failures, f"[interleaved] {len(failures)} mismatch(es):\n" + "\n".join(failures)
     finally:
         transformer.release_sub_device_managers()
-
-
-def _packed_schedule(chunk):
-    """(user lengths, forwards) for four users. Every forward holds FORWARD_CHUNKS chunks; user u lives in
-    slot u. Covers a partial chunk followed by a real one (its pad rows masked per row), one user's
-    consecutive chunks in the same forward (the second reads the first's KV), users at different depths
-    in one forward, and empty tail chunks."""
-    C = chunk
-    lengths = [3 * C, C + 704, 896, 2 * C]  # A: 3 full, B: full + partial, C: one partial, D: 2 full
-    E = PrefillChunk(0, 0, 0)
-    forwards = [
-        [PrefillChunk(0, 0, C), PrefillChunk(2, 0, 896), PrefillChunk(1, 0, C), E],
-        [PrefillChunk(0, C, 2 * C), PrefillChunk(1, C, C + 704), PrefillChunk(3, 0, C), PrefillChunk(3, C, 2 * C)],
-        [PrefillChunk(0, 2 * C, 3 * C), E, E, E],
-    ]
-    return lengths, forwards
 
 
 @pytest.mark.parametrize(
@@ -500,7 +427,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     chunk_local = chunk // sp
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     num_slots = 2 * num_users
     mesh_device.enable_program_cache()
@@ -516,7 +443,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
                 num_users=num_slots,
                 max_seq_len=N_CHUNKS * chunk,
             )
-        ids = _token_ids(config, num_users, max(lengths))
+        ids = token_ids(config, num_users, max(lengths))
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         empty = PrefillChunk(0, 0, 0)
 
@@ -526,9 +453,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
             hidden = _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, ids_by_slot, chunk)
             for k, c in enumerate(chunks):
                 if not c.is_empty:
-                    packed[(c.slot_id, c.actual_start)] = _chunk_real_rows(
-                        hidden, k, FORWARD_CHUNKS, c, sp, chunk_local
-                    )
+                    packed[(c.slot_id, c.actual_start)] = chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk_local)
 
         # Reference: the same chunks, each alone in its own forward, in order within each user.
         failures = []
@@ -547,7 +472,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
                     ids_by_slot,
                     chunk,
                 )
-                ref = _chunk_real_rows(hidden, 0, FORWARD_CHUNKS, ref_chunk, sp, chunk_local)
+                ref = chunk_real_rows(hidden, 0, FORWARD_CHUNKS, ref_chunk, sp, chunk_local)
                 alone[(c.slot_id, c.actual_start)] = ref
                 got = packed[(c.slot_id, c.actual_start)]
                 pcc = _pcc(ref, got)
@@ -596,7 +521,7 @@ def test_glm_packed_forward_matches_one_chunk_forwards(variant, config_only, mes
                 if c.is_empty:
                     continue
                 hidden = _run_forward(single, single_kvpe, single_index, mesh_device, [c], ids_by_slot, chunk)
-                ref = _chunk_real_rows(hidden, 0, 1, c, sp, chunk_local)
+                ref = chunk_real_rows(hidden, 0, 1, c, sp, chunk_local)
                 got = alone[(c.slot_id, c.actual_start)]
                 pcc = _pcc(ref, got)
                 logger.info(f"[single] {c} last-layer PCC {pcc:.6f} max|diff| {(ref - got).abs().max().item():.3e}")
@@ -735,7 +660,7 @@ def test_glm_packed_pad_rows_skip_the_moe(variant, config_only, mesh_device, dev
                 max_seq_len=N_CHUNKS * chunk,
             )
             assert packed_routed_pad_rows(chunks, sp, chunk_local) > 0, f"{chunks} has no pad rows ahead of real ones"
-        ids = _token_ids(config, num_users, 2 * chunk)
+        ids = token_ids(config, num_users, 2 * chunk)
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
 
         failures = []
@@ -745,7 +670,7 @@ def test_glm_packed_pad_rows_skip_the_moe(variant, config_only, mesh_device, dev
             hidden = _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, ids_by_slot, chunk)
             outputs.append(
                 {
-                    k: _chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk_local)
+                    k: chunk_real_rows(hidden, k, FORWARD_CHUNKS, c, sp, chunk_local)
                     for k, c in enumerate(chunks)
                     if not c.is_empty
                 }
@@ -788,7 +713,7 @@ def test_glm_packed_pad_rows_skip_the_moe(variant, config_only, mesh_device, dev
                 transformer, kvpe_cache, index_kv_cache, mesh_device, moved, ids_by_slot, chunk, pad_ids
             )
             for k, ref in outputs[f].items():
-                got = _chunk_real_rows(hidden, k, FORWARD_CHUNKS, moved[k], sp, chunk_local)
+                got = chunk_real_rows(hidden, k, FORWARD_CHUNKS, moved[k], sp, chunk_local)
                 pcc, diff = _pcc(ref, got), (ref - got).abs().max().item()
                 logger.info(f"[pad rows] forward {f} {moved[k]} last-layer PCC {pcc:.6f} max|diff| {diff:.3e}")
                 if pcc < PAD_TOKENS_PCC:
@@ -838,7 +763,7 @@ def test_glm_packed_presend_matches_inline_dispatch(variant, config_only, mesh_d
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     chunk_local = chunk // sp
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     num_slots = 2 * num_users
     mesh_device.enable_program_cache()
@@ -856,7 +781,7 @@ def test_glm_packed_presend_matches_inline_dispatch(variant, config_only, mesh_d
     try:
         if planner is None:
             pytest.skip("the sparse KV dispatch does not support this mesh; shared layers gather the whole prefix")
-        ids = _token_ids(config, num_users, max(lengths))
+        ids = token_ids(config, num_users, max(lengths))
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         shared_layers = sum(t == "shared" for t in _PRESEND_INDEXER_TYPES)
         real_chunks = sum(not c.is_empty for chunks in forwards for c in chunks)
@@ -874,7 +799,7 @@ def test_glm_packed_presend_matches_inline_dispatch(variant, config_only, mesh_d
                 out = _run_forward(transformer, kvpe_cache, index_kv_cache, mesh_device, chunks, ids_by_slot, chunk)
                 for k, c in enumerate(chunks):
                     if not c.is_empty:
-                        hidden[(c.slot_id, c.actual_start)] = _chunk_real_rows(
+                        hidden[(c.slot_id, c.actual_start)] = chunk_real_rows(
                             out, k, FORWARD_CHUNKS, c, sp, chunk_local
                         )
             sends[presend] = dict(planner.dispatches)
@@ -1135,7 +1060,7 @@ def test_glm_packed_mtp_matches_one_chunk_forwards(
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     num_slots = 2 * num_users
     mesh_device.enable_program_cache()
@@ -1143,7 +1068,7 @@ def test_glm_packed_mtp_matches_one_chunk_forwards(
         mesh_device, config_only, device_params, num_links, chunk, num_slots, FORWARD_CHUNKS, mtp_levels
     )
     try:
-        ids = _token_ids(config, num_users, N_CHUNKS * chunk)
+        ids = token_ids(config, num_users, N_CHUNKS * chunk)
         ids_by_slot = {s: ids[s % num_users] for s in range(num_slots)}
         lengths_by_slot = {s: lengths[s % num_users] for s in range(num_slots)}
         empty = PrefillChunk(0, 0, 0)
@@ -1253,7 +1178,7 @@ def test_glm_packed_traced_matches_eager(
     variant, config_only, mesh_device, device_params, num_links, schedule, full_layers, monkeypatch
 ):
     """Traced packed forwards (slots 0..num_users-1) must fill the same KVPE and indexer-K as the eager packed
-    forward of the same chunks on the same model (the next num_users slots). ``packed``: _packed_schedule on the test's
+    forward of the same chunks on the same model (the next num_users slots). ``packed``: packed_forward on the test's
     layer kinds; ``every_real_count``: _traced_schedule, two shared layers before a checked one. ``full_layers``
     ``dispatch_from_chunk_1``: full layers dispatch in forwards whose deepest chunk starts at chunk 1 or later, so the
     schedule's mixed-depth forwards replay both captures (and the eager forwards run both paths)."""
@@ -1261,7 +1186,7 @@ def test_glm_packed_traced_matches_eager(
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
     if schedule == "packed":
-        (lengths, forwards), indexer_types = _packed_schedule(chunk), None
+        (lengths, forwards), indexer_types = packed_forward(chunk), None
     else:
         (lengths, forwards), indexer_types = _traced_schedule(chunk), _TRACED_INDEXER_TYPES
     num_users = len(lengths)
@@ -1372,18 +1297,11 @@ def test_glm_packed_traced_matches_eager(
         assert sorted(runtime.capture_new_programs) == list(range(1, FORWARD_CHUNKS + 1)), "one capture per count"
         assert all(v == 0 for v in runtime.capture_new_programs.values()), "a capture compiled a program"
         programs_after_capture = mesh_device.num_program_cache_entries()
-        ids = _token_ids(config, num_users, max(lengths))
-
-        def forward_input(chunks, user_of):
-            tokens = []
-            for c in chunks:
-                real = [] if c.is_empty else ids[user_of(c.slot_id)][c.actual_start : c.actual_end].tolist()
-                tokens.append(real + [0] * (chunk - len(real)))
-            return runtime.make_forward_input(tokens, [c.actual_start for c in chunks])
+        ids = token_ids(config, num_users, max(lengths))
 
         for f, chunks in enumerate(forwards):
             logger.info(f"[traced] forward {f}: {chunks}")
-            runtime.prefill_forward(forward_input(chunks, lambda s: s), caches, chunks)
+            runtime.prefill_forward(forward_input(runtime, chunks, ids, chunk), caches, chunks)
         ttnn.synchronize_device(mesh_device)
         # Staging + replays only: nothing may compile after the captures.
         new_programs = mesh_device.num_program_cache_entries() - programs_after_capture
@@ -1396,7 +1314,7 @@ def test_glm_packed_traced_matches_eager(
             ref = [
                 c if c.is_empty else PrefillChunk(c.slot_id + num_users, c.actual_start, c.actual_end) for c in chunks
             ]
-            inp = forward_input(ref, lambda s: s - num_users)
+            inp = forward_input(runtime, ref, ids, chunk)
             runtime.model.forward(inp, caches.kvpe, actual_isl=chunk, chunks=ref, index_kv_cache=caches.index)
             for seen in heights:
                 assert seen == {sum(not c.is_empty for c in ref) * (chunk // sp)}
@@ -1418,11 +1336,11 @@ def test_glm_packed_traced_matches_eager(
 
 
 def _mtp_traced_schedule(chunk):
-    """(user lengths, forwards) for the traced packed-MTP test: _packed_schedule's chunks regrouped so forward 1
+    """(user lengths, forwards) for the traced packed-MTP test: packed_forward's chunks regrouped so forward 1
     generates no level (replays "provided") and the others do ("generate"). Partial chunks go last, as the producer
     puts them (_partial_runs_last)."""
     C = chunk
-    lengths, _ = _packed_schedule(chunk)
+    lengths, _ = packed_forward(chunk)
     E = PrefillChunk(0, 0, 0)
     forwards = [
         [PrefillChunk(0, 0, C), PrefillChunk(1, 0, C), PrefillChunk(2, 0, 896), E],
@@ -1555,7 +1473,7 @@ def test_glm_packed_mtp_traced_matches_eager(variant, config_only, mesh_device, 
     try:
         runtime.compile(caches)
         runtime.capture_trace(caches)
-        ids = _token_ids(config, num_users, N_CHUNKS * chunk)
+        ids = token_ids(config, num_users, N_CHUNKS * chunk)
         ids_by_slot = {s: ids[s % num_users] for s in range(2 * num_users)}
         lengths_by_slot = {s: lengths[s % num_users] for s in range(2 * num_users)}
 
@@ -1707,7 +1625,7 @@ def test_glm_packed_pipeline_matches_one_rank(
     assert_gate_mode_matches_adapter(variant, GATE_MODE)
     sp = mesh_device.shape[SP_AXIS]
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP * sp
-    lengths, forwards = _packed_schedule(chunk)
+    lengths, forwards = packed_forward(chunk)
     num_users = len(lengths)
     seq_cache = N_CHUNKS * chunk
     config = _test_config(config_only)
@@ -1778,14 +1696,10 @@ def test_glm_packed_pipeline_matches_one_rank(
     )
     acks_per_chunk = ranks[0].config.num_layers
     try:
-        ids = _token_ids(config, num_users, max(lengths))
+        ids = token_ids(config, num_users, max(lengths))
 
         def tokens(runtime, chunks):
-            toks = []
-            for c in chunks:
-                real = [] if c.is_empty else ids[c.slot_id % num_users][c.actual_start : c.actual_end].tolist()
-                toks.append(real + [0] * (chunk - len(real)))
-            return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
+            return forward_input(runtime, chunks, ids, chunk)
 
         if force_fallback:
             # Rank 1 has room only for its full trace. Its unused input rows may be stale.

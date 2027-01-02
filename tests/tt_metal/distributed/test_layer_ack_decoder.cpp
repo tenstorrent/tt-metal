@@ -147,4 +147,27 @@ TEST(LayerAckDecoder, ARecordNamingNeitherAChunkNorAnEmptyPositionIsMalformed) {
     }
 }
 
+TEST(LayerAckDecoder, DenseRanksAcceptAFullPackThenAShortFinalPackAndSlotReuse) {
+    constexpr uint32_t chunk = 2560;
+    constexpr uint32_t slot = 15;
+    constexpr uint32_t depth = 1u << 20;
+    for (const uint32_t first : {0u, 26u}) {
+        LayerAckDecoder decoder({.first_record = first, .record_count = 26, .layer_ids = {}, .open_chunks = 4});
+        auto forward = [&](uint32_t start, uint32_t end) {
+            for (uint32_t layer = first; layer < first + 26; ++layer) {
+                for (uint32_t pos = start; pos < end; pos += chunk) {
+                    const AckIdentity identity{slot, pos, std::min(pos + chunk, end)};
+                    const auto result = decoder.decode(identity);
+                    ASSERT_TRUE(std::holds_alternative<DecodedAck>(result));
+                    EXPECT_EQ(decoded(result).layer, layer);
+                    EXPECT_EQ(decoded(result).identity, identity);
+                }
+            }
+        };
+        forward(404 * chunk, 408 * chunk);
+        forward(408 * chunk, depth);
+        forward(0, 1);
+    }
+}
+
 }  // namespace tt::tt_metal::internal

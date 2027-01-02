@@ -9,39 +9,48 @@
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/correction_core.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/gate_matmul_dataflow.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/dataflow/relay_chronology.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/state_layout.hpp"
 
-// The chronology (relay_chronology.hpp), from common arg 0.
-using Chronology = kda_relay::Chronology<0, 0>;
-constexpr uint32_t correction_ct = Chronology::next_ct;
-constexpr uint32_t kt = get_compile_time_arg_val(correction_ct);  // key tiles; the state is kt x kt tiles
-// The entry correction: the seeds its chunks start from (the entry state, and P for a separated tail), and the chunk
-// terms F(0) and F(I), interleaved and streamed a chunk row at a time, or in place in the core's shard.
-constexpr uint32_t cb_seed = get_compile_time_arg_val(correction_ct + 1);
-constexpr uint32_t cb_tail = get_compile_time_arg_val(correction_ct + 2);
-constexpr uint32_t cb_terms = get_compile_time_arg_val(correction_ct + 3);
-constexpr uint32_t core_chunks = get_compile_time_arg_val(correction_ct + 4);
-constexpr bool streamed = get_compile_time_arg_val(correction_ct + 5);
-constexpr uint32_t landed_semaphore_id = get_compile_time_arg_val(correction_ct + 6);
-// The cores' layout (correction_core.hpp).
-constexpr uint32_t cores_per_head = get_compile_time_arg_val(correction_ct + 7);
-constexpr uint32_t heads_per_column = get_compile_time_arg_val(correction_ct + 8);
-constexpr uint32_t first_row = get_compile_time_arg_val(correction_ct + 9);
-constexpr auto terms_args = TensorAccessorArgs<correction_ct + 10>();
-// The gated output norm: the mean's scaler, each chunk's gate rows (g of the head's chunks, formed by the matmul on
-// the core) and the weight.
-constexpr uint32_t norm_ct = terms_args.next_compile_time_args_offset();
-constexpr uint32_t cb_scaler = get_compile_time_arg_val(norm_ct);
-constexpr uint32_t cb_gate = get_compile_time_arg_val(norm_ct + 1);
-constexpr uint32_t cb_weight = get_compile_time_arg_val(norm_ct + 2);
-constexpr uint32_t heads = get_compile_time_arg_val(norm_ct + 3);
-constexpr auto weight_args = TensorAccessorArgs<norm_ct + 4>();
-// The output gate's operands (gate_matmul_dataflow.hpp): this kernel moves the head's W, on NoC 0.
-using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset()>;
-constexpr uint32_t state_tiles = kt * kt;
+using namespace kda_relay;
+using namespace kda_relay::config;
+
+constexpr bool raw = get_named_compile_time_arg_val("raw_output");
+constexpr uint32_t cores_per_head = get_named_compile_time_arg_val("cores_per_head");
+constexpr uint32_t heads_per_column = get_named_compile_time_arg_val("heads_per_column");
+constexpr uint32_t core_chunks = get_named_compile_time_arg_val("core_chunks");
+constexpr uint32_t first_row = get_named_compile_time_arg_val("first_row");
+constexpr bool streamed = get_named_compile_time_arg_val("streamed");
+constexpr auto terms_args = TensorAccessorArgs<Chronology::next_ct>();
 constexpr uint32_t num_chunks = Chronology::local_rows / tt::constants::TILE_HEIGHT;
 // The common args after the chronology's: the terms, then the norm weight.
 constexpr uint32_t terms_arg = Chronology::next_common;
 constexpr uint32_t weight_arg = terms_arg + 1;
+
+// The raw path has no gate or norm accessor in its argument list.
+template <uint32_t norm_ct>
+inline void load_gate(uint32_t head, uint32_t chunks) {
+    constexpr auto weight_args = TensorAccessorArgs<norm_ct>();
+    using Gate = kda_gate::Operands<weight_args.next_compile_time_args_offset(), weight_arg + 1>;
+    // The head's W for the core's matmul.
+    Gate::move_w(head);
+
+    // The norm's scaler and weight.
+    if (chunks != 0) {
+        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+            cb_scaler,
+            ckernel::PoolType::AVG,
+            ckernel::ReduceDim::REDUCE_ROW,
+            kt * tt::constants::TILE_WIDTH>();
+        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
+        const uint32_t tile = get_tile_size(cb_weight);
+        cb_reserve_back(cb_weight, kt);
+        for (uint32_t j = 0; j < kt; ++j) {
+            noc_async_read_page(j, weight, get_write_ptr(cb_weight) + j * tile);
+        }
+        noc_async_read_barrier();
+        cb_push_back(cb_weight, kt);
+    }
+}
 
 // Every correction core of a head corrects its share of the head's chunks from the seeds its relay core writes into
 // it, and moves the head's W for its own matmul and the head's other cores (the writer moves x).
@@ -63,32 +72,16 @@ void kernel_main() {
         group_chunks = reset <= first_chunk ? 0 : (reset - first_chunk < chunks ? reset - first_chunk : chunks);
     }
     // The writer's chronology: this core's chunk count; compute's: its chunk count and how many start from the entry.
-    auto* chron_words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(Chronology::cb_chron));
-    auto* ctl = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(Chronology::cb_ctl));
+    auto* chron_words = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_chron));
+    auto* ctl = dataflow_kernel_lib::addr_to_l1_ptr(get_write_ptr(cb_ctl));
     chron_words[0] = chunks;
-    cb_push_back(Chronology::cb_chron, 1);
-    ctl[0] = chunks;
-    ctl[1] = group_chunks;
-    cb_push_back(Chronology::cb_ctl, 1);
+    cb_push_back(cb_chron, 1);
+    ctl[CorrectionControl::chunks] = chunks;
+    ctl[CorrectionControl::group_chunks] = group_chunks;
+    cb_push_back(cb_ctl, 1);
 
-    // The head's W for the core's matmul.
-    Gate::move_w(head);
-
-    // The norm's scaler and weight.
-    if (chunks != 0) {
-        dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
-            cb_scaler,
-            ckernel::PoolType::AVG,
-            ckernel::ReduceDim::REDUCE_ROW,
-            kt * tt::constants::TILE_WIDTH>();
-        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
-        const uint32_t tile = get_tile_size(cb_weight);
-        cb_reserve_back(cb_weight, kt);
-        for (uint32_t j = 0; j < kt; ++j) {
-            noc_async_read_page(j, weight, get_write_ptr(cb_weight) + j * tile);
-        }
-        noc_async_read_barrier();
-        cb_push_back(cb_weight, kt);
+    if constexpr (!raw) {
+        load_gate<terms_args.next_compile_time_args_offset()>(head, chunks);
     }
 
     // The chunks that start from the entry state. Their terms are in place, or streamed a chunk row at a time: head h's
@@ -112,11 +105,11 @@ void kernel_main() {
         cb_push_back(cb_terms, 2 * core_chunks * kt);
     }
     // A seed's tile columns (column-major by tile), as its relay core writes them here: the entry state's are counts
-    // 1..kt of the landed semaphore (a program semaphore, zero at launch), the tail's kt + 1..2 kt.
+    // 1..vt of the landed semaphore (a program semaphore, zero at launch), the tail's vt + 1..2 vt.
     const uint32_t landed = get_semaphore(landed_semaphore_id);
     const auto receive = [&](uint32_t cb, uint32_t counted) {
         cb_reserve_back(cb, state_tiles);
-        for (uint32_t j = 0; j < kt; ++j) {
+        for (uint32_t j = 0; j < vt; ++j) {
             kda_counter::wait(landed, counted + j + 1);
             cb_push_back(cb, kt);
         }
@@ -129,7 +122,7 @@ void kernel_main() {
     }
     // The separated tail's chunks start from P.
     if (chunks != group_chunks) {
-        receive(cb_tail, kt);
+        receive(cb_tail, vt);
     }
     if constexpr (streamed) {
         stream_terms(group_chunks, chunks);

@@ -175,3 +175,163 @@ def test_missing_end_and_metadata_is_rejected(expect_error):
 def test_d2h_without_metadata_msg_is_rejected(expect_error):
     with expect_error(AssertionError, "metadata_msg required"):
         zero_pad_and_ack(**_call(d2h_service="SVC", metadata_msg=None))
+
+
+def _mla_layer(rt, state, log):
+    from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
+
+    def forward(x, *args, chunks=None, on_layer_complete=None, metadata=None, **kw):
+        width = rt.config.forward_chunks
+        records = [kw.get("metadata_msg")] if width == 1 else kw.get("ack_records")
+        if metadata is not None and records:
+            fields = [metadata] if width == 1 else metadata
+            padding = records[0] if width == 1 else kw["padding_config"].forward_metadata
+            log.metadata = ([(m.scalars, r) for m, r in zip(fields, records, strict=True)], padding)
+        for lane in range(kw.get("active_chunks") or width):
+            if chunks and chunks[lane].is_empty:
+                continue
+            log.events.append(("write", lane))
+            if kw.get("d2h_service") is None and on_layer_complete is None:
+                continue
+            complete = on_layer_complete
+            if complete and width > 1:
+                complete = lambda i, c=chunks[lane]: on_layer_complete(i, c)
+            send_layer_ack(
+                mesh_device=rt.mesh_device,
+                global_layer_idx=3,
+                d2h_service=kw.get("d2h_service"),
+                metadata_msg=records[lane] if records else None,
+                on_layer_complete=complete,
+                trace_controller=None,
+            )
+        return x
+
+    return SimpleNamespace(forward=forward, forward_packed=forward)
+
+
+def _completion_stage(name, width, monkeypatch, *, trace):
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+    from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import HybridKvCaches
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntimeConfig
+
+    case = get_case(name)
+    if path := getattr(case, "CONFIG", None):
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(path))
+    cls = case.completion_runtime()
+    cfg = TtPrefillRuntimeConfig(
+        num_layers=4,
+        max_seq_len=2560 * 410,
+        num_users=16,
+        model_cfg=get_adapter(name).model_config,
+        chunk_size=2560,
+        forward_tokens_budget=2560 * width,
+        use_trace=trace,
+        is_first_rank=True,
+        is_last_rank=False,
+    )
+    monkeypatch.setattr(cls, "_build_model", lambda self, sd: None)
+    rt = cls(object(), None, {}, cfg)
+    state = HybridKvCaches(None, None)
+    log = SimpleNamespace(events=[], placeholder=None, chunks=None, register_early=False)
+    rt.model = getattr(case, "completion_layer", _mla_layer)(rt, state, log)
+    rt.model_built = True
+    rt.model.traced_media = None
+    rt.model.packed_trace_skips_empty_positions = getattr(cls.MODEL_CLS, "packed_trace_skips_empty_positions", False)
+    monkeypatch.setattr(ttnn, "synchronize_device", lambda _: log.events.append("sync"))
+    monkeypatch.setattr(ttnn, "deallocate", lambda _: None)
+    monkeypatch.setattr(
+        ttnn.experimental.deepseek_prefill,
+        "outbound_socket_service_sync",
+        lambda dst, metadata: log.events.append((dst, metadata)),
+    )
+    return rt, state, log
+
+
+_ACK_CASES = [("mistral_large_4", 1), ("kimi_k3_1", 4), ("mistral_5_flash", 1), ("mistral_5_flash", 4)]
+
+
+def _submit(rt, state, chunks, **kwargs):
+    if len(chunks) > 1:
+        return rt.prefill_forward(None, state, chunks, **kwargs)
+    (c,) = chunks
+    return rt.prefill_chunk(
+        None, state, slot_id=c.slot_id, actual_start=c.actual_start, actual_end=c.actual_end, **kwargs
+    )
+
+
+@pytest.mark.parametrize("model,width", _ACK_CASES)
+def test_eager_ack_records(model, width, monkeypatch):
+    from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK
+    from models.demos.common.prefill.tests.producer_inputs import mixed_continuation
+
+    rt, state, log = _completion_stage(model, width, monkeypatch, trace=False)
+    rt.compiled = True
+    chunks = (mixed_continuation(rt.config.chunk_size) + [EMPTY_CHUNK])[:width]
+    live = [c for c in chunks if not c.is_empty]
+
+    rt.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: log.events.append(args)))
+    _submit(rt, state, chunks)
+    assert log.events == [
+        event
+        for i, c in enumerate(live)
+        for event in (("write", i), "sync", (3, 4, c.slot_id, c.actual_start, c.actual_end))
+    ]
+    if hasattr(rt, "live_prefixes"):
+        assert rt.live_prefixes == {c.slot_id: c.actual_end for c in live}
+    rt.set_layer_completion_sink(None)
+    service = object()
+    log.events.clear()
+    monkeypatch.setattr(rt, "_ensure_packed_ack_records", lambda: None)
+    monkeypatch.setattr(rt, "_write_packed_ack_records", lambda batch: setattr(rt, "_packed_ack_records", batch))
+    _submit(rt, state, chunks, d2h_service=service, metadata_msg=live[0])
+    assert log.events == [event for i, c in enumerate(live) for event in (("write", i), (service, c))]
+
+
+@pytest.mark.parametrize("model,width", _ACK_CASES)
+def test_capture_uses_same_lane_for_state_and_completion(model, width, monkeypatch, expect_error):
+    from models.demos.common.prefill.prefill_chunk import PrefillChunk
+
+    rt, state, log = _completion_stage(model, width, monkeypatch, trace=True)
+    rt._trace_input = object()
+    service = object()
+    metadata = [SimpleNamespace(scalars=object()) for _ in range(width)]
+    records = [object() for _ in range(width)]
+    if width == 1:
+        rt._trace_metadata, rt._trace_metadata_msg = metadata[0], records[0]
+        padding = records[0]
+    else:
+        with expect_error(AssertionError, "AFTER compile"):
+            rt.set_d2h_ack_service(service)
+        rt._packed_metadata, rt._packed_ack_records = metadata, records
+        rt._packed_padding = SimpleNamespace(forward_metadata=object())
+        padding = rt._packed_padding.forward_metadata
+        assert rt._real_counts_with_empty_tail() == list(range(1, width))
+
+    rt._controller = SimpleNamespace(has_layer_ack=lambda: False)
+    if log.register_early:
+        rt.set_d2h_ack_service(service)
+    # The stage compile pass cannot put phantom completions in the socket.
+    rt._forward_traced(state)
+    assert log.events == [("write", i) for i in range(width)]
+    rt.compiled = True
+    if not log.register_early:
+        rt.set_d2h_ack_service(service)
+    for live in range(1, width + 1):
+        log.events.clear()
+        out = rt._forward_traced(state) if live == width else rt._forward_traced_packed(state, active_chunks=live)
+        assert out is rt._trace_input
+        assert log.metadata == ([(m.scalars, r) for m, r in zip(metadata, records, strict=True)], padding)
+        assert log.events == [event for i in range(live) for event in (("write", i), (service, records[i]))]
+        if log.chunks is not None:
+            assert [c.is_empty for c in log.chunks] == [i >= live for i in range(width)]
+            if width == 1:
+                assert log.chunks == [log.placeholder]
+
+    # Replay can only notify the service recorded at capture. Reject a replacement before the first write.
+    rt._trace_captured = True
+    log.events.clear()
+    error = getattr(log, "wrong_service", (AssertionError, "pass the D2H layer-ack service"))
+    with expect_error(*error):
+        _submit(rt, state, [PrefillChunk(i, 0, 31) for i in range(width)], d2h_service=object(), metadata_msg=object())
+    assert not log.events

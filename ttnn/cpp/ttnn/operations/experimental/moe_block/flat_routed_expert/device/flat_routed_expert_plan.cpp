@@ -613,22 +613,25 @@ FlatRoutedExpertPlan make_plan(
     // (I 3072): 64 x 3 units; V4.1-Flash (I 2304): 48 x 3 units (64 cores would leave the slowest with 3 as well);
     // I 640: 40 x 1 unit
     bool found = false;
-    const uint32_t tiles = 2 * p.intermediate_tiles, slots = p.dram_banks;
+    // Nongated workers own whole up tiles without interleaved gate columns.
+    p.nongated = cfg.activation.kind == ExpertActivationKind::Relu2Softcap;
+    const uint32_t projections = p.nongated ? 1 : 2;
+    const uint32_t tiles = projections * p.intermediate_tiles, slots = p.dram_banks;
     TT_FATAL(slots >= 1, "flat_routed_expert: no DRAM banks");
     for (uint32_t per = (tiles + kMaxGateUpCores - 1) / kMaxGateUpCores; per <= kMaxGateUpTilesPerCore && !found;
          ++per) {
         if (tiles % per != 0 || (tiles / per) % slots != 0) {
             continue;
         }
-        const uint32_t np = per / 2;
+        const uint32_t np = per / projections;
         const bool pairs_ok =
-            per % 2 == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
+            per % projections == 0 && p.intermediate_tiles % np == 0 && (p.intermediate_tiles / np) % slots == 0;
         // whole pairs where DST holds a row of them, else 16-column units (a width of 3 / 4 pairs: a full-sync DST)
         const uint32_t k_blocks = p.hidden_tiles / kKBlk;
         for (float ring_experts : kGateUpRingExperts) {
             const uint32_t ring_blocks = static_cast<uint32_t>(std::lround(ring_experts * k_blocks));
             for (bool pairs : {true, false}) {
-                if (pairs && !pairs_ok) {
+                if ((pairs && !pairs_ok) || (p.nongated && !pairs)) {
                     continue;
                 }
                 // Allow an x ring of k_blocks when wider than kXRingBlocks (H=7168 -> 28): enables column passes on
@@ -639,7 +642,7 @@ FlatRoutedExpertPlan make_plan(
                     x_rings.insert(x_rings.begin(), k_blocks);
                 }
                 for (uint32_t xs : x_rings) {
-                    const uint32_t dst = pairs ? gu_dst(np, p.hidden_tiles, xs).first
+                    const uint32_t dst = pairs ? gu_dst((per + 1) / 2, p.hidden_tiles, xs).first
                                                : gu_dst((per + 1) / 2, p.hidden_tiles, xs, true).first;
                     const uint32_t mt_ = std::min(dst / per, mt_max);
                     // (a gate/up core's arena: the weight ring and the x ring)
@@ -668,9 +671,9 @@ FlatRoutedExpertPlan make_plan(
         "flat_routed_expert: no even gate/up split for I {} ({} weight tiles a K row over at most 64 cores, a multiple "
         "of the {} DRAM banks)",
         p.intermediate,
-        2 * p.intermediate_tiles,
+        tiles,
         slots);
-    p.gate_up_weight_tiles_per_row = p.units_per_core ? p.units_per_core : 2 * p.gate_up_pairs_per_core;
+    p.gate_up_weight_tiles_per_row = p.units_per_core ? p.units_per_core : projections * p.gate_up_pairs_per_core;
     p.h_tiles_per_core = p.units_per_core ? (p.units_per_core + 1) / 2 : p.gate_up_pairs_per_core;
     p.column_groups = p.units_per_core ? 2 * p.intermediate_tiles / p.units_per_core
                                        : p.intermediate_tiles / p.gate_up_pairs_per_core;
@@ -1383,6 +1386,7 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
         c.x_packed,
         c.y_l1,
         c.pin,
+        c.activation.kind == ExpertActivationKind::Relu2Softcap,
         c.layout.key()};
     static std::mutex mu;
     static std::map<decltype(key), std::shared_ptr<const FlatRoutedExpertPlan>> cache;

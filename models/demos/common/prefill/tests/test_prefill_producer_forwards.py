@@ -1,30 +1,50 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only: the reference producer's forward schedule and H2D payloads, at one chunk per forward (unchanged
+"""The reference producer's forward schedule and H2D payloads, at one chunk per forward (unchanged
 pushes and bytes) and packed (every forward meets the order contract)."""
 
+import json
 import math
+import os
 import random
 import struct
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 
+from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotated_chunk_real_counts
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
     EMPTY_CHUNK,
     MediaRef,
     PrefillChunk,
-    decode_forward_metadata,
     decode_media_refs,
     metadata_size_bytes,
     pad_chunks,
     validate_chunks,
 )
 from models.demos.common.prefill.runners import prefill_producer as producer
+from models.demos.common.prefill.tests.producer_inputs import (
+    CHUNK,
+    advance_prefixes,
+    boundary_forwards,
+    boundary_lengths,
+    check_boundary_completions,
+    checked_payload,
+    configure_producer,
+    fixed_forwards,
+    input_row,
+    manifest_producer,
+    payload,
+    run,
+    slot_tokens,
+    stage_wire,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS, get_case, stage_widths
 
 C = 1024
 MAX_SEQ_LEN = 8 * C
@@ -59,17 +79,6 @@ def make_cfg(**kw):
     )
     base.update(kw)
     return producer.ProducerConfig(**base)
-
-
-def run(cfg):
-    forwards = []
-
-    def push_fn(pushes):
-        forwards.append(list(pushes))
-        return 0.0
-
-    stats = producer.run_schedule(cfg, push_fn=push_fn, now_fn=lambda: 0.0, sleep_fn=lambda s: None)
-    return forwards, stats
 
 
 # run_schedule pushes (slot, chunk_idx, start, end, actual_isl) recorded before packed forwards existed.
@@ -192,10 +201,7 @@ def test_packed_payload(env):
         producer.ChunkPush(1, 3, 3 * C + 96, 3 * C + 500, 3 * C + 500),
         producer.ChunkPush(0, 0, 0, C, 2 * C),
     ]
-    rows, mtp, metadata = producer._forward_payload(pushes, pools.__getitem__)
-    assert mtp is None
-    assert rows.shape == (sp, 1, forward_chunks * C // sp)
-    chunks = decode_forward_metadata(list(struct.unpack(f"<{len(metadata) // 4}i", metadata)), forward_chunks)
+    chunks, rows, _ = checked_payload(pushes, pools, forward_chunks)
     # Runs ending in a partial chunk go last, whole, so its pad rows fall past the MoE dispatch loop's bound and each
     # slot's chunks stay one run.
     pushes = [pushes[2], pushes[0], pushes[1]]
@@ -576,3 +582,284 @@ def test_glm54_multi_turn_resume_requires_valid_sliding_window_cache(env, monkey
         turns(159)
     for length, resume in [(96, 96), (127, 96), (129, 128), (160, 160)]:
         assert turns(length)[1][0].actual_start == resume
+
+
+@pytest.mark.parametrize(
+    "profile,model,width",
+    [
+        ("glm53_4x4", "glm_5_3", 1),
+        ("glm53_4x4_packed4", "glm_5_3", 4),
+        ("kimi_k3_1", "kimi_k3_1", 1),
+        ("kimi_k3_1_packed", "kimi_k3_1", 4),
+        ("mistral_large_4_4x4", "mistral_large_4", 1),
+        ("mistral_5_flash_4x4", "mistral_5_flash", 1),
+        ("mistral_5_flash_4x4_packed", "mistral_5_flash", 4),
+    ],
+)
+def test_4x4_producer(profile, model, width, expect_error, monkeypatch):
+    """The 1M context and the decode handoff end at different cuts in the last physical chunk."""
+    manifests = Path(__file__).resolve().parents[3] / "deepseek_v3_d_p/tt/runners/manifests"
+    with manifest_producer(manifests / f"{profile}.json") as env:
+        cfg = producer._config_from_env()
+        assert producer.ADAPTER.name == model and cfg.forward_chunks == width
+        assert producer.NUM_ACK_LAYERS == producer.ADAPTER.model_config.NUM_LAYERS
+        assert producer.SP_FACTOR == int(env["PREFILL_TP"]) == 4
+        assert "PREFILL_SP_AXIS" not in env and all(isinstance(v, str) for v in env.values())
+        assert env["PREFILL_USE_TRACE"] == env["PREFILL_LAYER_ACK_D2H"] == env["PREFILL_TP_SHARD_KV"] == "1"
+        # Align to a full 2,560-token chunk and to 16 chips x 32 tokens x 8 DRAM banks.
+        assert producer.CHUNK_SIZE == 2560 and producer.MAX_SEQ_LEN == 1_064_960
+        for length, count, tail in [
+            (1, 1, 1),
+            (50000, 20, 1360),
+            (51200, 20, 2560),
+            (1048512, 410, 1472),
+            (1048576, 410, 1536),
+        ]:
+            forwards = fixed_forwards([length])
+            chunks = [p for ps in forwards for p in ps]
+            assert [len(ps) for ps in forwards] == [min(width, count - i) for i in range(0, count, width)]
+            assert [p.actual_start for p in chunks] == list(range(0, length, 2560))
+            assert all(p.actual_isl == length and p.slot_id == 0 for p in chunks)
+            assert chunks[-1].actual_end == length and chunks[-1].actual_start == length - tail
+        if cfg.logical_context_tokens:
+            with expect_error(ValueError, "logical context"):
+                fixed_forwards([cfg.logical_context_tokens + 1])
+            # A physical cache can extend beyond the model's context. Neither a warm-up
+            # nor a declared slot length may consume the alignment padding.
+            with monkeypatch.context() as patch:
+                patch.setenv(
+                    "PREFILL_PRODUCER_WARMUP_CHUNKS", str(cfg.logical_context_tokens // producer.CHUNK_SIZE + 1)
+                )
+                with expect_error(ValueError, "Warmup exceeds"):
+                    producer._config_from_env()
+                patch.delenv("PREFILL_PRODUCER_WARMUP_CHUNKS")
+                patch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", str(cfg.logical_context_tokens + 1))
+                with expect_error(ValueError, "logical context"):
+                    producer._config_from_env()
+
+
+@pytest.mark.parametrize("forward_chunks", [1, 4])
+def test_recurrent_turns_preserve_every_committed_token(env, forward_chunks, expect_error):
+    env(forward_chunks)
+    cfg = make_cfg(
+        num_users=1,
+        max_requests=24,
+        forward_chunks=forward_chunks,
+        chunks_min=1,
+        chunks_max=2,
+        multi_turn_prob=1.0,
+        mid_chunk_end_prob=1.0,
+        logical_context_tokens=4 * C + 128,
+        requires_exact_prefix=True,
+    )
+    forwards, stats = run(cfg)
+    previous = 0
+    resumed = False
+    for ps in forwards:
+        for p in ps:
+            assert p.actual_start in (0, previous)
+            assert p.actual_start < p.actual_end <= cfg.logical_context_tokens
+            assert p.actual_end % 32 == 0
+            resumed |= p.actual_start > 0 and p.chunk_idx == 0
+            previous = p.actual_end
+    assert resumed and stats.completed == cfg.max_requests
+    cfg.slot_lengths = {0: 2 * C + 32}
+    forwards, _ = run(cfg)
+    starts = [p.actual_start for ps in forwards for p in ps if p.chunk_idx == 0]
+    assert starts[:3] == [0, 2 * C + 32, 0]
+    # Physical padding fits a whole chunk when only half a chunk of context remains.
+    cfg.logical_context_tokens = 4 * C
+    cfg.slot_lengths = {0: C // 2}
+    forwards, _ = run(cfg)
+    assert [p.actual_start for ps in forwards for p in ps] == list(range(0, 4 * C, C // 2)) * 3
+    cfg.slot_lengths = {0: C + 1}
+    with expect_error(ValueError, "32-token boundary"):
+        run(cfg)
+
+
+def test_recurrent_validator_rejects_capped_prefix(monkeypatch, expect_error):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(producer, "ADAPTER", SimpleNamespace(requires_exact_prefix=True))
+    monkeypatch.setenv("PREFILL_PCC_GOLDEN_LEN", "2560")
+    with expect_error(ValueError, "cannot rewind"):
+        producer._read_slot_kv_and_check_pcc(None, {}, 12, 2561, None)
+
+
+@pytest.fixture(scope="module", params=stage_widths(), ids=lambda p: f"{p[0]}-F{p[1]}")
+def wire(request):
+    with stage_wire(*request.param) as profile:
+        yield profile
+
+
+def _check_direct_input(chunks, rows):
+    natural = [
+        input_row([] if c.is_empty else slot_tokens(c.slot_id, np.arange(c.actual_start, c.actual_end)).tolist())
+        for c in chunks
+    ]
+    packed = pack_forward_tokens(natural, [c.actual_start for c in chunks], 4)
+    np.testing.assert_array_equal(np.asarray(packed, dtype=np.int32).view(np.uint32), rows.reshape(-1))
+
+
+def test_mixed_first_continuation(wire):
+    width, _ = wire
+    lengths = boundary_lengths(producer._config_from_env().num_users)
+    forwards = boundary_forwards(wire, lengths)
+    assert all(rows.shape == (4, 1, width * 640) and rows.dtype == np.uint32 for _, rows in forwards)
+    for batch, rows in forwards:
+        _check_direct_input(batch, rows)
+    chunks = [c for forward, _ in forwards for c in forward if not c.is_empty]
+    assert sum(c.actual_end - c.actual_start for c in chunks) == sum(lengths)
+    if width == 1:
+        assert chunks == [
+            PrefillChunk(i, start, min(start + CHUNK, n))
+            for start in range(0, max(lengths), CHUNK)
+            for i, n in enumerate(lengths)
+            if start < n
+        ]
+    else:
+        assert len(forwards) == math.ceil(sum(math.ceil(n / CHUNK) for n in lengths) / width)
+
+
+def _boundary_prompts(tmp_path, lengths, custom=False):
+    paths = []
+    for slot, length in enumerate(lengths):
+        path = tmp_path / str(slot)
+        path.mkdir()
+        tokens = [730 + slot] * length if custom else slot_tokens(slot, np.arange(length)).tolist()
+        (path / "metadata.json").write_text(json.dumps({"token_ids": tokens}))
+        paths.append(str(path))
+    return paths
+
+
+@pytest.mark.parametrize("custom", [False, True], ids=["generated", "explicit"])
+def test_boundary_prompts_from_traces(wire, tmp_path, expect_error, custom):
+    lengths = boundary_lengths(producer._config_from_env().num_users)
+    paths = _boundary_prompts(tmp_path, lengths, custom)
+    actual = boundary_forwards(wire, lengths, ",".join(paths))
+    for (chunks, rows), (expected, generated) in zip(actual, boundary_forwards(wire, lengths), strict=True):
+        assert chunks == expected
+        if not custom:
+            np.testing.assert_array_equal(rows, generated)
+        for lane, c in enumerate(chunks):
+            if custom and not c.is_empty:
+                assert rows[0, 0, lane * 640] == 730 + c.slot_id
+    with expect_error(ValueError, "boundary prompts"):
+        boundary_forwards(wire, lengths, ",".join(reversed(paths)))
+
+
+def test_every_rotation(wire):
+    """Compare stage validation, socket bytes and direct inputs with independent SP owners."""
+    width, _ = wire
+    tokens = {i: slot_tokens(i, np.arange(4 * CHUNK)).tolist() for i in range(width)}
+    for offset in range(0, CHUNK, 32):
+        starts = {i: CHUNK + offset + 32 * i for i in range(width)}
+        for live in range(1, width + 1):
+            lengths = [641] * live if live < width else [i + 1 if i % 2 else CHUNK for i in range(width)]
+            pushes = [producer.ChunkPush(i, 0, starts[i], starts[i] + n, starts[i] + n) for i, n in enumerate(lengths)]
+            prefixes = starts.copy()
+            chunks, rows = payload(wire, pushes, tokens, prefixes)
+            assert prefixes == {**starts, **{p.slot_id: p.actual_end for p in pushes}}
+            _check_direct_input(chunks, rows.transpose(1, 0, 2))
+            for c, lane in zip(chunks[:live], rows[:live], strict=True):
+                positions = np.arange(c.actual_start, c.actual_start + CHUNK)
+                owners = positions // 640 % 4
+                counts = rotated_chunk_real_counts(c.actual_start, c.actual_end - c.actual_start, 4, 640)
+                for chip in range(4):
+                    pos = positions[owners == chip]
+                    assert counts[chip] == int((pos < c.actual_end).sum())
+                    expected = np.where(pos < c.actual_end, slot_tokens(c.slot_id, pos), producer.MTP_PAD_TOKEN_ID)
+                    np.testing.assert_array_equal(lane[chip], expected)
+
+
+@pytest.mark.parametrize("cut", [1048576, 1048576 - 64], ids=["direct", "handoff"])
+def test_all_slots_to_exact_cut(wire, monkeypatch, cut):
+    width, validators = wire
+    slots = producer._config_from_env().num_users
+    monkeypatch.setenv("PREFILL_PRODUCER_SLOT_LENGTHS", ",".join([str(cut)] * slots))
+    cfg = producer._config_from_env()
+    assert cfg.num_users == slots
+    if validators:
+        assert cfg.logical_context_tokens == 1048576 and cfg.requires_exact_prefix
+    # Distinct views cover every owner without materializing one copy per slot of a million tokens.
+    pool = slot_tokens(0, np.arange(cut + slots, dtype=np.uint32))
+    tokens = {s: pool[s : s + cut] for s in range(slots)}
+    prefixes = dict.fromkeys(tokens, 0)
+
+    batches = fixed_forwards([cut] * slots)
+    assert len(batches) == math.ceil(slots * 410 / width)
+    for pushes in batches:
+        # Validate all 410 scheduled chunks per slot. Pack the first and last forwards, where
+        # owner selection and the two different partial lengths affect the wire payload.
+        if all(0 < p.actual_start and p.actual_end < cut for p in pushes):
+            chunks = [PrefillChunk(p.slot_id, p.actual_start, p.actual_end) for p in pushes]
+            advance_prefixes(validators, chunks, prefixes)
+            continue
+        chunks, rows = payload(wire, pushes, tokens, prefixes)
+        for c, lane in zip(chunks, rows, strict=True):
+            if c.is_empty:
+                assert pushes is batches[-1] and c == EMPTY_CHUNK and np.all(lane == 1)
+                continue
+            n = c.actual_end - c.actual_start
+            assert c.actual_start % CHUNK == 0
+            assert np.array_equal(lane.reshape(-1)[:n], tokens[c.slot_id][c.actual_start : c.actual_end])
+            if n < CHUNK:
+                assert c.actual_start == 1047040 and c.actual_end == cut
+                assert np.all(lane.reshape(-1)[n:] == producer.MTP_PAD_TOKEN_ID)
+    assert prefixes == dict.fromkeys(tokens, cut)
+
+
+def test_reject_overlong_direct_input(expect_error):
+    with expect_error(ValueError, "chunk size"):
+        input_row([1] * (CHUNK + 1))
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        pytest.param(
+            name,
+            marks=pytest.mark.skipif(
+                os.getenv("PREFILL_MODEL") in TWO_STAGE_MODELS and os.getenv("PREFILL_MODEL") != name,
+                reason="a different worker is running",
+            ),
+        )
+        for name in TWO_STAGE_MODELS
+    ],
+)
+@pytest.mark.skipif(os.getenv("PREFILL_LIVE_BOUNDARIES") != "1", reason="requires a dedicated live worker")
+@pytest.mark.timeout(3900)
+def test_live_worker_boundaries(name, monkeypatch, tmp_path):
+    """Check each layer completion on the production H2D and D2H channels."""
+    if os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH") or os.getenv("PREFILL_MODEL") not in TWO_STAGE_MODELS:
+        pytest.fail("Select a real two-stage worker with PREFILL_MODEL")
+    stage = get_case(name).STAGE
+    width = configure_producer(monkeypatch, stage)
+    lengths = boundary_lengths(stage.slots[width])
+    traces = os.getenv("PREFILL_PRODUCER_SLOT_TRACES") or ",".join(_boundary_prompts(tmp_path, lengths))
+    with stage_wire(name, width) as wire:
+        batches = boundary_forwards(wire, lengths, traces)
+    observed = []
+    on_ack = producer._ChunkRetireClock.on_ack
+
+    def record(self, completion):
+        on_ack(self, completion)
+        observed.append(completion)
+
+    monkeypatch.setattr(producer._ChunkRetireClock, "on_ack", record)
+    monkeypatch.setattr("sys.argv", ["prefill_producer"])
+    for key, value in dict(
+        NUM_USERS=stage.slots[width],
+        PRODUCER_MAX_REQUESTS=stage.slots[width],
+        PRODUCER_WARMUP_CHUNKS=0,
+        PRODUCER_SLOT_TRACES=traces,
+        PRODUCER_INTERLEAVE="round_robin",
+        PRODUCER_CHUNKS="1,3",
+        PRODUCER_CHECK_PCC=0,
+        PRODUCER_DRAIN_ACKS=1,
+        SEND_SHUTDOWN=1,
+    ).items():
+        monkeypatch.setenv("PREFILL_" + key, str(value))
+    producer.main()
+    chunks = check_boundary_completions(observed, lengths, sum(stage.layers))
+    assert chunks == sum(not c.is_empty for forward, _ in batches for c in forward)

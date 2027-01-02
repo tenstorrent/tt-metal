@@ -5,13 +5,16 @@
 
 #include <cstdint>
 
+#include "ttnn/cpp/ttnn/operations/experimental/kda/relay_chunk_scan/device/kernels/relay_config.hpp"
+
+#include "api/core_local_mem.h"
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
 
 // The output gate's operands, shared in sets: a set's leader reads each K block of the operand from DRAM into its own
 // buffer and sends it into its receivers', at the same address on each, a multicast per rectangle of them. The sets
 // are a table in the common runtime args from `table`: per group of cores an offset to its record, then the records:
-// the sets, then per set its leader's NoC x | y << 16, its receivers and their rectangles, then per rectangle its
-// lowest and highest cores' NoC x | y << 16 and its cores. A core of the group leads a set or is in a rectangle of one.
+// one GateGroup per set followed by its GateRectangles. A core leads a set or is in one of its rectangles.
 //
 // The leader counts the blocks it sends on the receivers, in the program semaphore at `valid`. Each receiver tells the
 // leader how many of its slots it has taken, in its own word of the leader's `progress` words, one per NoC node of the
@@ -20,8 +23,15 @@
 // slot a second time, after the leader's first block: by then the leader has cleared its words.
 namespace kda_gate {
 
-FORCE_INLINE uint64_t noc_address(uint32_t xy, uint32_t address) {
-    return get_noc_addr(xy & 0xFFFF, xy >> 16, address);
+using kda_relay::config::GateGroup;
+using kda_relay::config::GateRectangle;
+using kda_relay::config::NocXY;
+using kda_relay::config::words;
+
+FORCE_INLINE uint64_t noc_address(NocXY xy, uint32_t address) { return get_noc_addr(xy.x, xy.y, address); }
+
+FORCE_INLINE CoreLocalMem<const GateRectangle> rectangles(uint32_t set) {
+    return get_common_arg_addr(set) + sizeof(GateGroup);
 }
 
 // A block read, behind a plain function: the share's loop then compiles once whichever operand a kernel moves.
@@ -55,32 +65,28 @@ public:
         slots_(get_local_cb_interface(cb).fifo_size / block_bytes),
         valid_(valid),
         progress_(progress) {
-        const uint32_t me = uint32_t{my_x[noc_index]} | uint32_t{my_y[noc_index]} << 16;
+        const NocXY me{my_x[noc_index], my_y[noc_index]};
         const uint32_t record = table + get_common_arg_val<uint32_t>(table + group);
         uint32_t set = record + 1;
         for (uint32_t s = 0; s < get_common_arg_val<uint32_t>(record); ++s) {
-            const uint32_t rectangles = get_common_arg_val<uint32_t>(set + 2);
-            // A node's word: the nodes of the set's earlier rectangles, then its place in its own.
+            const CoreLocalMem<const GateGroup> header(get_common_arg_addr(set));
+            const auto rects = rectangles(set);
             uint32_t nodes = 0;
-            for (uint32_t r = 0; r < rectangles; ++r) {
-                const uint32_t low = get_common_arg_val<uint32_t>(set + 3 + 3 * r);
-                const uint32_t high = get_common_arg_val<uint32_t>(set + 4 + 3 * r);
-                const uint32_t width = (high & 0xFFFF) - (low & 0xFFFF) + 1;
-                if ((me & 0xFFFF) >= (low & 0xFFFF) && (me & 0xFFFF) <= (high & 0xFFFF) && (me >> 16) >= (low >> 16) &&
-                    (me >> 16) <= (high >> 16)) {
+            for (uint32_t r = 0; r < header->rectangles; ++r) {
+                if (rects[r].contains(me)) {
                     in_ = set;
-                    index_ = nodes + (me & 0xFFFF) - (low & 0xFFFF) + ((me >> 16) - (low >> 16)) * width;
+                    index_ = nodes + rects[r].index(me);
                 }
-                nodes += width * ((high >> 16) - (low >> 16) + 1);
+                nodes += rects[r].nodes();
             }
-            if (get_common_arg_val<uint32_t>(set) == me) {
+            if (header->leader.x == me.x && header->leader.y == me.y) {
                 out_ = set;
                 nodes_ = nodes;
                 for (uint32_t i = 0; i < nodes; ++i) {
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(progress_)[i] = 0;
+                    dataflow_kernel_lib::addr_to_l1_ptr(progress_)[i] = 0;
                 }
             }
-            set += 3 + 3 * rectangles;
+            set += words<GateGroup> + words<GateRectangle> * header->rectangles;
         }
     }
 
@@ -127,13 +133,15 @@ private:
     FORCE_INLINE void take(uint32_t blocks, const Read& read) {
         // A leader keeps at most 3 reads in flight: enough to stay ahead of the matmul, without a burst of every
         // slot's at the start, which the first blocks would queue behind.
-        while (reserved_ < blocks && reserved_ - pushed_ < slots_ && (in_ || reserved_ - loaded_ < 3) &&
+        constexpr uint32_t max_reads_in_flight = 3;
+        while (reserved_ < blocks && reserved_ - pushed_ < slots_ &&
+               (in_ || reserved_ - loaded_ < max_reads_in_flight) &&
                cb_pages_reservable_at_back(cb_, (reserved_ - pushed_ + 1) * block_tiles_)) {
             cb_reserve_back(cb_, (reserved_ - pushed_ + 1) * block_tiles_);
             if (in_) {
                 if (reserved_ >= slots_) {
                     noc_inline_dw_write(
-                        noc_address(get_common_arg_val<uint32_t>(in_), progress_ + index_ * sizeof(uint32_t)),
+                        noc_address(get_common_arg_val<NocXY>(in_), progress_ + index_ * sizeof(uint32_t)),
                         reserved_ + 1);
                 }
             } else {
@@ -161,7 +169,7 @@ private:
         noc_async_write_barrier();
     }
 
-    FORCE_INLINE uint32_t receivers() const { return get_common_arg_val<uint32_t>(out_ + 1); }
+    FORCE_INLINE CoreLocalMem<const GateGroup> leader_group() const { return get_common_arg_addr(out_); }
 
     // Block b's slot: the CB holds whole blocks from its base, a block per push.
     FORCE_INLINE uint32_t slot(uint32_t b) const {
@@ -176,53 +184,47 @@ private:
             return true;
         }
         invalidate_l1_cache();
-        const auto* progress = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(progress_);
+        const auto* progress = dataflow_kernel_lib::addr_to_l1_ptr(progress_);
         uint32_t ready = 0;
         for (uint32_t i = 0; i < nodes_; ++i) {
             ready += progress[i] >= slots;
         }
-        return ready == receivers();
+        return ready == leader_group()->receivers;
     }
 
     static FORCE_INLINE bool counted(uint32_t counter, uint32_t count) {
         invalidate_l1_cache();
-        return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(counter) >= count;
+        return *dataflow_kernel_lib::addr_to_l1_ptr(counter) >= count;
     }
 
     // NoC 0 multicasts from the rectangle's lowest corner, NoC 1 from its highest.
-    static FORCE_INLINE uint64_t multicast_address(uint32_t low, uint32_t high, uint32_t address) {
-        const uint32_t start = noc_index == 0 ? low : high;
-        const uint32_t end = noc_index == 0 ? high : low;
-        return get_noc_multicast_addr(start & 0xFFFF, start >> 16, end & 0xFFFF, end >> 16, address);
+    static FORCE_INLINE uint64_t multicast_address(const GateRectangle& rect, uint32_t address) {
+        const auto start = noc_index == 0 ? rect.low : rect.high;
+        const auto end = noc_index == 0 ? rect.high : rect.low;
+        return get_noc_multicast_addr(start.x, start.y, end.x, end.y, address);
     }
 
-    // Each of the set's rectangles, as (lowest, highest, cores).
-    template <typename F>
-    FORCE_INLINE void for_each_rectangle(const F& f) const {
-        for (uint32_t r = 0; r < get_common_arg_val<uint32_t>(out_ + 2); ++r) {
-            f(get_common_arg_val<uint32_t>(out_ + 3 + 3 * r),
-              get_common_arg_val<uint32_t>(out_ + 4 + 3 * r),
-              get_common_arg_val<uint32_t>(out_ + 5 + 3 * r));
-        }
-    }
-
-    // A block, then its count: on the same NoC and VC, so in order once the data is flushed.
+    // The data and its count use the same NoC and VC, so they arrive in order once the data is flushed.
     FORCE_INLINE void send(uint32_t data) const {
-        for_each_rectangle([&](uint32_t low, uint32_t high, uint32_t cores) {
-            if (cores == 1) {
-                noc_async_write(data, noc_address(low, data), block_bytes_);
+        const auto rects = rectangles(out_);
+        const uint32_t count = leader_group()->rectangles;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& rect = rects[i];
+            if (rect.cores == 1) {
+                noc_async_write(data, noc_address(rect.low, data), block_bytes_);
             } else {
-                noc_async_write_multicast(data, multicast_address(low, high, data), block_bytes_, cores);
+                noc_async_write_multicast(data, multicast_address(rect, data), block_bytes_, rect.cores);
             }
-        });
+        }
         noc_async_writes_flushed();
-        for_each_rectangle([&](uint32_t low, uint32_t high, uint32_t cores) {
-            if (cores == 1) {
-                noc_semaphore_inc(noc_address(low, valid_), 1);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto& rect = rects[i];
+            if (rect.cores == 1) {
+                noc_semaphore_inc(noc_address(rect.low, valid_), 1);
             } else {
-                noc_semaphore_inc_multicast(multicast_address(low, high, valid_), 1, cores);
+                noc_semaphore_inc_multicast(multicast_address(rect, valid_), 1, rect.cores);
             }
-        });
+        }
     }
 
     uint32_t cb_;
@@ -244,31 +246,26 @@ private:
 
 // The output gate's operands as a kernel moves them: each core forms its head's columns of its rows over all of K.
 //
-// Compile-time args from `ct`: x's, W's and the progress CBs; the rows and a head's columns (tiles) a core forms; the
-// K block and K (tiles); the K tiles of the local input (0: none); W's tile columns; the heads per batch; the x groups
-// (one per place of a batch's heads; W's groups follow, one per head); where the gate's common args start; x's and W's
-// block count semaphores; the progress words each operand has in the progress CB (x's, then W's); then the input's,
-// the local input's and W's accessor args. Common args: the input, the local input, W, the TP rank, then the group
-// table.
-template <uint32_t ct>
+// The three tensor accessors start at ct. Their addresses, TP rank and sharing table start at common.
+template <uint32_t ct, uint32_t common>
 struct Operands {
-    static constexpr uint32_t cb_x = get_compile_time_arg_val(ct);
-    static constexpr uint32_t cb_w = get_compile_time_arg_val(ct + 1);
-    static constexpr uint32_t cb_progress = get_compile_time_arg_val(ct + 2);
-    static constexpr uint32_t rows = get_compile_time_arg_val(ct + 3);
-    static constexpr uint32_t columns = get_compile_time_arg_val(ct + 4);
-    static constexpr uint32_t kb = get_compile_time_arg_val(ct + 5);
-    static constexpr uint32_t k = get_compile_time_arg_val(ct + 6);
-    static constexpr uint32_t local_k = get_compile_time_arg_val(ct + 7);
-    static constexpr uint32_t width = get_compile_time_arg_val(ct + 8);
-    static constexpr uint32_t heads = get_compile_time_arg_val(ct + 9);
-    static constexpr uint32_t x_groups = get_compile_time_arg_val(ct + 10);
-    static constexpr uint32_t common = get_compile_time_arg_val(ct + 11);
-    static constexpr uint32_t table = common + 4;
-    static constexpr uint32_t x_valid_id = get_compile_time_arg_val(ct + 12);
-    static constexpr uint32_t w_valid_id = get_compile_time_arg_val(ct + 13);
-    static constexpr uint32_t progress_words = get_compile_time_arg_val(ct + 14);
-    static constexpr auto input_args = TensorAccessorArgs<ct + 15>();
+    static constexpr bool gated = !get_named_compile_time_arg_val("raw_output");
+    static constexpr uint32_t cb_x = kda_relay::config::cb_gin0;
+    static constexpr uint32_t cb_w = kda_relay::config::cb_gin1;
+    static constexpr uint32_t cb_progress = kda_relay::config::cb_progress;
+    static constexpr uint32_t rows = get_named_compile_time_arg_val("core_chunks");
+    static constexpr uint32_t columns = get_named_compile_time_arg_val("key_tiles");
+    static constexpr uint32_t kb = gated ? get_named_compile_time_arg_val("gate_k_block") : 1;
+    static constexpr uint32_t k = gated ? get_named_compile_time_arg_val("gate_k") : 0;
+    static constexpr uint32_t local_k = gated ? get_named_compile_time_arg_val("gate_local_k") : 0;
+    static constexpr uint32_t width = gated ? get_named_compile_time_arg_val("gate_columns") : 0;
+    static constexpr uint32_t heads = gated ? get_named_compile_time_arg_val("gate_heads") : 1;
+    static constexpr uint32_t x_groups = gated ? get_named_compile_time_arg_val("gate_x_groups") : 0;
+    enum Common : uint32_t { input_arg = common, local_arg, weight_arg, rank_arg, table };
+    static constexpr uint32_t x_valid_id = kda_relay::config::x_valid_semaphore_id;
+    static constexpr uint32_t w_valid_id = kda_relay::config::w_valid_semaphore_id;
+    static constexpr uint32_t progress_words = kda_relay::config::gate_progress_words;
+    static constexpr auto input_args = TensorAccessorArgs<ct>();
     static constexpr auto local_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
     static constexpr auto weight_args = TensorAccessorArgs<local_args.next_compile_time_args_offset()>();
     static constexpr uint32_t blocks = k / kb;
@@ -295,11 +292,11 @@ struct Operands {
             get_write_ptr(cb_progress));
     }
     static auto x_read(uint32_t first_row) {
-        const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(common));
-        const auto local = TensorAccessor(local_args, get_common_arg_val<uint32_t>(common + 1));
+        const auto input = TensorAccessor(input_args, get_common_arg_val<uint32_t>(input_arg));
+        const auto local = TensorAccessor(local_args, get_common_arg_val<uint32_t>(local_arg));
         const uint32_t tile = get_tile_size(cb_x);
         // The K tiles of this rank's TP slice come from the local input.
-        const uint32_t local_begin = get_common_arg_val<uint32_t>(common + 3) * local_k;
+        const uint32_t local_begin = get_common_arg_val<uint32_t>(rank_arg) * local_k;
         return [=](uint32_t b, uint32_t slot) {
             for (uint32_t m = 0; m < rows; ++m) {
                 for (uint32_t i = 0; i < kb; ++i) {
@@ -327,7 +324,7 @@ struct Operands {
             get_write_ptr(cb_progress) + progress_words * sizeof(uint32_t));
     }
     static auto w_read(uint32_t head) {
-        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(common + 2));
+        const auto weight = TensorAccessor(weight_args, get_common_arg_val<uint32_t>(weight_arg));
         const uint32_t tile = get_tile_size(cb_w);
         const uint32_t first_column = head % heads * columns;
         return [=](uint32_t b, uint32_t slot) {

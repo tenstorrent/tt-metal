@@ -47,7 +47,7 @@ def reads(monkeypatch):
 def test_read_chunks_reads_local_chips_and_skips_the_other_hosts(reads):
     table = _FakeTable([LOCAL, REMOTE, LOCAL])
     device_map = {(0, 0): 10, (0, 1): 11, (0, 2): 12}
-    chunks = prefill_producer._read_chunks(table, device_map, 0, 0, 0, [0, 1, 2], local_host=LOCAL)
+    chunks = prefill_producer.read_chunks(table, device_map, 0, 0, 0, [0, 1, 2], local_host=LOCAL)
     assert [None if c is None else bytes(c) for c in chunks] == [bytes([10]) * 4, None, bytes([12]) * 4]
     assert reads == [[10, 12]]
 
@@ -55,7 +55,7 @@ def test_read_chunks_reads_local_chips_and_skips_the_other_hosts(reads):
 def test_read_chunks_fails_on_a_local_chip_missing_from_the_device_map(reads, expect_error):
     table = _FakeTable([LOCAL, LOCAL])
     with expect_error(KeyError, "no fabric node"):
-        prefill_producer._read_chunks(table, {(0, 0): 10}, 0, 0, 0, [0, 1], local_host=LOCAL)
+        prefill_producer.read_chunks(table, {(0, 0): 10}, 0, 0, 0, [0, 1], local_host=LOCAL)
 
 
 def test_read_chunks_propagates_a_failing_local_read(monkeypatch, expect_error):
@@ -64,7 +64,7 @@ def test_read_chunks_propagates_a_failing_local_read(monkeypatch, expect_error):
 
     monkeypatch.setattr(ttnn.experimental.disaggregation, "read_dram_umd_batch", read)
     with expect_error(RuntimeError, "UMD read failed"):
-        prefill_producer._read_chunks(_FakeTable([LOCAL]), {(0, 0): 10}, 0, 0, 0, [0], local_host=LOCAL)
+        prefill_producer.read_chunks(_FakeTable([LOCAL]), {(0, 0): 10}, 0, 0, 0, [0], local_host=LOCAL)
 
 
 def test_visible_rows_drop_the_other_hosts_rows():
@@ -94,7 +94,7 @@ def test_read_kv_slice_masked_marks_the_other_hosts_rows_unavailable(monkeypatch
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK as BANK
 
     monkeypatch.setattr(prefill_producer, "_local_host_name", lambda multi_host: LOCAL)
-    monkeypatch.setattr(prefill_producer, "_read_chunks", lambda *args, **kwargs: [b"a", None, b"c"])
+    monkeypatch.setattr(prefill_producer, "read_chunks", lambda *args, **kwargs: [b"a", None, b"c"])
     decode = lambda raw, head_dim: torch.full((BANK, head_dim), float("nan") if raw == b"c" else 1.0)
     rows, available = prefill_producer._read_kv_slice_masked(None, None, 0, 0, 0, 3 * BANK, 2, decode)
     assert rows.shape == (3 * BANK, 2)
@@ -107,7 +107,7 @@ def test_read_kv_slice_rejects_rows_on_another_host(monkeypatch, expect_error):
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK as BANK
 
     monkeypatch.setattr(prefill_producer, "_local_host_name", lambda multi_host: LOCAL)
-    monkeypatch.setattr(prefill_producer, "_read_chunks", lambda *args, **kwargs: [b"a", None, b"c"])
+    monkeypatch.setattr(prefill_producer, "read_chunks", lambda *args, **kwargs: [b"a", None, b"c"])
     decode = lambda raw, head_dim: torch.ones((BANK, head_dim))
     with expect_error(RuntimeError, f"{BANK} of {3 * BANK} rows lie on another host's chips"):
         prefill_producer._read_kv_slice(None, None, 0, 0, 0, 3 * BANK, 2, decode)
@@ -117,7 +117,7 @@ def test_read_kv_slice_masked_placeholder_keeps_the_decoded_dtype(monkeypatch):
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK as BANK
 
     monkeypatch.setattr(prefill_producer, "_local_host_name", lambda multi_host: LOCAL)
-    monkeypatch.setattr(prefill_producer, "_read_chunks", lambda *args, **kwargs: [b"a", None])
+    monkeypatch.setattr(prefill_producer, "read_chunks", lambda *args, **kwargs: [b"a", None])
     decode = lambda raw, head_dim: torch.ones((BANK, head_dim), dtype=torch.bfloat16)
     rows, _ = prefill_producer._read_kv_slice_masked(None, None, 0, 0, 0, 2 * BANK, 2, decode)
     assert rows.dtype == torch.bfloat16

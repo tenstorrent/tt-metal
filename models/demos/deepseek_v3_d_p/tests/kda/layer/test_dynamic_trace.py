@@ -19,6 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     reference_case,
     to_sp_input,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from tt_py_test_utils_common.measure.accuracy import assert_equal
 
 
@@ -214,3 +215,90 @@ def test_production_local_trace(mesh_device, tp_axis, device_params, local_rows)
             deallocate_state(state)
         ttnn.deallocate(hidden_tt)
         ttnn.deallocate(actual_start_tt)
+
+
+@flash.flash_stage_mesh(trace_region_size=128 << 20)
+@pytest.mark.parametrize("case", [pytest.param(flash, id=flash.NAME, marks=flash.requires_checkpoint())])
+def test_multi_update_relay_trace(mesh_device, device_params, request, case):
+    """A single capture follows alternating slots, a split rank, new prompts and short continuations."""
+    from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import assert_l1_invariant
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
+    from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import device_scalar
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import write_chunk_metadata
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.measure.trace import TracedStep
+
+    mesh = mesh_device
+    ref, block, state, read, chunk, chunks = case.relay_case(mesh, request)
+    generator = torch.Generator().manual_seed(438)
+
+    def live(y, start, length):
+        order = rotate_chunk_tokens(list(range(chunk)), start, mesh.shape[0])
+        out = ttnn.to_torch(y, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=mesh.shape, dims=(2, 3)))
+        return out.reshape(chunk, -1)[torch.tensor(order).argsort()[:length]].clone()
+
+    cases, users, ends = [], {}, {}
+    # Compare L1 and DRAM preparation with the same state.
+    chosen = block.scan.preparation_memory
+    assert chosen == ttnn.L1_MEMORY_CONFIG
+    block.scan.preparation_memory = ttnn.DRAM_MEMORY_CONFIG
+    for slot, start, length in chunks:
+        if start == 0:
+            users[slot] = ref.new_state(max(start + size for _, start, size in chunks))
+        ctx = ref.chunk_context(0, start, length, users[slot])
+        ids = torch.randint(0, ref.cfg["vocab_size"], (chunk,), generator=generator)
+        hidden = ref.embed_weight()[ids].float().repeat_interleave(case.STAGE.planes, dim=0)
+        tokens = ref.component(0, "attn_norm")(ctx, hidden).bfloat16()
+        order = rotate_chunk_tokens(list(range(chunk)), start, mesh.shape[0])
+        x = chunk_to_device(mesh, tokens[order][None, None], (2, 3))
+        value = block.forward_slot(x, state.kda_states, layer=0, slot=slot, start=start, length=length)
+        y = live(value, start, length)
+        expected = ref.component(0, "attention")(ctx, tokens[:length].float())
+        ends[slot] = start + length
+        snapshots = {s: (end, read(0, s, end)) for s, end in ends.items()}
+        snapshot = snapshots[slot][1]
+        for name, got, want in (
+            ("projection", y.float(), expected),
+            ("carry", snapshot["gdp_state"], ctx.state.rec),
+            ("history", snapshot["conv_state"], ctx.state.conv),
+        ):
+            assert_accurate(
+                want.float(),
+                got.float(),
+                name=f"{case.NAME} {name} at {start}",
+                pcc_threshold=0.995,
+                nrmse_threshold=0.02,
+            )
+        cases.append((x, y, snapshots))
+        ttnn.deallocate(value)
+
+    block.scan.preparation_memory = chosen
+    assert block.scan._affine_relay.cores_per_head == case.RELAY_CORES
+    metadata = tuple(ttnn.reshape(device_scalar(mesh, n), (1, 1, 1, 1)) for n in (0, 0, chunk))
+    staged = ttnn.clone(cases[0][0])
+
+    def run():
+        bounds = multi_update_bounds(mesh, 0, 0, chunk, block.updates, metadata)
+        return block.forward_slot(staged, state.kda_states, layer=0, slot=0, start=0, bounds=bounds)
+
+    def fresh_forward():
+        # A start at zero discards any previous carry and convolution history.
+        output = run()
+        result = live(output, 0, chunk)
+        ttnn.deallocate(output)
+        return result, read(0, 0, chunk)
+
+    assert_l1_invariant(mesh, fresh_forward, fresh_forward())
+    with TracedStep(mesh, run) as trace:
+        trace.capture()
+        for (slot, start, length), (x, want, slots) in zip(chunks, cases, strict=True):
+            write_chunk_metadata(metadata, (slot, start, start + length), mesh_device=mesh, chunk_size_global=chunk)
+            ttnn.copy(x, staged)
+            trace.replay()
+            torch.testing.assert_close(live(trace.output, start, length), want, atol=0, rtol=0)
+            for s, (end, prior) in slots.items():
+                torch.testing.assert_close(read(0, s, end), prior, atol=0, rtol=0)
+    for unused in case.idle_heads(state.kda_states, ends):
+        assert not unused.count_nonzero()

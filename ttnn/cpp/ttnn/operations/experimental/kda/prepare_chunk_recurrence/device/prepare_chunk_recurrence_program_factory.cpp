@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/experimental/kda/factory/chronology_binding.hpp"
+#include "kernels/multi_update.hpp"
 
 #include "ttnn/operations/experimental/kda/prepare_chunk_recurrence/device/prepare_chunk_recurrence_program_factory.hpp"
 
@@ -28,6 +29,15 @@ using namespace tt::constants;
 namespace ttnn::experimental::prim {
 namespace m2 = tt::tt_metal;
 
+static kda_prep::multi_update::Layout source_layout(const PrepareChunkRecurrenceParams& attrs) {
+    return {
+        attrs.num_heads,
+        attrs.heads_per_group,
+        attrs.updates_per_token,
+        attrs.key_dim / TILE_WIDTH,
+        attrs.input_value_dim / TILE_WIDTH};
+}
+
 uint64_t prepare_chunk_recurrence_l1_bytes(const PrepareChunkRecurrenceParams& attrs, uint32_t max_items) {
     constexpr uint64_t fp32 = tt::tile_size(tt::DataFormat::Float32);
     constexpr uint64_t bf16 = tt::tile_size(tt::DataFormat::Float16_b);
@@ -36,14 +46,17 @@ uint64_t prepare_chunk_recurrence_l1_bytes(const PrepareChunkRecurrenceParams& a
     const auto output = [&](uint32_t index) { return (attrs.output_bf16_mask >> index) & 1U ? bf16 : fp32; };
     constexpr uint64_t batch = prepare_chunk_recurrence_batch_items;
     // A batch of the BF16 q, k, g, v and beta logits, and its activated beta's rows and columns and inverse norms.
-    const uint64_t inputs = batch * ((3 * Kt + Vt + 1) * bf16 + 3 * fp32);
+    const auto layout = source_layout(attrs);
+    const uint64_t gate_tiles = layout.gate_tiles();
+    const uint64_t inputs = batch * ((2 * Kt + gate_tiles + Vt + 1) * bf16 + 3 * fp32);
+    const uint64_t staging = layout.updates > 1 ? (layout.reader_tiles() + layout.writer_tiles()) * bf16 : 0;
     // eye, tril, ones, gate_centered, gate_ones and the three block masks.
     const uint64_t constants = 8 * fp32;
-    // Six Kt-tile rows per batch item: workspace_0/1/2, centered_inverse_decay, anchor_decay and normalized_k.
-    const uint64_t intermediates = batch * 6 * Kt * fp32;
+    // workspace_1/2 and normalized_k hold key rows. The other three buffers hold one row of gate factors.
+    const uint64_t intermediates = batch * 3 * (Kt + gate_tiles) * fp32;
     // A batch of v_beta, kd, q_decay, k_dec_t, dl and intra.
     const uint64_t outputs = batch * (Vt * output(0) + Kt * (output(1) + output(2) + output(4) + output(5)) + fp32);
-    return inputs + constants + intermediates + outputs +
+    return inputs + staging + constants + intermediates + outputs +
            max_items * prepare_chunk_recurrence_inverse_tiles_per_item * fp32;
 }
 
@@ -60,12 +73,15 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
     const auto& device = q.device();
 
     const uint32_t num_heads = attrs.num_heads;
+    const auto layout = source_layout(attrs);
+    const bool scalar_gate = layout.updates > 1;
     const uint32_t num_chunks = attrs.num_chunks;
     constexpr uint32_t Ct = 1;
-    const uint32_t Kt = attrs.key_dim / TILE_WIDTH;
+    const uint32_t Kt = layout.key_tiles;
     const uint32_t Vt = attrs.value_dim / TILE_WIDTH;
     const uint32_t cc = Ct * Ct;
     const uint32_t ck = Ct * Kt;
+    const uint32_t gate_tiles = Ct * layout.gate_tiles();
     const uint32_t cv = Ct * Vt;
     const uint32_t kc = Kt * Ct;
     const auto distribution = kda_factory_detail::distribute_prep(
@@ -144,7 +160,7 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
         make_dfb(q_dfb, batch * ck, bf16),
         make_dfb(k_dfb, batch * ck, bf16),
         make_dfb(v_dfb, batch * cv, bf16),
-        make_dfb(g_dfb, batch * ck, gate_format),
+        make_dfb(g_dfb, batch * gate_tiles, gate_format),
         make_dfb(beta_dfb, batch * Ct, bf16),
         make_dfb(beta_row_dfb, batch * Ct, fp32),
         make_dfb(beta_activated_dfb, batch * Ct, fp32),
@@ -154,8 +170,8 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
         make_dfb(gate_centered_dfb, cc, fp32),
         make_dfb(gate_ones_dfb, cc, fp32),
         make_dfb(block_masks_dfb, 3, fp32),
-        make_dfb(workspace_0_dfb, batch * ck, fp32),
-        make_dfb(centered_inverse_decay_dfb, batch * ck, fp32),
+        make_dfb(workspace_0_dfb, batch * gate_tiles, fp32),
+        make_dfb(centered_inverse_decay_dfb, batch * gate_tiles, fp32),
         make_dfb(akk_dfb, max_items * cc, fp32),
         make_dfb(t_inv_dfb, max_items * cc, output_formats[6]),
         make_dfb(v_beta_dfb, batch * cv, output_formats[0]),
@@ -165,7 +181,7 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
         make_dfb(workspace_1_dfb, batch * ck, fp32),
         make_dfb(final_decay_dfb, batch * Kt, output_formats[5]),
         make_dfb(k_decay_transposed_dfb, batch * kc, output_formats[4]),
-        make_dfb(anchor_decay_dfb, batch * ck, fp32),
+        make_dfb(anchor_decay_dfb, batch * gate_tiles, fp32),
         make_dfb(normalized_k_dfb, batch * ck, fp32),
         make_dfb(inverse_norms_dfb, batch * Ct, fp32),
         // Row workspaces publish whole Kt-tile rows. Keep one-tile reductions and
@@ -184,7 +200,6 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
         .dfb_bindings =
             {
                 m2::DFBBinding{q_dfb, "q", m2::DFBEndpointType::PRODUCER},
-                m2::DFBBinding{k_dfb, "k", m2::DFBEndpointType::PRODUCER},
                 m2::DFBBinding{v_dfb, "v", m2::DFBEndpointType::PRODUCER},
                 m2::DFBBinding{g_dfb, "g", m2::DFBEndpointType::PRODUCER},
                 m2::DFBBinding{beta_dfb, "beta", m2::DFBEndpointType::PRODUCER},
@@ -195,7 +210,6 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
         .tensor_bindings =
             {
                 m2::TensorBinding{Q_TENSOR, "q"},
-                m2::TensorBinding{K_TENSOR, "k"},
                 m2::TensorBinding{V_TENSOR, "v"},
                 m2::TensorBinding{G_TENSOR, "g"},
                 m2::TensorBinding{BETA_TENSOR, "beta"},
@@ -246,6 +260,7 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
              {"Kt", Kt},
              {"max_items", max_items},
              {"batch_items", batch},
+             {"scalar_gate", static_cast<uint32_t>(scalar_gate)},
              {"GATE_HALF_SCALE_BITS", std::bit_cast<uint32_t>(attrs.gate_scale * 0.5F)}},
         .runtime_arg_schema = {.runtime_arg_names = {"work_item_start", "work_item_count", "num_chunks"}},
         .hw_config = ttnn::create_writer_datamovement_config(),
@@ -343,6 +358,8 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
              {"Vt", Vt},
              {"max_items", max_items},
              {"batch_items", batch},
+             {"scalar_gate", static_cast<uint32_t>(scalar_gate)},
+             {"GATE_SCALE_BITS", std::bit_cast<uint32_t>(attrs.gate_scale)},
              {"SCALE_BITS", std::bit_cast<uint32_t>(1.0F / std::sqrt(static_cast<float>(attrs.key_dim)))},
              {"EPS_BITS", 0x358637BDU}},
         .runtime_arg_schema = {.runtime_arg_names = {"work_item_start", "work_item_count", "num_chunks"}},
@@ -421,6 +438,24 @@ ttnn::device_operation::MeshWorkloadArtifacts PrepareChunkRecurrenceProgramFacto
          .data_format_metadata = tt::DataFormat::UInt32});
     reader.dfb_bindings.push_back(m2::ProducerOf(writer_chronology, "chronology_writer"));
     writer.dfb_bindings.push_back(m2::ConsumerOf(writer_chronology, "chronology_writer"));
+    // Multi-update preparation splits expansion across both data movement cores.
+    for (auto* kernel : {&reader, &writer}) {
+        kernel->compile_time_args.insert({"source_heads", layout.heads});
+        kernel->compile_time_args.insert({"heads_per_group", layout.group});
+        kernel->compile_time_args.insert({"updates_per_token", layout.updates});
+        kernel->compile_time_args.insert({"input_value_tiles", layout.value_tiles});
+    }
+    auto& key_reader = layout.updates > 1 ? writer : reader;
+    key_reader.dfb_bindings.push_back(m2::ProducerOf(k_dfb, "k"));
+    key_reader.tensor_bindings.push_back(m2::TensorBinding{K_TENSOR, "k"});
+    if (layout.updates > 1) {
+        const auto stage = [&](m2::KernelSpec& kernel, const m2::ScratchpadSpecName& name, uint32_t tiles) {
+            spec.scratchpads.push_back({.unique_id = name, .size_per_node = tiles * tt::tile_size(bf16)});
+            kernel.scratchpad_bindings.push_back({name, "multi_update"});
+        };
+        stage(reader, m2::ScratchpadSpecName{"compact_qvg"}, layout.reader_tiles());
+        stage(writer, m2::ScratchpadSpecName{"compact_k"}, layout.writer_tiles());
+    }
     spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
     return kda_factory_detail::chronology_workload(
         {.spec = std::move(spec), .run_params = std::move(run_args)},

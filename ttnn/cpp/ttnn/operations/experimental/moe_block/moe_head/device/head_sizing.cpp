@@ -1100,12 +1100,14 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
     const uint32_t dest_tiles = kDestTiles;
     gate_up_pass_width = (sizing_args.gate_up_holds_dest ? kDestTiles : kWidePassTiles) / row_tiles_per_core;
     const uint32_t even_gate_up_pass_width = gate_up_pass_width / 2 * 2;
+    const uint32_t projections = sizing_args.nongated ? 1 : 2;
     gate_up_passes = 0;
     for (uint32_t pair_count : pairs) {
-        gate_up_passes = std::max<uint32_t>(gate_up_passes, ceil_div(2 * pair_count, even_gate_up_pass_width));
+        gate_up_passes =
+            std::max<uint32_t>(gate_up_passes, ceil_div(projections * pair_count, even_gate_up_pass_width));
     }
     for (uint32_t pair_count : pairs) {
-        gate_up_pass_widths.push_back(split_units_padded(2 * pair_count, gate_up_passes, 2));
+        gate_up_pass_widths.push_back(split_units_padded(projections * pair_count, gate_up_passes, projections));
         gate_up_pass_latent.push_back(std::vector<uint32_t>(gate_up_passes, 0));
     }
     // Fill unused gate/up slots with latent tiles to save X and weight rounds, even for a single chunk.
@@ -1121,7 +1123,9 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
             std::vector<std::vector<uint32_t>> widths, latent;
         };
         auto mixed = [&]() -> std::optional<MixedPasses> {
-            if (*sizing_args.latent < engine_columns) {
+            // Non-gated Flash can read a different activation for the shared expert. Keep shared and
+            // latent passes disjoint, including when F4 spans several row chunks.
+            if (sizing_args.nongated || *sizing_args.latent < engine_columns) {
                 return std::nullopt;
             }
             MixedPasses out;
@@ -1285,6 +1289,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
             }
         }
     }
+    w_packed_tiles = std::accumulate(weight_region_tiles.begin(), weight_region_tiles.end(), int64_t{0});
     w_slot_tiles = std::max(k_step_tiles * max_gate_up_width, down_k_step_tiles * max_down_width);
     uint32_t owned_steps_per_chunk = 0;
     for (uint32_t column = 0; column < engine_columns; ++column) {
@@ -1521,6 +1526,7 @@ SharedExpertSizing::SharedExpertSizing(const SharedExpertArgs& sizing_args, cons
 }
 
 int64_t SharedExpertSizing::at(const std::string& region_name) const { return region_bytes(offsets, region_name); }
+
 bool SharedExpertSizing::in_family0(uint32_t column) const {
     return std::find(family0_columns.begin(), family0_columns.end(), column) != family0_columns.end();
 }

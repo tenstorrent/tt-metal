@@ -131,6 +131,7 @@ def test_flat_weight_regions_moves_whole_faces(units):
 DOWN_PATTERNS = {
     "rotate": (4, _rotate(4, 8)),
     "k-split2": (8, _rotate(8, 8)),
+    "nongated-split8": (48, _rotate(48, 8)),
     "one-bank": (8, ([[d] * 8 for d in range(8)], [0] * 8, 8)),
     "two-banks": (4, ([[2 * d] * 4 + [2 * d + 1] * 4 for d in range(4)], [0] * 4, 4)),
     "mixed": (
@@ -155,26 +156,36 @@ DOWN_PATTERNS = {
 
 
 @pytest.mark.parametrize("name", DOWN_PATTERNS)
-def test_down_weight_regions_match_the_reader(name):
+def test_down_weight_regions_match_the_reader(name, expect_error):
     """Every down core's blocks, read where down_weight_reader.cpp reads them, are its K-blocks of Wd in order
     (expert, K-block), and no region holds two cores' blocks. The reader: block k comes from the bank in pattern entry
     j = k % banks, (k / banks) x (the entries naming that bank) + (those entries before j) blocks past the core's
     region base there."""
-    E, H, I, banks = 3, 256, 1024, 8
     nd, patterns = DOWN_PATTERNS[name]
-    # (k-split2: teams of two down cores, each member a contiguous half of the K tiles by all of the team's columns)
-    split = 2 if name == "k-split2" else 1
+    nongated = name == "nongated-split8"
+    E, H, I, banks = (1, 1536, 7168, 8) if nongated else (3, 256, 1024, 8)
+    # (the split cases: teams of `split` down cores, each member a contiguous slice of the K tiles by all of the team's
+    # columns)
+    split = {"k-split2": 2, "nongated-split8": 8}.get(name, 1)
     kt = I // (32 * split)
-    lay = _layout(E, H, I, banks, nd=nd // split, np_=1, nu=0, patterns=patterns)
+    lay = _layout(E, H, I, banks, nd=nd // split, np_=4 if nongated else 1, nu=0, patterns=patterns)
+    if nongated:
+        lay.update(nongated=True, down_weight_region_tiles=32)
     if split > 1:
         lay.update(down_core_count=nd, down_k_tiles=kt, down_k_first=[d // (nd // split) * kt for d in range(nd)])
         lay["down_columns_per_core"] *= split
         lay["down_first_columns"] *= split
     W = [
-        (_tagged(H, I, 1e6 * (3 * e + 1)), _tagged(H, I, 1e6 * (3 * e + 2)), _tagged(I, H, 1e6 * (3 * e + 3)))
+        tuple(_tagged(H, I, 1e6 * (3 * e + p)) for p in ([2] if nongated else [1, 2]))
+        + (_tagged(I, H, 1e6 * (3 * e + 3)),)
         for e in range(E)
     ]
-    _, dregs = weights_py.flat_weight_regions(W, lay)
+    up, dregs = weights_py.flat_weight_regions(W, lay)
+    if nongated:
+        assert torch.equal(torch.cat(up)[:, 0, 0].sort().values, W[0][0][::32, ::32].flatten())
+        with expect_error(ValueError, "Expert matrix count"):
+            weights_py.flat_weight_regions([(W[0][0], *W[0])], lay)
+        assert not weights_py.same_packing(lay, {**lay, "nongated": False})
     if split > 1:
         for change in ({"down_k_first": [0] * nd}, {"down_k_tiles": 2 * kt}):
             assert not weights_py.same_packing(lay, {**lay, **change})
@@ -188,7 +199,7 @@ def test_down_weight_regions_match_the_reader(name):
         p, c0 = lay["down_columns_per_core"][d], lay["down_first_columns"][d]
         kb = weights_py.down_k_block_tiles(p, kt)
         k0 = lay["down_k_first"][d] if split > 1 else 0
-        want = [w[2][::32, ::32][k : k + kb, c0 : c0 + p].flatten() for w in W for k in range(k0, k0 + kt, kb)]
+        want = [w[-1][::32, ::32][k : k + kb, c0 : c0 + p].flatten() for w in W for k in range(k0, k0 + kt, kb)]
         pat = pats[d]
         for k, block in enumerate(want):
             j = k % banks
@@ -197,7 +208,7 @@ def test_down_weight_regions_match_the_reader(name):
             got = bank_tiles[b][at : at + kb * p]
             assert torch.equal(got, block), f"{name}: down core {d} block {k} (bank {b}, tile {at})"
     nz = torch.cat(bank_tiles)
-    assert sorted(nz[nz != 0].tolist()) == sorted(torch.cat([w[2][::32, ::32].flatten() for w in W]).tolist())
+    assert sorted(nz[nz != 0].tolist()) == sorted(torch.cat([w[-1][::32, ::32].flatten() for w in W]).tolist())
 
 
 def test_down_weight_regions_reject_overlap(expect_error):

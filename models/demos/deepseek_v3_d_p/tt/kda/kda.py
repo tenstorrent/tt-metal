@@ -166,6 +166,43 @@ def tp_gather_resources(mesh_device: ttnn.MeshDevice, rows: int, width: int) -> 
     return _tp_gathers[key]
 
 
+def tp_gather_matmul_kwargs(mesh_device, rows, width, tuned, grid, topology, axis, num_links, *, k_block=None):
+    """Persistent TP gather and matmul arguments shared by KDA and Flash projections.
+
+    The ring requires whole K blocks per input shard. Flash partitions 44 tiles into four blocks of 11.
+    """
+    links = max(1, min(num_links, grid.y // 2))
+    return dict(
+        tp_gather_resources(mesh_device, rows, width),
+        config=ttnn.MinimalMatmulConfig(
+            M_block_size=tuned.per_core_M,
+            K_block_size=tuned.in0_block_w if k_block is None else k_block,
+            N_block_size=tuned.per_core_N,
+            subblock_h=tuned.out_subblock_h,
+            subblock_w=tuned.out_subblock_w,
+            compute_with_storage_grid_size=grid,
+        ),
+        topology=topology,
+        cluster_axis=axis,
+        num_links=links,
+        num_workers_per_link=-(-grid.y // links),
+        num_buffers_per_channel=tp_gather_mux_buffers(mesh_device),
+        force_transpose=False,
+        use_mcast=True,
+    )
+
+
+def tp_gather_projection(hidden_states, weight, compute_config, gather_kwargs):
+    """Gather TP shards during the input matmul. The convolution consumes the resulting BF16 columns in L1."""
+    return ttnn.experimental.all_gather_minimal_matmul_async(
+        input_tensor=hidden_states,
+        weight_tensor=weight,
+        compute_kernel_config=compute_config,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        **gather_kwargs,
+    )[0]
+
+
 @dataclass(frozen=True)
 class KdaState:
     """Caller-owned KDA carries.
@@ -357,25 +394,15 @@ class ttKDA:
                 topology == ttnn.Topology.Linear or local_k_tiles % tuned.in0_block_w == 0
             )
         if fuse:
-            links = max(1, min(self._tp_num_links, self._matmul_grid.y // 2))
-            buffers = tp_gather_mux_buffers(mesh_device)
-            self._tp_gather_kwargs = dict(
-                tp_gather_resources(mesh_device, self.active_seq_len_local, config.hidden_size),
-                config=ttnn.MinimalMatmulConfig(
-                    M_block_size=tuned.per_core_M,
-                    K_block_size=tuned.in0_block_w,
-                    N_block_size=tuned.per_core_N,
-                    subblock_h=tuned.out_subblock_h,
-                    subblock_w=tuned.out_subblock_w,
-                    compute_with_storage_grid_size=self._matmul_grid,
-                ),
-                topology=topology,
-                cluster_axis=self.tensor_parallel_axis,
-                num_links=links,
-                num_workers_per_link=-(-self._matmul_grid.y // links),
-                num_buffers_per_channel=buffers,
-                force_transpose=False,
-                use_mcast=True,
+            self._tp_gather_kwargs = tp_gather_matmul_kwargs(
+                mesh_device,
+                self.active_seq_len_local,
+                config.hidden_size,
+                tuned,
+                self._matmul_grid,
+                topology,
+                self.tensor_parallel_axis,
+                self._tp_num_links,
             )
         decay_width = self.config.num_heads * self.config.head_k_dim
         self.decay_program_config = decay_projection_program_config(
@@ -551,13 +578,9 @@ class ttKDA:
         # and output-gate columns, all in place), and its DRAM write would otherwise sit after the last K block,
         # outside the compute.
         if self._fuses_tp_gather(hidden_states):
-            projected = ttnn.experimental.all_gather_minimal_matmul_async(
-                input_tensor=hidden_states,
-                weight_tensor=weights.input_projection,
-                compute_kernel_config=self.input_projection_compute_config,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
-                **self._tp_gather_kwargs,
-            )[0]
+            projected = tp_gather_projection(
+                hidden_states, weights.input_projection, self.input_projection_compute_config, self._tp_gather_kwargs
+            )
         else:
             projected = ttnn.linear(
                 hidden_states,

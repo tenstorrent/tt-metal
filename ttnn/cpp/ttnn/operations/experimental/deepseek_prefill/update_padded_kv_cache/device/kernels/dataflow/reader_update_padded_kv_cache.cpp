@@ -69,9 +69,10 @@ static void run_reader() {
 
     constexpr uint32_t tile_height = get_compile_time_arg_val(0);
     // [1] = has_metadata (consumed as the HasMeta template param), [2] = metadata scratch CB (0 on the
-    // scalar path), [3] = untilize, [4..5] = split widths in tiles. Accessors start at 6: source, optional RoPE, then
+    // scalar path), [3] = has_rope, [4..5] = split widths in tiles. Accessors start at 6: source, optional RoPE, then
     // optional metadata.
     constexpr auto src_args = TensorAccessorArgs<6>();
+    constexpr auto rope_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 
     constexpr uint32_t cb_id_in0 = 0;
     CircularBuffer cb_in0(cb_id_in0);
@@ -87,21 +88,10 @@ static void run_reader() {
         // cannot disagree on a non-window-aligned start. Own scratch CB: the writer is doing its own
         // metadata reads into kMetaCbIndex concurrently on this core.
         constexpr uint32_t cb_id_meta = get_compile_time_arg_val(2);
-        // Gate the offset on HasMeta so this is a *dependent* template-id -- the scalar program has no
-        // metadata accessor and must not name a fixed out-of-range compile-arg offset here.
-        constexpr uint32_t kMetaArgsOffset = [] {
-            if constexpr (HasRope || Quantize) {
-                constexpr auto rope_args = TensorAccessorArgs<
-                    (HasRope || Quantize) ? decltype(src_args)::next_compile_time_args_offset() : 0>();
-                return rope_args.next_compile_time_args_offset();
-            } else {
-                return decltype(src_args)::next_compile_time_args_offset();
-            }
-        }();
         CircularBuffer cb_meta(cb_id_meta);
         cb_meta.reserve_back(1);
-        kv_actual_global =
-            kv_cache_dataflow::read_metadata<kMetaArgsOffset>(noc, cb_meta, get_common_arg_val<uint32_t>(7));
+        kv_actual_global = kv_cache_dataflow::read_metadata<rope_args.next_compile_time_args_offset()>(
+            noc, cb_meta, get_common_arg_val<uint32_t>(7));
         cb_meta.push_back(1);
     } else {
         kv_actual_global = get_common_arg_val<uint32_t>(7);  // per-call; patched on cache hits
@@ -135,8 +125,6 @@ static void run_reader() {
         constexpr uint32_t block_wt = latent_wt / blocks_per_row;
         constexpr uint32_t rope_cb_id = get_named_compile_time_arg_val("quantize_rope_cb");
         constexpr uint32_t rope_wt = get_compile_time_arg_val(5);
-        constexpr auto rope_args = TensorAccessorArgs<Quantize ? src_args.next_compile_time_args_offset() : 0>();
-        const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
         CircularBuffer rope_cb(rope_cb_id);
         CircularBuffer scaler_cb(get_named_compile_time_arg_val("quantize_scaler_cb"));
         fp8_block_quant::fill_reduce_max_scaler(noc, scaler_cb);
@@ -147,13 +135,14 @@ static void run_reader() {
             const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
             cb_in0.reserve_back(block_wt);
             read_pages(noc, s, cb_in0, source_row * latent_wt + column_block * block_wt, block_wt, src_page_bytes);
-            if (column_block == 0) {
+            if (HasRope && column_block == 0) {
+                const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
                 rope_cb.reserve_back(rope_wt);
                 read_pages(noc, rope, rope_cb, source_row * rope_wt, rope_wt, get_tile_size(rope_cb_id));
-                noc.async_read_barrier();
+            }
+            noc.async_read_barrier();
+            if (HasRope && column_block == 0) {
                 rope_cb.push_back(rope_wt);
-            } else {
-                noc.async_read_barrier();
             }
             cb_in0.push_back(block_wt);
         }
@@ -171,7 +160,6 @@ static void run_reader() {
         const uint32_t source_row = base + j + (j + start_in_stripe >= chunk_local_t ? jump : 0);
 #endif
         if constexpr (HasRope) {
-            constexpr auto rope_args = TensorAccessorArgs<HasRope ? src_args.next_compile_time_args_offset() : 0>();
             const auto rope = TensorAccessor(rope_args, get_common_arg_val<uint32_t>(9));
             constexpr uint32_t latent_wt = get_compile_time_arg_val(4);
             constexpr uint32_t rope_wt = get_compile_time_arg_val(5);

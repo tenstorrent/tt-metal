@@ -23,13 +23,15 @@ import ttnn
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
 W_DTYPES = {"bf8": ttnn.bfloat8_b, "bf4": ttnn.bfloat4_b}
-ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3}
+ACTS = {"silu": 0, "swigluoai": 1, "situ": 2, "clamped_silu": 3, "relu2_softcap": 4}
 KBLK = 8  # K tiles per gate/up weight block (the plan's kblk)
 
 
-def act_ref(g, u, act="silu"):
+def act_ref(g, u, act="silu", *, limit=16.0):
     """Reference gate/up activation (the compute kernel's variants)."""
     F = torch.nn.functional
+    if act == "relu2_softcap":
+        return F.relu(limit * torch.tanh(u.float() / limit)).square()
     if act == "silu":
         return F.silu(g) * u
     if act == "swigluoai":  # GPT-OSS / MiniMax-M3: alpha 1.702, limit 7
@@ -56,7 +58,8 @@ def _hg_units(Wg, Wu, half=16):
 
 def flat_weight_regions(W_l, lay, tile=32):
     """One device's weights in the plan's per-core bank regions. W_l: per local expert (Wg [H, I], Wu [H, I],
-    Wd [I, H]); lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
+    Wd [I, H]), or (Wu, Wd) for a nongated plan.
+    lay: the plan's as_dict(). Returns (gate/up regions, one a weight slot; down regions, down_weight_
     regions_per_bank x dram_banks of them, region i x dram_banks + b being bank b's i-th - a down core's or zero
     padding), each a list of equal-size [tiles, 32, 32]:
     * weight slot r (one a DRAM bank: bank_sharded puts it in bank r): per expert, per K-block of KBLK tiles, its
@@ -71,13 +74,19 @@ def flat_weight_regions(W_l, lay, tile=32):
       down_weight_region_tiles (the widest core's share of one bank), zero-padded. The layout follows the plan (the
       chip's DRAM endpoints and harvesting), so a cache of packed weights is keyed on these fields; flat_weight_shapes
       sizes the tensors by running this same packing on shape-only tensors.
-    tile: the values a tile side in W_l and the regions. The packing moves whole 16 x 16 faces, so tile = 2 packs one
-    value a face - what flat_gather's face map needs, at 1 / 256 of the work."""
+
+    Packing only moves tiles and half-column groups. For the gather map, use tile=2 and represent each
+    16×16 face by a single source index. The same slices then describe the exact 32×32 weight layout."""
     tiles = lambda w: w.view(w.shape[0] // tile, tile, w.shape[1] // tile, tile).permute(0, 2, 1, 3)  # noqa: E731
     nu = lay.get("units_per_core") or 0
+    nongated = lay.get("nongated", False)
+    if nongated and nu:
+        raise ValueError("16-column interleaved gate/up units require a gated plan")
+    if not W_l or any(len(w) != (2 if nongated else 3) for w in W_l):
+        raise ValueError("Expert matrix count disagrees with the flat plan")
     if nu:  # 16-column units: unit u's tile = [gate | up] of columns 16 u..; a column group's NU units in order
         U_l = [tiles(_hg_units(a, b, tile // 2)) for a, b, _ in W_l]
-    T_l = [(tiles(a), tiles(b), tiles(c)) for a, b, c in W_l]
+    T_l = [(None if nongated else tiles(w[0]), tiles(w[0 if nongated else 1]), tiles(w[-1])) for w in W_l]
     it = W_l[0][0].shape[1] // tile
     RG, NP = lay["column_groups_per_weight_slot"], lay["gate_up_pairs_per_core"]
     regions = []
@@ -94,21 +103,24 @@ def flat_weight_regions(W_l, lay, tile=32):
                         blocks.append(torch.stack([Ut[ks, u_] for u_ in units], dim=1).reshape(-1, tile, tile))
                         continue
                     cols = [(p0 + pl) * NP + p_ for p_ in range(NP)]
+                    projections = (Wu_t,) if nongated else (Wg_t, Wu_t)
                     blocks.append(
-                        torch.stack([w_[ks, c_] for c_ in cols for w_ in (Wg_t, Wu_t)], dim=1).reshape(-1, tile, tile)
+                        torch.stack([w_[ks, c_] for c_ in cols for w_ in projections], dim=1).reshape(-1, tile, tile)
                     )
         regions.append(torch.cat(blocks))
     pcds, col0s = lay["down_columns_per_core"], lay["down_first_columns"]
 
-    # (a plan with a down projection K split gives each down core a contiguous slice of the intermediate axis)
+    # K-split plans assign each down worker a contiguous interval of the intermediate axis.
     kt = lay.get("down_k_tiles") or it
     starts = lay.get("down_k_first") or [0] * lay["down_core_count"]
-    if len(starts) != lay["down_core_count"] or any(s < 0 or s + kt > it for s in starts):
+    if len(starts) != lay["down_core_count"] or kt <= 0 or any(s < 0 or s + kt > it for s in starts):
         raise ValueError("Invalid down projection K slices")
 
     def dreg(d):
-        cols, ks = slice(col0s[d], col0s[d] + pcds[d]), slice(starts[d], starts[d] + kt)
-        return torch.cat([Wd_t[ks, cols].reshape(-1, tile, tile) for _, _, Wd_t in T_l])
+        p_ = pcds[d]
+        cols = slice(col0s[d], col0s[d] + p_)
+        start = starts[d]
+        return torch.cat([down[start : start + kt, cols].reshape(-1, tile, tile) for _, _, down in T_l])
 
     # down core d's block k goes to the bank in pattern entry k % banks. A core with c entries naming bank b takes c
     # consecutive regions there, from its region base u: regions (u .. u + c - 1) x banks + b (bank_sharded puts region
@@ -216,7 +228,10 @@ def uninitialized_bank_sharded(n_regions, region_tiles, banks, dtype, mesh_devic
 def flat_weight_shapes(H, I, E, lay):
     """(regions, tiles per region) of each laid-out weight tensor, from flat_weight_regions on shape-only tensors."""
     meta = lambda r, c: torch.empty(r, c, device="meta")  # noqa: E731
-    regions, dregs = flat_weight_regions([(meta(H, I), meta(H, I), meta(I, H))] * E, lay)
+    weights = (meta(H, I), meta(I, H))
+    if not lay.get("nongated"):
+        weights = (meta(H, I), *weights)
+    regions, dregs = flat_weight_regions([weights] * E, lay)
     return {"w_gu": (len(regions), regions[0].shape[0]), "w_d": (len(dregs), dregs[0].shape[0])}
 
 
@@ -227,6 +242,7 @@ FLAT_LAYOUT_FIELDS = ("arena_bytes", "x_bf16", "h_bf16", "down_projection_k_spli
 # Two plans alike in these take the same packed weights (the rest - the x ring, row passes, the arena - is the
 # program's, not the weights').
 FLAT_PACKING_FIELDS = (
+    "nongated",
     "down_k_tiles",
     "down_k_first",
     "dram_banks",
@@ -290,10 +306,19 @@ class FlatRoutedExpert:
     ):
         E, n_dev = len(gids[0]), len(gids)
         self.mesh_device, self.H, self.I, self.m, self.pin = mesh_device, H, I, m, pin
-        self.act = ACTS[act]
         self.layout = flat_layout(layout)
+        self.act = ACTS[act]
         self.plan = moe_block_utils.flat_routed_expert_plan(
-            mesh_device, H, I, E, n_global, m, weights_bf8=wdtype == "bf8", pin=pin, layout=self.layout
+            mesh_device,
+            H,
+            I,
+            E,
+            n_global,
+            m,
+            weights_bf8=wdtype == "bf8",
+            pin=pin,
+            layout=self.layout,
+            activation=self.act,
         )
         lay = self.plan.as_dict()
         self.lay = lay

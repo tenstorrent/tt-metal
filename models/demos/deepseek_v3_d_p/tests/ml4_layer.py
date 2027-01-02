@@ -27,20 +27,18 @@ Bars: one set per layer family (``FAMILY_BARS``, ``_family``), through the share
 structural gate) and NRMSE (the precision gate). Selection overlap and expert agreement are structural gates of their own. The owner sets the accuracy bars; these are
 regression bars.
 
-By default this file collects five layers, one per family. Set ``ML4_TRACE_ALL_LAYERS=1`` before invoking pytest
+By default the layer suite collects five layers, one per family. Set ``ML4_TRACE_ALL_LAYERS=1`` before invoking pytest
 to collect all 72 layers or select an individual layer outside the default set. With that switch, ``-m slow``
 selects just the 67 extra layers. A row skips when its layer is missing from the weight cache.
 """
 
 from __future__ import annotations
 
-import os
-from dataclasses import dataclass, field
+from contextlib import contextmanager
+from functools import partial
 
 import pytest
 import torch
-from loguru import logger
-from ttnn.device import is_blackhole
 
 import ttnn
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
@@ -55,16 +53,9 @@ from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3_1.blocks i
     sp_tp_rows,
     topk_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import MESH_SHAPE, ML4_STAGE_4X4
-from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
-    ADAPTER,
-    MOCK,
-    NUM_LINKS,
-    needs_checkpoint,
-    needs_trace,
-    rows_to_mesh,
-    trace_reader,
-)
+from models.demos.deepseek_v3_d_p.tests.ml4_trace import ADAPTER, NUM_LINKS, trace_reader
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import LayerReplay, StreamBar
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import MESH_SHAPE
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
@@ -72,13 +63,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_block import TtPrefillBlock
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
-from models.demos.deepseek_v3_d_p.utils.test_utils import (
-    cache_halves,
-    gather_cache_natural,
-    interleave_pe,
-    unrotate_cache_layer,
-)
-from tt_py_test_utils_common.measure.accuracy import assert_equal, measure_accuracy
+from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, interleave_pe, unrotate_cache_layer
 
 
 def selection_overlap(actual: torch.Tensor, expected: torch.Tensor, first_row: int) -> float:
@@ -105,14 +90,6 @@ CHUNK = 2560  # the 4x4 manifest's PREFILL_CHUNK_SIZE
 # DRAM bank 0 (check_kv_bank_aligned: 256-row multiples), the smallest that holds the trace's 8193 rows.
 MAX_SEQ_LEN = 20480
 INDEX_TOPK = MistralLarge4Config.INDEX_TOPK
-
-
-@dataclass(frozen=True)
-class StreamBar:
-    """One stream's bars against the trace: PCC at least ``pcc`` and NRMSE at most ``nrmse`` (``None``: PCC only)."""
-
-    pcc: float
-    nrmse: float | None = None
 
 
 # Bars per layer family (``_family``). Streams: the layer's update (output minus input), its output (PCC only: its
@@ -239,19 +216,10 @@ def _trace_selection(reader, layer: int, rows: slice) -> torch.Tensor:
     return reader.get_dsa_topk_indices(full, rows=rows).long()
 
 
-@dataclass
-class Measured:
-    """A layer's results against the trace: (trace, device) pairs gated by bars (``streams``) or exactly (``exact``),
-    and its selection and routing agreement (``scores``)."""
-
-    streams: dict[str, tuple[torch.Tensor, torch.Tensor]]
-    scores: dict[str, float] = field(default_factory=dict)
-    exact: dict[str, tuple[torch.Tensor, torch.Tensor]] = field(default_factory=dict)
-
-
-def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Measured:
-    """Layer ``layer`` over the trace's first ``chunks`` chunks, teacher-forced; returns its streams vs the trace's."""
-    tokens = chunks * CHUNK
+@contextmanager
+def recorded_layer(mesh_device, device_params, request, layer, width, tokens):
+    """Use the vLLM trace for the residual, shared selection and relayed KV inputs."""
+    cache = request.getfixturevalue("ml4_prepared_cache")
     rows = slice(0, tokens)
     reader = trace_reader()
     from models.demos.deepseek_v3_d_p.tt.runners import mistral_large_4_weights as W
@@ -324,13 +292,9 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Me
         else None
     )
 
-    output = torch.zeros(tokens, CONFIG.hidden_size)
-    selection = torch.full((tokens, INDEX_TOPK), -1, dtype=torch.long)
-    experts = torch.full((tokens, CONFIG.num_experts_per_tok), -1, dtype=torch.long) if is_moe else None
-    for c in range(chunks):
-        start = c * CHUNK
-        chunk_rows = slice(start, start + CHUNK)
-        tt_x = rows_to_mesh(mesh_device, layer_input[chunk_rows])
+    def inputs(batch, on_write):
+        (item,) = batch
+        chunk_rows = slice(item.actual_start, item.actual_end)
         injected = (
             None
             if runs_indexer
@@ -339,115 +303,73 @@ def _run_layer(mesh_device, device_params, layer: int, chunks: int, cache) -> Me
         record = (
             None if owns_kv else _kv_record_to_mesh(mesh_device, trace_kv[chunk_rows], block.mla.active_seq_len_local)
         )
-        result = block.forward(
-            tt_x,
-            rope_tensors,
-            kvpe_cache,
+        return (rope_tensors, kvpe_cache), dict(
             cache_layer_idx=0,
-            actual_start=start,
-            actual_end=start + CHUNK,
-            cache_user_id=0,
+            actual_start=item.actual_start,
+            actual_end=item.actual_end,
+            cache_user_id=item.slot_id,
             index_kv_cache=index_kv_cache,
             indexer_indices=injected,
             return_indexer_indices=runs_indexer,
             kv_record=record,
         )
-        ttnn.deallocate(tt_x)
-        if record is not None:
-            ttnn.deallocate(record)
-        out = result[0]
+
+    def read_output(result, batch):
+        (item,) = batch
+        out = sp_tp_rows(mesh_device, result[0], SP_AXIS, CHUNK).float()
+        values = {"output": out, "update": out - layer_input[item.actual_start : item.actual_end]}
         if runs_indexer:
-            selection[chunk_rows] = device_selection(topk_rows(mesh_device, result[2], CHUNK, SP_AXIS))
-            ttnn.deallocate(result[2])
-        if injected is not None:
-            ttnn.deallocate(injected)
+            values["selection_overlap"] = device_selection(topk_rows(mesh_device, result[2], CHUNK, SP_AXIS))
         if is_moe:
-            experts[chunk_rows] = moe_routing(
+            values["expert_agreement"] = moe_routing(
                 block.ffn,
                 block.ffn._block(CHUNK),
                 CHUNK,
                 top_k=CONFIG.num_experts_per_tok,
                 num_experts=CONFIG.n_routed_experts,
             )
-        output[chunk_rows] = sp_tp_rows(mesh_device, out, SP_AXIS, CHUNK).float()
-        ttnn.deallocate(out)
-    ttnn.synchronize_device(mesh_device)
+        return values
 
-    kv = _kv_rows(mesh_device, kvpe_cache, tokens).float()
+    def read_cache():
+        kv = _kv_rows(mesh_device, kvpe_cache, tokens).float()
+        if not owns_kv:
+            return {"relayed_kv": kv}
+        return {"latent": kv[:, :lora], rope_name: kv[:, lora:]}
+
+    reference = {"output": expected, "update": expected - layer_input}
+    limits = FAMILY_BARS[_family(layer)].copy()
     lora = CONFIG.kv_lora_rank
+    # The trace's keys are HF half-split, the cache's are Meta-interleaved.
     trace_kv = trace_kv.float()
-    measured = Measured(
-        streams={"update": (expected - layer_input, output - layer_input), "output": (expected, output)}
-    )
-    # (trace, device) halves in the cache's basis: the trace's rotated key is HF half-split, the cache's interleaved.
-    latent, rope = cache_halves(trace_kv, kv, lora, pe_interleave=True)
+    latent, rope = trace_kv[:, :lora], interleave_pe(trace_kv[:, lora:])
     if not owns_kv:
-        measured.exact["relayed_kv"] = (torch.cat([latent[0], rope[0]], dim=-1), kv)
+        reference["relayed_kv"] = torch.cat([latent, rope], dim=-1)
+        limits["relayed_kv"] = None
     else:
-        measured.streams["latent"] = latent
-        if layer_rope_dim(CONFIG, layer):
-            measured.streams["rope"] = rope
-        else:
-            measured.exact["nope_rope"] = (torch.zeros_like(rope[1]), rope[1])
+        reference["latent"] = latent
+        rope_name = "rope" if layer_rope_dim(CONFIG, layer) else "nope_rope"
+        reference[rope_name] = rope
+        if rope_name == "nope_rope":
+            reference[rope_name] = torch.zeros_like(rope)
+            limits[rope_name] = None
     if runs_indexer:
-        measured.scores["selection_overlap"] = selection_overlap(selection, trace_selection, first_row=INDEX_TOPK)
+        reference["selection_overlap"] = trace_selection
+        limits["selection_overlap"] = partial(selection_overlap, first_row=INDEX_TOPK), limits["selection_overlap"]
     if is_moe:
-        measured.scores["expert_agreement"] = expert_agreement(experts, trace_experts)
-    ttnn.deallocate(kvpe_cache.storage)
-    if index_kv_cache is not None:
-        ttnn.deallocate(index_kv_cache)
-    return measured
-
-
-def _check(layer: int, measured: Measured) -> None:
-    """Gate ``layer``'s results on its family's bars: every metric measured and logged first, then one failure listing
-    every bar the layer breaks. A bar without a measurement, or a measurement without a bar, fails."""
-    family = _family(layer)
-    bars = FAMILY_BARS[family]
-    failures = [f"{name}: no measurement" for name in bars.keys() - measured.streams.keys() - measured.scores.keys()]
-    failures += [f"{name}: no bar" for name in (measured.streams.keys() | measured.scores.keys()) - bars.keys()]
-    report = []
-    for name, (want, got) in measured.streams.items():
-        bar = bars.get(name)
-        if bar is None:
-            continue
-        result = measure_accuracy(want, got, name=name, pcc_threshold=bar.pcc, nrmse_threshold=bar.nrmse)
-        failures += result.failures
-        report.append(f"{name} PCC {result.pcc:.6f} NRMSE {result.nrmse:.6f}")
-    for name, value in measured.scores.items():
-        report.append(f"{name} {value:.6f}")
-        if name in bars and not value >= bars[name]:
-            failures.append(f"{name} {value:.6f} < {bars[name]}")
-    for name, (want, got) in measured.exact.items():
-        try:
-            assert_equal(want, got, name=name)
-        except AssertionError as error:
-            failures.append(str(error))
-    logger.info(f"layer {layer} ({family}) vs trace, {_CHUNKS * CHUNK} rows: " + ", ".join(report))
-    assert not failures, f"layer {layer} ({family}): " + "; ".join(failures) + " (measured: " + ", ".join(report) + ")"
-
-
-# Every layer over three chunks (the cross-chunk path through the caches).
-_CHUNKS = 3
-# Dense 0, RoPE MoE with its own (1) or shared (17) indexer, NoPE KV source 35 and full consumer 39.
-# This test runs full blocks. test_mla_kv_sharing.py covers the KV-only prefill tail at layer 71.
-_DEV_LOOP_LAYERS = (0, 1, 17, 35, 39)
-_LAYER_IDS = range(MistralLarge4Config.NUM_LAYERS) if os.getenv("ML4_TRACE_ALL_LAYERS") == "1" else _DEV_LOOP_LAYERS
-_LAYERS = [
-    pytest.param(layer, marks=() if layer in _DEV_LOOP_LAYERS else pytest.mark.slow, id=f"L{layer}-chunks{_CHUNKS}")
-    for layer in _LAYER_IDS
-]
-
-
-@ML4_STAGE_4X4
-@needs_checkpoint
-@needs_trace
-@pytest.mark.parametrize("layer", _LAYERS)
-@pytest.mark.skipif(not is_blackhole(), reason="Mistral Large 4 targets Blackhole 4x4 stages")
-@pytest.mark.timeout(900)
-def test_ml4_layer_vs_trace(mesh_device, device_params, layer, ml4_prepared_cache):
-    """One decoder layer from the weight cache, fed the trace's input for its first three 4x4 chunks: its output, KV,
-    top-k selection and routing against the trace's."""
-    if MOCK:
-        pytest.skip("device test")
-    _check(layer, _run_layer(mesh_device, device_params, layer, _CHUNKS, ml4_prepared_cache))
+        reference["expert_agreement"] = trace_experts
+        limits["expert_agreement"] = expert_agreement, limits["expert_agreement"]
+    try:
+        yield LayerReplay(
+            block.forward,
+            lambda c: layer_input[c.actual_start : c.actual_end],
+            SP_AXIS,
+            inputs,
+            read_output,
+            reference,
+            limits,
+            read_cache=read_cache,
+        )
+    finally:
+        ttnn.deallocate(kvpe_cache.storage)
+        if index_kv_cache is not None:
+            ttnn.deallocate(index_kv_cache)

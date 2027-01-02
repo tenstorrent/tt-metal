@@ -852,6 +852,13 @@ def test_indexer_score_compute_kernel_config(device, math_fidelity):
     assert_indexer_match(out, ref, sq, t, check_neg=True)
 
 
+def test_indexer_score_rejects_port_placement_without_gather(device, expect_error):
+    cfg = ttnn.IndexerScoreProgramConfig(port_placement=ttnn.IndexerScoreProgramConfig.PortPlacement.COLUMN)
+    q, k, w = make_inputs(8, 128, 64, 256)
+    with expect_error(RuntimeError, "Explicit port placement requires ring_indexer_score_dsa"):
+        run_dsa(q, k, w, 128, device, program_config=cfg)
+
+
 def test_indexer_score_rejects_fp32_dest_acc(device, expect_error):
     """fp32_dest_acc_en=True is not supported by the custom LLK -> validate must reject it."""
     heads, dim, sq, t = MINI["heads"], MINI["dim"], MINI["sq"], MINI["t"]

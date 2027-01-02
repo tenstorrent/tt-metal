@@ -208,12 +208,16 @@ class TtSharedExpert(LightweightModule):
           mesh_mapper dims=(None, -2) for tp_axis=1, (-2, None) for tp_axis=0
     """
 
+    # Dense subclasses may also implement an up/down pair without a GLU gate.
+    ungated_activations = ()
+
     @staticmethod
-    def check_cache_complete(cache_path: Path, cache_name_prefix: str) -> bool:
+    def check_cache_complete(cache_path: Path, cache_name_prefix: str, *, gated: bool = True) -> bool:
         """Check if all shared expert weight cache files exist."""
         from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import pattern_exists
 
-        for proj in ["gate_proj", "up_proj", "down_proj"]:
+        projections = ("gate_proj", "up_proj", "down_proj") if gated else ("up_proj", "down_proj")
+        for proj in projections:
             if not pattern_exists(f"{cache_name_prefix}.{proj}*.tensorbin", "SharedExpert"):
                 logger.debug(f"TTNN cache missing: {cache_name_prefix}.{proj}")
                 return False
@@ -230,6 +234,7 @@ class TtSharedExpert(LightweightModule):
         cache_name_prefix: str | None,
         device: ttnn.MeshDevice | None = None,
         tp_axis: int = 1,
+        gated: bool = True,
     ):
         """
         Shared logic for converting gate/up/down projections to ttnn with caching.
@@ -256,11 +261,11 @@ class TtSharedExpert(LightweightModule):
 
         # Prepare post-transpose tensors
         if torch_weights is not None:
-            gate_w = torch_weights["gate_proj"].T.contiguous()
+            gate_w = torch_weights["gate_proj"].T.contiguous() if gated else None
             up_w = torch_weights["up_proj"].T.contiguous()
             down_w = torch_weights["down_proj"].T.contiguous()
         else:
-            gate_w = torch.empty(emb_dim, hidden_dim)
+            gate_w = torch.empty(emb_dim, hidden_dim) if gated else None
             up_w = torch.empty(emb_dim, hidden_dim)
             down_w = torch.empty(hidden_dim, emb_dim)
 
@@ -281,7 +286,7 @@ class TtSharedExpert(LightweightModule):
                 cache_dump_mode=weight_cache_dump_mode(),
             )
 
-        gate_tt = _to_ttnn(gate_w, mesh_shard_dims(-1, tp_axis), "gate_proj")
+        gate_tt = _to_ttnn(gate_w, mesh_shard_dims(-1, tp_axis), "gate_proj") if gated else None
         up_tt = _to_ttnn(up_w, mesh_shard_dims(-1, tp_axis), "up_proj")
         down_tt = _to_ttnn(down_w, mesh_shard_dims(-2, tp_axis), "down_proj")
 
@@ -303,6 +308,8 @@ class TtSharedExpert(LightweightModule):
         cache_path: Path,
         cache_name_prefix: str,
         tp_axis: int = 1,
+        *,
+        gated: bool = True,
     ):
         """Build TTNN cache for shared expert without device copy."""
         TtSharedExpert._convert_and_cache_weights(
@@ -315,6 +322,7 @@ class TtSharedExpert(LightweightModule):
             cache_name_prefix,
             device=None,
             tp_axis=tp_axis,
+            gated=gated,
         )
 
     def __init__(
@@ -380,8 +388,11 @@ class TtSharedExpert(LightweightModule):
         self.subdevice_cores = subdevice_cores
         self.weight_cache_path = weight_cache_path
 
-        if activation not in SUPPORTED_ACTIVATIONS:
-            raise ValueError(f"unknown activation {activation!r}; expected one of {SUPPORTED_ACTIVATIONS}")
+        self.gated = activation not in self.ungated_activations
+        if self.gated and activation not in SUPPORTED_ACTIVATIONS:
+            raise ValueError(
+                f"unknown activation {activation!r}; expected one of {SUPPORTED_ACTIVATIONS + self.ungated_activations}"
+            )
         if activation == ACTIVATION_SITU:
             # ttnn.softcap, which both SiTU halves go through, is Blackhole-only. Raise rather than
             # fall back to SiLU: a silently different activation is a wrong model, not a slow one.
@@ -415,8 +426,7 @@ class TtSharedExpert(LightweightModule):
         logger.debug(f"CCL config: num_links={num_links}, topology={topology}")
 
         # Create sharded weights
-        if torch_weights is not None:
-            logger.debug("Creating weights from provided torch tensors")
+        if torch_weights is not None or weight_cache_path is not None:
             weights = self._convert_and_cache_weights(
                 torch_weights,
                 emb_dim,
@@ -427,33 +437,22 @@ class TtSharedExpert(LightweightModule):
                 cache_name_prefix,
                 device=mesh_device,
                 tp_axis=tp_axis,
-            )
-            self.gate_proj = weights["gate"]
-            self.up_proj = weights["up"]
-            self.down_proj = weights["down"]
-        elif weight_cache_path is not None:
-            logger.debug("Loading weights from cache")
-            weights = self._convert_and_cache_weights(
-                None,
-                emb_dim,
-                hidden_dim,
-                mesh_device,
-                self.weights_dtype,
-                weight_cache_path,
-                cache_name_prefix,
-                device=mesh_device,
-                tp_axis=tp_axis,
+                gated=self.gated,
             )
             self.gate_proj = weights["gate"]
             self.up_proj = weights["up"]
             self.down_proj = weights["down"]
         else:
             logger.debug("Creating random sharded weights")
-            self.gate_proj = self._create_random_sharded_weight(
-                shape=(emb_dim, hidden_dim),
-                dims=mesh_shard_dims(-1, tp_axis),
-                name="gate_proj",
-                dtype=self.weights_dtype,
+            self.gate_proj = (
+                self._create_random_sharded_weight(
+                    shape=(emb_dim, hidden_dim),
+                    dims=mesh_shard_dims(-1, tp_axis),
+                    name="gate_proj",
+                    dtype=self.weights_dtype,
+                )
+                if self.gated
+                else None
             )
             self.up_proj = self._create_random_sharded_weight(
                 shape=(emb_dim, hidden_dim), dims=mesh_shard_dims(-1, tp_axis), name="up_proj", dtype=self.weights_dtype

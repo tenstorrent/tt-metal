@@ -35,6 +35,7 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/chronology_receive.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/engine_state.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/kda/device/kernels/compute/matmul_subblock.hpp"
@@ -116,8 +117,17 @@ __attribute__((noinline)) void reconfig_tracked(uint32_t srca_operand, uint32_t 
 // The unary stages reconfigure srcA unconditionally (see EngineState::reset_srca).
 __attribute__((noinline)) void reconfig_tracked_srca(uint32_t srca_operand) { engine_state.reset_srca(srca_operand); }
 
-// Every helper streams: each destination acquire waits only for the tiles it reads and publishes the tiles it packed,
-// so consecutive stages overlap.
+namespace ckl = compute_kernel_lib;
+
+// The surrounding stages track unpack and pack formats. Keep each input until
+// its last consumer has run, including inputs shared by the two products.
+constexpr auto matrix_input(uint32_t id, ckl::InputTileMapping mapping = ckl::InputTileMapping::Block) {
+    return ckl::input(id, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None, mapping, ckl::DataFormatReconfig::Disabled);
+}
+
+constexpr auto matrix_output(uint32_t id) {
+    return ckl::output(id, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled);
+}
 
 // Compute out_i[Mt,Nt] = A_i[Mt,Kt] @ (transpose_b ? B_i[Nt,Kt]^T : B_i[Kt,Nt]) for `items` independent products, in
 // the largest rectangular subblocks that exactly divide the output and fit in destination registers. Item i's
@@ -267,32 +277,12 @@ KDA_PREP_HELPER void doubled_expm1_tiles(DFB0& in, DFB1& o, uint32_t n) {
 }
 
 // out[Mt,Nt] = A[Mt,Nt] * col[Mt,1]  (broadcast the single column of `col` across N)
-template <typename DFB0, typename DFB1, typename DFB2>
+template <uint32_t A, uint32_t Col, uint32_t Out, typename DFB0, typename DFB1, typename DFB2>
 KDA_PREP_HELPER void multiply_by_column(DFB0& a, DFB1& col, DFB2& o, uint32_t Mt, uint32_t Nt) {
-    const uint32_t a_id = a.get_id();
-    const uint32_t col_id = col.get_id();
-    const uint32_t o_id = o.get_id();
-
-    o.reserve_back(Mt * Nt);
-    reconfig_tracked(a_id, col_id);  // bcast(a_id,col_id): a_id->srcA, col_id->srcB
-    mul_bcast_cols_init(a_id, col_id);
-    const uint32_t output_tiles = Mt * Nt;
-    for (uint32_t block_start = 0; block_start < output_tiles; block_start += max_dst_tiles) {
-        const uint32_t block_tiles =
-            (output_tiles - block_start < max_dst_tiles) ? output_tiles - block_start : max_dst_tiles;
-        a.wait_front(block_start + block_tiles);
-        col.wait_front((block_start + block_tiles - 1) / Nt + 1);
-        tile_regs_acquire();
-        for (uint32_t tile = 0; tile < block_tiles; ++tile) {
-            const uint32_t input_tile = block_start + tile;
-            mul_tiles_bcast_cols(a_id, col_id, input_tile, input_tile / Nt, tile);
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tiles(0, o_id, block_start, block_tiles);
-        tile_regs_release();
-        o.push_back(block_tiles);
-    }
+    constexpr auto column = ckl::input(matrix_input(Col, ckl::InputTileMapping::Col), ckl::BroadcastDim::Col);
+    reconfig_tracked(A, Col);
+    ckl::mul<matrix_input(A), column, matrix_output(Out)>(
+        ckl::IterationShape::grid(Mt, Nt).block_size(max_dst_tiles), a, col, o);
 }
 
 // out[Mt,Nt] = (a[Mt,Nt] * col[Mt,1], broadcast across N) * b[Mt,Nt]: the column product stays in DST and the second
@@ -331,12 +321,26 @@ KDA_PREP_HELPER void multiply_by_column_then(DFB0& a, DFB1& col, DFB2& b, DFB3& 
     }
 }
 
+// Causal uses one triangular mask. Decayed uses each item's gate-pair matrix.
+// GateIntervals builds that matrix with a shared triangular left operand and mask.
+enum class MaskedProduct { Causal, Decayed, GateIntervals };
+constexpr uint32_t fp32_one_bits = __builtin_bit_cast(uint32_t, 1.0F);
+
 // out_i = (a_i[1,Kt] @ b_i[1,Kt]^T) * mask, one tile per item: each product stays in DST and moves to SrcB, the exact
 // mask to SrcA (at HiFi4 the multiplier takes one more mantissa bit of SrcB than of SrcA, per the fidelity-phase
 // model in tests/ttnn/nightly/unit_tests/operations/matmul/numeric_tolerances.py, so the FP32 data takes the wider
 // input). A destination acquire holds up to max_dst_tiles items' products.
-template <uint32_t Kt, typename DFB0, typename DFB1, typename DFB2, typename DFB3>
+template <
+    uint32_t Kt,
+    MaskedProduct product = MaskedProduct::Causal,
+    uint32_t GateScaleBits = fp32_one_bits,
+    typename DFB0,
+    typename DFB1,
+    typename DFB2,
+    typename DFB3>
 KDA_PREP_HELPER void matmul_transposed_masked(DFB0& a, DFB1& b, DFB2& mask, DFB3& o, uint32_t items) {
+    constexpr bool shared_lhs = product == MaskedProduct::GateIntervals;
+    constexpr bool per_item_mask = product == MaskedProduct::Decayed;
     const uint32_t a_id = a.get_id();
     const uint32_t b_id = b.get_id();
     const uint32_t mask_id = mask.get_id();
@@ -344,7 +348,7 @@ KDA_PREP_HELPER void matmul_transposed_masked(DFB0& a, DFB1& b, DFB2& mask, DFB3
     o.reserve_back(items);
     for (uint32_t first = 0; first < items; first += max_dst_tiles) {
         const uint32_t count = items - first < max_dst_tiles ? items - first : max_dst_tiles;
-        a.wait_front((first + count) * Kt);
+        a.wait_front(shared_lhs ? Kt : (first + count) * Kt);
         b.wait_front((first + count) * Kt);
         reconfig_tracked(b_id, a_id);
         matmul_tiles_block_init(a_id, b_id, true, 1, 1, Kt);
@@ -352,13 +356,26 @@ KDA_PREP_HELPER void matmul_transposed_masked(DFB0& a, DFB1& b, DFB2& mask, DFB3
         for (uint32_t item = 0; item < count; ++item) {
             const uint32_t base = (first + item) * Kt;
             for (uint32_t k = 0; k < Kt; ++k) {
-                matmul_tiles_block(a_id, b_id, base + k, base + k, item, true, 1, 1, Kt);
+                matmul_tiles_block(a_id, b_id, shared_lhs ? k : base + k, base + k, item, true, 1, 1, Kt);
+            }
+        }
+        if constexpr (product == MaskedProduct::GateIntervals) {
+            if constexpr (GateScaleBits != fp32_one_bits) {
+                binop_with_scalar_tile_init();
+                for (uint32_t item = 0; item < count; ++item) {
+                    mul_unary_tile(item, GateScaleBits, VectorMode::RC);
+                }
+            }
+            exp_tile_init();
+            for (uint32_t item = 0; item < count; ++item) {
+                exp_tile<false, false, InputClamping::ClampToNegative>(item, VectorMode::RC);
             }
         }
         reconfig_tracked(mask_id, mask_id);
         mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(mask_id);
         for (uint32_t item = 0; item < count; ++item) {
-            mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(mask_id, 0, item);
+            mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(
+                mask_id, per_item_mask ? first + item : 0, item);
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -366,6 +383,67 @@ KDA_PREP_HELPER void matmul_transposed_masked(DFB0& a, DFB1& b, DFB2& mask, DFB3
         tile_regs_release();
         o.push_back(count);
     }
+}
+
+// For head-wise log gates the decay is a scalar outside each dot product.
+// Let L be inclusive lower triangular and U its strict upper complement.
+// (L g)_i is the prefix through i, (U g)_i the suffix after i.  For j <= i,
+// [L (U * g^T)^T]_ij = sum(g[j+1:i+1]).  These three exponents are
+// nonpositive.  No reciprocal or subtraction of long prefixes is required.
+template <uint32_t GateScaleBits>
+KDA_PREP_HELPER void scalar_gate_factors(
+    DataflowBuffer& g,
+    DataflowBuffer& lower,
+    DataflowBuffer& upper,
+    DataflowBuffer& half_ones,
+    DataflowBuffer& anchor,
+    DataflowBuffer& prefix,
+    DataflowBuffer& suffix,
+    DataflowBuffer& pair,
+    DataflowBuffer& strict,
+    uint32_t items) {
+    const uint32_t gid = g.get_id();
+    const uint32_t lid = lower.get_id();
+    const uint32_t uid = upper.get_id();
+    prefix.reserve_back(items);
+    suffix.reserve_back(items);
+    strict.reserve_back(items);
+    anchor.reserve_back(items);
+    for (uint32_t i = 0; i < items; ++i) {
+        tile_regs_acquire();
+        reconfig_tracked(gid, lid);
+        matmul_tiles_block_init(lid, gid, false, 1, 1, 1);
+        matmul_tiles_block(lid, gid, 0, i, 0, false, 1, 1, 1);
+        matmul_tiles_block(uid, gid, 0, i, 1, false, 1, 1, 1);
+        matmul_tiles_block(half_ones.get_id(), gid, 0, i, 3, false, 1, 1, 1);
+        if constexpr (GateScaleBits != fp32_one_bits) {
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, GateScaleBits, VectorMode::C);
+            mul_unary_tile(1, GateScaleBits, VectorMode::C);
+        }
+        exp_tile_init();
+        exp_tile<false, false, InputClamping::ClampToNegative>(0, VectorMode::C);
+        exp_tile<false, false, InputClamping::ClampToNegative>(1, VectorMode::C);
+        reconfig_tracked_srca(gid);
+        transpose_init(gid);
+        transpose_tile(gid, i, 2);
+        reconfig_tracked(uid, uid);
+        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(uid);
+        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCB>(uid, 0, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tiles(0, prefix.get_id(), i, 1);
+        pack_tiles(1, suffix.get_id(), i, 1);
+        pack_tiles(2, strict.get_id(), i, 1);
+        pack_tiles(3, anchor.get_id(), i, 1);
+        tile_regs_release();
+        prefix.push_back(1);
+        suffix.push_back(1);
+    }
+    anchor.push_back(items);
+    strict.push_back(items);
+    matmul_transposed_masked<1, MaskedProduct::GateIntervals, GateScaleBits>(lower, strict, lower, pair, items);
+    strict.pop_front(items);
 }
 
 // out[n] = A[n] * row[n]  (broadcast row 0 of each `row` tile down its tile)
@@ -476,12 +554,12 @@ __attribute__((noinline)) void invert_items(
 }
 
 // Transpose a tiled row [1,row_tiles] into a tiled column [row_tiles,1].
-template <typename DFB0, typename DFB1>
+template <uint32_t Copies = 1, typename DFB0, typename DFB1>
 KDA_PREP_HELPER void transpose_tile_row_to_column(DFB0& in, DFB1& o, uint32_t row_tiles) {
     const uint32_t in_id = in.get_id();
     const uint32_t o_id = o.get_id();
 
-    o.reserve_back(row_tiles);
+    o.reserve_back(row_tiles * Copies);
     reconfig_tracked_srca(in_id);  // unary: in_id->srcA
     transpose_init(in_id);
     for (uint32_t block_start = 0; block_start < row_tiles; block_start += max_dst_tiles) {
@@ -494,9 +572,18 @@ KDA_PREP_HELPER void transpose_tile_row_to_column(DFB0& in, DFB1& o, uint32_t ro
         }
         tile_regs_commit();
         tile_regs_wait();
-        pack_tiles(0, o_id, block_start, block_tiles);
+        if constexpr (Copies == 1) {
+            pack_tiles(0, o_id, block_start, block_tiles);
+        } else {
+            // Scalar decay is identical across K. Repeat the transposed tile only at the output boundary.
+            for (uint32_t tile = 0; tile < block_tiles; ++tile) {
+                for (uint32_t copy = 0; copy < Copies; ++copy) {
+                    pack_tile(tile, o_id, (block_start + tile) * Copies + copy);
+                }
+            }
+        }
         tile_regs_release();
-        o.push_back(block_tiles);
+        o.push_back(block_tiles * Copies);
     }
 }
 
@@ -536,6 +623,8 @@ KDA_ITEMS_HELPER void reduce_squared_rows_to_inverse_norms(
 
 template <
     uint32_t ColumnTiles,
+    uint32_t InputDfb,
+    uint32_t NormalizedDfb,
     uint32_t SquaredDfb,
     uint32_t InverseNormsDfb,
     typename DFB0,
@@ -555,13 +644,15 @@ KDA_PREP_HELPER void normalize_l2_rows(
     DFB3& inverse_norms) {
     const uint32_t matrix_tiles = row_tiles * ColumnTiles;
 
-    // The squares on the FPU: the HiFi4 product of a BF16 value with itself is exact in FP32, as the SFPU square was.
-    binary_items(ElementwiseBinaryOp::Multiply, input, 0, false, input, 0, false, squared, matrix_tiles, max_dst_tiles);
+    reconfig_tracked(InputDfb, InputDfb);
+    ckl::square<matrix_input(InputDfb), matrix_output(SquaredDfb)>(
+        ckl::IterationShape::tiles(matrix_tiles).block_size(max_dst_tiles), input, squared);
 
     reduce_squared_rows_to_inverse_norms<SquaredDfb, InverseNormsDfb>(
         row_tiles, ColumnTiles, eps_bits, scale, scale_bits);
 
-    multiply_by_column(input, inverse_norms, normalized, row_tiles, ColumnTiles);
+    multiply_by_column<InputDfb, InverseNormsDfb, NormalizedDfb>(
+        input, inverse_norms, normalized, row_tiles, ColumnTiles);
     inverse_norms.pop_front(row_tiles);
     input.pop_front(matrix_tiles);
 }
@@ -599,7 +690,7 @@ KDA_PREP_HELPER void activate_beta(DFB0& logits, DFB1& beta_row, DFB2& beta, uin
 
 template <uint32_t Ct, uint32_t Vt, typename DFB0, typename DFB1, typename DFB2>
 KDA_PREP_HELPER void prepare_v_beta(DFB0& v, DFB1& beta, DFB2& v_beta, uint32_t items) {
-    multiply_by_column(v, beta, v_beta, items * Ct, Vt);
+    multiply_by_column<dfb::v, dfb::beta_activated, dfb::v_beta>(v, beta, v_beta, items * Ct, Vt);
     v.pop_front(items * Ct * Vt);
 }
 
@@ -703,20 +794,19 @@ KDA_PREP_HELPER void prepare_gate_factors(
 // a TF32 source register (copy_tile), so dl carries up to one TF32 ulp of |G_last| in its argument. Only the face rows
 // holding row 0 are computed (the anchor is row-replicated); the rest of each rows tile, and so every column of dl but
 // column 0, is unspecified. Leaves the packer in the rows' format.
-template <uint32_t Ct, uint32_t Kt, typename DFB0, typename DFB1, typename DFB2>
+template <uint32_t Copies = 1, typename DFB0, typename DFB1, typename DFB2>
 KDA_PREP_HELPER void prepare_final_decay(
     DFB0& anchor_g,
     DFB1& final_decay,
-    uint32_t items,
+    uint32_t tiles,
 
     // intermediate
     DFB2& final_decay_rows) {
-    const uint32_t key_tiles = items * Ct * Kt;
-    doubled_expm1_tiles<VectorMode::R, 2>(anchor_g, final_decay_rows, key_tiles);
-    anchor_g.pop_front(key_tiles);
+    doubled_expm1_tiles<VectorMode::R, 2>(anchor_g, final_decay_rows, tiles);
+    anchor_g.pop_front(tiles);
     pack_reconfig_data_format(final_decay_rows.get_id(), final_decay.get_id());
-    transpose_tile_row_to_column(final_decay_rows, final_decay, items * Kt);
-    final_decay_rows.pop_front(key_tiles);
+    transpose_tile_row_to_column<Copies>(final_decay_rows, final_decay, tiles);
+    final_decay_rows.pop_front(tiles);
     pack_reconfig_data_format(final_decay.get_id(), final_decay_rows.get_id());
 }
 
@@ -751,7 +841,7 @@ KDA_PREP_HELPER void prepare_q_terms(
     DFB7& inverse_norms) {
     const uint32_t key_tiles = items * Ct * Kt;
 
-    normalize_l2_rows<Kt, SquaredDfb, InverseNormsDfb>(
+    normalize_l2_rows<Kt, dfb::q, dfb::normalized_k, SquaredDfb, InverseNormsDfb>(
         q, normalized_q, items * Ct, EPS_BITS, /*scale=*/true, SCALE_BITS, squared, inverse_norms);
     elementwise_binary<ElementwiseBinaryOp::Multiply>(normalized_q, centered_decay, q_pairwise, key_tiles);
     normalized_q.pop_front(key_tiles);  // q*exp(G-anchor) is packed
@@ -799,7 +889,7 @@ KDA_PREP_HELPER void prepare_k_terms(
     DFB10& inverse_norms) {
     const uint32_t key_tiles = items * Ct * Kt;
 
-    normalize_l2_rows<Kt, SquaredDfb, InverseNormsDfb>(
+    normalize_l2_rows<Kt, dfb::k, dfb::normalized_k, SquaredDfb, InverseNormsDfb>(
         k, normalized_k, items * Ct, EPS_BITS, /*scale=*/false, /*scale_bits=*/0, squared, inverse_norms);
 
     // beta*k*exp(G-anchor), beta*k kept in DST.
@@ -845,6 +935,53 @@ KDA_PREP_HELPER void prepare_pairwise_matrices(
     q_pairwise.pop_front(key_tiles);
 }
 
+// A scalar decay factors out of the key dot product. Reuse the square workspace
+// for beta*K, then the consumed query rows for K times the suffix decay.
+template <uint32_t Kt, uint32_t EPS_BITS>
+KDA_PREP_HELPER void prepare_scalar_k_terms(
+    DataflowBuffer& k,
+    DataflowBuffer& beta,
+    DataflowBuffer& prefix,
+    DataflowBuffer& suffix,
+    DataflowBuffer& pair,
+    DataflowBuffer& q_pairwise,
+    DataflowBuffer& kd,
+    DataflowBuffer& akk,
+    DataflowBuffer& intra,
+    DataflowBuffer& k_decay_transposed,
+    uint32_t items,
+    DataflowBuffer& normalized_k,
+    DataflowBuffer& workspace_2,
+    DataflowBuffer& inverse_norms) {
+    const uint32_t key_tiles = items * Kt;
+    auto& k_beta = workspace_2;
+    normalize_l2_rows<Kt, dfb::k, dfb::normalized_k, dfb::workspace_2, dfb::inverse_norms>(
+        k, normalized_k, items, EPS_BITS, false, 0, workspace_2, inverse_norms);
+    multiply_by_column<dfb::normalized_k, dfb::beta_activated, dfb::workspace_2>(normalized_k, beta, k_beta, items, Kt);
+    beta.pop_front(items);
+    pack_reconfig_data_format(k_beta.get_id(), kd.get_id());
+    multiply_by_column<dfb::workspace_2, dfb::workspace_0, dfb::kd>(k_beta, prefix, kd, items, Kt);
+    prefix.pop_front(items);
+    pack_reconfig_data_format(kd.get_id(), akk.get_id());
+    pair.wait_front(items);
+    matmul_transposed_masked<Kt, MaskedProduct::Decayed>(k_beta, normalized_k, pair, akk, items);
+    k_beta.pop_front(key_tiles);
+    pack_reconfig_data_format(akk.get_id(), intra.get_id());
+    matmul_transposed_masked<Kt, MaskedProduct::Decayed>(q_pairwise, normalized_k, pair, intra, items);
+    q_pairwise.pop_front(key_tiles);
+    pair.pop_front(items);
+    auto& k_dec = q_pairwise;
+    pack_reconfig_data_format(intra.get_id(), k_dec.get_id());
+    multiply_by_column<dfb::normalized_k, dfb::centered_inverse_decay, dfb::workspace_1>(
+        normalized_k, suffix, k_dec, items, Kt);
+    normalized_k.pop_front(key_tiles);
+    suffix.pop_front(items);
+    pack_reconfig_data_format(k_dec.get_id(), k_decay_transposed.get_id());
+    transpose_tile_row_to_column(k_dec, k_decay_transposed, key_tiles);
+    k_dec.pop_front(key_tiles);
+    pack_reconfig_data_format(k_decay_transposed.get_id(), k_dec.get_id());
+}
+
 // k_dec_t = (kr * exp(G_last))^T, from k_pairwise and the anchor's rows, which it releases. Leaves the packer in the
 // intermediate's format.
 template <uint32_t Ct, uint32_t Kt, typename DFB0, typename DFB1, typename DFB2, typename DFB3>
@@ -872,6 +1009,8 @@ template <
     uint32_t Vt,
     uint32_t max_items,
     uint32_t batch_items,
+    uint32_t scalar_gate,
+    uint32_t GATE_SCALE_BITS,
     uint32_t SCALE_BITS,
     uint32_t EPS_BITS>
 TT_KERNEL void compute(uint32_t work_item_start, uint32_t work_item_count, uint32_t num_chunks) {
@@ -937,66 +1076,114 @@ TT_KERNEL void compute(uint32_t work_item_start, uint32_t work_item_count, uint3
         const uint32_t items = kda_prep::batch_size<batch_items>(inverse_items - done);
         const uint32_t key_tiles = items * chunk_key_tiles;
 
-        auto& centered_decay = workspace_0;
-        g.wait_front(key_tiles);
-        prepare_gate_factors<Ct, Kt>(
-            g,
-            gate_centered,
-            gate_ones,
-            centered_decay,
-            centered_inverse_decay,
-            anchor_decay,
-            items,
-            /*anchor_g=*/workspace_2);
-
-        prepare_final_decay<Ct, Kt>(/*anchor_g=*/workspace_2, final_decay, items, /*final_decay_rows=*/workspace_1);
+        // Scalar gates commute with the key reduction. The prefix, suffix and pair
+        // factors reuse the vector path's three decay buffers.
+        if constexpr (scalar_gate) {
+            g.wait_front(items);
+            tril.wait_front(1);
+            // Each factor occupies one tile per item. The beta and norm buffers are free until the next stage.
+            auto& anchor = inverse_norms;
+            scalar_gate_factors<GATE_SCALE_BITS>(
+                g,
+                tril,
+                gate_centered,
+                gate_ones,
+                anchor,
+                workspace_0,
+                centered_inverse_decay,
+                anchor_decay,
+                /*strict=*/beta,
+                items);
+            prepare_final_decay<Kt>(anchor, final_decay, items, /*final_decay_rows=*/beta_row);
+            g.pop_front(items);
+        } else {
+            auto& centered_decay = workspace_0;
+            g.wait_front(key_tiles);
+            prepare_gate_factors<Ct, Kt>(
+                g,
+                gate_centered,
+                gate_ones,
+                centered_decay,
+                centered_inverse_decay,
+                anchor_decay,
+                items,
+                /*anchor_g=*/workspace_2);
+            prepare_final_decay(/*anchor_g=*/workspace_2, final_decay, key_tiles, /*final_decay_rows=*/workspace_1);
+        }
 
         beta_logits.wait_front(items * Ct);
         activate_beta<Ct>(beta_logits, beta_row, beta, items);
-
-        // q and k normalize through the same squared and normalized buffers, so one copy of the row reduction serves
-        // both.
-        auto& q_pairwise = workspace_1;
         ones.wait_front(chunk_matrix_tiles);
-        tril.wait_front(chunk_matrix_tiles);
         q.wait_front(key_tiles);
-        prepare_q_terms<Ct, Kt, dfb::workspace_2, dfb::inverse_norms, SCALE_BITS, EPS_BITS>(
-            q,
-            centered_decay,
-            anchor_decay,
-            q_decay,
-            q_pairwise,
-            items,
-            /*normalized_q=*/normalized_k,
-            /*squared=*/workspace_2,
-            inverse_norms);
-
+        auto& q_pairwise = workspace_1;
+        if constexpr (scalar_gate) {
+            auto& prefix = workspace_0;
+            normalize_l2_rows<Kt, dfb::q, dfb::workspace_1, dfb::workspace_2, dfb::inverse_norms>(
+                q, q_pairwise, items, EPS_BITS, true, SCALE_BITS, workspace_2, inverse_norms);
+            pack_reconfig_data_format(q_pairwise.get_id(), q_decay.get_id());
+            multiply_by_column<dfb::workspace_1, dfb::workspace_0, dfb::q_decay>(
+                q_pairwise, prefix, q_decay, items, Kt);
+            pack_reconfig_data_format(q_decay.get_id(), v_beta.get_id());
+        } else {
+            auto& centered_decay = workspace_0;
+            tril.wait_front(chunk_matrix_tiles);
+            prepare_q_terms<Ct, Kt, dfb::workspace_2, dfb::inverse_norms, SCALE_BITS, EPS_BITS>(
+                q,
+                centered_decay,
+                anchor_decay,
+                q_decay,
+                q_pairwise,
+                items,
+                /*normalized_q=*/normalized_k,
+                /*squared=*/workspace_2,
+                inverse_norms);
+            pack_reconfig_data_format(q_pairwise.get_id(), v_beta.get_id());
+        }
         v.wait_front(items * chunk_value_tiles);
-        pack_reconfig_data_format(q_pairwise.get_id(), v_beta.get_id());
         prepare_v_beta<Ct, Vt>(v, beta, v_beta, items);
         pack_reconfig_data_format(v_beta.get_id(), workspace_2.get_id());
 
-        auto& k_beta_pairwise = workspace_2;
-        auto& k_pairwise = workspace_0;
         k.wait_front(key_tiles);
-        prepare_k_terms<Ct, Kt, dfb::workspace_2, dfb::inverse_norms, EPS_BITS>(
-            k,
-            beta,
-            centered_decay,
-            centered_inverse_decay,
-            anchor_decay,
-            kd,
-            k_beta_pairwise,
-            k_pairwise,
-            items,
-            normalized_k,
-            /*squared=*/workspace_2,
-            inverse_norms);
+        if constexpr (scalar_gate) {
+            prepare_scalar_k_terms<Kt, EPS_BITS>(
+                k,
+                beta,
+                workspace_0,
+                centered_inverse_decay,
+                anchor_decay,
+                q_pairwise,
+                kd,
+                akk,
+                intra,
+                k_decay_transposed,
+                items,
+                normalized_k,
+                workspace_2,
+                inverse_norms);
+        } else {
+            auto& centered_decay = workspace_0;
+            auto& k_beta_pairwise = workspace_2;
+            auto& k_pairwise = workspace_0;
+            prepare_k_terms<Ct, Kt, dfb::workspace_2, dfb::inverse_norms, EPS_BITS>(
+                k,
+                beta,
+                centered_decay,
+                centered_inverse_decay,
+                anchor_decay,
+                kd,
+                k_beta_pairwise,
+                k_pairwise,
+                items,
+                normalized_k,
+                /*squared=*/workspace_2,
+                inverse_norms);
 
-        prepare_pairwise_matrices<Ct, Kt>(k_beta_pairwise, q_pairwise, k_pairwise, tril, akk, intra, items);
+            prepare_pairwise_matrices<Ct, Kt>(k_beta_pairwise, q_pairwise, k_pairwise, tril, akk, intra, items);
 
-        pack_reconfig_data_format(intra.get_id(), workspace_1.get_id());
-        prepare_k_decay_transposed<Ct, Kt>(k_pairwise, anchor_decay, k_decay_transposed, items, /*k_dec=*/workspace_1);
+            pack_reconfig_data_format(intra.get_id(), workspace_1.get_id());
+            prepare_k_decay_transposed<Ct, Kt>(
+                k_pairwise, anchor_decay, k_decay_transposed, items, /*k_dec=*/workspace_1);
+        }
         // The per-batch outputs stay pushed for the dataflow kernels; Akk waits for the batched inverse.
         done += items;
     }

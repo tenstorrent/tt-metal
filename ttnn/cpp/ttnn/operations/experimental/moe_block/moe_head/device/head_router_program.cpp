@@ -329,6 +329,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         } else if (model.config.score_func == RouterScoreFunc::Softmax) {
             define(router_compute, "ROUTER_SOFTMAX");
         }
+        named_arg(router_compute, names::kLogitBias, model.config.score_func == RouterScoreFunc::SigmoidLogitBias);
         // (padded: its row tiles of padding only: no sums, top-K, rows or route words - router_compute.cpp)
         padded_chunk_args(router_compute, padded);
         named_arg(router_compute, names::kSpRows, model.mesh_rows);

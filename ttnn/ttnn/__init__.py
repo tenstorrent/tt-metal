@@ -696,6 +696,10 @@ transformer.fused_recurrent_gated_delta_rule_geometry = fused_recurrent_gated_de
 
 QkvCausalConv1dSiluProgramConfig = ttnn._ttnn.operations.experimental.kda.QkvCausalConv1dSiluProgramConfig
 
+MatmulReduceScatterPrefillProgramConfig = (
+    ttnn._ttnn.operations.experimental.ccl_experimental.MatmulReduceScatterPrefillProgramConfig
+)
+
 IndexerScoreProgramConfig = ttnn._ttnn.operations.experimental.IndexerScoreProgramConfig
 
 import ttnn.graph

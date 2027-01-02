@@ -356,7 +356,8 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     constexpr uint32_t router_x_slots = 2;
     // Each live slot needs a distinct multicast flag. Later iterations use
     // the streaming buffer and must not overwrite the retained first shard.
-    const bool reuse_router_x = router_x_by_step && retain_x && model.router_k_tiles == x_steps * sizing.k_step_tiles &&
+    const bool reuse_router_x = buffers[SOURCE_SHARED_INPUT] == nullptr && router_x_by_step && retain_x &&
+                                model.router_k_tiles == x_steps * sizing.k_step_tiles &&
                                 x_steps + router_x_slots <= kMaxEngineColumns &&
                                 (model.router_iterations == 1 || sizing.at("rx") >= x_end);
     add_cb(
@@ -400,6 +401,15 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     std::vector<uint32_t> x_accessor_args, y_accessor_args;
     append_accessor(x_accessor_args, x_buffer);
     append_accessor(y_accessor_args, buffers[SOURCE_Y]);
+    uint32_t shared_input_passes = 0;
+    if (buffers[SOURCE_SHARED_INPUT] != nullptr) {
+        const auto& widths = sizing.gate_up_pass_latent.front();
+        shared_input_passes =
+            u32(std::find_if(widths.begin(), widths.end(), [](auto w) { return w != 0; }) - widths.begin());
+        TT_FATAL(
+            shared_input_passes > 0 && shared_input_passes < widths.size(),
+            "moe_head: split shared and latent passes required");
+    }
     const auto segment_order = model.segment_order(coord);
     // the gather's ports (NoC) to tell once my own-shard x is loaded, their counter, my X-loaded semaphore id, the
     // "router done" word
@@ -444,6 +454,10 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
             }
             add(brisc_args, sizing.column_pairs);
             add(brisc_args, tail);
+            if (shared_input_passes) {
+                add(brisc_args, source_arg(SOURCE_SHARED_INPUT));
+                add(brisc_args, segment_order);
+            }
             add(brisc_args, reduce_scatter_row_dataflow_args(core_x, core_y));
             add(brisc_args, latent_row_dataflow_args(core_x, core_y));
             // (the router logits' args)
@@ -519,6 +533,7 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
         {names::kGateUpAccumulationTiles, model.config.layout.gate_up_accumulation_tiles},
         {names::kXStepsCached, x_steps},
         {names::kGateUpPasses, sizing.gate_up_passes},
+        {names::kSharedInputPasses, shared_input_passes},
         {names::kRowChunks, sizing.row_chunks},
         {names::kMaxColumnPairs, sizing.max_column_pairs},
         {names::kFamily0Columns, sizing.family0_size},

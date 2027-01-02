@@ -60,7 +60,7 @@ fre::FlatRoutedExpertConfig base_flat_config(MoEBlockResources& res, uint32_t m,
         1,
         layout);
     cfg.x_packed = true;  // The first arena plan precedes the combine handoff configuration.
-    cfg.activation = routed_activation_code(dims.routed_expert_activation);  // (the model's, from the resources)
+    cfg.activation = checked_routed_activation(dims.routed_expert_activation);
     cfg.down_fp32 = true;
     cfg.y_l1 = true;  // Select the streaming block size before reserving the flat and combine arenas.
     return cfg;

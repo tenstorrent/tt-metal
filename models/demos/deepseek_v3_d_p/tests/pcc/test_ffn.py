@@ -28,7 +28,10 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.measure.trace import device_samples_us, measure_replays
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.tt_shared_expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -39,7 +42,7 @@ from models.demos.deepseek_v3_d_p.tt.tt_ffn import EMB_DIM, HIDDEN_DIM, TtFfn, t
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
 from models.tt_transformers.tt.ccl import get_num_links
-from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
+from tt_py_test_utils_common.realtime_profiler_utils import require_realtime_profiler
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -391,57 +394,116 @@ def test_ffn_fused_rows_position_invariant(mesh_device, device_params, num_links
             )
 
 
-def _glm_fused_ffn(mesh_device, device_params, rows):
+def _fused_ffn(mesh_device, device_params, rows, config=GLM53Config, activation=None):
     tp_axis = 1
-    emb_dim, hidden_dim = GLM53Config.EMB_SIZE, GLM53Config.INTERMEDIATE_SIZE
+    emb_dim, hidden_dim = config.EMB_SIZE, config.INTERMEDIATE_SIZE
     torch.manual_seed(0)
+    weights = {}
+    options = {}
+    if activation:
+        from models.demos.deepseek_v3_d_p.tt.projections import hifi4_fp32_config
+
+        options.update(
+            activation=config.FFN_ACTIVATION,
+            activation_tanh_clamp_scale=config.ACTIVATION_TANH_CLAMP_SCALE,
+            compute_kernel_config=hifi4_fp32_config(mesh_device),
+        )
+    else:
+        weights["gate_proj"] = torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5
+    weights["up_proj"] = torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5
+    weights["down_proj"] = torch.randn(emb_dim, hidden_dim) * hidden_dim**-0.5
     tt_model = TtFfn(
         mesh_device=mesh_device,
-        torch_weights={
-            "gate_proj": torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5,
-            "up_proj": torch.randn(hidden_dim, emb_dim) * emb_dim**-0.5,
-            "down_proj": torch.randn(emb_dim, hidden_dim) * hidden_dim**-0.5,
-        },
+        torch_weights=weights,
         emb_dim=emb_dim,
         hidden_dim=hidden_dim,
         num_links=2,
         topology=per_axis_topology(device_params["fabric_config"])[tp_axis],
         activations_dtype=ttnn.bfloat16,
         weights_dtype=ttnn.bfloat8_b,
-        activation=ACTIVATION_SILU,
+        **options,
         tp_axis=tp_axis,
         fuse_tp_collectives=True,
     )
     assert tt_model.fuses_tp_collectives, "the fused path was not taken on this mesh"
+    x = torch.randn(rows, emb_dim)
     tt_input = ttnn.from_torch(
-        torch.randn(rows, emb_dim),
+        x,
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=mesh_device.shape, dims=(None, -1)),
         layout=ttnn.TILE_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
-    return tt_model, tt_input
+    expected = None
+    if activation:
+        assert not tt_model.gated
+        z = activation((x @ weights["up_proj"].T).bfloat16(), config.ACTIVATION_TANH_CLAMP_SCALE)
+        expected = z.float() @ weights["down_proj"].T
+    return tt_model, tt_input, expected
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.parametrize(
-    "mesh_device, device_params",
+    "mesh_device, device_params, config, activation",
     [
         pytest.param(
             (8, 4),
             torus_xy_device_params(fabric_payload_size=GLM53Config.FABRIC_PAYLOAD_SIZE),
+            GLM53Config,
+            None,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
-        )
+        ),
+        pytest.param(
+            (4, 4),
+            torus_x_device_params(
+                fabric_payload_size=FlashConfig.FABRIC_PAYLOAD_SIZE, l1_small_size=FlashConfig.L1_SMALL_SIZE
+            ),
+            FlashConfig,
+            flash.ffn_activation,
+            marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            id="flash-torus-x-4x4",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
-def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
+def test_ffn_packed_prefix_matches_full(mesh_device, device_params, config, activation):
     """A change of pack height must not perturb the inputs to the next MoE router."""
     chunk = PREFILL_CHUNK_TOKENS_PER_CHIP
-    model, x = _glm_fused_ffn(mesh_device, device_params, 4 * chunk)
-    model.prepare_fused(4 * chunk)
+    model, x, expected = _fused_ffn(mesh_device, device_params, 4 * chunk, config, activation)
+    model.prepare_fused(4 * chunk if model.gated else chunk)
     full = model(x, packed=True)
+    if expected is not None:
+        from tt_py_test_utils_common.measure.accuracy import assert_accurate
+
+        assert model.gate_up_proj.dtype == model.down_proj.dtype == ttnn.bfloat8_b
+        assert model.compute_kernel_config.math_fidelity == ttnn.MathFidelity.HiFi4
+        assert model.compute_kernel_config.fp32_dest_acc_en
+        shards = expected.chunk(mesh_device.shape[1], -1)
+        for j, part in enumerate(ttnn.get_device_tensors(full)):
+            assert_accurate(
+                shards[j % len(shards)],
+                ttnn.to_torch(part).float(),
+                name="dense",
+                pcc_threshold=0.99,
+                nrmse_threshold=0.10,
+            )
+
+        # Check rounding at the soft cap separately, before the down projection can hide it.
+        a = ttnn.from_torch(
+            torch.linspace(-40, 40, 4096).reshape(32, 128),
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+        )
+        capped = ttnn.typecast(ttnn.unary_chain(a, model.relu2[:3]), ttnn.bfloat16)
+        separate = ttnn.unary_chain(
+            capped, [ttnn.UnaryWithParam(op) for op in (ttnn.UnaryOpType.RELU, ttnn.UnaryOpType.SQUARE)]
+        )
+        fused = ttnn.unary_chain(a, model.relu2)
+        assert torch.equal(
+            ttnn.to_torch(ttnn.get_device_tensors(fused)[0]), ttnn.to_torch(ttnn.get_device_tensors(separate)[0])
+        )
     for count in (1, 2, 3):
         rows = count * chunk
         prefix = ttnn.slice(x, (0, 0), (rows, x.shape[-1]))
@@ -456,7 +518,6 @@ def test_ffn_packed_prefix_matches_full(mesh_device, device_params):
 # (all_gather_minimal_matmul_async for gate/up, matmul_reduce_scatter_prefill for down): the forward's device time, each
 # program's slowest chip summed. Ceiling in us: the slowest median over three runs on three 14 kW Galaxies (431-441 us) plus 10%.
 # Override with TT_METAL_FFN_RING_RING_4X4_MAX_US.
-FFN_PERF_SAMPLES = 7
 FFN_RING_RING_4X4_CEILING_US = 485
 
 
@@ -478,25 +539,33 @@ def test_ffn_ring_ring_4x4_perf(mesh_device, device_params):
     require_high_power("[RING, RING] 4x4 dense FFN perf")
     require_realtime_profiler("dense FFN perf")
     rows = PREFILL_CHUNK_TOKENS_PER_CHIP
-    tt_model, tt_input = _glm_fused_ffn(mesh_device, device_params, rows)
+    tt_model, tt_input, _ = _fused_ffn(mesh_device, device_params, rows)
 
-    def run():
-        ttnn.deallocate(tt_model(tt_input))
-
-    run()
-    run()
-    ttnn.synchronize_device(mesh_device)
-    samples = []
-    for _ in range(FFN_PERF_SAMPLES):
-        _, per_program = profile_realtime_program_merged(mesh_device, run)
-        samples.append(sum(entry["duration_ns"] for entry in per_program.values()))
-    median_us = statistics.median(samples) / 1e3
+    samples = device_samples_us(mesh_device, lambda: tt_model(tt_input))
+    median_us = statistics.median(samples)
     print(
         f"FFN_PERF mesh={tuple(mesh_device.shape)} rows={rows} median={median_us:.1f}us "
-        f"min={min(samples) / 1e3:.1f}us max={max(samples) / 1e3:.1f}us samples_us={[round(v / 1e3, 1) for v in samples]}"
+        f"min={min(samples):.1f}us max={max(samples):.1f}us samples_us={[round(v, 1) for v in samples]}"
     )
     ceiling_us = float(os.environ.get("TT_METAL_FFN_RING_RING_4X4_MAX_US", FFN_RING_RING_4X4_CEILING_US or 0))
     assert ceiling_us > 0, f"no ceiling yet; measured median {median_us:.1f} us"
     assert_perf_gate(
         median_us <= ceiling_us, f"dense FFN forward median {median_us:.1f} us over its ceiling {ceiling_us} us"
     )
+
+
+# Two HiFi4 projections on line × ring.
+@flash.checkpoint("ffn", 0)
+def test_ffn_checkpoint_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
+    from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
+
+    block, values = checkpoint_layer
+    x = chunk_to_device(mesh_device, values["ffn_norm"].bfloat16()[None, None], [2, 3])
+    actual, times = measure_replays(mesh_device, lambda: block.feed_forward(x))
+    label = f"{block_case.NAME} F1 L{layer} FFN"
+    assert_accurate(values["mlp_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
+    print(label, times)
+    assert_no_perf_failures([median_ceiling(label + " device", times["device_us"], block_case.FFN_US, count=7)])

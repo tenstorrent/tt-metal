@@ -21,19 +21,23 @@ constexpr uint32_t summary_row_page(uint32_t transform, uint32_t row) {
     return (transform * Kt + row) * (Kt + Vt);
 }
 
-// Split one transform's [E | B] rows into its E [Kt, Kt] and B [Kt, Vt] buffers.
-template <uint32_t Kt, uint32_t Vt, typename Accessor, typename DFB>
-FORCE_INLINE void read_summary_transform(Noc& noc, const Accessor& summaries, DFB& a, DFB& b, uint32_t transform) {
+// Split [E | B] into E [Kt, Kt] and the first Vt columns of B [Kt, PackedVt].
+// The destination slot is relative to the current write pointer of each buffer.
+template <uint32_t Kt, uint32_t Vt, uint32_t PackedVt = Vt, typename Accessor, typename DFB>
+FORCE_INLINE void read_summary_transform(
+    Noc& noc, const Accessor& summaries, DFB& a, DFB& b, uint32_t transform, uint32_t slot = 0) {
+    static_assert(Vt <= PackedVt);
     const uint32_t tile_bytes = a.get_entry_size();
     for (uint32_t row = 0; row < Kt; ++row) {
-        const uint32_t row_page = summary_row_page<Kt, Vt>(transform, row);
+        const uint32_t row_page = summary_row_page<Kt, PackedVt>(transform, row);
+        const uint32_t dst_row = slot * Kt + row;
         for (uint32_t column = 0; column < Kt; ++column) {
             noc.async_read(
                 summaries,
                 a,
                 tile_bytes,
                 {.page_id = row_page + column},
-                {.offset_bytes = (row * Kt + column) * tile_bytes});
+                {.offset_bytes = (dst_row * Kt + column) * tile_bytes});
         }
         for (uint32_t column = 0; column < Vt; ++column) {
             noc.async_read(
@@ -41,7 +45,7 @@ FORCE_INLINE void read_summary_transform(Noc& noc, const Accessor& summaries, DF
                 b,
                 tile_bytes,
                 {.page_id = row_page + Kt + column},
-                {.offset_bytes = (row * Vt + column) * tile_bytes});
+                {.offset_bytes = (dst_row * Vt + column) * tile_bytes});
         }
     }
 }
@@ -58,13 +62,13 @@ FORCE_INLINE void write_identity_diagonal(VolatileWords tile) {
     }
 }
 
-// One FP32 32x32 identity tile, with which compute converts between A and E = A - I on diagonal tiles in FP32 DST.
-template <typename DFB>
+// One FP32 or BF16 identity tile, respectively for the affine scan or the relay's I @ B.
+template <typename Word = uint32_t, typename DFB>
 FORCE_INLINE void seed_identity_tile(Noc& noc, DFB& identity) {
     identity.reserve_back(1);
     noc.async_write_zeros(identity, identity.get_entry_size());
     noc.write_zeros_l1_barrier();
-    write_identity_diagonal(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(identity.get_write_ptr()));
+    write_identity_diagonal(reinterpret_cast<volatile tt_l1_ptr Word*>(identity.get_write_ptr()));
     identity.push_back(1);
 }
 

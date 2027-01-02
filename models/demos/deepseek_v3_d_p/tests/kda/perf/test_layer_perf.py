@@ -26,6 +26,7 @@ from models.demos.deepseek_v3_d_p.tests.kda.utils import (
     upload_slab,
 )
 from models.demos.deepseek_v3_d_p.tests.measure.gate import MARGIN, gate
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tt.kda.kda import KdaState, ttKDA
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import KdaContractGeometry, KdaStates, device_scalar
 from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS, PREFILL_CHUNK_TOKENS_PER_CHIP
@@ -309,3 +310,56 @@ def test_synthetic_kimi_k3_perf(
             },
         )
     gate(f"kimi_k3 KDA layer {layout}", results, trace_pcc)
+
+
+# Start at zero and resume a nonempty slot 320 rows into the third SP shard.
+@flash.checkpoint("gdp", 2)
+def test_checkpoint_layer_perf(mesh_device, device_params, layer, checkpoint_layer, block_case):
+    import hashlib
+
+    from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
+    from models.demos.deepseek_v3_d_p.tests.measure.gate import median_ceiling
+    from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
+    from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import chunk_to_device
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import multi_update_bounds
+    from tt_py_test_utils_common.measure.accuracy import assert_accurate
+    from tt_py_test_utils_common.moe_block_op_checks import assert_no_perf_failures
+
+    block, values = checkpoint_layer
+    state = block.stage.allocate_caches(mesh_device)
+    chunk = block.stage.layout.chunk
+    x = chunk_to_device(mesh_device, values["attn_norm"].bfloat16()[None, None], [2, 3])
+
+    def snapshot():
+        digest = hashlib.sha256()
+        slabs = state.kda_states
+        index = slabs.batch_index(1, layer)
+        for tensor in (slabs.convolution, slabs.recurrent):
+            for shard in ttnn.get_device_tensors(tensor):
+                host = ttnn.to_torch(shard)[index].contiguous()
+                assert torch.isfinite(host).all()
+                digest.update(host.view(torch.uint8).numpy())
+        return digest.hexdigest()
+
+    failures = []
+    for start, limit in block_case.KDA_US.items():
+        data = x
+        if start:
+            perm = rotate_chunk_tokens(list(range(chunk)), start, mesh_device.shape[0])
+            data = chunk_to_device(mesh_device, values["attn_norm"][perm].bfloat16()[None, None], [2, 3])
+        op, slabs = block.attention, state.kda_states
+        bounds = multi_update_bounds(mesh_device, 1, start, start + chunk, op.updates)
+        actual, times = measure_replays(
+            mesh_device,
+            lambda: op.forward_slot(data, slabs, layer=layer, slot=1, start=start, bounds=bounds),
+            reset=(lambda: ttnn.deallocate(op.forward_slot(x, slabs, layer=layer, slot=1, start=0, length=start)))
+            if start
+            else None,
+            state_digest=snapshot,
+        )
+        label = f"{block_case.NAME} F1 L{layer} KDA prior={start}"
+        if not start:
+            assert_accurate(values["attn_out"], actual, name=label, pcc_threshold=0.99, nrmse_threshold=0.10)
+        print(label, times)
+        failures.append(median_ceiling(label + " trace", [t * 1000 for t in times["replay_ms"]], limit, count=15))
+    assert_no_perf_failures(failures)

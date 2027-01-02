@@ -30,6 +30,7 @@ namespace names = moe_head_named_args;
 constexpr uint32_t engine_columns = get_named_compile_time_arg_val(names::kEngineColumns);
 constexpr uint32_t row_tiles_per_core = get_named_compile_time_arg_val(names::kRowTilesPerCore);
 constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTiles);
+constexpr uint32_t shared_input_passes = get_named_compile_time_arg_val(names::kSharedInputPasses);
 constexpr uint32_t x_steps_cached = get_named_compile_time_arg_val(names::kXStepsCached);
 constexpr bool gate_up_holds_dest = get_named_compile_time_arg_val(names::kGateUpHoldsDest) != 0;
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
@@ -96,6 +97,8 @@ struct RowDataflowArgs {
     uint32_t x_loaded_word;
     ArgTable port_table;
     uint32_t x_loaded_semaphore_id;
+    uint32_t shared_input_address;
+    ArgTable shared_segments;
     // Reduce-scatter hand-offs: count, the mailbox word,
     // (NoC x, y) a hand-off; the last deferred_handoffs are deferred relays'
     uint32_t handoffs;
@@ -147,7 +150,12 @@ RowDataflowArgs read_row_dataflow_args() {
     args.x_loaded_word = moe_block_args::arg(ports_at + 1);
     args.port_table = moe_block_args::arg_pointer(ports_at + 2);
     args.x_loaded_semaphore_id = moe_block_args::arg(ports_at + 2 + 2 * args.ports);
-    const uint32_t handoffs_at = ports_at + 3 + 2 * args.ports;
+    uint32_t handoffs_at = ports_at + 3 + 2 * args.ports;
+    if constexpr (shared_input_passes != 0) {
+        args.shared_input_address = moe_block_args::arg(handoffs_at++);
+        args.shared_segments = moe_block_args::arg_pointer(handoffs_at);
+        handoffs_at += x_segments;
+    }
     args.handoffs = moe_head_reduce_scatter_words::kHandoffCount.get(moe_block_args::arg(handoffs_at));
     args.deferred_handoffs = moe_head_reduce_scatter_words::kHandoffsDeferred.get(moe_block_args::arg(handoffs_at));
     args.handoff_mailbox_word = moe_block_args::arg(handoffs_at + 1);
@@ -429,7 +437,9 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                         // back to its first page. The data stays resident through all passes.
                         // The router has already populated the first local segment.
                         const bool from_router = reuse_x && chunk == 0 && segment == 0;
-                        if (from_router || (pass != 0 && x_steps_cached == x_segment_steps)) {
+                        // Flash switches from a separate shared activation to the shortcut at the latent pass.
+                        const bool same_input = pass != 0 && pass != shared_input_passes;
+                        if (from_router || (same_input && x_steps_cached == x_segment_steps)) {
                             cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);
                             continue;
                         }
@@ -442,7 +452,32 @@ void process_row_block(const RowDataflowArgs& args, uint32_t block, uint32_t& re
                             if (pass == 0 && segment >= x_segments_per_shard && step % x_gather_steps == 0) {
                                 noc_semaphore_wait_min(x_ready, ++remote_groups);
                             }
-                            multicast_row(own_address(chunk, position), get_write_ptr(cb_x), step_bytes, slot);
+                            uint32_t source = own_address(chunk, position);
+                            if (pass < shared_input_passes) {
+                                // Weights are streamed in segment order. The second input is
+                                // full width in DRAM, so use the segment's original K position.
+                                constexpr uint32_t bytes = moe_block_tiles::kBf16TileBytes;
+                                constexpr uint32_t hidden_tiles = x_segments * x_segment_steps * k_step_tiles;
+                                constexpr uint32_t rows = row_chunks *
+                                                          get_named_compile_time_arg_val(names::kEngineRows) *
+                                                          row_tiles_per_core;
+                                source = get_write_ptr(cb_x);
+                                const auto shared = TensorAccessor(x_args, args.shared_input_address, bytes);
+                                const uint32_t first =
+                                    (args.shared_segments[segment] * x_segment_steps + step) * k_step_tiles;
+                                for (uint32_t r = 0; r < row_tiles_per_core; ++r) {
+                                    const uint32_t row =
+                                        block * rows + global_row_tile(chunk, args.row * row_tiles_per_core + r);
+                                    for (uint32_t k = 0; k < k_step_tiles; ++k) {
+                                        noc_async_read(
+                                            shared.get_noc_addr(row * hidden_tiles + first + k),
+                                            source + (r * k_step_tiles + k) * bytes,
+                                            bytes);
+                                    }
+                                }
+                                noc_async_read_barrier();
+                            }
+                            multicast_row(source, get_write_ptr(cb_x), step_bytes, slot);
                         }
                         wait_for_row(slot);
                         cb_push_back(cb_x, row_tiles_per_core * k_step_tiles);

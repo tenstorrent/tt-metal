@@ -41,7 +41,7 @@ HeadDeviceWeights prepare_head_weights(
     const uint32_t hidden_dim = shape.hidden_dim, intermediate = shape.shared_expert_dim * model.tp_size,
                    intermediate_per_chip = shape.shared_expert_dim, tp_size = model.tp_size;
     TT_FATAL(
-        gate.size() == size_t(intermediate) * hidden_dim && up.size() == gate.size(),
+        up.size() == size_t(intermediate) * hidden_dim && (shape.nongated || up.size() == gate.size()),
         "moe_head: gate / up must be [Is {}, H {}]",
         intermediate,
         hidden_dim);
@@ -50,6 +50,7 @@ HeadDeviceWeights prepare_head_weights(
         "moe_head: down must be [H {}, Is {}]",
         hidden_dim,
         intermediate);
+    const uint32_t projections = shape.nongated ? 1 : 2;
     const uint32_t latent = shape.latent.value_or(0);
     TT_FATAL(
         latent_down.size() == size_t(latent) * hidden_dim,
@@ -90,11 +91,11 @@ HeadDeviceWeights prepare_head_weights(
             const float* first;
             size_t stride;
         };
-        // (the chip's gate / up as glu_weight's [H, 2 Ic]: tile column 2 i gate i, 2 i + 1 up i; down [Ic, H]; latent
-        // [H, latent / TP] - its position's rows of the latent down, transposed)
+        // Each intermediate tile contributes either an interleaved gate/up pair or just the up projection.
         auto gate_up_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
-            const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / 2) * 32;
-            return {(w_tile % 2 ? up : gate).data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
+            const size_t row = size_t(mesh_column) * intermediate_per_chip + size_t(w_tile / projections) * 32;
+            const auto& src = shape.nongated || w_tile % 2 ? up : gate;
+            return {src.data() + row * hidden_dim + size_t(k_tile) * 32, hidden_dim};
         };
         auto down_tile = [&](uint32_t k_tile, uint32_t w_tile) -> TileSource {
             return {
@@ -141,8 +142,8 @@ HeadDeviceWeights prepare_head_weights(
                 }
             };
 
-            const uint32_t first_pair = 2 * sizing.column_first_pair[x];
-            const uint32_t end_pair = first_pair + 2 * sizing.column_pairs[x];
+            const uint32_t first_pair = projections * sizing.column_first_pair[x];
+            const uint32_t end_pair = first_pair + projections * sizing.column_pairs[x];
             uint32_t pair_column = first_pair;
             uint32_t latent_column = sizing.latent_column_first_tile.empty() ? 0 : sizing.latent_column_first_tile[x];
             for (size_t pass = 0; pass < sizing.gate_up_pass_widths[x].size(); ++pass) {

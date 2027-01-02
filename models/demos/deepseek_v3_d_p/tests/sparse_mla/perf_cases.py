@@ -22,6 +22,7 @@ import os
 from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -40,6 +41,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_mesh import detect_num_devices
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import make_hidden
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
@@ -82,7 +84,7 @@ ML4_PERF_LAYER = 16
 
 def case_sp_axis(case_name: str) -> int:
     """The SP axis a gate case runs at on this box."""
-    return ML4_SP_AXIS if GATE_CASES[case_name][0] == "mistral_large_4" else BOX.sp_axis
+    return ML4_SP_AXIS if case_name == "mistral_large_4" else BOX.sp_axis
 
 
 # Real-data cases: GLM-5.3 full layers and Kimi-K3.1 DSA layers on a real prompt (the 1M golden trace's), rows
@@ -202,7 +204,11 @@ class K31RealData:
 
 
 # Per model variant: its captured layers' loader and their names.
-REAL_DATA = {"glm_5_3": (RealData, REAL_DATA_LAYERS), "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS)}
+REAL_DATA = {
+    "glm_5_3": (RealData, REAL_DATA_LAYERS),
+    "kimi_k3_1": (K31RealData, K31_REAL_DATA_LAYERS),
+    flash.NAME: (flash.dsa_input, flash.REAL_DATA_LAYERS),
+}
 
 
 def real_data_for(variant_name: str, layer_name: str):
@@ -321,7 +327,9 @@ def prefix_chunk_input(
 ) -> ttnn.Tensor:
     """Load normalized captured input or mix a shared prompt direction with seeded token noise."""
     if real_data is not None:
-        return chunk_to_device(mesh_device, real_data.layer_input(config, start, start + chunk), shard_dims)
+        x = real_data.layer_input(config, start, start + chunk)
+        assert x.shape == (1, 1, chunk, config.hidden_size) and torch.isfinite(x).all()
+        return chunk_to_device(mesh_device, x, shard_dims)
     generator = torch.Generator().manual_seed(1000 + start // chunk)
     hidden = torch.randn(1, 1, chunk, config.hidden_size, generator=generator)
     return chunk_to_device(
@@ -445,7 +453,7 @@ def build_sparse_perf_case(
         assert not shared_layer and real_data is None and not fill_synthetic_prefix, "ML4: the full layer only"
         # ML4's attention at the model's width with synthetic weights (test_mistral_large_4_indexer's ML4 case);
         # imported here so that importing this module does not import a test module.
-        from models.demos.deepseek_v3_d_p.tests.ml4_cases import ml4_layer_config_weights
+        from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ml4_layer_config_weights
 
         ml4_config, weights = ml4_layer_config_weights(mla_layer_idx)
         ml4_config.max_seq_len = total
@@ -630,6 +638,8 @@ def gate_params():
 
 def real_data_params():
     """Read captured rows at their original token positions, re-sharded to the box by build_sparse_perf_case."""
+    if BOX and BOX.name == flash.DSA_BOX:
+        return flash.real_data_params(BOX, tuple(REAL_DATA_CASES))
     if BOX is None or BOX.name not in ("Galaxy", "Galaxy 4x4 subtorus", "LoudBox"):
         return [
             pytest.param(
@@ -652,3 +662,23 @@ def real_data_params():
         for layer in REAL_DATA[GATE_CASES[p.values[3]][0]][1]
         for data in depths
     ]
+
+
+def prefix_steps(att, cache, slot, starts, source=None):
+    """Advance one cache with the shared MLA generator, independent of the transport under test."""
+    chunk = att.active_seq_len
+    config = SimpleNamespace(hidden_size=att.hidden_size)
+    direction = None if source else torch.randn(config.hidden_size, generator=torch.Generator().manual_seed(999))
+    for pos in range(0, starts[-1] + chunk, chunk):
+        x = prefix_chunk_input(
+            att.mesh, config, pos, chunk=chunk, shard_dims=[-2, -1], real_data=source, prompt_direction=direction
+        )
+        if pos in starts:
+            yield pos, x
+        if pos != starts[-1]:
+            # Rewrite measured rows too. The next probe must not depend on the last trace replay.
+            att.indexer.write_k(
+                x, att.local_rows, pos, cache_user_id=slot, index_kbuf=cache.index, actual_end=pos + chunk
+            )
+            ttnn.deallocate(att.write_kv(x, cache, slot, pos, pos + chunk))
+        ttnn.deallocate(x)

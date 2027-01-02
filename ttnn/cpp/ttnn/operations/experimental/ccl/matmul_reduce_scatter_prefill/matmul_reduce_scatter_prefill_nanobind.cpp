@@ -69,6 +69,25 @@ nb::dict last_plan_dict() {
 namespace ttnn::operations::experimental::ccl {
 
 void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
+    using Config = ttnn::experimental::MatmulReduceScatterPrefillProgramConfig;
+    nb::class_<Config>(mod, "MatmulReduceScatterPrefillProgramConfig", R"doc(
+        Planning options shared by both matmul reduce-scatter prefill variants.
+
+        Keyword Args:
+            k_block (int, optional): Fix only the local K block, in tiles. Must divide K / 32. Defaults to automatic.
+            deterministic (bool, optional): Solve using the L1 bank size minus ``l1_headroom``, independently of live
+                allocations. For the same inputs and mesh this fixes blocking, super-blocks, chunking and reduction
+                schedule. If the program and any new outputs do not fit, raise before launch. Defaults to False,
+                allowing the planner to adapt to available L1 even when ``k_block`` is set.
+    )doc")
+        .def(
+            nb::init<std::optional<uint32_t>, bool>(),
+            nb::kw_only(),
+            nb::arg("k_block") = nb::none(),
+            nb::arg("deterministic") = false)
+        .def_ro("k_block", &Config::k_block)
+        .def_ro("deterministic", &Config::deterministic);
+
     ttnn::bind_function<"matmul_reduce_scatter_prefill", "ttnn.experimental.">(
         mod,
         R"doc(
@@ -98,6 +117,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
                 room for an L1 output it allocates.
             use_column_major_ccl (bool, optional): put the CCL port cores in the last grid column instead of the first
                 row, so the matmul keeps every row. Defaults to False.
+            program_config (ttnn.MatmulReduceScatterPrefillProgramConfig, optional): K blocking and deterministic
+                planning. Defaults to adapting the whole plan to available L1.
 
         Returns:
             ttnn.Tensor: bfloat16 TILE output, the scattered dim divided by the group size.
@@ -118,7 +139,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("output_tensor") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("program_config") = nb::none());
 
     ttnn::bind_function<"matmul_reduce_scatter_prefill_split", "ttnn.experimental.">(
         mod,
@@ -155,7 +177,8 @@ void bind_matmul_reduce_scatter_prefill(nb::module_& mod) {
         nb::arg("memory_config") = nb::none(),
         nb::arg("split_memory_config") = nb::none(),
         nb::arg("l1_headroom") = nb::none(),
-        nb::arg("use_column_major_ccl") = false);
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("program_config") = nb::none());
 
     mod.def(
         "_matmul_reduce_scatter_prefill_last_plan",

@@ -86,7 +86,7 @@ constexpr uint32_t kMaxPages = kPendingBytes / sizeof(uint32_t);
 // 64 shared exponents, even when only the first two faces are sent.
 constexpr uint32_t kTileBytes = packed_expert_rows::kMantissas * sizeof(uint16_t);
 constexpr uint32_t kHalfTileBytes = kTileBytes / 2;
-// Supported routed widths span 5 to 7 half tiles, or 5 to 7 whole tiles.
+// A routed row contains 3, 5, 6 or 7 half tiles or whole tiles.
 constexpr uint32_t kMinHalfTiles = 5, kMaxHalfTiles = 7;
 using packed_expert_rows::kBfpTile;
 constexpr uint32_t tiles(uint32_t half_tiles) { return (half_tiles + 1) / 2; }
@@ -105,7 +105,7 @@ constexpr PacketPlan packet_plan(uint32_t row_bytes, uint32_t payload) {
         return {};
     }
     const uint32_t halves = row_bytes / kHalfTileBytes;
-    const auto supported = [](uint32_t n) { return n >= kMinHalfTiles && n <= kMaxHalfTiles; };
+    const auto supported = [](uint32_t n) { return n == 3 || (n >= kMinHalfTiles && n <= kMaxHalfTiles); };
     if (!supported(halves) && !(halves % 2 == 0 && supported(halves / 2))) {
         return {};
     }

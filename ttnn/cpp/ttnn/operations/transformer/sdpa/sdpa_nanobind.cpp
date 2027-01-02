@@ -461,7 +461,8 @@ void bind_sdpa(nb::module_& mod) {
             q (ttnn.Tensor):       [1, H, S, K_DIM] bf16 or fp8_e4m3 (H a multiple of 32)
             kv (ttnn.Tensor):      [1, 1, T, K_DIM] bf16/raw fp8, or one packed scaled-FP8 row per token;
                                    interpretation is selected only by `kv_format`, never inferred from width.
-                                   The packed DSA row is [512 FP8 | 4 FP32 scales | 64 BF16 RoPE] = 656 bytes.
+                                   A 512-wide latent and four FP32 scales use 528 bytes. Append 64 BF16 RoPE
+                                   values for K_DIM=576 (656 bytes). Omit RoPE when K_DIM equals v_dim.
                                    Every scale must be a power of two from 2^-23 to 2^7: per_token_cast_to_fp8
                                    with round_scale_to_power_of_two=True, every 128-column block's max abs value at
                                    most 448 * 2^7 = 57344. The op does not check this; other scales give

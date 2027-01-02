@@ -864,12 +864,12 @@ def upload_slab(slab: ttnn.Tensor, shards: list[torch.Tensor]) -> None:
 
 
 def kda_state_patterns(geometry: KdaContractGeometry, slot: int, layer_idx: int):
-    """Global recurrent ``[H, D, D]`` and golden-order convolution ``[K-1, 3*H*D]`` with a per-(slot, layer) offset,
+    """Global recurrent [H, K, V] and convolution in checkpoint order with a per-(slot, layer) offset,
     so a wrong head, band, branch, half, slot or layer reads back as a mismatch."""
     tag = 1000.0 * (slot * 10 + layer_idx)
-    heads, dim = geometry.num_heads, geometry.head_dim
-    recurrent = (torch.arange(heads * dim * dim, dtype=torch.float32).reshape(heads, dim, dim) + tag).float()
-    width = 3 * heads * dim
+    heads, dim, value = geometry.num_heads, geometry.head_dim, geometry.value_dim
+    recurrent = torch.arange(heads * dim * value, dtype=torch.float32).reshape(heads, dim, value) + tag
+    width = sum(geometry.branch_pages) * KDA_CONVOLUTION_PAGE_CHANNELS * heads
     convolution = (
         torch.arange(geometry.conv_history * width, dtype=torch.int32).remainder(509) + slot * 7 + layer_idx
     ).to(torch.bfloat16)

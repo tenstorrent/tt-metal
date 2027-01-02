@@ -41,3 +41,15 @@ def gate(label, results, trace_pcc=None, correctness=()):
     if correctness:
         raise AssertionError(f"{label}: " + "; ".join(correctness + bands))
     assert_perf_gate(not bands, f"{label}: " + "; ".join(bands))
+
+
+def median_ceiling(label, samples_us, limit_us, *, count):
+    """A one-sided gate for per-call medians. Collect failures across all offsets before asserting."""
+    import math
+    from statistics import median
+
+    from tt_py_test_utils_common.moe_block_op_checks import perf_failure
+
+    if len(samples_us) != count or not all(math.isfinite(t) and t > 0 for t in samples_us):
+        raise ValueError(f"{label}: expected {count} positive finite samples")
+    return perf_failure(label, median(samples_us), limit_us, margin=0, slack_us=0)

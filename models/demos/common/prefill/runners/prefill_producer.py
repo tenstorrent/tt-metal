@@ -36,6 +36,11 @@ from models.demos.common.prefill.prefill_chunk import (
     sentinel_metadata,
     validate_media_refs,
 )
+from models.demos.common.prefill.runners.kv_decode import (
+    SCALED_FP8_ROW_BYTES,
+    decode_bfp8_chunk,
+    decode_scaled_fp8_kv_rows,
+)
 from models.demos.common.prefill.runners.kv_error_bars import KvErrorBars
 from models.demos.common.prefill.runners.layer_completion_ring_reader import (
     chunk_key,
@@ -471,23 +476,6 @@ def _completion_layer_bound(chunk_layers: int) -> int:
     return base + extras
 
 
-def _decode_bfp8_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
-    TILE = 32
-    n_tiles = head_dim // TILE
-    raw_u8 = np.frombuffer(raw, dtype=np.uint8).reshape(n_tiles, 1088)
-
-    exponents = raw_u8[:, :64].astype(np.int32).reshape(n_tiles, 4, 16)
-    mantissas = raw_u8[:, 64:].reshape(n_tiles, 4, 16, 16)
-    signs = (mantissas >> 7).astype(np.int32)
-    magnitude = (mantissas & 0x7F).astype(np.float32)
-    scale = np.exp2((exponents - 133).astype(np.float32))[..., None]
-    values = np.where(signs > 0, -(magnitude * scale), magnitude * scale)
-
-    by_face = values.reshape(n_tiles, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(n_tiles, TILE, TILE)
-    decoded = by_face.transpose(1, 0, 2).reshape(TILE, n_tiles * TILE)
-    return torch.from_numpy(np.ascontiguousarray(decoded))
-
-
 def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     # BFP4 index keys have the same exponent groups as BFP8. Align each sign/magnitude
     # nibble with the top four bits of a BFP8 mantissa, low nibble first.
@@ -496,7 +484,7 @@ def _decode_bfp4_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     expanded[:, :64] = packed[:, :64]
     expanded[:, 64::2] = packed[:, 64:] << 4
     expanded[:, 65::2] = packed[:, 64:] & 0xF0
-    return _decode_bfp8_chunk(expanded.tobytes(), head_dim)
+    return decode_bfp8_chunk(expanded.tobytes(), head_dim)
 
 
 def _decode_bf16_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
@@ -526,49 +514,20 @@ def _decode_row_major_chunk(raw: bytes, head_dim: int, dtype: torch.dtype) -> to
 _KV_CHUNK_TOKENS = 32
 _BFP4_TILE_BYTES = 576
 _BFP8_TILE_BYTES = 1088
-_SCALED_FP8_LATENT_DIM = 512
-_SCALED_FP8_SCALE_BLOCK = 128
-_SCALED_FP8_NUM_SCALES = _SCALED_FP8_LATENT_DIM // _SCALED_FP8_SCALE_BLOCK
-_SCALED_FP8_ROPE_DIM = 64
-_SCALED_FP8_SCALE_OFFSET = _SCALED_FP8_LATENT_DIM
-_SCALED_FP8_ROPE_OFFSET = _SCALED_FP8_SCALE_OFFSET + _SCALED_FP8_NUM_SCALES * 4
-_SCALED_FP8_ROW_BYTES = _SCALED_FP8_ROPE_OFFSET + _SCALED_FP8_ROPE_DIM * 2
-
-
-def _decode_scaled_fp8_kv_rows(rows: torch.Tensor, head_dim: int) -> torch.Tensor:
-    if head_dim != _SCALED_FP8_LATENT_DIM + _SCALED_FP8_ROPE_DIM:
-        raise ValueError(f"packed scaled-FP8 KV requires head_dim 576, got {head_dim}")
-
-    latent = rows[:, :_SCALED_FP8_SCALE_OFFSET].contiguous().view(torch.float8_e4m3fn).float()
-    scales = (
-        rows[:, _SCALED_FP8_SCALE_OFFSET:_SCALED_FP8_ROPE_OFFSET]
-        .contiguous()
-        .view(torch.float32)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_NUM_SCALES)
-    )
-    rope = (
-        rows[:, _SCALED_FP8_ROPE_OFFSET:_SCALED_FP8_ROW_BYTES]
-        .contiguous()
-        .view(torch.bfloat16)
-        .reshape(_KV_CHUNK_TOKENS, _SCALED_FP8_ROPE_DIM)
-        .float()
-    )
-    latent = latent * scales.repeat_interleave(_SCALED_FP8_SCALE_BLOCK, dim=-1)
-    return torch.cat((latent, rope), dim=-1)
 
 
 def _decode_kv_chunk(raw: bytes, head_dim: int) -> torch.Tensor:
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP4_TILE_BYTES:
         return _decode_bfp4_chunk(raw, head_dim)
     if head_dim % 32 == 0 and len(raw) == (head_dim // 32) * _BFP8_TILE_BYTES:
-        return _decode_bfp8_chunk(raw, head_dim)
+        return decode_bfp8_chunk(raw, head_dim)
 
     if len(raw) % _KV_CHUNK_TOKENS != 0:
         raise ValueError(f"unsupported KV chunk size {len(raw)} for head_dim {head_dim}")
     row_size_bytes = len(raw) // _KV_CHUNK_TOKENS
     rows = torch.frombuffer(bytearray(raw), dtype=torch.uint8).reshape(_KV_CHUNK_TOKENS, row_size_bytes)
-    if head_dim == 576 and _SCALED_FP8_ROW_BYTES <= row_size_bytes < 2 * head_dim:
-        return _decode_scaled_fp8_kv_rows(rows, head_dim)
+    if head_dim in SCALED_FP8_ROW_BYTES and SCALED_FP8_ROW_BYTES[head_dim] <= row_size_bytes < 2 * head_dim:
+        return decode_scaled_fp8_kv_rows(rows, head_dim)
     fp8_fits = row_size_bytes >= head_dim
     bf16_fits = row_size_bytes >= 2 * head_dim
     if fp8_fits and not bf16_fits:
@@ -608,6 +567,18 @@ class ProducerConfig:
     slot_lengths: dict = None
     multi_turn_prob: float = 0.0
     forward_chunks: int = 1
+    logical_context_tokens: int | None = None
+    requires_exact_prefix: bool = False
+
+    def check_slot_length(self, n: int) -> None:
+        if self.logical_context_tokens is not None and n > self.logical_context_tokens:
+            raise ValueError(f"Prompt of {n} tokens exceeds the logical context of {self.logical_context_tokens}")
+        if self.requires_exact_prefix and self.multi_turn_prob > 0 and n % _KV_CHUNK_TOKENS:
+            raise ValueError(f"Recurrent multi-turn prompts must end on a {_KV_CHUNK_TOKENS}-token boundary")
+
+    def whole_chunks_left(self, prefix: int) -> int:
+        limit = min(MAX_SEQ_LEN, self.logical_context_tokens or MAX_SEQ_LEN)
+        return (limit - prefix) // CHUNK_SIZE
 
 
 def _config_from_env() -> ProducerConfig:
@@ -628,7 +599,7 @@ def _config_from_env() -> ProducerConfig:
         )
 
     num_users = int(os.environ.get("PREFILL_NUM_USERS", "1"))
-    return ProducerConfig(
+    cfg = ProducerConfig(
         num_users=num_users,
         chunks_min=chunks_min,
         chunks_max=chunks_max,
@@ -646,7 +617,16 @@ def _config_from_env() -> ProducerConfig:
         multi_turn_prob=float(os.environ.get("PREFILL_PRODUCER_MULTI_TURN_PROB", "0.0")),
         slot_lengths=_slot_lengths_from_env(num_users, max_chunks),
         forward_chunks=FORWARD_CHUNKS,
+        logical_context_tokens=getattr(ADAPTER, "logical_context_tokens", None),
+        requires_exact_prefix=getattr(ADAPTER, "requires_exact_prefix", False),
     )
+    for length in (cfg.slot_lengths or {}).values():
+        cfg.check_slot_length(length)
+    if cfg.logical_context_tokens and int(
+        os.environ.get("PREFILL_PRODUCER_WARMUP_CHUNKS", "0")
+    ) > cfg.whole_chunks_left(0):
+        raise ValueError("Warmup exceeds the logical context")
+    return cfg
 
 
 def _slot_lengths_from_env(num_users: int, max_chunks: int):
@@ -693,12 +673,19 @@ class _SlotFill(NamedTuple):
 def _new_request(
     slot: _Slot, req_id: int, cfg: ProducerConfig, rng: random.Random, *, prefix_len: int = 0, turn_idx: int = 0
 ) -> None:
+    # A fixed final turn may use fewer than CHUNK_SIZE logical positions.
+    # Random turns always reserve at least one whole chunk.
+    if prefix_len and cfg.logical_context_tokens is not None:
+        length = (cfg.slot_lengths or {}).get(slot.slot_id, CHUNK_SIZE)
+        if prefix_len + length > cfg.logical_context_tokens:
+            prefix_len = turn_idx = 0
     slot.req_id = req_id
     slot.next_chunk = 0
     slot.prefix_len = prefix_len
     slot.turn_idx = turn_idx
     if cfg.slot_lengths is not None and slot.slot_id in cfg.slot_lengths:
         real_len = cfg.slot_lengths[slot.slot_id]
+        cfg.check_slot_length(real_len)
         slot.target_chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
         # The last chunk is padded, so the turn needs whole chunks of room past its prefix.
         if prefix_len + slot.target_chunks * CHUNK_SIZE > MAX_SEQ_LEN:
@@ -706,13 +693,16 @@ def _new_request(
             slot.turn_idx = 0
         slot.actual_isl = prefix_len + real_len
         return
-    remaining_chunks = (MAX_SEQ_LEN - prefix_len) // CHUNK_SIZE
+    remaining_chunks = cfg.whole_chunks_left(prefix_len)
     chunks_max = min(cfg.chunks_max, remaining_chunks)
     chunks_min = min(cfg.chunks_min, chunks_max)
     slot.target_chunks = rng.randint(chunks_min, chunks_max)
     full_tokens = prefix_len + slot.target_chunks * CHUNK_SIZE
     if cfg.mid_chunk_end_prob > 0 and rng.random() < cfg.mid_chunk_end_prob and slot.target_chunks >= 1:
         slot.actual_isl = full_tokens - rng.randint(1, CHUNK_SIZE - 1)
+        if cfg.requires_exact_prefix and cfg.multi_turn_prob > 0:
+            # Choose a legal synthetic turn end before routing any of its tokens.
+            slot.actual_isl = (slot.actual_isl + _KV_CHUNK_TOKENS - 1) // _KV_CHUNK_TOKENS * _KV_CHUNK_TOKENS
     else:
         slot.actual_isl = full_tokens
 
@@ -909,13 +899,41 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
 
 
 def _read_slot_kv_and_check_pcc(
-    table, device_map: dict, slot_id: int, real_len: int, trace_dir, num_ranks: int | None = None, error_bars=None
+    table,
+    device_map: dict,
+    slot_id: int,
+    real_len: int,
+    trace_dir,
+    num_ranks: int | None = None,
+    error_bars=None,
+    *,
+    rank=0,
 ):
-    """Per-cache minimum PCC of one slot. ``error_bars`` (a ``KvErrorBars``) also scores each KVPE layer's halves (PCC
-    and NRMSE gated) into it; only the MLA path has those bars, so any other model rejects them."""
+    """Per-cache minimum PCC of one slot. Score the configured cache fields
+    into the rank verdict. A model cannot use another model's error bars."""
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
+        if golden_cap < real_len and getattr(ADAPTER, "requires_exact_prefix", False):
+            raise ValueError("PREFILL_PCC_GOLDEN_LEN cannot rewind a recurrent cache snapshot")
         real_len = min(real_len, golden_cap)
+    reader = getattr(ADAPTER, "read_slot_kv_and_check_pcc", None)
+    if reader is not None:
+        check_type = getattr(ADAPTER, "kv_check_type", None)
+        if error_bars is not None and (check_type is None or not isinstance(error_bars, check_type)):
+            raise ValueError(
+                f"{error_bars.path}: KV error bars are scored only on the MLA KVPE cache, not {ADAPTER.name}"
+            )
+        return reader(
+            table,
+            device_map,
+            slot_id,
+            real_len,
+            trace_dir,
+            checks=error_bars,
+            read_chunks=read_chunks,
+            rank=rank,
+            num_ranks=1 if num_ranks is None else num_ranks,
+        )
     if ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
@@ -960,7 +978,7 @@ def _local_group_nodes(table, group_index, local_host):
     return [node for node in nodes if local_host is None or table.get_host(node) == local_host]
 
 
-def _read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
+def read_chunks(table, device_map, config_id, layer, slot_id, positions, local_host=None) -> list:
     """Raw bytes of the chunk at each position of one layer, from a single batched read. ``local_host``: the
     table's name for this host; a chunk whose chips the table places on another host comes back as None, and
     every chunk on this host is read (a failing read raises)."""
@@ -1011,7 +1029,7 @@ def _read_kv_slice_masked(table, device_map, config_id, layer, slot_id, read_len
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
 
     positions = range(start, read_len, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
-    raws = _read_chunks(
+    raws = read_chunks(
         table, device_map, config_id, layer, slot_id, positions, local_host=_local_host_name(_MULTI_HOST_STAGES)
     )
     rows = [None if raw is None else decode(raw, head_dim) for raw in raws]
@@ -1241,14 +1259,14 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
         checked += 1
         dev_k = torch.stack(
             [
-                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
         )[:, :real_len]
         dev_v = torch.stack(
             [
-                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
@@ -1292,7 +1310,7 @@ def _read_llama_kv_slice(table, device_map, config_id, layer, slot_id, read_len,
         raw = ttnn.experimental.disaggregation.read_dram_umd(unique_id, location.noc_addr, location.size_bytes)
         if len(raw) != location.size_bytes:
             raise ValueError(f"incomplete KV page read: expected {location.size_bytes} bytes, got {len(raw)}")
-        rows.append(_decode_bfp8_chunk(raw, head_dim))
+        rows.append(decode_bfp8_chunk(raw, head_dim))
     return torch.cat(rows, dim=0)[:read_len]
 
 
@@ -1391,7 +1409,7 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
     perm = _hf_to_meta_rotary_perm(head_dim, rotary_dim)
     ik_cfg = 2 * n_kv
     ik_bf16 = table.config(ik_cfg).chunk_size_bytes == (head_dim // 32) * 2048
-    ik_decode = _decode_bf16_chunk if ik_bf16 else _decode_bfp8_chunk
+    ik_decode = _decode_bf16_chunk if ik_bf16 else decode_bfp8_chunk
 
     read_len = ((real_len + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK - 1) // NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK) * (
         NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
@@ -1409,14 +1427,14 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
         checked += 1
         dev_k = torch.stack(
             [
-                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
         )[:, :real_len]
         dev_v = torch.stack(
             [
-                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk)
+                _read_kv_slice(table, device_map, n_kv + h, layer, slot_id, read_len, head_dim, decode_bfp8_chunk)
                 for h in range(n_kv)
             ],
             dim=0,
@@ -1873,6 +1891,9 @@ def _verify_resident_slots(
     # against its own CPU reference. Relaxing the shared threshold instead would weaken the trunk gate.
     mtp_threshold = float(os.environ.get("PREFILL_MTP_PCC", threshold))
     error_bars = KvErrorBars.from_env()
+    check_type = getattr(ADAPTER, "kv_check_type", None)
+    if error_bars is None and check_type is not None:
+        error_bars = check_type()
     check_dflash = any(name.startswith("dflash_") for name in _config_names(kv_table))
     if check_dflash and not _dflash_caches_are_local(kv_table, device_map, slot_id=min(stats.resident, default=0)):
         logger.info(
@@ -1885,12 +1906,12 @@ def _verify_resident_slots(
 
         def read_dflash_slice(config_id, layer, slot_id, read_len, head_dim):
             return _read_kv_slice(
-                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, decode_bfp8_chunk
             )
 
         def read_dflash_slice_masked(config_id, layer, slot_id, read_len, head_dim):
             return _read_kv_slice_masked(
-                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, _decode_bfp8_chunk
+                kv_table, device_map, config_id, layer, slot_id, read_len, head_dim, decode_bfp8_chunk
             )
 
     min_pcc_overall = 1.0
@@ -1906,7 +1927,14 @@ def _verify_resident_slots(
         if real_len <= 0:
             continue
         slot_mins = _read_slot_kv_and_check_pcc(
-            kv_table, device_map, slot_id, real_len, slot_traces[slot_id], num_ranks=num_ranks, error_bars=error_bars
+            kv_table,
+            device_map,
+            slot_id,
+            real_len,
+            slot_traces[slot_id],
+            num_ranks=num_ranks,
+            error_bars=error_bars,
+            rank=rank,
         )
         for cache, value in slot_mins.items():
             per_cache[cache] = value if cache not in per_cache else min(per_cache[cache], value)
@@ -2048,6 +2076,7 @@ def _resolve_slot_prompts(cfg: ProducerConfig):
     pools_by_trace = {}
     for trace in set(slot_traces.values()):
         real_len = len(load_trace_token_ids(trace))
+        cfg.check_slot_length(real_len)
         chunks = (real_len + CHUNK_SIZE - 1) // CHUNK_SIZE
         if chunks > max_chunks:
             logger.warning(

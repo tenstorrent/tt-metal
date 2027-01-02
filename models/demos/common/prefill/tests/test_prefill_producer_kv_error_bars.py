@@ -14,6 +14,7 @@ from safetensors.torch import save_file
 
 from models.demos.common.prefill.runners import prefill_producer
 from models.demos.common.prefill.runners.kv_error_bars import HalfBar, HalfErrors, KvErrorBars, half_errors
+from models.demos.common.prefill.tests.producer_inputs import resident_slot
 from models.demos.deepseek_v3_d_p.utils.test_utils import interleave_pe
 
 ROWS, KV_LORA, ROPE, LAYERS = 64, 8, 4, 3
@@ -142,17 +143,8 @@ def mla_slot(tmp_path, monkeypatch):
     monkeypatch.setattr(prefill_producer, "ADAPTER", adapter)
     monkeypatch.setattr(prefill_producer, "NUM_LAYERS", LAYERS)
     monkeypatch.setattr(prefill_producer, "MTP_LEVELS", 0)
-    monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *args, **kwargs: {(0, 0): 0})
     monkeypatch.setattr(prefill_producer, "_read_kv_slice_masked", read_slice)
-    monkeypatch.setenv("PREFILL_PCC_SUMMARY_DIR", str(tmp_path / "verdicts"))
-    for knob in ("PREFILL_PCC_GOLDEN_LEN", "PREFILL_KV_ERROR_BARS", "PREFILL_DUMP_KV_DIR"):
-        monkeypatch.delenv(knob, raising=False)
-
-    def verify():
-        stats = SimpleNamespace(resident={0: SimpleNamespace(real_len=ROWS)})
-        ok = prefill_producer._verify_resident_slots(_Table(), stats, 0.99, {0: trace})
-        return ok, json.loads((tmp_path / "verdicts" / "rank0.json").read_text())
-
+    verify = resident_slot(monkeypatch, _Table(), {(0, 0): 0}, trace, ROWS)
     verify.device = device
 
     def bars(layers, nrmse_max=0.01, window=(0, ROWS)):
@@ -215,10 +207,13 @@ def test_bars_met_pass_and_a_layer_without_a_bar_fails(mla_slot):
     assert not ok and verdict["kv_error_bars"]["failures"] == [f"layer 1: no bar in {path}"]
 
 
-def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_error):
+@pytest.mark.parametrize("model", ["llama_3p1_8b", "mistral_5_flash"])
+def test_a_model_off_the_mla_path_rejects_bars(mla_slot, monkeypatch, expect_error, model):
+    from models.demos.common.prefill.adapter import get_adapter
+
     _, bars = mla_slot
-    monkeypatch.setattr(prefill_producer, "ADAPTER", SimpleNamespace(name="llama_3p1_8b"))
-    with expect_error(ValueError, "only on the MLA KVPE cache, not llama_3p1_8b"):
+    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter(model))
+    with expect_error(ValueError, f"only on the MLA KVPE cache, not {model}"):
         prefill_producer._read_slot_kv_and_check_pcc(
             _Table(), {}, 0, ROWS, None, error_bars=KvErrorBars(bars(range(LAYERS)))
         )

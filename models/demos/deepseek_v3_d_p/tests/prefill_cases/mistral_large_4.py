@@ -3,69 +3,84 @@
 
 """Shared Mistral Large 4 stage geometry and synthetic weights."""
 
-import json
 import math
-from pathlib import Path
+from functools import partial
 
-import pytest
 import torch
 
 from models.demos.common.prefill.adapter import PrefillRunParams
-from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import stage_mesh_4x4
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import StageProfile
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 from models.demos.deepseek_v3_d_p.tt.runners.adapters import mistral_large_4
 
-MANIFEST = Path(mistral_large_4.__file__).parents[1] / "manifests" / "mistral_large_4_4x4.json"
-
-
-def manifest_env() -> dict:
-    return json.loads(MANIFEST.read_text(encoding="utf-8"))["env"]
+KV_PACKED_BYTES = 656
+KV_RECORD_BYTES = 32 * 704
+STAGE = StageProfile(
+    "mistral_large_4",
+    (35, 37),
+    slots={1: 5},
+    planes=1,
+    relay=False,
+    verify=False,
+    payload=6144,
+    small_l1=5696,
+    capacity=8,
+    gate="GPT_DEVICE",
+)
+manifest_env = STAGE.env
 
 
 def stage_params(first: int = 0, count: int = 35, **overrides) -> PrefillRunParams:
-    """A stage as the runner builds it from the manifest (runner defaults for the rest)."""
-    env = manifest_env()
+    last = first + count == MistralLarge4Config.NUM_LAYERS
     fields = dict(
-        mesh_shape=(int(env["PREFILL_SP"]), int(env["PREFILL_TP"])),
-        num_layers=count,
-        first_layer_idx=first,
-        is_first_rank=first == 0,
-        is_last_rank=first + count == MistralLarge4Config.NUM_LAYERS,
-        max_seq_len=int(env["PREFILL_MAX_SEQ_LEN"]),
-        chunk_size=int(env["PREFILL_CHUNK_SIZE"]),
-        num_users=int(env["PREFILL_NUM_USERS"]),
-        capacity_factor=8,
-        num_links=2,
-        gate_mode_name="GPT_DEVICE",
-        kv_only_last_layer=first + count == MistralLarge4Config.NUM_LAYERS,
-        weight_cache_path=None,
-        sp_axis=SP_AXIS,
-        tp_axis=TP_AXIS,
-        tp_shard_kv=env["PREFILL_TP_SHARD_KV"] == "1",
-        use_trace=env["PREFILL_USE_TRACE"] == "1",
+        first_layer_idx=first, num_layers=count, is_first_rank=first == 0, is_last_rank=last, kv_only_last_layer=last
     )
-    fields.update(overrides)
-    return PrefillRunParams(**fields)
+    return STAGE.params(0, **(fields | overrides))
 
 
-ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(MistralLarge4Config, MistralLarge4Config.FABRIC_PAYLOAD_SIZE)
+RUNTIME_MOE_IMPL = None
+
+
+def stage_slots(adapter, hf, params):
+    adapter.check_binding(params, hf)
+    return params.num_users
+
+
+def invalid_stage_params(params):
+    yield dict(sp_axis=1, tp_axis=0), "runs on 4x4 tray-half stages"
+
+
+def stage_cache_layout(adapter, hf, p, state):
+    from models.demos.deepseek_v3_d_p.tt.mla.indexer import full_indexer_rank
+
+    start, end = p.first_layer_idx, p.first_layer_idx + p.num_layers
+    kv = p.num_users * p.num_layers
+    index = p.num_users * (full_indexer_rank(hf, end) - full_indexer_rank(hf, start))
+    return kv, index, ((kv * KV_RECORD_BYTES + index * 4 * 1088) // 32) * (p.max_seq_len // 16 // 8), (), (), []
+
+
+def build_runtime(adapter, params, monkeypatch):
+    """The startup suite checks the checkpoint and cache. Here exercise the runner configuration only."""
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.mla import MLAPrefillAdapter
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    calls = []
+    monkeypatch.setattr(TtPrefillRuntime, "_build_model", lambda self, state: calls.append(self.config.first_layer_idx))
+    rt = MLAPrefillAdapter.build_runtime(
+        adapter, mesh_device=object(), hf_config=adapter.load_hf_config(), params=params
+    )
+    return rt, calls, [params.first_layer_idx]
+
+
+ML4_FABRIC_PAYLOAD = moe_block_fabric_payload_size(
+    mistral_large_4.MistralLarge4Adapter(), MistralLarge4Config.FABRIC_PAYLOAD_SIZE
+)
 MESH_SHAPE = (4, 4)
 
-ML4_STAGE_4X4 = pytest.mark.parametrize(
-    "mesh_device,device_params",
-    [
-        pytest.param(
-            MESH_SHAPE,
-            torus_x_device_params(
-                fabric_payload_size=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE
-            ),
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=MESH_SHAPE, topology="mesh-4x4"),
-            id="torus-x-4x4",
-        ),
-    ],
-    indirect=True,
+ML4_STAGE_4X4 = stage_mesh_4x4(
+    payload=ML4_FABRIC_PAYLOAD, l1_small_size=MistralLarge4Config.L1_SMALL_SIZE, name="torus-x-4x4"
 )
 
 # (hidden_size, num_attention_heads, chunk, valid tokens per chunk). "reduced" runs a full and a
@@ -182,3 +197,98 @@ def ml4_layer_config_weights(layer, *, case="ml4"):
     """Config and device weights for a sparse ML4 layer. The perf gate uses the full-size default."""
     config, _ = indexer_config(case)
     return config, indexer_layer_weights(config, layer, seed=100 + layer)[1]
+
+
+CACHE_DIR = "mistral_large_4_bh_16dev/4x4"
+CACHE_ERROR = RuntimeError
+MISSING_MARKER = "Missing or invalid ML4 cache identity"
+
+
+def claim_cache(source, directory, arch):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_large_4.checkpoint import ML4Checkpoint
+    from models.demos.deepseek_v3_d_p.tt.runners.mistral_large_4_weights import check_cache_identity
+
+    mesh = SimpleNamespace(shape=MESH_SHAPE, arch=lambda: arch)
+    check_cache_identity(ML4Checkpoint(source), directory, mesh, 0, initialize=True)
+    return directory
+
+
+OUTPUT_FIELDS = ("kv",)
+
+
+def worker_probe(monkeypatch, field, extents, width):
+    """Keep the last-layer selection and CI verdict real, simulating only device readback."""
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check
+
+    kv = SimpleNamespace(storage=SimpleNamespace(shape=(6 * STAGE.slots[width],)))
+
+    seen = []
+
+    def count(cache, mesh, *, layer, num_layers, **kwargs):
+        seen.append((cache is kv, layer, num_layers, kwargs["slot_extents"]))
+        return int(field is not None), sum(extents.values())
+
+    monkeypatch.setattr(output_check, "count_nonfinite_rows", count)
+
+    return SimpleNamespace(kvpe=kv), STAGE.slots[width], seen, [(True, 5, 6, extents)], ["cache_layer=5"]
+
+
+def reference_cases():
+    import os
+
+    import pytest
+
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_checkpoint, needs_trace
+
+    # Dense, RoPE MoE with own/shared indexer, NoPE KV source and full consumer.
+    quick = (0, 1, 17, 35, 39)
+    layers = range(MistralLarge4Config.NUM_LAYERS) if os.getenv("ML4_TRACE_ALL_LAYERS") == "1" else quick
+    for i in layers:
+        marks = [
+            needs_checkpoint,
+            needs_trace,
+            pytest.mark.timeout(900),
+            pytest.mark.skipif(MOCK, reason="device test"),
+        ]
+        if i not in quick:
+            marks.append(pytest.mark.slow)
+        yield STAGE.device_case(ml4_replay, i, 1, id=f"L{i}-chunks3", marks=marks)
+
+
+def ml4_replay(*args):
+    from models.demos.deepseek_v3_d_p.tests.ml4_layer import recorded_layer
+
+    return recorded_layer(*args)
+
+
+def trace_cases():
+    import pytest
+
+    from models.demos.deepseek_v3_d_p.tests.ml4_trace import MOCK, needs_trace, trace_stage
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat
+
+    marks = (needs_trace, pytest.mark.timeout(1200), pytest.mark.skipif(MOCK, reason="device test"))
+    # Cover embedding, NoPE, full and shared indexers, and the L35 -> L39 KV handoff.
+    for first, n in ((0, 4), (35, 5)):
+        formats = [MlaKvCacheFormat.SCALED_FP8]
+        if first == 0:
+            formats.append(MlaKvCacheFormat.BF16_RM)
+        yield STAGE.device_case(
+            [partial(trace_stage, first=first, count=n, cache_format=fmt) for fmt in formats],
+            id=f"F1-L{first}-{first+n-1}",
+            trace_region_size=256 << 20,
+            marks=marks,
+        )
+    yield STAGE.device_case(
+        [], id="F4", marks=(pytest.mark.skip(reason="The Mistral Large 4 manifest serves F1 only"),)
+    )
+
+
+def completion_runtime():
+    from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+
+    return TtPrefillRuntime

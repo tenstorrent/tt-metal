@@ -121,7 +121,7 @@ def _case(name, payload, widths, chunk=CHUNK):
 @pytest.mark.parametrize(
     "mesh_device, device_params, widths, chunk",
     [
-        _case("one-piece", 7232, (3584,)),
+        _case("one-piece", 7232, (1536, 3584)),
         _case("wide-single-packet", 10304, (5120, 6144)),
         _case("seven-tiles", 14400, (7168,)),
         _case("split", 6208, (6144,), chunk=10240 if _MESH == (8, 4) else CHUNK),

@@ -63,6 +63,9 @@ set(TTNN_OP_EXPERIMENTAL_TRANSFORMER_SRCS
     dit_layernorm_post_all_gather/device/dit_layernorm_post_all_gather_welford_program_factory.cpp
     dit_minimal_matmul_addcmul_fused/dit_minimal_matmul_addcmul_fused.cpp
     dit_rms_norm_unary_fused/dit_rms_norm_unary_fused.cpp
+    residual_mix/device/residual_mix_device_operation.cpp
+    residual_mix/device/residual_mix_program_factory.cpp
+    residual_mix/residual_mix.cpp
     rotary_embedding/device/rotary_embedding_device_operation.cpp
     rotary_embedding/device/rotary_embedding_program_factory.cpp
     rotary_embedding/rotary_embedding.cpp
@@ -88,6 +91,7 @@ set(TTNN_OP_EXPERIMENTAL_TRANSFORMER_SRCS
 )
 
 set(TTNN_OP_EXPERIMENTAL_TRANSFORMER_API_HEADERS
+    residual_mix/residual_mix.hpp
     nlp_concat_heads/nlp_concat_heads.hpp
     nlp_create_qkv_heads/device/nlp_create_qkv_heads_device_operation.hpp
     nlp_create_qkv_heads/nlp_create_qkv_heads.hpp
@@ -120,6 +124,7 @@ set(TTNN_OP_EXPERIMENTAL_TRANSFORMER_NANOBIND_SRCS
     dit_layernorm_post_all_gather/dit_layernorm_post_all_gather_nanobind.cpp
     dit_minimal_matmul_addcmul_fused/dit_minimal_matmul_addcmul_fused_nanobind.cpp
     dit_rms_norm_unary_fused/dit_rms_norm_unary_fused_nanobind.cpp
+    residual_mix/residual_mix_nanobind.cpp
     rotary_embedding/rotary_embedding_nanobind.cpp
     rotary_embedding_llama/rotary_embedding_llama_nanobind.cpp
     rotary_embedding_hf/rotary_embedding_hf_nanobind.cpp

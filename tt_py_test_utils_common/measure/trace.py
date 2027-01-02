@@ -111,11 +111,20 @@ def time_traced(traced):
 
 
 def measure_host(
-    mesh_device, step, *, attach=None, detach=None, check_output=None, prepare=None, controller_factory=_SingleTrace
+    mesh_device,
+    step,
+    *,
+    attach=None,
+    detach=None,
+    check_output=None,
+    prepare=None,
+    controller_factory=_SingleTrace,
+    after_replay=None,
 ):
     """Untraced and traced host ms of `step` (time_untraced, then one replay) and the minimum per-device PCC of the
     traced output against the last timed eager output. An optional per-chip assertion runs before PCC.
-    prepare restores mutable inputs outside each timed interval. It must reuse preallocated buffers during replay."""
+    prepare restores mutable inputs outside each timed interval. It must reuse preallocated buffers during replay.
+    after_replay(traced) can take additional samples on the live trace after the timed output has been copied."""
     from tt_py_test_utils_common.utility_functions import comp_pcc
 
     def per_device(t):
@@ -142,6 +151,8 @@ def measure_host(
             prepare()
         traced_ms = time_traced(traced)
         replayed = per_device(traced.output)
+        if after_replay is not None:
+            after_replay(traced)
     if check_output is not None:
         for chip, (expected, actual) in enumerate(zip(eager, replayed, strict=True)):
             check_output(expected, actual, name=f"traced vs eager on chip {chip}")

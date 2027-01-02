@@ -154,6 +154,9 @@ struct IndexerKernelArgs {
     uint32_t physical_sp = 1;  // physical SP shard count (fused ring)
     uint32_t full_mesh_rank_mapping = 0, snake_orientation = 0, rank_mapping_mesh_rows = 0, rank_mapping_mesh_cols = 0;
     bool partial_readiness = false;
+    uint32_t band_rings = 1;
+    uint32_t band_links = 0;
+    bool folded_grid = false;
     // Trace-safe metadata (fused ring only): rt arg bases, mailbox CBs and the geometry the reader derives with.
     bool metadata_mode = false;
     uint32_t meta_rt_base = 0, cb_meta_derived = 0, cb_meta_writer = 0, meta_sq = 0, meta_rotation_exact = 0;
@@ -197,6 +200,9 @@ struct IndexerKernelArgs {
             {"rank_mapping_mesh_rows", rank_mapping_mesh_rows},
             {"rank_mapping_mesh_cols", rank_mapping_mesh_cols},
             {"partial_readiness", partial_readiness ? 1u : 0u},
+            {"band_rings", band_rings},
+            {"band_links", band_links},
+            {"folded_grid", folded_grid},
             {"metadata_mode", metadata_mode ? 1u : 0u},
             {"meta_rt_base", meta_rt_base},
             {"cb_meta_derived", cb_meta_derived},

@@ -5,6 +5,7 @@ expert's gate/up weights once. The device reads token counts and region
 offsets on every call so the same cached program can serve different routings.
 
     y_e = act(x_e @ Wg_e, x_e @ Wu_e) @ Wd_e      for every local expert e
+    y_e = act(x_e @ Wu_e) @ Wd_e                  with two matrices an expert (Mistral 5 Flash)
 
 ## Entry points
 
@@ -115,6 +116,7 @@ waits for h.
 | K3 | 336 | 384 | 16 teams of 2, 7 columns | 336 |
 | GLM-5.3 | 384 | 384 | none | 384 |
 | K2.7 | 448 | 448 | none | 448 |
+| Mistral 5 Flash | 192 | 448 | 6 teams of 8, 8 columns | 224 |
 
 The MoE block logs the choice when it is built, next to the block's own (unrelated) chunk splits:
 
@@ -127,6 +129,15 @@ The combine takes at most 32 y writers. With more down cores each member reduces
 them relay it to a partner that writes both. A split changes the packed down weights, so the packing keys include every
 core's first K tile and K length. It needs row-major y, the op's default; a call with tile y takes a layout with
 `down_projection_k_split` 1.
+
+## Two matrices an expert
+
+With the softcapped ReLU squared activation (`ExpertActivationKind::Relu2Softcap`, code 4) an expert has no gate matrix.
+Its intermediate is `relu(c * tanh((x @ Wu) / c)) ** 2` with the configured softcap `c` (16 for Mistral 5 Flash). The plan
+follows from the activation (`plan.nongated`): the gate/up cores hold whole up tiles only, so gate/up has half the work of
+a gated expert with the same shape, and the down projection usually needs its K split. The packed weights differ too, so
+`nongated` is one of the packing fields. The schedule, the weight rings and the combine's row format are the same as for
+gated experts.
 
 ## The down weights' NoC
 
@@ -171,10 +182,10 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
   With 16 or more experts, one gate/up pair per core and 32 down cores, the 64-row path uses eight shorter
   H chains. Down can start on the first half of H when the K blocks divide evenly.
 
-| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 |
-|---|---|---|---|---|---|---|---|---|
-| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units) | 64 x 5 (units) |
-| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 16 teams of 2 x 7 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 |
+| | GLM-5.3 | GLM-5.3-Flash | K2.7 | K3 | DSv4.1-Flash | M3 | Mistral-Large-4 | MiniMax-M4 | Mistral 5 Flash |
+|---|---|---|---|---|---|---|---|---|---|
+| gate/up cores x tiles | 64 x 2 | 64 x 2 | 64 x 2 | 64 x 3 (units) | 48 x 3 (units) | 64 x 3 | 64 x 6 (units) | 64 x 5 (units) | 56 x 4 (up only) |
+| down cores x columns | 32 x 6 | 32 x 4 | 32 x 7 | 16 teams of 2 x 7 | 32 x 5 | 32 x 6 | 32 x 6 | 32 x 7 | 6 teams of 8 x 8 |
 
 ## FlatLayoutOptions
 

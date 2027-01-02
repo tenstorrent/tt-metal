@@ -22,7 +22,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_con
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import kimi_k3_1_hf_config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import kimi_k3_hf_config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import manifest_env, stage_params
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import manifest_env, stage_params
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size, moe_impl_of
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.mistral_large_4 import MistralLarge4Adapter

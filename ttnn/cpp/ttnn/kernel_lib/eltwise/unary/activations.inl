@@ -27,6 +27,12 @@ struct Relu : UnaryOp<Relu<Slot>, Slot> {
     static ALWI void exec_impl(uint32_t slot_offset) { relu_tile(to_u32(Slot) + slot_offset); }
 };
 
+template <Dst Slot>
+struct Silu : UnaryOp<Silu<Slot>, Slot> {
+    static ALWI void init() { silu_tile_init(); }
+    static ALWI void exec_impl(uint32_t slot_offset) { silu_tile(to_u32(Slot) + slot_offset); }
+};
+
 template <Dst Slot, Approx fast, SigmoidPrecision Precision>
 struct Sigmoid : UnaryOp<Sigmoid<Slot, fast, Precision>, Slot> {
     static ALWI void init() { sigmoid_tile_init<static_cast<bool>(fast)>(); }

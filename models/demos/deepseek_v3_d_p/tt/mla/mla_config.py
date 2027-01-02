@@ -775,6 +775,8 @@ def get_sdpa_config(seq_len_local: int) -> dict | list | None:
 DSA_INDEXER_CONFIG: dict[int, dict[str, int]] = {
     64: {"k_chunk_size": 256, "max_q_chunk_size": 32},  # DeepSeek V3.2
     32: {"k_chunk_size": 320},  # GLM 5.2
+    # Flash TP4 owns 160 query rows per chip. Each key block spans two such runs.
+    8: {"k_chunk_size": 320},
 }
 
 

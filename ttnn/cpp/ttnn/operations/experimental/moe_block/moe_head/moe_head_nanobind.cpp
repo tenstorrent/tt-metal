@@ -98,7 +98,7 @@ void bind_moe_head(nb::module_& mod) {
         The shared expert's and the router's weights in the MoE head's layouts (its planned engine), once a layer.
 
         Args:
-            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16).
+            gate, up: the shared expert's [Is, H] (host, float32 or bfloat16). Pass None for gate with Relu2Softcap.
             down: [H, Is].
             latent_down: a latent model's [Hr, H] (None without).
             router_weight: [E, H] (E: the router's candidates, num_experts x fold); router_bias: [E].
@@ -149,14 +149,16 @@ void bind_moe_head(nb::module_& mod) {
                 computed by the routed experts, not combined (their combined rows are zero). None: every row is real.
             split: this call's piece of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (x:
                 the piece's rows of every chip; a padded chunk's real rows offset by it).
-            live_chunks: live prefix in this split. Omitted or zero runs the whole split.
-            allow_grouping: use compatible groups of whole chunks. False selects the ungrouped reference.
             metadata: a padded forward as the forward's metadata words (common/prefill/prefill_chunk.py: at
                 MoEBlockConfig.forward_chunks 1 (slot, start, end), above {num_chunks, 0} then forward_chunks
                 (slot, start, end) records, unused ones (INVALID, 0, 0)), one uint32 DRAM tensor of one page,
                 replicated, read on device every call - in place of actual_start / actual_end; a packed forward
                 (forward_chunks > 1) takes it. Each SP row holds every chunk's rows back to back, each chunk in main's
                 rotated layout; padding rows are not routed.
+            live_chunks: live prefix in this split. Omitted or zero runs the whole split.
+            allow_grouping: use compatible groups of whole chunks. False selects the ungrouped reference.
+            shared_input: optional full-width BF16 input to the non-gated shared expert.
+                Router and latent projection still consume only x.
 
         The head runs the call's rows as the row blocks its planner picked (plan_moe_head): one program a chip whose
         kernels block over the blocks.
@@ -185,7 +187,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("split") = 0,
         nb::arg("metadata") = nb::none(),
         nb::arg("live_chunks") = 0,
-        nb::arg("allow_grouping") = true);
+        nb::arg("allow_grouping") = true,
+        nb::arg("shared_input") = nb::none());
 }
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

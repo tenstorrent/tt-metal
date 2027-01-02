@@ -19,7 +19,7 @@ import pytest
 from models.demos.common.prefill.adapter import get_adapter
 from models.demos.common.prefill.runners.runner_utils import TP_AXIS, compute_layer_split
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config, mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import manifest_env, stage_params
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import manifest_env, stage_params
 from models.demos.deepseek_v3_d_p.utils import kv_sharing
 from models.demos.deepseek_v3_d_p.utils.assemble_pipeline_binding import mgd_mesh_count
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat

@@ -297,3 +297,79 @@ def test_sharded_store_indices_are_range_checked(expect_error) -> None:
         geometry.recurrent_local_shard(0, 3, 0)
     with expect_error(ValueError, "sp_row=8 out of range"):
         geometry.local_head(8, 0)
+
+
+def test_multi_update_heads_have_one_owner():
+    from collections import Counter
+
+    from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import _kda_local_segments
+
+    geometry = KdaContractGeometry(
+        num_heads=40,
+        head_dim=128,
+        value_dim=64,
+        updates_per_token=3,
+        head_major_history=True,
+        conv_history=3,
+        sequence_parallel_size=4,
+        tensor_parallel_size=4,
+        sequence_parallel_axis=0,
+    )
+    assert geometry.stored_recurrent_shape == (1, 3, 128, 64)
+    assert geometry.bands == 2 and geometry.recurrent_shards_per_layer == 6
+    assert geometry.stored_convolution_shape == (1, 33, 192)
+    for i in range(geometry.convolution_segments_per_layer):
+        assert geometry.convolution_segment(*geometry.decompose_convolution(i)) == i
+    assert Counter(geometry.head_owner(h)[0] for h in range(40)) == {0: 12, 1: 12, 2: 8, 3: 8}
+    for kind, width in [("kda_recurrent", 2), ("kda_convolution", 11)]:
+        owned = {}
+        for row in range(4):
+            for col in range(4):
+                for segment, shard in _kda_local_segments(geometry, kind, row, col):
+                    assert segment not in owned
+                    head, part = divmod(segment, width)
+                    r, c, lane = geometry.head_owner(head)
+                    assert (r, c) == (row, col)
+                    if kind == "kda_convolution":
+                        # Q, K0..K2, V0..V2, each striped across three stored heads.
+                        pages = [
+                            base + lane * size + j
+                            for base, size in ((0, 2), (6, 2), (12, 2), (18, 2), (24, 1), (27, 1), (30, 1))
+                            for j in range(size)
+                        ]
+                        assert shard == pages[part]
+                    else:
+                        assert shard == lane * width + part
+                    owned[segment] = (row, col, shard)
+        assert sorted(owned) == list(range(40 * width))
+        assert len(set(owned.values())) == len(owned)
+
+
+@pytest.mark.parametrize(
+    "heads,sp,tp,key,value,steps,gates",
+    [(40, 4, 4, 128, 64, 3, slice(10, 16)), (18, 2, 2, 64, 64, 2, None), (48, 4, 4, 128, 64, 3, None)],
+)
+def test_multi_update_projection_order(heads, sp, tp, key, value, steps, gates):
+    from models.demos.deepseek_v3_d_p.tt.kda.multi_update import _channels, _gate_groups, _group_heads, _owner_index
+
+    geo = KdaContractGeometry(
+        heads, key, 3, sp, tp, 0, value_dim=value, updates_per_token=steps, head_major_history=True
+    )
+    indices = _owner_index(geo)
+    cols = sp * geo.stored_heads * ((1 + steps) * key + steps * value)
+    assert _gate_groups(geo, cols) == gates
+    if gates is not None:
+        # The last Q lane and each K lane used by a gate must be outside live state.
+        owners = indices[:, :, -1]
+        assert (owners[-1] == heads).all()
+        assert (owners.repeat_interleave(steps, dim=0)[gates.start - sp : gates.stop - sp] == heads).all()
+        assert _gate_groups(geo, cols + 32) is None
+    for updates, width in ((1, key), (steps, key), (steps, value)):
+        weights = torch.arange(1, heads * updates * width + 1).view(heads, updates, width)
+        projected = _channels(_group_heads(weights.flatten(0, 2), heads, indices), updates, width)
+        # Each TP shard has one contiguous span per SP owner. Pad absent heads with zeros on each update.
+        expected = torch.zeros(tp, sp, updates, geo.stored_heads, width, dtype=weights.dtype)
+        for col in range(tp):
+            for row, shard in enumerate(weights.chunk(tp)[col].tensor_split(sp)):
+                expected[col, row, :, : len(shard)] = shard.transpose(0, 1)
+        assert torch.equal(projected, expected.flatten(2))

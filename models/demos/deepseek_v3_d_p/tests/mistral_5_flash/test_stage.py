@@ -1,0 +1,127 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+import json
+from collections import Counter
+
+import pytest
+import torch
+
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, pad_chunks
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.config import normalize
+from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.weights import dequantize_mxfp4
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_5_flash import CONFIG
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.stage import DEPTH, FlashStage
+
+
+def test_native_schedule(cfg, expect_error):
+    assert Counter(cfg["ffn_layer_types"]) == {"moe": 36, "none": 12, "dense": 4}
+    assert [n for pair in cfg["block_sublayer_indices"] for n in pair if n is not None] == list(range(92))
+    p = json.loads((CONFIG / "params.json").read_text())
+    p["hybrid_layer_pattern"] = p["hybrid_layer_pattern"][:-1]
+    with expect_error(ValueError, "Unexpected Flash sublayer schedule"):
+        normalize(p)
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_stage(cfg, rank, expect_error):
+    count = FlashConfig.MAX_TOKEN_SLOTS
+    s = FlashStage.build(cfg, rank, forward_chunks=1, users=count)
+    assert s.layout.layers == list(range(26 * rank, 26 * (rank + 1)))
+    assert len(s.layout.dsa) == 6 and len(s.layout.gdp) == 20
+    assert s.layout.layers[-1] in s.layout.gdp
+    assert s.token_slots() == count
+    for width, limit in ((1, count), (4, count - 1)):
+        for users in (0, limit + 1):
+            with expect_error(ValueError, f"1 to {limit} user slots"):
+                FlashStage.build(cfg, rank, forward_chunks=width, users=users)
+    packed = FlashStage.build(cfg, rank, forward_chunks=4, users=count - 1)
+    assert packed.token_slots() == count and packed.layout.slots == count - 1
+    assert packed.for_width(4) is packed
+    assert packed.for_width(1).layout is packed.layout
+    assert packed.for_width(1).forward_chunks == 1
+    with expect_error(ValueError, "Unsupported forward width"):
+        s.for_width(4)
+    with expect_error(ValueError, "Unsupported forward width"):
+        packed.for_width(2)
+    layout = s.layout
+    assert layout.rows == 66560 and layout.padded_extent == 1064960
+
+
+def test_forward_guards(cfg, expect_error):
+    stage = FlashStage.build(cfg, 1, forward_chunks=4, users=16)
+    prefix = {2: 0, 4: DEPTH - 32}
+    run = [PrefillChunk(2, i * 2560, (i + 1) * 2560) for i in range(3)]
+    last = PrefillChunk(4, DEPTH - 32, DEPTH)
+    assert stage.validate_forward(run + [last], prefix_lengths=prefix) == {2: 7680, 4: DEPTH}
+    for chunks in (
+        [last, run[0], last],
+        [run[1]],
+        [PrefillChunk(2, 0, 0)],
+        [PrefillChunk(2, 0, 2561)],
+        [PrefillChunk(2, 1, 32)],
+        [PrefillChunk(4, DEPTH - 32, DEPTH + 1)],
+        [PrefillChunk(16, 0, 1)],
+        [PrefillChunk(1, 0, 1)],
+        [run[0], PrefillChunk(1, 1, 1)],
+    ):
+        with expect_error(ValueError, "(?i)slot|chunk|prefix|start|inactive|overflow"):
+            stage.validate_forward(pad_chunks(chunks, 4), prefix_lengths=prefix)
+    assert prefix == {2: 0, 4: DEPTH - 32}
+
+
+def test_mxfp4_checkpoint(expect_error):
+    pk = torch.tensor([[0x21, 0x9F] * 16], dtype=torch.uint8)
+    scales = torch.tensor([[127, 128]], dtype=torch.uint8)
+    want = torch.tensor([[0.5, 1.0, -6.0, -0.5] * 8 + [1.0, 2.0, -12.0, -1.0] * 8])
+    torch.testing.assert_close(dequantize_mxfp4(pk, scales, torch.float32), want)
+    scales[0, 0] = 255
+    with expect_error(ValueError, "Invalid E8M0 scale"):
+        dequantize_mxfp4(pk, scales)
+
+
+def test_flash_expert_contract(cfg, monkeypatch):
+    import ttnn
+    from models.demos.common.prefill.adapter import get_adapter
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_dims, moe_block_fabric_payload
+
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    dims, activation = moe_block_dims(get_adapter("mistral_5_flash"))
+    assert dims.emb_dim == cfg["hidden_size"]
+    assert dims.latent_dim == cfg["moe_latent_size"]
+    assert dims.latent_norm and dims.norm_eps == pytest.approx(cfg["rms_norm_eps"])
+    assert dims.num_experts == cfg["n_routed_experts"]
+    assert dims.top_k == cfg["num_experts_per_tok"]
+    assert dims.router.route_scale == pytest.approx(cfg["routed_scaling_factor"])
+    assert dims.router.score_func == ttnn._ttnn.operations.experimental.moe_block.RouterScoreFunc.SigmoidLogitBias
+    assert cfg["router_bias_space"] == "logit"
+    assert dims.routed_expert_hidden_dim == dims.shared_expert_hidden_dim == cfg["moe_intermediate_size"]
+    assert activation == "relu2_softcap"
+    assert (
+        dims.routed_expert_activation.limit == dims.shared_expert_activation.limit == cfg["activation_tanh_clamp_scale"]
+    )
+    assert moe_block_fabric_payload(dims.latent_dim, 0) == 4096
+
+
+def test_bias_selects_experts_without_changing_combine_weights():
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.reference.mistral_5_flash.model import NemoChonkReference, clamped_relu2
+
+    spec = SimpleNamespace(top_k=10, bias_space="logit", routed_scale=3.16)
+    logits = torch.linspace(-2, 2, 512)
+    bias = torch.zeros(512, dtype=torch.float32)
+    # Move the first expert just above the tenth. Substituting sigmoid scores
+    # before bias, or folding the bias into the mixture, changes this result.
+    bias[0] = logits[-10] - logits[0] + 1e-5
+    bias[1] = 1.0
+    weights = NemoChonkReference._router(
+        spec, {"gate.weight": logits[:, None], "router_biases": bias}, torch.ones((1, 1), dtype=torch.bfloat16)
+    )[0]
+    ids = torch.tensor([0, *range(503, 512)])
+    assert weights.dtype == torch.float32 and torch.equal(weights.nonzero().flatten(), ids)
+    probabilities = logits[ids].sigmoid()
+    torch.testing.assert_close(weights[ids], probabilities / probabilities.sum() * 3.16)
+    values = torch.tensor([-1e4, 0, 16, 1e4])
+    torch.testing.assert_close(clamped_relu2(values, 16), torch.tensor([0.0, 0.0, 148.48657, 256.0]))

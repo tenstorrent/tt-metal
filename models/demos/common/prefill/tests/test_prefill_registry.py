@@ -7,23 +7,84 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from models.demos.common.prefill.adapter import ADAPTER_PATHS, get_adapter, selected_adapter, validate_manifest_model
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import TWO_STAGE_MODELS
 
 SUPPORTED = {
     "glm_5_3",
     "glm_5_4",
     "kimi_k3",
     "kimi_k3_1",
+    "mistral_5_flash",
     "mistral_large_4",
     "llama_3p1_8b",
     "gpt_oss_d_p",
     "minimax_m3",
 }
 DEMOS = Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize("model", TWO_STAGE_MODELS)
+def test_two_stage_profile(model, monkeypatch, expect_error):
+    """Drive both ranks through the real manifest, binding and runtime configuration without weights."""
+    import ttnn
+    from models.demos.common.prefill.runners.runner_utils import compute_layer_split
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+    from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
+
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    case = get_case(model)
+    spec = case.STAGE
+    if config := getattr(case, "CONFIG", None):
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(config))
+    adapter = get_adapter(model)
+    assert adapter.model_config.NUM_LAYERS == sum(spec.layers)
+    assert adapter.pipeline_activation_planes(spec.layers[0]) == spec.planes
+    assert adapter.d2d_relay_default is spec.relay and adapter.verify_layer_completions is spec.verify
+    assert adapter.fabric_payload_size() == spec.payload
+    assert adapter.l1_small_size == spec.small_l1
+    packet = moe_block_fabric_payload_size(adapter.model_config, spec.payload)
+    device = spec.device_params()
+    assert device["fabric_config"] == ttnn.FabricConfig.FABRIC_2D_TORUS_X
+    assert device["fabric_router_config"].max_packet_payload_size_bytes == packet
+    for width in spec.slots:
+        env = spec.env(width)
+        assert all(isinstance(v, str) for v in env.values())
+        assert env["PREFILL_MODEL"] == model and env["PREFILL_LAYER_ACK_D2H"] == "1"
+        assert "PREFILL_SP_AXIS" not in env
+        assert int(env.get("PREFILL_FORWARD_TOKENS_BUDGET", env["PREFILL_CHUNK_SIZE"])) == 2560 * width
+        monkeypatch.setenv("PREFILL_PP_LAYER_COUNTS", env["PREFILL_PP_LAYER_COUNTS"])
+        monkeypatch.setattr(ttnn, "get_fabric_config", lambda _: ttnn.FabricConfig.FABRIC_2D_TORUS_X)
+        depth = sum(spec.layers)
+        assert compute_layer_split(depth, 2, adapter.layer_split_boundaries(depth)) == [
+            (0, spec.layers[0]),
+            (spec.layers[0], spec.layers[1]),
+        ]
+        for rank in (0, 1):
+            params = spec.params(rank, width)
+            assert params.mesh_shape == (4, 4) and params.num_users == spec.slots[width]
+            assert params.use_trace and params.chunk_size == 2560 and params.max_seq_len == 1_064_960
+            hf = adapter.load_hf_config()
+            eager = replace(params, use_trace=False)
+            assert case.stage_slots(adapter, hf, params) == case.stage_slots(adapter, hf, eager)
+            for changes, reason in case.invalid_stage_params(params):
+                with expect_error(ValueError, reason):
+                    case.stage_slots(adapter, hf, replace(eager, **changes))
+            rt, calls, expected = case.build_runtime(adapter, params, monkeypatch)
+            assert calls == expected
+            c = rt.config
+            assert c.topology == (ttnn.Topology.Linear, ttnn.Topology.Ring) and c.forward_chunks == width
+            assert c.tp_shard_kv and not c.build_missing_cache
+            assert c.routed_expert_weights_dtype == ttnn.bfloat4_b
+            assert c.routed_expert_activations_dtype == c.shared_expert_weights_dtype == ttnn.bfloat8_b
+            assert c.sparse_kv_cache_format == adapter.default_sparse_kv_cache_format
+            assert c.gate_fallback_mode.name == spec.gate
+            assert adapter.moe_impl == "block" and c.moe_impl == case.RUNTIME_MOE_IMPL
 
 
 def test_serving_inventory(monkeypatch, expect_error):

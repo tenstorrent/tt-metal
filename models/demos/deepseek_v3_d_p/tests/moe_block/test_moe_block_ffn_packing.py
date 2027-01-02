@@ -16,7 +16,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
 from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
 
 H, IS, E, LAT = 64, 32, 32, 48  # (small dims: the fakes only read them)
@@ -35,6 +35,7 @@ def _lay(GY=10, MT=2, KB=8, NCH=1, NIT=1, GX=11):
 
 
 FLAT = dict(
+    nongated=False,
     down_k_tiles=1,
     down_k_first=[0] * 10,
     dram_banks=8,
@@ -91,7 +92,7 @@ class _FakeOps:
 
 
 @pytest.fixture
-def ops(monkeypatch):
+def ops(monkeypatch, _fake_dims):
     fake = _FakeOps()
     monkeypatch.setattr(mbf.ttnn.experimental, "moe_block", fake, raising=False)  # (the ops)
     monkeypatch.setattr(mbf, "moe_block_utils", fake)  # (the plans)
@@ -119,7 +120,7 @@ def _cfg(latent: bool, score: str = "Sigmoid"):
     return SimpleNamespace(__name__="fake", dims=dims)  # (no adapter: its dims are the fake's, _fake_dims)
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _fake_dims(monkeypatch):
     """The fake config's dims as the block's (moe_impl.moe_block_dims reads a real config's fields)."""
     monkeypatch.setattr(mbf, "moe_block_dims", lambda cfg: (cfg.dims, "silu"))
@@ -209,7 +210,7 @@ def test_routed_layout_change(ops):
     assert w3 is w1
     assert w4.gate_up is not w1.gate_up and w4.head is w1.head, "a new down bank layout reused the old routed weights"
     assert len(ops.routed) == 3 and len(ops.heads) == 1 and ops.tails == 1
-    for change in ({"down_k_first": [1] * 10}, {"down_k_tiles": 2}):
+    for change in ({"nongated": True}, {"down_k_first": [1] * 10}, {"down_k_tiles": 2}):
         assert ffn._routed_key(FLAT) != ffn._routed_key({**FLAT, **change})
 
 
@@ -405,6 +406,58 @@ def test_missing_expert_file_is_an_error(ops, files, tmp_path, expect_error):
     assert sorted(p.name for p in tmp_path.iterdir()) == before and not files
 
 
+def test_latent_weights_independent_of_row_chunks(ops):
+    """The shared pack depends on the planned grid, MT and KB. Row chunks only change its traversal."""
+    ffn = _ffn(True)
+    single = ffn._weights(_block(_lay(NCH=1)))
+    mixed = ffn._weights(_block(_lay(NCH=2)))
+    more = ffn._weights(_block(_lay(NCH=4)))
+    assert single.head is mixed.head
+    assert more.head is mixed.head
+    assert single.gate_up is mixed.gate_up
+    assert single.w_up is mixed.w_up
+    assert len(ops.heads) == 1 and len(ops.routed) == 1 and ops.tails == 1
+
+
+def test_program_cache_separates_models_but_shares_layers(monkeypatch):
+    from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload
+    from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MODELS
+
+    mesh = SimpleNamespace(shape=(4, 4))
+    released = []
+
+    def fake_block(mesh, resources, **options):
+        spec = SimpleNamespace(memory_config=SimpleNamespace(shard_spec=SimpleNamespace(shape=(1,))))
+        return SimpleNamespace(arena_spec=spec, expert_kw=dict(layout=None, **options), accumulators=16)
+
+    monkeypatch.setattr(mbf, "MoEBlock", fake_block)
+    monkeypatch.setattr(
+        mbf.moe_block_utils,
+        "MoEBlockResources",
+        lambda *args: SimpleNamespace(release=lambda: released.append(True)),
+    )
+    monkeypatch.setattr(mbf.moe_block_utils, "plan_moe_head", lambda *args: SimpleNamespace(ok=False))
+
+    def layers(name):
+        return [mbf.TtMoEBlockFfn(mesh, MODELS[name].cfg, i) for i in (0, 1)]
+
+    # Both use the same fabric packet size. Their expert layouts still need distinct programs.
+    names = ("kimi_k3_1", "mistral_5_flash")
+    monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
+    assert {model_fabric_payload(name) for name in names} == {7232}
+    pairs = [layers(name) for name in names]
+    try:
+        for width in (1, 4):
+            args = (width * 2560, width)
+            blocks = [first._block(*args) for first, _ in pairs]
+            assert blocks[0] is not blocks[1]
+            for block, (first, second) in zip(blocks, pairs, strict=True):
+                assert second._block(*args) is block
+    finally:
+        mbf.release_blocks(mesh)
+    assert len(released) == 4
+
+
 def test_reject_oversized_pack_before_device_setup(expect_error):
     ffn = object.__new__(mbf.TtMoEBlockFfn)
     with expect_error(ValueError, "1..8 chunks"):
@@ -413,7 +466,7 @@ def test_reject_oversized_pack_before_device_setup(expect_error):
 
 @pytest.mark.parametrize("rows, aligned", [(640, True), (480, False)])
 @pytest.mark.parametrize("record", [PrefillChunk, lambda *args: args], ids=["chunk", "tuple"])
-def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error):
+def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error, _fake_dims):
     ffn = _ffn(False)
     block = object.__new__(mbf.MoEBlock)
     block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
@@ -427,7 +480,54 @@ def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch
         ffn(x, chunks=chunks, active_chunks=1, residual_chunks=1)
 
 
-def test_reject_conflicting_packed_metadata(expect_error):
+def test_reject_conflicting_packed_metadata(expect_error, _fake_dims):
     ffn = _ffn(False)
     with expect_error(ValueError, "either chunks or forward_metadata"):
         ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())
+
+
+def _socket_record(width, **override):
+    record = dict(
+        storage_type=lambda: ttnn.DEVICE_STORAGE_TYPE,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        shape=(1, 1, 1, 3 if width == 1 else 14),
+        memory_config=lambda: ttnn.DRAM_MEMORY_CONFIG,
+    )
+    return SimpleNamespace(**dict(record, **override))
+
+
+@pytest.mark.parametrize("build", ["kimi_k3_1", "mistral_5_flash"])
+@pytest.mark.parametrize(
+    "chunks",
+    [
+        [PrefillChunk(12, 2560, 2561)],
+        [PrefillChunk(15, 1047040, 1048512)],
+        [PrefillChunk(1, 0, 2560), PrefillChunk(1, 2560, 2561), EMPTY_CHUNK, EMPTY_CHUNK],
+        [PrefillChunk(0, 0, 31), PrefillChunk(1, 0, 2560), PrefillChunk(2, 0, 33), PrefillChunk(3, 0, 639)],
+        [PrefillChunk(0, 2560 * n, 2560 * (n + 1)) for n in range(4)],
+    ],
+)
+def test_moe_consumes_the_exact_socket_record(build, chunks, expect_error):
+    from models.demos.common.prefill.prefill_chunk import forward_metadata_words
+    from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    width = len(chunks)
+    words = [word & 0xFFFFFFFF for word in forward_metadata_words(chunks, width)]
+    assert words == forward_words(chunks, width)
+    record = _socket_record(width)
+    assert len(words) == record.shape[-1]
+    pack, error = get_case(build).packing_case()
+    assert pack(chunks, record) == dict(forward_chunks=width, forward_metadata=record)
+    assert pack(chunks) == dict(forward_chunks=width, chunks=chunks)
+    if error:
+        for incompatible in (
+            _socket_record(width, storage_type=lambda: None),
+            _socket_record(width, shape=(1, 1, 1, 1)),
+            _socket_record(width, dtype=ttnn.bfloat16),
+            _socket_record(width, layout=ttnn.TILE_LAYOUT),
+            _socket_record(width, memory_config=lambda: ttnn.L1_MEMORY_CONFIG),
+        ):
+            with expect_error(ValueError, error):
+                pack(chunks, incompatible)

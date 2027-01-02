@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prepared terms and summaries with actual_end match physically trimmed native execution."""
 
+import pytest
 import torch
 
 import ttnn
@@ -92,7 +93,8 @@ _PREPARED_TERMS = ("v_beta", "kd", "q_decay", "intra", "k_dec_t", "final_decay",
 _QUERY_ROW_TERMS = frozenset({"q_decay", "intra"})
 
 
-def test_padding_unaligned_end_ignores_padding_values(device):
+@pytest.mark.parametrize("scalar_gate", [False, True], ids=["per-key", "per-head"])
+def test_padding_unaligned_end_ignores_padding_values(device, scalar_gate):
     """With an unaligned end, the value in the padded rows does not change the result.
 
     The reference runs the same operations at the 32-aligned ceiling on host inputs
@@ -108,6 +110,9 @@ def test_padding_unaligned_end_ignores_padding_values(device):
     sequence, heads, width = 256, 2, 32
     q, k, v = [torch.randn(1, sequence, heads * width, generator=generator).bfloat16() for _ in range(3)]
     gate = (-0.02 * torch.rand(q.shape, generator=generator)).bfloat16()
+    if scalar_gate:
+        gate = gate[..., ::width].contiguous()
+        gate[:, ::3, 1] = -20
     beta = torch.randn(1, sequence, heads, generator=generator).bfloat16()  # pre-sigmoid logits
     fills = {"zero": 0.0, "nan": float("nan"), "inf": float("inf"), "large": 1e30, "random": None}
 

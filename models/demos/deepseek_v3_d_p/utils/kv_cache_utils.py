@@ -97,8 +97,8 @@ class MlaKvCacheGeometry:
         return cls(latent_dim=config.kv_lora_rank, rope_dim=config.qk_rope_head_dim)
 
     def __post_init__(self) -> None:
-        if self.latent_dim <= 0 or self.rope_dim <= 0:
-            raise ValueError("MLA KV cache dimensions must be positive")
+        if self.latent_dim <= 0 or self.rope_dim < 0:
+            raise ValueError("MLA KV cache requires positive latent width and nonnegative RoPE width")
 
     @property
     def logical_width(self) -> int:
@@ -136,7 +136,7 @@ class MlaKvCache:
     """Persistent storage paired with the encoding of its physical rows.
 
     Logical MLA values are ``[latent || RoPE]``. Homogeneous formats store that
-    row directly; scaled FP8 stores latent bytes, FP32 scales, and BF16 RoPE in
+    row directly; scaled FP8 stores latent bytes, FP32 scales, and optional BF16 RoPE in
     one mixed-format row. Physical operations use ``storage`` as a bare tensor.
     """
 
@@ -160,19 +160,20 @@ class MlaKvCache:
     def pack(
         self,
         latent: ttnn.Tensor,
-        rope: ttnn.Tensor,
+        rope: ttnn.Tensor | None = None,
         *,
         intermediates: dict[str, ttnn.Tensor] | None = None,
     ) -> ttnn.Tensor:
         """Encode logical values for a physical cache write without mutating storage."""
-        if latent.shape[-1] != self.geometry.latent_dim or rope.shape[-1] != self.geometry.rope_dim:
+        rope_dim = rope.shape[-1] if rope is not None else 0
+        if latent.shape[-1] != self.geometry.latent_dim or rope_dim != self.geometry.rope_dim:
             raise ValueError(
                 f"MLA KV inputs must be latent width {self.geometry.latent_dim} and RoPE width "
-                f"{self.geometry.rope_dim}, got {latent.shape[-1]} and {rope.shape[-1]}"
+                f"{self.geometry.rope_dim}, got {latent.shape[-1]} and {rope_dim}"
             )
         if self.format == MlaKvCacheFormat.SCALED_FP8:
             return self._pack_scaled_fp8(latent, rope, intermediates=intermediates)
-        packed = ttnn.concat([latent, rope], dim=-1)
+        packed = ttnn.concat([latent, rope], dim=-1) if rope is not None else ttnn.clone(latent)
         if packed.layout != self.storage.layout:
             converted = ttnn.to_layout(packed, self.storage.layout)
             ttnn.deallocate(packed)
@@ -186,22 +187,25 @@ class MlaKvCache:
         return packed
 
     def _pack_scaled_fp8(
-        self, latent: ttnn.Tensor, rope: ttnn.Tensor, *, intermediates: dict[str, ttnn.Tensor] | None
+        self, latent: ttnn.Tensor, rope: ttnn.Tensor | None, *, intermediates: dict[str, ttnn.Tensor] | None
     ) -> ttnn.Tensor:
         latent_fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             latent, round_scale_to_power_of_two=True
         )
-        rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT)
+        rope_rm = ttnn.to_layout(rope, ttnn.ROW_MAJOR_LAYOUT) if rope is not None else None
         packed = ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(latent_fp8, scales, rope_rm)
         if intermediates is not None:
             reconstructed = ttnn.experimental.deepseek_prefill.per_token_cast_back(
                 latent_fp8, scales, output_dtype=ttnn.bfloat16
             )
-            intermediates["tt_kvpe"] = ttnn.concat([reconstructed, rope_rm], dim=-1)
-            ttnn.deallocate(reconstructed)
+            if rope_rm is None:
+                intermediates["tt_kvpe"] = reconstructed
+            else:
+                intermediates["tt_kvpe"] = ttnn.concat([reconstructed, rope_rm], dim=-1)
+                intermediates["tt_kvpe_rope"] = ttnn.clone(rope_rm)
+                ttnn.deallocate(reconstructed)
             intermediates["tt_kvpe_latent"] = ttnn.clone(latent_fp8)
             intermediates["tt_kvpe_scales"] = ttnn.clone(scales)
-            intermediates["tt_kvpe_rope"] = ttnn.clone(rope_rm)
             intermediates["tt_kvpe_packed"] = ttnn.clone(packed)
         ttnn.deallocate(latent_fp8)
         ttnn.deallocate(scales)
@@ -445,6 +449,8 @@ def populate_kv_chunk_address_table_block_cyclic(
     tp_axis=None,
     alias_rows=None,
     chunk_size_global=PREFILL_CHUNK_TOKENS,
+    *,
+    logical_length=None,
 ):
     """
     Populate ONE config (``config_id``) of an existing KvChunkAddressTable from a device cache tensor.
@@ -471,11 +477,18 @@ def populate_kv_chunk_address_table_block_cyclic(
         chunk_size_global: the block-cyclic period, i.e. the prefill chunk size the cache was written
             with (update_padded_kv_cache places each chunk's C/sp tokens on every SP row). 5120 by
             default; a 4x4 stage runs 2560.
+        logical_length: publish only this many positions while retaining the full padded slab stride.
         (remaining args as in create_kv_chunk_address_table_block_cyclic)
 
     Returns:
         lookup_table: the same table, with config_id populated.
     """
+
+    if logical_length is not None:
+        if stage_layout is None:
+            raise ValueError("Padded records require gathered stage layouts")
+        if not 0 < logical_length <= seq_len or logical_length % NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK:
+            raise ValueError("Invalid logical record extent")
 
     # Row a dense cache layer is published at; identity unless the cache is compacted.
     def _table_row(dense_layer):
@@ -559,13 +572,16 @@ def populate_kv_chunk_address_table_block_cyclic(
                                 for position in range(
                                     chunk_token_start, chunk_token_end, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
                                 ):
-                                    location = ttnn.experimental.disaggregation.KvCacheLocation()
-                                    location.noc_addr = (curr_bank_id << 32) | (dram_bank_base_addr + curr_bank_offset)
-                                    location.size_bytes = chunk_size_bytes
-                                    location.device_group_index = group_idx
-                                    lookup_table.set(table_row, position, slot, location, config_id)
-                                    for alias in aliases:
-                                        lookup_table.set(alias, position, slot, location, config_id)
+                                    if logical_length is None or position < logical_length:
+                                        location = ttnn.experimental.disaggregation.KvCacheLocation()
+                                        location.noc_addr = (curr_bank_id << 32) | (
+                                            dram_bank_base_addr + curr_bank_offset
+                                        )
+                                        location.size_bytes = chunk_size_bytes
+                                        location.device_group_index = group_idx
+                                        lookup_table.set(table_row, position, slot, location, config_id)
+                                        for alias in aliases:
+                                            lookup_table.set(alias, position, slot, location, config_id)
 
                                     curr_bank_id = (curr_bank_id + 1) % num_dram_banks
                                     if curr_bank_id == 0:
@@ -914,24 +930,22 @@ def populate_kv_chunk_address_table_dflash(
 
 def _kda_local_segments(geometry, kind: str, sp_row: int, tp_col: int):
     """One chip's segments of one layer: ``(global segment, shard index within the layer's batch)``."""
+    heads = geometry.live_heads(sp_row)
     if kind == "kda_recurrent":
         return [
-            (
-                geometry.recurrent_segment(tp_col, geometry.local_head(sp_row, j), band),
-                geometry.recurrent_local_shard(0, j, band),
-            )
-            for j in range(geometry.stored_heads)
+            (geometry.recurrent_segment(tp_col, head, band), geometry.recurrent_local_shard(0, j, band))
+            for j, head in enumerate(heads)
             for band in range(geometry.bands)
         ]
     if kind == "kda_convolution":
         return [
             (
-                geometry.convolution_segment(branch, tp_col, geometry.local_head(sp_row, j), half),
-                geometry.convolution_stored_page(branch, j, half),
+                geometry.convolution_segment(branch, tp_col, head, page),
+                geometry.convolution_stored_page(branch, j, page),
             )
-            for branch in range(3)
-            for j in range(geometry.stored_heads)
-            for half in range(geometry.halves)
+            for branch, width in enumerate(geometry.branch_pages)
+            for j, head in enumerate(heads)
+            for page in range(width)
         ]
     raise ValueError(f"unknown KDA state kind {kind!r} (expected 'kda_recurrent' or 'kda_convolution')")
 

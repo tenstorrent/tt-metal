@@ -37,6 +37,7 @@
 namespace names = moe_head_named_args;
 // (score tiles a token column: router candidates / 32)
 constexpr uint32_t expert_tiles = get_named_compile_time_arg_val(names::kExpertTiles);
+constexpr bool logit_bias = get_named_compile_time_arg_val(names::kLogitBias);
 constexpr uint32_t logits_prefix_tiles = get_named_compile_time_arg_val(names::kLogitsPrefixTiles);
 // (the chips summing a logits partial each)
 constexpr uint32_t tp_size = get_named_compile_time_arg_val(names::kTpSize);
@@ -260,16 +261,23 @@ void process_row_block(const RouterComputeArgs& args) {
                     exp_tile_init();
                     exp_tile(0);
 #else
-                    sigmoid_tile_init();
-                    sigmoid_tile(0);
+                    if constexpr (!logit_bias) {
+                        sigmoid_tile_init();
+                        sigmoid_tile(0);
+                    }
 #endif
                     reconfig_data_format_srca(cb_arrivals, cb_bias);
                     copy_init(cb_bias);
                     copy_tile(cb_bias, tile, 2);
                     add_binary_tile_init();
                     add_binary_tile(0, 2, 1);
-                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile
-                    // two on, DEST 3)
+                    if constexpr (logit_bias) {
+                        // Select on logits plus bias, but weight the picks by the original sigmoid scores.
+                        sigmoid_tile_init();
+                        sigmoid_tile(0);
+                    }
+                    // -> the top-K's keys: the expert ids into the low mantissa bits (router_topk_key: the id tile two
+                    // on, DEST 3)
                     reconfig_data_format_srca(cb_bias, cb_expert_index);
                     copy_init(cb_expert_index);
                     copy_tile(cb_expert_index, tile, 3);

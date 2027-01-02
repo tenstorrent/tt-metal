@@ -19,7 +19,6 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS, TP_AXIS
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import mistral_large_4_hf_config
-from models.demos.deepseek_v3_d_p.tests.ml4_cases import ML4_STAGE_4X4
 from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     CHECKPOINT_DIR,
     MOCK,
@@ -28,6 +27,7 @@ from models.demos.deepseek_v3_d_p.tests.ml4_trace import (
     needs_trace,
     trace_reader,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.mistral_large_4 import ML4_STAGE_4X4
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 CONFIG = mistral_large_4_hf_config()

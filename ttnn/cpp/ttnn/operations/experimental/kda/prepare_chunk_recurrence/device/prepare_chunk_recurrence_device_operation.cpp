@@ -90,9 +90,6 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
         q_shape[0] == 1 && k_shape[0] == 1 && v_shape[0] == 1 && g_shape[0] == 1,
         "prepare_chunk_recurrence: q, k, v, and g must have leading dimension 1");
     TT_FATAL(
-        k_shape == q_shape && g_shape == q_shape, "prepare_chunk_recurrence: q, k, and g must have matching shapes");
-    TT_FATAL(v_shape[1] == q_shape[1], "prepare_chunk_recurrence: q, k, v, and g must have matching sequence lengths");
-    TT_FATAL(
         q_shape[1] > 0 && q_shape[1] % tt::constants::TILE_HEIGHT == 0,
         "prepare_chunk_recurrence: sequence length must be positive and divisible by 32");
     TT_FATAL(attrs.num_heads > 0, "prepare_chunk_recurrence: num_heads must be positive");
@@ -103,20 +100,46 @@ void PrepareChunkRecurrenceOperation::validate_on_program_cache_miss(
         attrs.key_dim > 0 && attrs.value_dim > 0 && attrs.key_dim % tt::constants::TILE_WIDTH == 0 &&
             attrs.value_dim % tt::constants::TILE_WIDTH == 0,
         "prepare_chunk_recurrence: K and V must be positive and tile aligned");
-    TT_FATAL(
-        q_shape[2] == attrs.num_heads * attrs.key_dim && v_shape[2] == attrs.num_heads * attrs.value_dim &&
-            q_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT,
-        "prepare_chunk_recurrence: flat input shapes must match operation attributes");
+    if (attrs.updates_per_token > 1) {
+        const uint64_t updates = attrs.updates_per_token;
+        TT_FATAL(
+            attrs.num_heads <= tt::constants::TILE_WIDTH && attrs.input_value_dim > 0 &&
+                attrs.input_value_dim <= attrs.key_dim && attrs.input_value_dim % tt::constants::TILE_WIDTH == 0,
+            "prepare_chunk_recurrence: multi-update requires at most one tile of heads and 0 < V <= K, tile aligned");
+        for (const auto* input : {&in.q, &in.k, &in.v, &in.g, &in.beta}) {
+            TT_FATAL(
+                input->padded_shape() == input->logical_shape() && input->tensor_spec().tile() == tt::tt_metal::Tile(),
+                "prepare_chunk_recurrence: multi-update inputs must use unpadded 32x32 tiles");
+        }
+        const auto matches = [&](const auto& shape, uint64_t width) {
+            return shape.rank() == 3 && shape[0] == 1 && shape[1] == q_shape[1] && shape[2] == width;
+        };
+        TT_FATAL(
+            matches(k_shape, updates * q_shape[2]) && matches(g_shape, tt::constants::TILE_WIDTH) &&
+                matches(beta_shape, updates * tt::constants::TILE_WIDTH) && attrs.beta_logits_column_offset == 0,
+            "prepare_chunk_recurrence: multi-update K width must be U * Q width, gate and beta need one tile "
+            "per head group of 32 and per update respectively, with matching tokens and zero beta offset");
+    } else {
+        TT_FATAL(
+            k_shape == q_shape && g_shape == q_shape,
+            "prepare_chunk_recurrence: q, k, and g must have matching shapes");
+        TT_FATAL(
+            v_shape[1] == q_shape[1], "prepare_chunk_recurrence: q, k, v, and g must have matching sequence lengths");
+        TT_FATAL(
+            q_shape[2] == attrs.num_heads * attrs.key_dim && v_shape[2] == attrs.num_heads * attrs.value_dim &&
+                q_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT,
+            "prepare_chunk_recurrence: flat input shapes must match operation attributes");
 
-    // Beta logits are num_heads columns, from a tile-aligned offset, of a token-major [1, num_chunks * 32, columns]
-    // tensor such as the fused input projection.
-    TT_FATAL(
-        beta_shape.rank() == 3 && beta_shape[0] == 1 &&
-            beta_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT &&
-            beta_shape[2] >= uint64_t{attrs.beta_logits_column_offset} + attrs.num_heads &&
-            attrs.beta_logits_column_offset % tt::constants::TILE_WIDTH == 0,
-        "prepare_chunk_recurrence: beta logits must be token-major [1, num_chunks * 32, columns] with a "
-        "tile-aligned column offset and num_heads columns after it");
+        // Beta logits are num_heads columns, from a tile-aligned offset, of a token-major [1, num_chunks * 32, columns]
+        // tensor such as the fused input projection.
+        TT_FATAL(
+            beta_shape.rank() == 3 && beta_shape[0] == 1 &&
+                beta_shape[1] == attrs.num_chunks * tt::constants::TILE_HEIGHT &&
+                beta_shape[2] >= uint64_t{attrs.beta_logits_column_offset} + attrs.num_heads &&
+                attrs.beta_logits_column_offset % tt::constants::TILE_WIDTH == 0,
+            "prepare_chunk_recurrence: beta logits must be token-major [1, num_chunks * 32, columns] with a "
+            "tile-aligned column offset and num_heads columns after it");
+    }
     constexpr uint32_t allowed_bf16_mask = 0x37;
     TT_FATAL(
         (attrs.output_bf16_mask & ~allowed_bf16_mask) == 0,
@@ -211,7 +234,9 @@ std::vector<Tensor> prepare_chunk_recurrence(
     const std::optional<Tensor>& actual_end,
     uint32_t sequence_parallel_axis,
     float gate_scale,
-    uint32_t beta_logits_column_offset) {
+    uint32_t beta_logits_column_offset,
+    uint32_t updates_per_token,
+    uint32_t heads_per_group) {
     TT_FATAL(std::isfinite(gate_scale), "prepare_chunk_recurrence: gate_scale must be finite");
     TT_FATAL(!actual_end || actual_start, "prepare_chunk_recurrence: actual_end requires actual_start");
     if (actual_start) {
@@ -232,9 +257,20 @@ std::vector<Tensor> prepare_chunk_recurrence(
     TT_FATAL(
         q_shape[2] % num_heads == 0 && v_shape[2] % num_heads == 0,
         "prepare_chunk_recurrence: flat widths must be divisible by num_heads");
-    const uint32_t num_chunks = q_shape[1] / tt::constants::TILE_HEIGHT;
+    const uint32_t updates = updates_per_token;
+    TT_FATAL(
+        updates > 0 && heads_per_group > 0 && num_heads % heads_per_group == 0 && (updates > 1 || heads_per_group == 1),
+        "prepare_chunk_recurrence: multi-update count must be positive and the head group must divide num_heads");
+    TT_FATAL(
+        updates == 1 || (v_shape[1] == q_shape[1] && (v_shape[2] / num_heads) % updates == 0),
+        "prepare_chunk_recurrence: V requires matching tokens and a whole width per head and update");
+    TT_FATAL(
+        q_shape[1] <= std::numeric_limits<uint32_t>::max() / updates,
+        "prepare_chunk_recurrence: expanded length overflows uint32");
+    const uint32_t num_chunks = q_shape[1] * updates / tt::constants::TILE_HEIGHT;
     const uint32_t key_dim = q_shape[2] / num_heads;
-    const uint32_t value_dim = v_shape[2] / num_heads;
+    const uint32_t input_value_dim = v_shape[2] / num_heads / updates;
+    const uint32_t value_dim = updates > 1 ? key_dim : input_value_dim;
     return ttnn::device_operation::launch<PrepareChunkRecurrenceOperation>(
         PrepareChunkRecurrenceParams{
             .sequence_parallel_axis = sequence_parallel_axis,
@@ -243,6 +279,9 @@ std::vector<Tensor> prepare_chunk_recurrence(
             .key_dim = key_dim,
             .value_dim = value_dim,
             .output_bf16_mask = output_bf16_mask,
+            .updates_per_token = updates,
+            .heads_per_group = heads_per_group,
+            .input_value_dim = input_value_dim,
             .gate_scale = gate_scale,
             .beta_logits_column_offset = beta_logits_column_offset,
             .output_mem_config = output_mem_config,

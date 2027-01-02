@@ -2,6 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """The KDA state migration contract: segment geometry, contract layouts, the engine-owned slabs.
 
+The square, single-update layout below is the Kimi reference. For rectangular state,
+each head has ``value_dim / 32`` bands of shape ``[head_dim, 32]``. The multi-update
+layout stores one Q and ``updates_per_token`` K/V branches per head. Their 64-channel
+pages can be grouped by head. The first SP rows own any remainder heads. Each slab
+reserves ``ceil(H_local / SP)`` lanes and only ``live_heads(row)`` enter the table.
+
 ``ttKDA`` reads and writes its state in the *native* form: ``recurrent`` ``[1, H_local, D, D]`` FP32
 TILE and ``convolution`` ``[1, SEG, (K-1)*64]`` BF16 ROW_MAJOR, channel-paged with 64-channel pages (the layer's
 ``KDAProgramConfig.convolution_page_channels`` set to ``KDA_CONVOLUTION_PAGE_CHANNELS``), both interleaved DRAM, heads
@@ -63,6 +69,7 @@ the layout ``qkv_causal_conv1d_silu`` reads and writes as an SP-sharded slab.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Mapping
 
 import torch
@@ -93,6 +100,9 @@ class KdaContractGeometry:
     sequence_parallel_size: int
     tensor_parallel_size: int
     sequence_parallel_axis: int
+    value_dim: int | None = None
+    updates_per_token: int = 1
+    head_major_history: bool = False
 
     def __post_init__(self) -> None:
         if self.num_heads <= 0 or self.head_dim <= 0 or self.conv_history <= 0:
@@ -103,13 +113,21 @@ class KdaContractGeometry:
             raise ValueError(f"sequence_parallel_axis must be mesh axis 0 or 1, got {self.sequence_parallel_axis}")
         if self.num_heads % self.tensor_parallel_size != 0:
             raise ValueError(f"{self.num_heads} heads cannot be divided over TP{self.tensor_parallel_size}")
-        if self.local_heads % self.sequence_parallel_size != 0:
+        if self.value_dim is None:
+            object.__setattr__(self, "value_dim", self.head_dim)
+        if self.updates_per_token < 1 or self.value_dim <= 0:
+            raise ValueError("KDA value dimension and updates per token must be positive")
+        if self.value_dim > self.head_dim:
+            raise ValueError("The KDA relay requires value_dim <= head_dim")
+        if self.updates_per_token == 1 and self.local_heads % self.sequence_parallel_size != 0:
             raise ValueError(
                 f"{self.local_heads} heads per TP column cannot be sharded over SP{self.sequence_parallel_size}"
             )
         # Whole convolution pages per head; this also gives whole recurrent bands.
         if self.head_dim % KDA_CONVOLUTION_PAGE_CHANNELS != 0:
             raise ValueError(f"head_dim {self.head_dim} must be a multiple of {KDA_CONVOLUTION_PAGE_CHANNELS}")
+        if self.value_dim % KDA_CONVOLUTION_PAGE_CHANNELS:
+            raise ValueError(f"value_dim {self.value_dim} must be a multiple of {KDA_CONVOLUTION_PAGE_CHANNELS}")
 
     @classmethod
     def from_kda_config(
@@ -141,11 +159,11 @@ class KdaContractGeometry:
 
     @property
     def recurrent_shape(self) -> tuple[int, int, int, int]:
-        return (1, self.local_heads, self.head_dim, self.head_dim)
+        return (1, self.local_heads, self.head_dim, self.value_dim)
 
     @property
     def convolution_width(self) -> int:
-        return 3 * self.local_heads * self.head_dim
+        return self.local_heads * sum(self.branch_pages) * KDA_CONVOLUTION_PAGE_CHANNELS
 
     @property
     def convolution_shape(self) -> tuple[int, int, int]:
@@ -158,11 +176,20 @@ class KdaContractGeometry:
     # --- segments ---
     @property
     def bands(self) -> int:
-        return self.head_dim // KDA_RECURRENT_BAND_WIDTH
+        return self.value_dim // KDA_RECURRENT_BAND_WIDTH
 
     @property
     def halves(self) -> int:
         return self.head_dim // KDA_CONVOLUTION_PAGE_CHANNELS
+
+    @cached_property
+    def branch_pages(self) -> tuple[int, int, int]:
+        """Convolution pages of one head in Q, K and V order, including all updates."""
+        return (
+            self.halves,
+            self.updates_per_token * self.halves,
+            self.updates_per_token * (self.value_dim // KDA_CONVOLUTION_PAGE_CHANNELS),
+        )
 
     @property
     def recurrent_segment_bytes(self) -> int:
@@ -179,7 +206,7 @@ class KdaContractGeometry:
 
     @property
     def convolution_segments_per_layer(self) -> int:
-        return 3 * self.num_heads * self.halves
+        return self.num_heads * sum(self.branch_pages)
 
     @property
     def recurrent_shards_per_layer(self) -> int:
@@ -188,7 +215,7 @@ class KdaContractGeometry:
 
     @property
     def convolution_shards_per_layer(self) -> int:
-        return 3 * self.stored_heads * self.halves
+        return self.stored_heads * sum(self.branch_pages)
 
     @property
     def convolution_slab_row_width(self) -> int:
@@ -199,23 +226,38 @@ class KdaContractGeometry:
     @property
     def stored_heads(self) -> int:
         """``H_store``: heads one device stores per layer, its SP row's share of the TP column's ``H_local``."""
-        return self.local_heads // self.sequence_parallel_size
+        return -(-self.local_heads // self.sequence_parallel_size)
 
     @property
     def stored_recurrent_shape(self) -> tuple[int, int, int, int]:
         """One layer of one device's recurrent store."""
-        return (1, self.stored_heads, self.head_dim, self.head_dim)
+        return (1, self.stored_heads, self.head_dim, self.value_dim)
 
     @property
     def stored_convolution_shape(self) -> tuple[int, int, int]:
         """One layer of one device's convolution store: one segment per row."""
         return (1, self.convolution_shards_per_layer, self.convolution_slab_row_width)
 
-    def local_head(self, sp_row: int, j: int) -> int:
-        """The TP column's local head that SP row ``sp_row`` stores at ``j``."""
+    def live_heads(self, sp_row: int) -> range:
+        """Distribute the remainder over the first rows. Padding lanes are never exported."""
         self._check(sp_row, self.sequence_parallel_size, "sp_row")
-        self._check(j, self.stored_heads, "j")
-        return sp_row * self.stored_heads + j
+        per_row, extra = divmod(self.local_heads, self.sequence_parallel_size)
+        first = sp_row * per_row + min(sp_row, extra)
+        return range(first, first + per_row + (sp_row < extra))
+
+    def local_head(self, sp_row: int, j: int) -> int:
+        heads = self.live_heads(sp_row)
+        self._check(j, len(heads), "j")
+        return heads[j]
+
+    def head_owner(self, head: int) -> tuple[int, int, int]:
+        self._check(head, self.num_heads, "head")
+        tp_col, local = divmod(head, self.local_heads)
+        for sp_row in range(self.sequence_parallel_size):
+            heads = self.live_heads(sp_row)
+            if local in heads:
+                return sp_row, tp_col, local - heads.start
+        raise AssertionError("missing KDA head")
 
     # --- segment maps ---
     def recurrent_segment(self, tp_col: int, h_local: int, band: int) -> int:
@@ -230,19 +272,30 @@ class KdaContractGeometry:
         tp_col, h_local = divmod(head, self.local_heads)
         return tp_col, h_local, band
 
-    def convolution_segment(self, branch: int, tp_col: int, h_local: int, half: int) -> int:
+    def _history_page(self, branch: int, head: int, page: int, heads: int) -> int:
         self._check(branch, 3, "branch")
+        self._check(page, self.branch_pages[branch], "half")
+        offset = sum(self.branch_pages[:branch])
+        if self.head_major_history:
+            return head * sum(self.branch_pages) + offset + page
+        return offset * heads + head * self.branch_pages[branch] + page
+
+    def convolution_segment(self, branch: int, tp_col: int, h_local: int, half: int) -> int:
         self._check(tp_col, self.tensor_parallel_size, "tp_col")
         self._check(h_local, self.local_heads, "h_local")
-        self._check(half, self.halves, "half")
-        return (branch * self.num_heads + tp_col * self.local_heads + h_local) * self.halves + half
+        return self._history_page(branch, tp_col * self.local_heads + h_local, half, self.num_heads)
 
     def decompose_convolution(self, segment: int) -> tuple[int, int, int, int]:
         self._check(segment, self.convolution_segments_per_layer, "segment")
-        head, half = divmod(segment, self.halves)
-        branch, global_head = divmod(head, self.num_heads)
-        tp_col, h_local = divmod(global_head, self.local_heads)
-        return branch, tp_col, h_local, half
+        head, offset = divmod(segment, sum(self.branch_pages)) if self.head_major_history else (0, segment)
+        for branch, pages in enumerate(self.branch_pages):
+            width = pages if self.head_major_history else pages * self.num_heads
+            if offset < width:
+                index, page = divmod(offset, pages)
+                tp_col, h_local = divmod(head + index, self.local_heads)
+                return branch, tp_col, h_local, page
+            offset -= width
+        raise AssertionError("missing KDA history page")
 
     def recurrent_local_shard(self, batch: int, j: int, band: int) -> int:
         """Shard index of stored head ``j``'s ``band`` in slab batch ``batch``."""
@@ -252,10 +305,15 @@ class KdaContractGeometry:
 
     def convolution_stored_page(self, branch: int, j: int, half: int) -> int:
         """The row of one stored convolution layer holding (branch, stored head ``j``, half)."""
-        self._check(branch, 3, "branch")
         self._check(j, self.stored_heads, "j")
-        self._check(half, self.halves, "half")
-        return (branch * self.stored_heads + j) * self.halves + half
+        self._check(branch, 3, "branch")
+        self._check(half, self.branch_pages[branch], "half")
+        # The convolution writes [branch, update, stored head, page]. The
+        # wire segment can still be head-major, independent of slab order.
+        width = self.halves if branch != 2 else self.value_dim // KDA_CONVOLUTION_PAGE_CHANNELS
+        update, page = divmod(half, width)
+        base = sum(self.branch_pages[:branch]) + update * width
+        return base * self.stored_heads + j * width + page
 
     def convolution_local_shard(self, batch: int, branch: int, j: int, half: int) -> int:
         return batch * self.convolution_shards_per_layer + self.convolution_stored_page(branch, j, half)
@@ -442,8 +500,8 @@ def convolution_segment_to_torch(raw: bytes, geometry: KdaContractGeometry) -> t
 
 
 def assemble_recurrent(segments: Mapping[int, torch.Tensor], geometry: KdaContractGeometry) -> torch.Tensor:
-    """Global segments -> ``[num_heads, D, D]`` in the layer's ``[k, v]`` orientation."""
-    out = torch.zeros(geometry.num_heads, geometry.head_dim, geometry.head_dim, dtype=torch.float32)
+    """Global segments -> ``[num_heads, K, V]`` in the layer's ``[k, v]`` orientation."""
+    out = torch.zeros(geometry.num_heads, geometry.head_dim, geometry.value_dim, dtype=torch.float32)
     for segment, band_values in segments.items():
         tp_col, h_local, band = geometry.decompose_recurrent(segment)
         head = tp_col * geometry.local_heads + h_local
@@ -453,11 +511,14 @@ def assemble_recurrent(segments: Mapping[int, torch.Tensor], geometry: KdaContra
 
 
 def assemble_convolution(segments: Mapping[int, torch.Tensor], geometry: KdaContractGeometry) -> torch.Tensor:
-    """Global segments -> ``[K-1, 3 * num_heads * D]`` in the golden's ``[all q | all k | all v]`` order."""
-    out = torch.zeros(geometry.conv_history, 3 * geometry.num_heads * geometry.head_dim, dtype=torch.bfloat16)
+    """Reconstruct the checkpoint's Q/K/V history, in branch then head order."""
+    pages = geometry.branch_pages
+    out = torch.zeros(
+        geometry.conv_history, geometry.num_heads * sum(pages) * KDA_CONVOLUTION_PAGE_CHANNELS, dtype=torch.bfloat16
+    )
     for segment, rectangle in segments.items():
         branch, tp_col, h_local, half = geometry.decompose_convolution(segment)
         head = tp_col * geometry.local_heads + h_local
-        start = (branch * geometry.num_heads + head) * geometry.head_dim + half * KDA_CONVOLUTION_PAGE_CHANNELS
+        start = (sum(pages[:branch]) * geometry.num_heads + head * pages[branch] + half) * KDA_CONVOLUTION_PAGE_CHANNELS
         out[:, start : start + KDA_CONVOLUTION_PAGE_CHANNELS] = rectangle
     return out

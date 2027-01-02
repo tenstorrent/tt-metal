@@ -68,7 +68,9 @@ struct FlatRoutedExpertPlan {
     // weight slots the gate/up cores' weights are packed in: one a DRAM bank (slot r in bank r), the gate/up cores of a
     // slot reading its region
     uint32_t gate_up_weight_slots = 8;
-    // whole gate / up tile pairs a gate/up core (0 with 16-column units: units_per_core)
+    // two matrices an expert (up and down, no gate): the gate/up cores hold up tiles only
+    bool nongated = false;
+    // whole gate / up tile pairs a gate/up core, up tiles for a nongated plan (0 with 16-column units: units_per_core)
     uint32_t gate_up_pairs_per_core = 1;
     uint32_t row_tiles_per_sub_block = 1;  // row tiles (32 rows) a gate/up sub-block
     uint32_t x_ring_blocks = 24;           // the gate/up cores' x ring: K-blocks of row_tiles_per_sub_block row tiles

@@ -18,8 +18,8 @@ test_moe_block_determinism: `calls` eager calls, then `calls` replays of a captu
     order.
 test_moe_block_perf: traced replays on the real-time program profiler, each op's device time (its slowest chip,
     the median over op_checks.PERF_RUNS (5) replays) no slower than its baseline + margin; baselines in BLOCK_US by
-    case (a case without them runs and logs its numbers with a reminder to add them). A case in BAND_MARGINS (Mistral
-    Large 4) is gated two-sided instead: each op within baseline ± its margin.
+    case (a case without them runs and logs its numbers with a reminder to add them). Cases in BAND_MARGINS get a
+    two-sided gate for each op.
 
 4x4 cases run on half a Galaxy: TT_MESH_GRAPH_DESC_PATH (the sub-torus descriptor) and TT_VISIBLE_DEVICES set as for
 test_k3_moe_block's 4x4 runs. Kimi-K3 Weka cases need $KIMI_K3_CKPT and the golden trace ($KIMI_K3_GOLDEN_TRACE or the
@@ -28,6 +28,7 @@ default) - they skip without them, and fail in CI."""
 import os
 import re
 import time
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 from typing import Optional
 
@@ -38,10 +39,20 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import assert_perf_gate
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure
+from models.demos.deepseek_v3_d_p.tests.measure.gate import band_failure, median_ceiling
+from models.demos.deepseek_v3_d_p.tests.measure.trace import measure_replays
 from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MESHES, MODELS
+from models.demos.deepseek_v3_d_p.tests.moe_block.checkpoint import (
+    Recording,
+    check_placement,
+    owner_loads,
+    owner_rows,
+    routing_counts,
+)
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import mistral_5_flash as flash
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
-from tt_py_test_utils_common.measure.accuracy import measure_accuracy
+from tt_py_test_utils_common.measure.accuracy import assert_accurate, measure_accuracy
 from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
@@ -55,6 +66,7 @@ from tt_py_test_utils_common.moe_block_op_checks import (
     traced_block_device_times,
     traced_op_device_times,
 )
+from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program, require_realtime_profiler
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -66,8 +78,8 @@ class BlockCase:
     model: str
     mesh: str = "8x4"
     chunk: int = 5120
-    weights: str = "random"  # "random" | "weka" (Kimi-K3: the layer's real weights, the golden trace's activations)
-    layer: int = 1  # (weka: the model layer)
+    weights: str = "random"  # random | weka (Kimi-K3) | checkpoint (Flash)
+    layer: int = 1  # model layer for real weights
     pcc: Optional[float] = None  # (None: the model's floor; weka: K3_GOLDEN_PCC)
     perf_margin: float = 0.05  # (over the baselines in BLOCK_US)
     calls: int = 10
@@ -78,10 +90,16 @@ class BlockCase:
     # a packed forward through the model adapter: each chunk's (slot, actual_start, actual_end), the forward's metadata
     # words read on device (common/prefill/prefill_chunk.py; each SP row holds every chunk's rows back to back)
     chunks: Optional[tuple] = None
+    offset: int = 0
+    trace_us: Optional[float] = None
+    op_us: Optional[dict[str, float]] = None
+    verify_table: bool = False  # exact dispatch table on a single unrotated row block
 
     @property
     def id(self) -> str:
-        w = "" if self.weights == "random" else f"-weka-L{self.layer}"
+        w = "" if self.weights == "random" else f"-{self.weights}-L{self.layer}"
+        if self.offset:
+            w += f"@{self.offset}"
         p = f"-{self.packing}" if self.packing else ""
         pad = f"-real{self.pad[1] - self.pad[0]}@{self.pad[0]}" if self.pad else ""
         if self.chunks:
@@ -115,6 +133,25 @@ M3_PRODUCTION = [
     BlockCase("minimax_m3", "2x4", 2048, packing="c2048"),
 ]
 
+# The stage presets have a trace baseline for a complete input. Keep partial and mixed
+# inputs in accuracy tests without treating them as independent timing baselines.
+TRACED_STAGE_CASES = [
+    # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
+    # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk a forward (its manifest's chunk; it has no
+    # packed forward), full and a partial chunk resumed mid-slab
+    BlockCase("mistral_large_4_stage", "4x4", 2560, verify_table=True),
+    BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
+    # Flash uses two different activations for its router and its shared expert.
+    BlockCase("mistral_5_flash", "4x4", 2560, verify_table=True),
+    BlockCase("mistral_5_flash", "4x4", 2560, pad=(1600, 1600 + 1025)),
+    BlockCase(
+        "mistral_5_flash",
+        "4x4",
+        10240,
+        chunks=((0, 0, 2560), (0, 2560, 4160), (1, 640, 1280), (15, 2528, 2560)),
+    ),
+]
+
 CASES = [
     BlockCase("glm53", "8x4", 5120),
     BlockCase("glm53", "8x4", 10240),
@@ -136,7 +173,7 @@ CASES = [
     BlockCase("glm53", "8x4", 5120, chunks=((0, 0, 2560), (1, 300, 2000))),
     # the 4x4 tray-half stage (#61481): SP on the axis-0 line, TP on the axis-1 ring
     # (Kimi-K3 runs its 4x4 stage on the carve below)
-    BlockCase("glm53", "4x4", 2560),
+    BlockCase("glm53", "4x4", 2560, verify_table=True),
     BlockCase("glm53", "4x4", 5120),
     BlockCase("glm53", "4x4", 5120, pad=(1000, 3100)),
     BlockCase("glm53", "4x4", 5120, chunks=((0, 0, 2560), (1, 700, 1900))),
@@ -161,11 +198,7 @@ CASES = [
     BlockCase("kimi_k3", "xy4", 10240, chunks=((0, 0, 2560), (1, 2560, 4160), (2, 0, 640), (3, 6400, 7680))),
     BlockCase("kimi_k3", "xy4", 10240),
     BlockCase("kimi_k3_1", "xy4", 2560),
-    # Mistral Large 4 on its 4x4 tray-half stage (SP on the axis-0 line, TP on the axis-1 ring; 8 routed experts a
-    # chip): the softmax router and I 6144 at H 6144 - one 2,560-token chunk a forward (its manifest's chunk; it has no
-    # packed forward), full and a partial chunk resumed mid-slab
-    BlockCase("mistral_large_4_stage", "4x4", 2560),
-    BlockCase("mistral_large_4_stage", "4x4", 2560, pad=(2560, 2560 + 1600)),
+    *TRACED_STAGE_CASES,
     # Whole-Galaxy block benchmarks (independent of the stage layout).
     # 320 rows per SP rank use ten matrix tile rows and twelve TP routing slots.
     BlockCase("mistral_large_4", "8x4", 2560),
@@ -187,12 +220,18 @@ def _params(cases):
     out = []
     for c in cases:
         shape, make_params, topology = MESHES[c.mesh]
+        marks = [pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology)]
+        if c.weights == "checkpoint":
+            case = get_case(c.model)
+            marks.append(case.moe_requires(c))
         out.append(
             pytest.param(
                 c,
                 shape,
-                make_params(**MODELS[c.model].mesh_params()),
-                marks=pytest.mark.requires_mesh_topology(mesh_shape=shape, topology=topology),
+                make_params(
+                    **MODELS[c.model].mesh_params(trace_region=(128 if c.weights == "checkpoint" else 64) << 20)
+                ),
+                marks=marks,
                 id=c.id,
             )
         )
@@ -235,19 +274,29 @@ class _Run:
     pad_words: Optional[tuple] = None  # (... and the block's actual_start / actual_end device words: traceable)
     meta: Optional[object] = None  # (a packed forward: its metadata words, one uint32 device tensor)
     F: int = 1
+    shared_tt: Optional[object] = None
+    recording: Optional[Recording] = None
+
+    def prefix_inputs(self, rows):
+        def prefix(x):
+            return ttnn.slice(x, (0, 0, 0, 0), (1, 1, rows, x.shape[-1]))
+
+        return prefix(self.x_tt), prefix(self.shared_tt) if self.shared_tt is not None else None
 
     def __call__(self, eager: bool = False):
         """One call through the model adapter (TtMoEBlockFfn) on the case's input, its padding as the model passes it:
         main's one-chunk contract - eager, actual_isl / actual_start (host-written words); else the metadata tuple of
         device scalars (traceable) - or a packed forward's metadata words."""
         if self.meta is not None:
-            return self.ffn(self.x_tt, forward_metadata=self.meta, forward_chunks=self.F)
+            return self.ffn(self.x_tt, shared_input=self.shared_tt, forward_metadata=self.meta, forward_chunks=self.F)
         if self.pad is None:
-            return self.ffn(self.x_tt)
+            return self.ffn(self.x_tt, shared_input=self.shared_tt)
         start, end = self.pad
         if eager:
-            return self.ffn(self.x_tt, actual_isl=end - start, actual_start=start)
-        return self.ffn(self.x_tt, actual_isl=end - start, metadata=(None, *self.pad_words))
+            return self.ffn(self.x_tt, shared_input=self.shared_tt, actual_isl=end - start, actual_start=start)
+        return self.ffn(
+            self.x_tt, shared_input=self.shared_tt, actual_isl=end - start, metadata=(None, *self.pad_words)
+        )
 
 
 def _real_rows(case: BlockCase, R: int) -> torch.Tensor:
@@ -291,6 +340,7 @@ def _setup(
     combine_snap: Optional[float] = None,
     landing: Optional[str] = TEST_LANDING,
     sd: Optional[dict] = None,
+    request=None,
 ) -> _Run:
     """The block for the case (weights loaded on its first call) and its input on the device. combine_snap: the
     combine's snap q (None: production's, 2^-14); landing: the combine's landing (None: the planner's); sd: the model's
@@ -298,12 +348,30 @@ def _setup(
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
     from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
-
     m = MODELS[case.model]
+    opts = MoEBlockFfnOptions(combine_snap=combine_snap, combine_landing=landing)
     R, C = tuple(mesh_device.shape)
     H = m.cfg.EMB_SIZE
-    if case.weights == "weka":
+    recording = None
+    if case.weights == "checkpoint":
+        ffn, recording = get_case(case.model).moe_recording(mesh_device, case, request)
+        request.addfinalizer(lambda: _release_blocks(mesh_device))
+        assert recording.x.shape == recording.shared_input.shape == recording.output.shape
+        assert recording.x.shape[1] == H
+        if case.chunks:
+            from models.demos.common.prefill.chunk_layout import pack_forward_tokens
+
+            n = case.chunk // len(case.chunks)
+            lanes = [range(i * n, (i + 1) * n) for i in range(len(case.chunks))]
+            idx = torch.tensor(pack_forward_tokens(lanes, [start for _, start, _ in case.chunks], R))
+        else:
+            length = case.pad[1] if case.pad else case.chunk
+            assert len(recording.x) == length and case.chunk % length == 0
+            idx = torch.arange(case.chunk) % length
+        assert idx.max() < len(recording.x)
+        x, shared = (t[idx].bfloat16() for t in (recording.x, recording.shared_input))
+        want, pcc = recording.output[idx].float(), m.pcc
+    elif case.weights == "weka":
         assert m.weka, f"{m.name}: no Weka weights / goldens in these tests"
         from models.demos.deepseek_v3_d_p.tests.kimi_k3.golden import TRACE_100K, resolve_checkpoint, resolve_trace
 
@@ -327,23 +395,30 @@ def _setup(
         ffn = TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer, state_dict=sd, options=opts)
         ffn._test_sd = sd
         pcc = case.pcc if case.pcc is not None else m.pcc
-    x_tt = ttnn.from_torch(
-        x.reshape(1, 1, case.chunk, H),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
-    )
+
+    def upload(rows):
+        return ttnn.from_torch(
+            rows.reshape(1, 1, case.chunk, H),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
+        )
+
     ffn._test_x = x
-    run = _Run(ffn, x_tt, want, pcc)
+    run = _Run(ffn, upload(x), want, pcc, recording=recording)
+    if recording is not None:
+        run.shared_tt = upload(shared)
+    elif m.shared_input is not None:
+        run.shared_tt = upload(m.shared_input(x))
     if case.pad is not None:
-        assert case.weights == "random", "padded cases: random weights only"
+        assert case.weights != "weka", "padded cases require a span-aware recording or random inputs"
         block = ffn._block(case.chunk)
         run.pad = case.pad
         run.pad_words = block.chunk_scalars(*case.pad)  # (written now, before any trace: replays read them)
     if case.chunks:
-        assert case.weights == "random" and case.pad is None, "packed cases: random weights, no one-chunk span"
+        assert case.weights != "weka" and case.pad is None, "packed cases: no one-chunk span"
         run.F = len(case.chunks)
         block = ffn._block(case.chunk, run.F)
         run.meta = block._meta_tensor(forward_words(list(case.chunks), run.F))  # (before any trace)
@@ -358,12 +433,18 @@ def _to_host(y_tt, mesh_device, chunk, H, case: Optional[BlockCase] = None):
 
 
 # ---------------------------------------------------------------------------------------------------------- the tests
-@PARAMS
+ACCURACY_CASES = [
+    *CASES,
+    BlockCase(flash.NAME, "4x4", 2560, weights="checkpoint", layer=5, pad=(0, 8), verify_table=True),
+]
+
+
+@_parametrize(ACCURACY_CASES)
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
-def test_moe_block_accuracy(case, mesh_device, device_params):
+def test_moe_block_accuracy(case, mesh_device, device_params, request):
     m = MODELS[case.model]
-    run = _setup(case, mesh_device)
+    run = _setup(case, mesh_device, request=request)
     H = m.cfg.EMB_SIZE
     y = _to_host(run(eager=True), mesh_device, case.chunk, H, case)
     # (a padded chunk: its real rows against the reference; the padding rows carry the shared expert's output only and
@@ -384,6 +465,28 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
         f"{int(real.sum())} real rows (PCC floor {run.pcc}, NRMSE bar {m.nrmse})"
     )
     assert result.ok, "\n".join(result.failures)
+    if case.verify_table:
+        ids, bits = check_placement(
+            run.ffn._block(case.chunk).last_head, run.ffn.dims, case.chunk, live=int(real.sum())
+        )
+        if run.recording is not None:
+            selected = run.recording.router.gather(1, ids)
+            assert (selected > 0).all()
+            atol, rtol = run.recording.route_tolerance
+            torch.testing.assert_close(
+                bits.to(torch.int16).view(torch.bfloat16).float(), selected, atol=atol, rtol=rtol
+            )
+    if run.recording and run.recording.components:
+        # The sum can mask a broken branch. Zero each input in turn, against its own reference.
+        zero = ttnn.zeros_like(run.x_tt)
+        for name, probe, expected in zip(
+            ("shared", "routed vs stored weights"),
+            (replace(run, x_tt=zero), replace(run, shared_tt=zero)),
+            run.recording.components,
+            strict=True,
+        ):
+            actual = _to_host(probe(eager=True), mesh_device, case.chunk, H, case)[real]
+            assert_accurate(expected.float(), actual.float(), name=name, pcc_threshold=run.pcc, nrmse_threshold=m.nrmse)
 
 
 # ------------------------------------------------------------------------------------------------------ skewed routing
@@ -451,12 +554,20 @@ def _skewed_x(
         # Cancel small random bias jitter in sigmoid space so every active chip's hot experts stay balanced.
         desired = torch.sigmoid(target)
         target = torch.logit((desired - bias.float()).clamp(1e-4, 1.0 - 1e-4))
-    # E << H (128..896 << 4096..7168): solve the small E x E Gram system for the minimum-norm preimage u = W^T (W W^T)^-1 t.
+    elif bias is not None and score_func == "sigmoid_logit_bias":
+        target = target - bias.float()
+    # E << H (128..1024 << 4096..7168): solve the small E x E Gram system for the minimum-norm preimage u = W^T (W W^T)^-1 t.
     u = W.T @ torch.linalg.solve(W @ W.T, target)
     return (base_x_f32 + u.unsqueeze(0)).to(torch.bfloat16)
 
 
-def _copy_x(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
+def _copy_x(x: torch.Tensor, run: _Run, mesh_device, case: BlockCase, H: int):
+    _copy_rows(x, run.x_tt, mesh_device, case, H)
+    if run.shared_tt is not None:
+        _copy_rows(MODELS[case.model].shared_input(x), run.shared_tt, mesh_device, case, H)
+
+
+def _copy_rows(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
     R, C = tuple(mesh_device.shape)
     x_host = ttnn.from_torch(
         x.reshape(1, 1, case.chunk, H),
@@ -465,17 +576,6 @@ def _copy_x(x: torch.Tensor, x_tt, mesh_device, case: BlockCase, H: int):
         mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=(R, C), dims=_mesh_dims(case)),
     )
     ttnn.copy_host_to_device_tensor(x_host, x_tt)
-
-
-def _routing_counts(head, num_experts: int, chips: int) -> torch.Tensor:
-    """Per-(chip, local_expert) planned real-token counts from moe_head.counts."""
-    epc = num_experts // chips
-    return torch.stack(
-        [
-            ttnn.to_torch(d).reshape(-1)[i * epc : (i + 1) * epc].to(torch.int64)
-            for i, d in enumerate(ttnn.get_device_tensors(head.counts))
-        ]
-    )
 
 
 def _check_skew_counts(preset: str, counts: torch.Tensor, label: str):
@@ -562,7 +662,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
         t_gen = time.perf_counter() - t_g0
 
         t_e0 = time.perf_counter()
-        _copy_x(x_skew, run.x_tt, mesh_device, case, H)
+        _copy_x(x_skew, run, mesh_device, case, H)
         y_tt = run()
         y_host = _to_host(y_tt, mesh_device, case.chunk, H, case)
         det[preset].add({"y": y_tt})
@@ -573,7 +673,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
         assert (
             cache_entries == base_cache_entries
         ), f"{case.id} {preset}: program cache grew from {base_cache_entries} to {cache_entries} (recompiled!)"
-        counts = _routing_counts(head_block.last_head, E, chips)
+        counts = routing_counts(head_block.last_head, E, chips)
         _check_skew_counts(preset, counts, f"{case.id} {preset}")
         t_eag = time.perf_counter() - t_e0
 
@@ -596,33 +696,20 @@ def test_moe_block_skew(case, mesh_device, device_params):
 
     # Phase 2: capture one trace (with MeshBarrier for clean device timings) and replay all routings in place.
     t_tc0 = time.perf_counter()
-    _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
-    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
-    tid = None
-    y_tr = None
-    try:
-        if barrier is not None:
-            barrier()
-        ttnn.synchronize_device(mesh_device)
-        pre_capture_cache = mesh_device.num_program_cache_entries()
-        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        if barrier is not None:
-            barrier()
-        y_tr = run()
-        ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+    _copy_x(x_by_routing["uniform"], run, mesh_device, case, H)
+    with _capture_block(run, mesh_device) as (tid, y_tr, pre_capture_cache):
         trace_cache_entries = mesh_device.num_program_cache_entries()
         assert (
             trace_cache_entries == pre_capture_cache
         ), f"{case.id}: trace capture grew program cache from {pre_capture_cache} to {trace_cache_entries}"
-        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
         t_trace_cap = time.perf_counter() - t_tc0
 
         measured_e2e = {}
         for preset in SKEW_ALL_ROUTINGS:
             t_pf0 = time.perf_counter()
             if preset != "uniform":
-                _copy_x(x_by_routing[preset], run.x_tt, mesh_device, case, H)
-                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # warm replay on new x
+                _copy_x(x_by_routing[preset], run, mesh_device, case, H)
+            _warm_trace(mesh_device, tid)
             e2e_ns, t_ops, min_freq = traced_block_device_times(mesh_device, tid, PERF_RUNS)
             for rep in range(SKEW_DET_REPLAYS):
                 ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
@@ -642,20 +729,14 @@ def test_moe_block_skew(case, mesh_device, device_params):
 
         # Reroute recovery: uniform again on the same captured trace must be bit-identical to initial uniform.
         t_rr0 = time.perf_counter()
-        _copy_x(x_by_routing["uniform"], run.x_tt, mesh_device, case, H)
+        _copy_x(x_by_routing["uniform"], run, mesh_device, case, H)
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
         det["uniform"].add({"y": y_tr})
         assert not det[
             "uniform"
         ].differ, f"{case.id}: uniform replay after skewed routings differs from initial uniform output"
         t_reroute = time.perf_counter() - t_rr0
-    finally:
-        if tid is not None:
-            ttnn.release_trace(mesh_device, tid)
-        if y_tr is not None:
-            ttnn.deallocate(y_tr)
-        if barrier is not None:
-            barrier.close()
+    ttnn.deallocate(y_tr)
 
     t_all = time.perf_counter() - t_total
     logger.info(
@@ -740,6 +821,10 @@ BLOCK_US = {
     # 2026-12-11 (see BAND_MARGINS). Host-bound: routed_experts_combine read 1287.4 us on another Galaxy (2026-12-07)
     # and GLM-5.3's combine +8.4% between the same two hosts, with no MoE block change)
     "mistral_large_4_stage-4x4-2560": (248.7, 94.9, 1400.4, 41.2),
+    # Flash head and dispatch: median of 14 five-replay runs, seven per line × ring half, 2026-12-26. Combine (auto
+    # down K split) and tail: mean of one five-replay run per half on one Galaxy, 2026-12-31 (968.4 / 957.6
+    # and 72.3 / 75.8 us).
+    "mistral_5_flash-4x4-2560": (234.1, 64.0, 963.0, 74.0),
     "kimi_k3_1-xy4-2560": (274.7, 64.3, 2135.0, 68.8),
     "kimi_k3_1-xy4-5120-packed-2560@0-2560@2560": (490.2, 113.4, 2175.1, 122.6),
     "kimi_k3_1-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (992.4, 220.4, 2550.0, 184.7),
@@ -766,9 +851,10 @@ BAND_MARGINS = {
     # On the original 130 W Galaxy, 14 runs across both tray halves gave head 288.8-292.7,
     # combine 1383.8-1417.1 and tail 54.8-61.4 us. Host differences can exceed these bands.
     "mistral_large_4_stage-4x4-2560": (0.05, 0.05, 0.05, 0.10),
+    "mistral_5_flash-4x4-2560": (0.05, 0.10, 0.05, 0.10),
 }
-# test_moe_block_perf's cases: a Mistral Large 4 case without baselines would only log its numbers, so it does not run.
-PERF_CASES = [c for c in CASES if c.model != "mistral_large_4_stage" or c.id in BLOCK_US]
+# Keep the synthetic bands and the recorded call ceilings independent.
+PERF_CASES = [c for c in CASES if c not in TRACED_STAGE_CASES or c.id in BLOCK_US]
 
 
 def _spread(t):
@@ -780,52 +866,79 @@ def _spread(t):
     ) + (f" | other {len(t['other'])} programs {sum(t['other']) / 1e3:.0f} us" if t.get("other") else "")
 
 
-def _traced_times(run: _Run, mesh_device, out=None) -> dict:
-    """{op: [ns]} of PERF_RUNS replays of one captured call, each op's slowest chip. A barrier ahead of the block in
-    the trace (op_checks.MeshBarrier): every chip starts the head together - with it the head is 202 (199-204) us, with
-    or without a long device lead ahead. MOE_PERF_BARRIER=0 measures without it. out: a list the captured call's output
-    is appended to (read after the replays)."""
-    barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
-
-    def sync():
+@contextmanager
+def _capture_block(run, mesh_device):
+    """Capture one call after an optional mesh barrier. The caller owns the output."""
+    with ExitStack() as cleanup:
+        barrier = MeshBarrier(mesh_device) if os.environ.get("MOE_PERF_BARRIER", "1") == "1" else None
         if barrier is not None:
+            cleanup.callback(barrier.close)
             barrier()
+        ttnn.synchronize_device(mesh_device)
+        programs = mesh_device.num_program_cache_entries()
+        tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+        cleanup.callback(ttnn.release_trace, mesh_device, tid)
+        try:
+            if barrier is not None:
+                barrier()
+            y = run()
+        finally:
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+        yield tid, y, programs
 
-    sync()
-    ttnn.synchronize_device(mesh_device)
-    tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-    sync()
-    y = run()
-    ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-    ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)  # (a warm replay)
-    t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
-    ttnn.release_trace(mesh_device, tid)
-    if barrier is not None:
-        barrier.close()
+
+def _warm_trace(mesh, tid):
+    # Warm up in a separate profiler window. A blocking replay can still leave late
+    # tail records in the receiver, corrupting the first measured head-to-tail span.
+    profile_realtime_program(mesh, lambda: ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False), collect_all=True)
+
+
+def _traced_times(run: _Run, mesh_device, out=None, *, report_span=False) -> dict:
+    """Per-op nanoseconds over PERF_RUNS, optionally including the longest chip-local head-to-tail span."""
+    with _capture_block(run, mesh_device) as (tid, y, _):
+        _warm_trace(mesh_device, tid)
+        if report_span:
+            span, t, _ = traced_block_device_times(mesh_device, tid, PERF_RUNS)
+            t["moe_span"] = span
+        else:
+            t = traced_op_device_times(mesh_device, tid, PERF_RUNS)
     if out is not None:
         out.append(y)
     return t
 
 
-@_parametrize(PERF_CASES + PERF_ONLY)
+@_parametrize(PERF_CASES + PERF_ONLY + list(flash.moe_perf_cases(BlockCase)))
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
-def test_moe_block_perf(case, mesh_device, device_params):
+def test_moe_block_perf(case, mesh_device, device_params, request):
     if case.mesh == "xy4":
         require_high_power("[RING, RING] 4x4 MoE block perf")
-    run = _setup(case, mesh_device)
-    ttnn.deallocate(run())  # (weights, programs)
+    run = _setup(case, mesh_device, request=request)
+    outputs = []
 
-    def eager():
-        for _ in range(PERF_RUNS):
-            ttnn.deallocate(run())
+    def trace_ops():
+        return _traced_times(run, mesh_device, outputs, report_span=run.recording is not None)
 
-    # (eager, logged only: a chip's program that starts late on host dispatch shows the wait as device time)
-    te = op_device_times(mesh_device, eager)
-    logger.info(f"PERF {case.id} eager: " + _spread(te))
-    t = _traced_times(run, mesh_device)
+    if run.recording is not None:
+        require_high_power(case.id)
+        require_realtime_profiler(case.id)
+        actual, row = measure_replays(mesh_device, run, profile_ops=trace_ops)
+        t = row.pop("op_ns")
+    else:
+        ttnn.deallocate(run())  # weights and programs
+
+        def eager():
+            for _ in range(PERF_RUNS):
+                ttnn.deallocate(run())
+
+        # Eager is diagnostic only. A late launch on one chip can count as device time.
+        logger.info(f"PERF {case.id} eager: " + _spread(op_device_times(mesh_device, eager)))
+        t = trace_ops()
     measured = {op: median_us(t[op]) for op in BLOCK_OPS}
     logger.info(f"PERF {case.id} traced: " + _spread(t))
+    if run.recording is not None:
+        _check_recording(case, mesh_device, run, actual, row, outputs[0], t, measured)
+        return
     if TEST_LANDING is not None:
         logger.info(f"PERF {case.id} landing {TEST_LANDING}: measured only")
         return
@@ -869,7 +982,7 @@ EAGER_RUNS = 5
 EAGER_FLUSH_BYTES = 256 << 20  # (past the host's last-level cache: a cold forward, as one between other layers' ops)
 
 
-@_parametrize([c for c in CASES if c.model != "mistral_large_4_stage"])  # (ML4: measured only, no consumer)
+@_parametrize([c for c in CASES if c not in TRACED_STAGE_CASES])
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1800)
 def test_moe_block_eager_time(case, mesh_device, device_params):
@@ -953,6 +1066,63 @@ def _landing_params(stages=None):
                 )
             )
     return out
+
+
+def _check_bank_reads(layout, dims, chips):
+    """A balanced split must cover K × N once and read each expert exactly once per projection."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
+
+    weights = flat_weights_module()
+    banks = layout["dram_banks"]
+    k, n = dims.routed_expert_hidden_dim // 32, dims.routed_width // 32
+    per_bank = k * n // banks
+    groups = layout["column_groups_per_weight_slot"]
+    assert len(layout["gate_up_cores"]) == banks * groups
+    assert layout["gate_up_weight_ring_blocks"] == 2 * layout["gate_up_k_blocks"]
+    assert groups * layout["gate_up_pairs_per_core"] * layout["gate_up_k_blocks"] * weights.KBLK == per_bank
+    kt = layout["down_k_tiles"]
+    columns = layout["down_columns_per_core"]
+    first = layout["down_k_first"]
+    assert sorted(zip(first, layout["down_first_columns"], strict=True)) == [
+        (a, b) for a in range(0, k, kt) for b in range(0, n, columns[0])
+    ]
+    owners = [b for a, b in zip(first, layout["down_out_first"], strict=True) if a < k // 2]
+    assert sorted(owners) == list(range(0, n, n // len(owners)))
+    for i in range(dims.num_experts // chips):
+        reads = [0] * banks
+        for cols, pattern in zip(columns, layout["down_bank_patterns"], strict=True):
+            assert len(pattern) == banks and all(0 <= bank < banks for bank in pattern)
+            step = weights.down_k_block_tiles(cols, kt)
+            for b in range(i * (kt // step), (i + 1) * (kt // step)):
+                reads[pattern[b % banks]] += step * cols
+        assert reads == [per_bank] * banks, (i, reads)
+
+
+@_parametrize(
+    [BlockCase(m, "4x4", 2560) for m in ("glm53", "kimi_k3_1", "mistral_large_4_stage")]
+    + [c for c in CASES if MODELS[c.model].routed_layout and c.pad is None]
+)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
+def test_head_plan_weight_traffic(case, mesh_device, device_params):
+    """Check the 4x4 weight formats and routed layout without running any kernels."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block import moe_block_ffn as mbf
+
+    m = MODELS[case.model]
+    width = len(case.chunks) if case.chunks else 1
+    try:
+        ffn = mbf.TtMoEBlockFfn(mesh_device, m.cfg, layer_idx=m.layer)
+        block = ffn._block(case.chunk, width)
+        assert block.resources.config.forward_chunks == width
+        if m.routed_layout:
+            assert block.splits == 1 and block.head_fit.planned[0].layout.row_chunks >= 1
+            layout = ffn._routed_layout(block)
+            assert {k: layout[k] for k in m.routed_layout} == m.routed_layout
+            _check_bank_reads(layout, ffn.dims, mesh_device.get_num_devices())
+        assert block.dtypes.shared_weights == ttnn.bfloat8_b
+        assert block.dtypes.shared_fidelity == ttnn.MathFidelity.HiFi2
+        assert block.dtypes.routed_weights == ttnn.bfloat4_b
+    finally:
+        _release_blocks(mesh_device)
 
 
 @pytest.mark.parametrize(
@@ -1102,7 +1272,12 @@ def test_combine_landing_sweep(model, mesh, mesh_device, device_params):
 
 
 # ------------------------------------------------------------------------------------------------------- chunk switch
-SWITCH_STAGES = {"glm53": ("8x4", "4x4", "xy4"), "kimi_k3": ("8x4", "4x4-y", "4x4"), "kimi_k3_1": ("xy4",)}
+SWITCH_STAGES = {
+    "mistral_5_flash": ("4x4",),
+    "glm53": ("8x4", "4x4", "xy4"),
+    "kimi_k3": ("8x4", "4x4-y", "4x4"),
+    "kimi_k3_1": ("xy4",),
+}
 
 
 @pytest.mark.parametrize(
@@ -1121,9 +1296,9 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
     H = m.cfg.EMB_SIZE
     sd = m.state_dict(R * C)
     try:
-        if mesh == "xy4":
-            # Exercise a single head pack across different row chunk counts.
-            a, b = 2560, 5120
+        switch = m.packed_switch or ((2560, 5120) if mesh == "xy4" else None)
+        if switch:
+            a, b = switch
         else:
             keys = {}
             for chunk in LANDING_CHUNKS[model]:
@@ -1141,8 +1316,8 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
             a, b = pick
 
         cases = {c: BlockCase(model, mesh, c) for c in (a, b)}
-        if mesh == "xy4":
-            cases[b] = replace(cases[b], chunks=((0, 0, a), (1, a, b)))
+        if switch:
+            cases[b] = replace(cases[b], chunks=tuple((i, i * a, (i + 1) * a) for i in range(b // a)))
         runs = {c: _setup(case, mesh_device, COMBINE_SNAP, landing=None, sd=sd) for c, case in cases.items()}
         outputs = {}
         for first, other in ((a, b), (b, a)):
@@ -1160,6 +1335,35 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
                 short, long = (ffn._weights(ffn._block(c, runs[c].F)).head for c in (a, b))
                 assert short is long, "changing row chunks should reuse the prepared head"
                 del short, long
+            if first == b and runs[b].shared_tt is not None:
+                # Compare the four distinct shared inputs on each SP rank before the tail merges them.
+                k = ffn.dims.top_k
+
+                def head_outputs(c):
+                    head = ffn._block(c, runs[c].F).last_head
+                    shared = _to_host(head.shared_expert_output, mesh_device, c, H)
+                    words = owner_rows(head.routing_rows, (R, C), head.row_blocks, c, 2 * k)
+                    return shared.reshape(R, -1, a // R, H), words.reshape(R, -1, a // R, 2 * k).long() & 0xFFFF
+
+                packed, routes = head_outputs(b)
+                assert packed.abs().amax() > 0
+                xs, ys = (ttnn.split(t, a // R, dim=2) for t in (runs[b].x_tt, runs[b].shared_tt))
+                for i, (x, y) in enumerate(zip(xs, ys, strict=True)):
+                    ttnn.deallocate(ffn(x, shared_input=y))
+                    serial, route = head_outputs(a)
+                    assert torch.equal(route[:, 0, :, :k], routes[:, i, :, :k]), i
+                    # Positive BF16 combine weights can round one unit apart.
+                    assert (route[:, 0, :, k:] - routes[:, i, :, k:]).abs().max() <= 1, i
+                    # A different TP reduction order is legal across widths. Bound the
+                    # relative RMS error by BF16 unit roundoff before the tail.
+                    result = measure_accuracy(
+                        serial[:, 0],
+                        packed[:, i],
+                        name=f"shared expert F1 vs packed lane {i}",
+                        pcc_threshold=0.9999,
+                        nrmse_threshold=torch.finfo(torch.bfloat16).eps / 2,
+                    )
+                    assert result.ok, "\n".join(result.failures)
             # Release the first adapter's routed experts before packing the next one.
             runs[first].ffn = None
             del ffn
@@ -1175,7 +1379,7 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
 
     sp = mesh_device.shape[0]
     rows = chunk // sp
-    x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+    x, shared = run.prefix_inputs(n * rows)
     first = [(i, 0, chunk) for i in range(n)]
     second = [(n - i, 0, chunk) for i in range(n)]
     first[0] = (0, 0, 705)
@@ -1183,13 +1387,17 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
     meta = block._meta_tensor(forward_words(first, capacity))
 
     def compact():
-        return run.ffn(x, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+        return run.ffn(
+            x, shared_input=shared, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+        )
 
     def full():
-        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity)
+        return run.ffn(run.x_tt, shared_input=run.shared_tt, forward_metadata=meta, forward_chunks=capacity)
 
     def bounded():
-        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+        return run.ffn(
+            run.x_tt, shared_input=run.shared_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n
+        )
 
     def read(out, slots):
         return _to_host(out, mesh_device, slots * chunk, width).reshape(sp, slots, rows, width)
@@ -1228,7 +1436,9 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
             )
             assert result.ok, "\n".join(result.failures)
             # An independent host record catches two traces both using the original metadata.
-            eager = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            eager = run.ffn(
+                x, shared_input=shared, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+            )
             assert torch.equal(got, read(eager, n))
             ttnn.deallocate(eager)
         assert x.is_allocated()
@@ -1239,31 +1449,41 @@ def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
             ttnn.deallocate(out)
         ttnn.deallocate(meta)
         ttnn.deallocate(x)
+        if shared is not None:
+            ttnn.deallocate(shared)
+
+
+@dataclass(frozen=True)
+class _PrefixCase(BlockCase):
+    capacity: int = 4
+    # Expected (active, total) head blocks for two live chunks.
+    pair_head: tuple[int, int] | None = None
 
 
 @_parametrize(
     [
-        BlockCase("kimi_k3_1", "xy4", 8 * 2560),
-        BlockCase("kimi_k3", "4x4", 4 * 2560),
-        BlockCase("glm53", "4x4", 4 * 2560),
-        BlockCase("glm53", "4x4", 3 * 2560),
-        BlockCase("minimax_m3", "2x4", 4 * 1024),
+        _PrefixCase("kimi_k3_1", "xy4", 8 * 2560, capacity=8),
+        _PrefixCase("kimi_k3", "4x4", 4 * 2560, pair_head=(1, 2)),
+        _PrefixCase("mistral_5_flash", "4x4", 4 * 2560, pair_head=(1, 2)),
+        _PrefixCase("glm53", "4x4", 4 * 2560),
+        _PrefixCase("glm53", "4x4", 3 * 2560, capacity=3),
+        _PrefixCase("minimax_m3", "2x4", 4 * 1024),
     ]
 )
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole only")
 @pytest.mark.timeout(1200)
 def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
     """Skip empty blocks for both tails, including whole idle splits at the metadata limit."""
-    chunk = 1024 if case.model == "minimax_m3" else 2560
-    capacity = case.chunk // chunk
+    capacity = case.capacity
+    chunk = case.chunk // capacity
     sp = mesh_device.shape[0]
     run = _setup(case, mesh_device)
     block = run.ffn._block(case.chunk, capacity)
     calls = []
     forward = block._forward
 
-    def count(x, weights, span, split=0):
-        out = forward(x, weights, span, split=split)
+    def count(x, weights, span, split=0, **kwargs):
+        out = forward(x, weights, span, split=split, **kwargs)
         calls.append((split, span["live_chunks"], block.last_head.row_blocks, block.last_head.active_blocks))
         return out
 
@@ -1283,7 +1503,7 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
                 chunks[0] = (0, 0, 705)
             calls.clear()
             # Eager infers the live count from host chunks. Only a trace supplies it explicitly.
-            y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity))
+            y = host(run.ffn(run.x_tt, shared_input=run.shared_tt, chunks=chunks, forward_chunks=capacity))
             assert [(split, live) for split, live, _, _ in calls] == [
                 (i // per_split, min(n - i, per_split)) for i in range(0, n, per_split)
             ]
@@ -1292,8 +1512,8 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
             if capacity == 8:
                 assert block.splits == 2
                 assert grouped == (n >= per_split or n == 2)
-            if n == 2 and capacity == 4 and case.model == "kimi_k3":
-                assert (block.last_head.active_blocks, block.last_head.row_blocks) == (1, 2)
+            if n == 2 and case.pair_head is not None:
+                assert (block.last_head.active_blocks, block.last_head.row_blocks) == case.pair_head
             if n == capacity == 4:
                 # The four-chunk production shapes can all reuse grouped full packs.
                 assert block.splits == 1 and block.last_head.row_blocks < capacity
@@ -1305,7 +1525,14 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
                     assert not torch.count_nonzero(routes[active:].to(torch.int64))
             # Force the one-chunk layout for the reference, even for a full pack.
             ref = host(
-                block(run.x_tt, run.ffn._weights(block), chunks=chunks, live_chunks=capacity, allow_grouping=False)
+                block(
+                    run.x_tt,
+                    run.ffn._weights(block),
+                    shared_input=run.shared_tt,
+                    chunks=chunks,
+                    live_chunks=capacity,
+                    allow_grouping=False,
+                )
             )
             assert torch.isfinite(y).all()
             if grouped:
@@ -1320,11 +1547,15 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
 
             if n < capacity:
                 # A compact caller can omit whole splits as well as the unused rows of the final split.
-                x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * chunk // sp, run.x_tt.shape[-1]))
-                compact = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+                x, shared = run.prefix_inputs(n * chunk // sp)
+                compact = run.ffn(
+                    x, shared_input=shared, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n
+                )
                 assert torch.equal(host(compact, n), y[:, :n])
                 assert x.is_allocated()
                 ttnn.deallocate(x)
+                if shared is not None:
+                    ttnn.deallocate(shared)
 
         for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
             _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)
@@ -1391,3 +1622,49 @@ def test_moe_block_packed_unaligned(case, mesh_device, device_params):
             _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width)
     finally:
         _release_blocks(mesh_device)
+
+
+def _check_recording(case, mesh, run, actual, row, traced, times, op_us):
+    """Gate the recorded routes, real rows and device clock measurements together."""
+    assert all(len(times[name]) == PERF_RUNS for name in BLOCK_OPS)
+    torch.testing.assert_close(actual, _to_host(traced, mesh, *actual.shape), atol=0, rtol=0)
+    ttnn.deallocate(traced)
+    width = run.F
+    block = run.ffn._block(case.chunk, width)
+    assert block.dtypes.routed_weights == ttnn.bfloat4_b
+    dims = run.ffn.dims
+    head = block.last_head
+    if width == 1:
+        ids, _ = check_placement(head, dims, case.chunk)
+    else:
+        words = owner_rows(head.routing_rows, tuple(mesh.shape), head.row_blocks, case.chunk, 2 * dims.top_k)
+        ids = words[:, : dims.top_k].long() & 0xFFFF
+    assert ids.shape == (case.chunk, dims.top_k)
+    assert ids.max() < dims.num_experts and (ids.sort(dim=1).values.diff(dim=1) > 0).all()
+    counts = torch.bincount(ids.flatten(), minlength=dims.num_experts).reshape(mesh.get_num_devices(), -1)
+    torch.testing.assert_close(counts, routing_counts(head, dims.num_experts, mesh.get_num_devices()), atol=0, rtol=0)
+    logger.info("{} {} us, spans {} ns, {}", case.id, op_us, times["moe_span"], owner_loads(counts))
+    if case.trace_us:
+        assert_no_perf_failures(
+            [
+                median_ceiling(case.id, [ms * 1000 for ms in row["replay_ms"]], case.trace_us, count=15),
+                *(
+                    median_ceiling(f"{case.id} {key}", [op_us[key]], limit, count=1)
+                    for key, limit in case.op_us.items()
+                ),
+            ]
+        )
+
+    def lanes(x):
+        return x.reshape(mesh.shape[0], width, -1, x.shape[-1]).transpose(0, 1).reshape(width, case.chunk // width, -1)
+
+    errors = []
+    pairs = [(f"lane {i}", want, got) for i, (want, got) in enumerate(zip(lanes(run.want), lanes(actual), strict=True))]
+    if run.recording.stored is not None:
+        pairs.append(("stored weights", run.recording.stored.float(), actual))
+    for label, expected, got in pairs:
+        result = measure_accuracy(
+            expected, got, name=f"{case.id} {label}", pcc_threshold=run.pcc, nrmse_threshold=MODELS[case.model].nrmse
+        )
+        errors.extend(result.failures)
+    assert not errors, "\n".join(errors)

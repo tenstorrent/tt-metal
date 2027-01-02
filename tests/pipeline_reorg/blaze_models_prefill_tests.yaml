@@ -79,7 +79,7 @@
   sp_config: sc1
 
 
-- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B) KV cache table accuracy"
+- name: "(Kimi-K3-2.8T, Kimi-K3.1, GLM-5.3-744B, Mistral-5-Flash-422B) KV cache table accuracy"
   fabric_profile: torus_xy
   cmd: |
     mpirun --bind-to none --pernode --tag-output bash -lc '
@@ -91,10 +91,12 @@
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_glm53_kv_cache_table -k "torus-xy-8x4" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_glm53_tp_sharded_kv_cache_mock -k "8x4 and line and seq5k" -vvv --tb=short
       python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_dflash_kv_cache_mock -k "seq5k and 1user and 2layers" -vvv --tb=short
-      python3 -m pytest models/demos/deepseek_v3_d_p/tests/test_kv_cache_table.py::test_kimi_k3_kv_cache_table -vvv --tb=short
+      T=models/demos/deepseek_v3_d_p/tests
+      python3 -m pytest "$T/test_kv_cache_table.py::test_hybrid_kv_cache_table" -k "torus-xy-8x4" -vvv --tb=short
+      "$T/run_4x4_stage_tests.sh" --half top -- "$T/test_kv_cache_table.py::test_hybrid_kv_cache_table" -k "4x4" -vvv --tb=short
     '
   test_type: kv_cache_table
-  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, kv_cache]
+  test_tags: [kimi_k3, kimi_k3_1, glm_5_3, mistral_5_flash, kv_cache]
   test_group: module
   skus:
     bh_sc1:
@@ -102,6 +104,90 @@
       tier: 2
       release_ready: false
   owner_id: U08RL15T4N8 # Danilo Djekic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(Mistral-5-Flash-422B) CPU contracts, replay and cache geometry"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      unset PREFILL_HF_MODEL
+      T=models/demos/deepseek_v3_d_p/tests
+      F=$T/mistral_5_flash
+      unset PREFILL_TRACE_DIR M5_BLOCK_INPUTS M5_DSA_TRACE M5_FULL_TABLE
+      C=models/demos/common/prefill/tests
+      python3 -m pytest "$F" --ignore="$F/test_layer.py" \
+        --ignore="$F/test_dsa_reference.py" \
+        "$T/test_kv_chunk_table.py::test_adapter_answers_match_the_published_table" \
+        "$T/cache/test_routed_expert_cache.py" "$T/moe_block/test_routed_weights.py" \
+        "$T/moe_block/test_moe_block_ffn_packing.py::test_program_cache_separates_models_but_shares_layers" \
+        "$C/test_model_descriptor.py::test_worker_descriptor" "$C/test_model_descriptor.py::test_worker_reconnect" \
+        "$C/test_prefill_registry.py::test_two_stage_profile" \
+        "$T/test_kv_ack.py::test_eager_ack_records" "$T/test_kv_ack.py::test_capture_uses_same_lane_for_state_and_completion" \
+        "$T/moe_block/test_moe_block_ffn_packing.py::test_moe_consumes_the_exact_socket_record" \
+        "$C/test_prefill_producer_forwards.py::test_mixed_first_continuation" \
+        "$C/test_prefill_producer_forwards.py::test_boundary_prompts_from_traces" \
+        "$C/test_prefill_producer_forwards.py::test_every_rotation" \
+        "$C/test_prefill_producer_forwards.py::test_all_slots_to_exact_cut" \
+        "$C/test_prefill_producer_forwards.py::test_reject_overlong_direct_input" \
+        "$C/test_prefill_producer_drain_acks.py::test_stage_completion_order" \
+        "$C/test_prefill_producer_forwards.py::test_4x4_producer" \
+        "$C/test_prefill_producer_forwards.py::test_recurrent_turns_preserve_every_committed_token" \
+        "$C/test_prefill_producer_forwards.py::test_recurrent_validator_rejects_capped_prefix" \
+        "$C/test_prefill_chunk.py::test_packed_pipeline" \
+        "$C/test_prefill_runner_forwards.py::test_worker_output" \
+        "$C/test_prefill_runner_forwards.py::test_request_loop_returns_each_slots_served_extent" \
+        "$C/test_prefill_producer_kv_decode.py::test_migration_live_rows" \
+        "$C/test_prefill_producer_kv_error_bars.py::test_a_model_off_the_mla_path_rejects_bars" \
+        -q --tb=short -rs | tee /tmp/flash_contracts.out
+      grep -qE "[0-9]+ passed" /tmp/flash_contracts.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_contracts.out
+    '
+  test_type: mistral_5_flash_contracts
+  test_tags: [mistral_5_flash, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 10
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash-422B) checkpoint CPU reference, direct MQA and sparse transitions"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      T=models/demos/deepseek_v3_d_p/tests
+      F=$T/mistral_5_flash
+      export PREFILL_HF_MODEL="${PREFILL_HF_MODEL:-/mnt/models/huggingface/hub/models--mistralai--NemoChonk-Flash-422B-A24B-Preview/snapshots/9f04c09b0444936bcae65aff4709310582a5650a}"
+      test -r "$PREFILL_HF_MODEL/params.json"
+      python3 -m pytest "$F/test_dsa_reference.py" \
+        -q --tb=short -rs | tee /tmp/flash_checkpoint.out
+      grep -qE "(^|[^0-9])2 passed" /tmp/flash_checkpoint.out
+      if grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_checkpoint.out; then exit 1; fi
+      S=$T/sparse_mla/test_sparse_mla.py
+      $T/run_4x4_stage_tests.sh --half top -- \
+        "$S::test_sparse_mla_accuracy_chunked" \
+        "$S::test_sparse_mla_rotated_chunked" \
+        "$S::test_sparse_mla_dispatch_layers_chunked" \
+        -k mistral_5_flash -q --tb=short -rs | tee /tmp/flash_dsa.out
+      grep -qE "(^|[^0-9])16 passed" /tmp/flash_dsa.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_dsa.out
+    '
+  test_type: mistral_5_flash_checkpoint
+  test_tags: [mistral_5_flash, kv_cache]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 10
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
   team: models
   budget_type: demo
   sp_config: sc1
@@ -1786,6 +1872,95 @@
       release_ready: false
   owner_id: U085GDCAZTN # Pavle Josipovic
   team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(Mistral-5-Flash-422B) FFN, residual, KDA exchange and MoE accuracy 4x4"
+  cmd: |
+    mpirun --bind-to none --pernode --tag-output bash -lc '
+      set -eo pipefail
+      export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8
+      T=models/demos/deepseek_v3_d_p/tests
+      $T/run_4x4_stage_tests.sh --half top -- \
+        $T/pcc/test_ffn.py::test_ffn_packed_prefix_matches_full \
+        $T/mistral_5_flash/test_layer.py::test_interleaved_split_stage \
+        $T/mistral_5_flash/test_layer.py::test_terminal_state_matches_full_layer \
+        $T/mistral_5_flash/test_layer.py::test_flash_wide_norm_staging \
+        $T/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_matches_single_sequence \
+        $T/moe_block/test_moe_block_models.py::test_moe_block_accuracy \
+        $T/moe_block/test_moe_block_models.py::test_moe_block_packed_prefix \
+        -k "4x4 and flash and not checkpoint" --tb=short -rs -q | tee /tmp/flash_blocks.out
+      grep -qE "(^|[^0-9])10 passed" /tmp/flash_blocks.out && ! grep -qE "[0-9]+ (skipped|failed|errors?)" /tmp/flash_blocks.out
+    '
+  test_type: mistral_5_flash_blocks
+  test_tags: [mistral_5_flash, kda, moe]
+  test_group: module
+  skus:
+    bh_sc1:
+      timeout: 15
+      tier: 2
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+# The exact 7,680-token snapshot and 1,044,480-token performance prompt have different metadata.
+# Each leg runs the same prompt through the F1 and packed manifests with a prebuilt weight cache.
+- name: "(Mistral-5-Flash-422B) disaggregated prefill 2x[4,4] KV accuracy 7.5k@2.5k, F1 and F4, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    runner=models/demos/common/prefill/runners/ci/run_multirank_pcc.sh
+    bash "$runner" mistral_5_flash sc1_4x4
+    exec bash "$runner" mistral_5_flash sc1_4x4 --variant packed
+  test_type: m5_prefill_runner
+  test_tags: [mistral_5_flash, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 60
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+- name: "(Mistral-5-Flash-422B) disaggregated prefill 2x[4,4] perf 1M@2.5k, F1 and F4, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
+    fi
+    cd "$TT_METAL_HOME"
+    export TABLE_WAIT_SECS=1500
+    export PREFILL_JOB_DEADLINE=$(( $(date +%s) + 60 * 60 ))
+    export PREFILL_REQUIRE_BASELINE=1
+    export PREFILL_PERF_MISSES=$(mktemp)
+    runner=models/demos/common/prefill/runners/ci/run_multirank_pcc.sh
+    bash "$runner" mistral_5_flash sc1_4x4_perf
+    bash "$runner" mistral_5_flash sc1_4x4_perf --variant packed
+    if [ -s "$PREFILL_PERF_MISSES" ]; then cat "$PREFILL_PERF_MISSES"; exit 1; fi
+  test_type: m5_prefill_runner
+  test_tags: [mistral_5_flash, runner, kv_cache]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1_high_power:
+      timeout: 60
+      tier: 1
+      release_ready: false
+  owner_id: U085GDCAZTN # Pavle Josipovic
+  team: models
   budget_type: demo
   sp_config: sc1
 

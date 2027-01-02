@@ -16,8 +16,16 @@ import yaml
 RUNNERS = Path(__file__).resolve().parents[1] / "runners"
 LAUNCHER = RUNNERS / "run_pipeline_prefill.sh"
 TOPO = RUNNERS / "topology_configuration"
-COMBINED = TOPO / "pipeline_prefill_request.yaml"
 INTRAGALAXY = TOPO / "pipeline_prefill_request_intragalaxy_2rank.yaml"
+
+
+@pytest.fixture(scope="module")
+def unpinned_binding(tmp_path_factory):
+    """Keep the source separate from the directory used to count generated bindings."""
+    pinned = yaml.safe_load((TOPO / "pipeline_prefill_request_1rank.yaml").read_text())
+    source = tmp_path_factory.mktemp("source") / "pipeline_prefill_request.yaml"
+    source.write_text(yaml.safe_dump({"global_env": pinned["global_env"]}, sort_keys=False))
+    return source
 
 
 def dry_run(binding, hosts, tmp_path, **env):
@@ -52,8 +60,8 @@ def derived(binding, hosts, tmp_path, **env):
     ],
     ids=["1rank", "2rank", "4rank", "8rank_explicit_slots"],
 )
-def test_rank_count_comes_from_host_list(hosts, num_ranks, descriptor, tmp_path):
-    config = derived(COMBINED, hosts, tmp_path)
+def test_rank_count_comes_from_host_list(hosts, num_ranks, descriptor, tmp_path, unpinned_binding):
+    config = derived(unpinned_binding, hosts, tmp_path)
 
     assert config["rank_bindings"] == [
         {"rank": r, "mesh_id": r, "mesh_host_rank": 0, "env_overrides": {}} for r in range(num_ranks)
@@ -61,18 +69,18 @@ def test_rank_count_comes_from_host_list(hosts, num_ranks, descriptor, tmp_path)
     assert config["mesh_graph_desc_path"].endswith(descriptor)
 
 
-def test_derived_binding_keeps_the_source_env(tmp_path):
-    config = derived(COMBINED, "h0,h1", tmp_path)
-    expected = yaml.safe_load(COMBINED.read_text())["global_env"]
+def test_derived_binding_keeps_the_source_env(tmp_path, unpinned_binding):
+    config = derived(unpinned_binding, "h0,h1", tmp_path)
+    expected = yaml.safe_load(unpinned_binding.read_text())["global_env"]
 
     assert config["global_env"] == expected
 
 
 @pytest.mark.parametrize("num_ranks", [1, 2, 4, 8], ids=lambda n: f"{n}rank")
-def test_derived_matches_the_pinned_per_rank_binding(num_ranks, tmp_path):
+def test_derived_matches_the_pinned_per_rank_binding(num_ranks, tmp_path, unpinned_binding):
     """The per-rank yamls stay supported; derivation must agree with them."""
     pinned = yaml.safe_load((TOPO / f"pipeline_prefill_request_{num_ranks}rank.yaml").read_text())
-    config = derived(COMBINED, ",".join(f"h{r}" for r in range(num_ranks)), tmp_path)
+    config = derived(unpinned_binding, ",".join(f"h{r}" for r in range(num_ranks)), tmp_path)
 
     assert config["rank_bindings"] == pinned["rank_bindings"]
     assert config["mesh_graph_desc_path"] == pinned["mesh_graph_desc_path"]
@@ -109,10 +117,10 @@ def test_the_two_keys_are_derived_independently(tmp_path):
     assert config["mesh_graph_desc_path"] == str(own_mgd)
 
 
-def test_prefill_mgd_overrides_the_rank_count_default(tmp_path):
+def test_prefill_mgd_overrides_the_rank_count_default(tmp_path, unpinned_binding):
     own_mgd = TOPO / "pipeline_prefill_4galaxy_connected_fabric2d_mesh_graph_descriptor.textproto"
 
-    config = derived(COMBINED, "h0,h1,h2", tmp_path, PREFILL_MGD=str(own_mgd))
+    config = derived(unpinned_binding, "h0,h1,h2", tmp_path, PREFILL_MGD=str(own_mgd))
 
     assert len(config["rank_bindings"]) == 3
     assert config["mesh_graph_desc_path"] == str(own_mgd)
@@ -142,18 +150,18 @@ def test_a_pinned_descriptor_wins_over_prefill_mgd(tmp_path):
     ],
     ids=["multi_slot_host", "bad_slot_count", "unmapped_rank_count", "missing_descriptor"],
 )
-def test_ambiguous_or_impossible_derivation_fails_loudly(hosts, env, message, tmp_path):
-    code, _, err = dry_run(COMBINED, hosts, tmp_path, **env)
+def test_ambiguous_or_impossible_derivation_fails_loudly(hosts, env, message, tmp_path, unpinned_binding):
+    code, _, err = dry_run(unpinned_binding, hosts, tmp_path, **env)
 
     assert code != 0, "expected a non-zero exit"
     assert message in err
 
 
-def test_concurrent_derivations_do_not_share_a_file(tmp_path):
+def test_concurrent_derivations_do_not_share_a_file(tmp_path, unpinned_binding):
     """Same binding, same rank count, two launches -- each keeps its own artifact."""
     procs = [
         subprocess.Popen(
-            [str(LAUNCHER), str(COMBINED), "h0,h1"],
+            [str(LAUNCHER), str(unpinned_binding), "h0,h1"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

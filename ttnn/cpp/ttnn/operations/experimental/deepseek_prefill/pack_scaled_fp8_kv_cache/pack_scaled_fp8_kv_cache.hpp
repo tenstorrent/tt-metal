@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 #include "shared_with_host/packed_kv_layout.hpp"
@@ -12,7 +14,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::pack_scaled_fp8_kv_c
 ttnn::Tensor pack_scaled_fp8_kv_cache(
     const Tensor& latent,
     const Tensor& scales,
-    const Tensor& rope,
+    const std::optional<Tensor>& rope = std::nullopt,
     const tt::tt_metal::MemoryConfig& output_memory_config = ttnn::DRAM_MEMORY_CONFIG);
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::pack_scaled_fp8_kv_cache

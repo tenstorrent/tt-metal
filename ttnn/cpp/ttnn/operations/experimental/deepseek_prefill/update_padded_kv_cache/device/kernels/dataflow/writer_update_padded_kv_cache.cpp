@@ -2,6 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include "api/tile_constants.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/circular_buffer.h"
@@ -16,9 +17,9 @@ namespace {
 
 // Quantizing write: unit u is tile row u / blocks_per_row and 128-wide latent block u % blocks_per_row. Each
 // unit writes its 128 e4m3 bytes and its fp32 scale into every kept row; the row's first block also writes
-// the untilized RoPE. Cores own different blocks of a row, so the scale writes are 4-byte partial writes;
+// the optional untilized RoPE. Cores own different blocks of a row, so the scale writes are 4-byte partial writes;
 // each is staged in L1 at the destination's offset modulo 16 (NoC writes keep the low address bits).
-template <typename Accessor>
+template <bool HasRope, typename Accessor>
 inline void write_quantized_units(
     Noc& noc,
     const Accessor& cache,
@@ -29,12 +30,11 @@ inline void write_quantized_units(
     uint32_t input_Ht,
     uint32_t cache_HtWt,
     uint32_t rows_to_write) {
-    constexpr uint32_t tile_height = 32;
-    constexpr uint32_t tile_width = 32;
+    constexpr uint32_t tile_height = tt::constants::TILE_HEIGHT;
+    constexpr uint32_t tile_width = tt::constants::TILE_WIDTH;
     constexpr uint32_t block_wt = get_compile_time_arg_val(6);
     constexpr uint32_t block_w = block_wt * tile_width;
     constexpr uint32_t scale_bytes = sizeof(float);
-    constexpr uint32_t rope_bytes = packed::ROPE_WIDTH * sizeof(uint16_t);
     constexpr uint32_t blocks_per_row = get_named_compile_time_arg_val("quantize_blocks_per_row");
     constexpr uint32_t rope_tiles = packed::ROPE_WIDTH / tile_width;
     static_assert(blocks_per_row * scale_bytes <= packed::SCALE_BYTES, "a row's scales must share its scale field");
@@ -47,7 +47,7 @@ inline void write_quantized_units(
     for (uint32_t unit = first_unit; unit < first_unit + num_units; ++unit) {
         const uint32_t block = unit / blocks_per_row;
         const uint32_t column_block = unit % blocks_per_row;
-        const bool writes_rope = column_block == 0;
+        const bool writes_rope = HasRope && column_block == 0;
         const uint32_t row = block % input_Ht;
         const uint32_t first_page = (start_idx + (block / input_Ht) * cache_HtWt + row) * tile_height;
         const bool keep = row < rows_to_write;
@@ -81,9 +81,9 @@ inline void write_quantized_units(
                     noc.async_write(
                         rope_cb,
                         cache,
-                        rope_bytes,
-                        {.offset_bytes = r * rope_bytes},
-                        {.page_id = destination_row, .offset_bytes = packed::LATENT_WIDTH + packed::SCALE_BYTES});
+                        packed::ROPE_BYTES,
+                        {.offset_bytes = r * packed::ROPE_BYTES},
+                        {.page_id = destination_row, .offset_bytes = packed::SCALED_LATENT_BYTES});
                 }
             }
             noc.async_write_barrier();
@@ -115,7 +115,7 @@ inline void write_quantized_units(
 // Set, the chip writes only the page-rows holding real tokens; unset, the whole padded slab.
 //
 // Compile args: [0]=cb_id_out, [1]=has_metadata, [2]=cb_id_meta, [3]=tile_height, [4]=has_valid,
-// [5]=untilize, [6]=block_pages, [7..]=cache accessor, then (metadata path only) ONE metadata accessor (the 1-element
+// [5]=has_rope, [6]=block_pages, [7..]=cache accessor, then (metadata path only) ONE metadata accessor (the 1-element
 // tensors share an identical layout, so the same accessor serves every read). tile_height divides kv tokens into the
 // page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR), so one kernel handles both layouts.
 //
@@ -223,7 +223,7 @@ static void run_writer() {
     const auto s = TensorAccessor(cache_args, dst_addr);
 
     if constexpr (Quantize) {
-        write_quantized_units(
+        write_quantized_units<HasRope>(
             noc, s, cb, num_pages, core_blocks_written, start_idx, input_Ht, cache_HtWt, rows_to_write);
         return;
     }

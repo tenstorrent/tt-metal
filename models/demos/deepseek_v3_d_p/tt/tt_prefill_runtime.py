@@ -325,6 +325,26 @@ class TtPrefillRuntime:
             f"max_seq_len={self.config.max_seq_len}, mesh_shape={self.config.mesh_shape}, "
             f"chunk_size={self.config.chunk_size}, num_users={self.config.num_users}"
         )
+        state_dict, rebuilding_cache = self._resolve_trunk_weights(state_dict)
+        # A multi-stage pipeline builds different layers on every rank, so a cache miss must be written by the rank
+        # that builds it rather than through ttnn's default all-rank gather, which deadlocks when ranks miss different
+        # tensors (see utils/weight_cache_dump.py). Every rank owns a whole host-local mesh here.
+        multi_rank = not (self.config.is_first_rank and self.config.is_last_rank)
+        with per_rank_cache_dumps(enabled=multi_rank):
+            self._build_model_layers(self.config.model_cfg, state_dict)
+        self.model_built = True
+        if rebuilding_cache:
+            logger.warning(
+                f"Weight-cache rebuild complete at {self.config.weight_cache_path} "
+                f"({time.perf_counter() - self._build_start:.0f}s to convert and build this rank's layers)"
+            )
+
+        if self.config.dflash_enabled:
+            with per_rank_cache_dumps(enabled=multi_rank):
+                self._build_dflash_drafter()
+
+    def _resolve_trunk_weights(self, state_dict):
+        """Return the source for the trunk and whether a partial TTNN cache is being rebuilt."""
         model_cfg = self.config.model_cfg
         rebuilding_cache = False
         if self.config.weight_cache_path:
@@ -378,22 +398,7 @@ class TtPrefillRuntime:
                     f"TTNN weight cache not complete at {self.config.weight_cache_path}; "
                     f"it will be rebuilt from the supplied weights."
                 )
-        # A multi-stage pipeline builds different layers on every rank, so a cache miss must be written by the rank
-        # that builds it rather than through ttnn's default all-rank gather, which deadlocks when ranks miss different
-        # tensors (see utils/weight_cache_dump.py). Every rank owns a whole host-local mesh here.
-        multi_rank = not (self.config.is_first_rank and self.config.is_last_rank)
-        with per_rank_cache_dumps(enabled=multi_rank):
-            self._build_model_layers(model_cfg, state_dict)
-        self.model_built = True
-        if rebuilding_cache:
-            logger.warning(
-                f"Weight-cache rebuild complete at {self.config.weight_cache_path} "
-                f"({time.perf_counter() - self._build_start:.0f}s to convert and build this rank's layers)"
-            )
-
-        if self.config.dflash_enabled:
-            with per_rank_cache_dumps(enabled=multi_rank):
-                self._build_dflash_drafter()
+        return state_dict, rebuilding_cache
 
     def _build_model_layers(self, model_cfg, state_dict) -> None:
         """Build the MTP predictor (last rank) and this rank's trunk, writing any missing cache files."""

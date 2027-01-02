@@ -34,7 +34,8 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
             q (ttnn.Tensor): Flat queries ``[1, T, H*K]`` in BFLOAT16.
             k (ttnn.Tensor): Flat keys ``[1, T, H*K]`` in BFLOAT16.
             v (ttnn.Tensor): Flat values ``[1, T, H*V]`` in BFLOAT16.
-            g (ttnn.Tensor): Flat per-key log decays ``[1, T, H*K]`` in BFLOAT16.
+            g (ttnn.Tensor): BFLOAT16 log decays, one per key channel ``[1, T, H*K]``
+                or one per head in a single tile ``[1, T, 32]`` for multi-update input.
             beta (ttnn.Tensor): Pre-sigmoid per-token update strengths: a token-major BFLOAT16 tensor
                 ``[1, T, columns]`` whose ``H`` columns from ``beta_logits_column_offset`` hold the logits,
                 such as the fused input projection. Preparation reads them in place and applies the
@@ -48,6 +49,16 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional):
                 Compute-kernel configuration. Defaults to HiFi4 with approximate
                 math and FP32 destination accumulation.
+            updates_per_token (int): Defaults to 1. For U > 1 the inputs are token-major,
+                with S source tokens (a multiple of 32) and T = U * S updates. Q has H * K
+                channels and K/V have H * U * K and H * U * V channels. The input head
+                dimensions K and V are inferred from these widths. V must be tile-aligned
+                and at most K, and is padded to K for the recurrence. A scalar gate per
+                head applies on the first update and Q on the last. Gates occupy one tile
+                column and beta has U tile columns, starting at offset zero. H must be at
+                most 32. Bounds and output rows count updates.
+            heads_per_group (int): With multiple updates, K and V columns are ordered
+                [head group, update, head within group, channel]. Must divide H. Defaults to 1.
             output_bf16_mask (int): Bit mask selecting BFLOAT16 storage for outputs.
                 Bits 0, 1, 2, 4, and 5 are supported; unselected outputs use FLOAT32.
                 Defaults to 0.
@@ -89,7 +100,9 @@ void bind_prepare_chunk_recurrence(nb::module_& mod) {
         nb::arg("actual_end") = nb::none(),
         nb::arg("sequence_parallel_axis") = 0,
         nb::arg("gate_scale") = 1.0F,
-        nb::arg("beta_logits_column_offset") = 0);
+        nb::arg("beta_logits_column_offset") = 0,
+        nb::arg("updates_per_token") = 1,
+        nb::arg("heads_per_group") = 1);
 }
 
 }  // namespace ttnn::operations::experimental::kda::prepare_chunk_recurrence::detail

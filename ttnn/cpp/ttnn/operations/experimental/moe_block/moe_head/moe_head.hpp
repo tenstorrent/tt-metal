@@ -73,10 +73,11 @@ struct MoEHeadWeights {
 };
 
 // The weights in the head's layouts, from host tensors (float32 or bf16, row-major, any rank with these trailing
-// dims): gate / up [Is, H] (the shared expert's), down [H, Is], latent_down [Hr, H] (a latent model), router_weight
-// [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's positions).
+// dims): gate / up [Is, H] (gate absent for nongated experts), down [H, Is], latent_down [Hr, H] (a latent model),
+// router_weight [E, H] (E the router's candidates), router_bias [E]. Every chip gets its TP slice (the plan's
+// positions).
 MoEHeadWeights prepare_moe_head_weights(
-    const Tensor& gate,
+    const std::optional<Tensor>& gate,
     const Tensor& up,
     const Tensor& down,
     const std::optional<Tensor>& latent_down,
@@ -140,6 +141,7 @@ MoEHeadOutputs moe_head(
     uint32_t split = 0,
     const std::optional<Tensor>& metadata = std::nullopt,
     uint32_t live_chunks = 0,
-    bool allow_grouping = true);
+    bool allow_grouping = true,
+    const std::optional<Tensor>& shared_input = std::nullopt);
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

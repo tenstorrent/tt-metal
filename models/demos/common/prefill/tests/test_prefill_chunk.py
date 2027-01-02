@@ -296,15 +296,6 @@ def test_packed_forward_mtp_refusal():
     assert packed_forward_refusals(1, supports_packed_forward=False, mtp_levels=1, use_trace=True) == []
 
 
-def test_glm_adapter_runs_packed_mtp():
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
-
-    caps = packed_forward_capabilities(GLM53Adapter)
-    assert caps["forward_mtp"]
-    assert packed_forward_refusals(2, mtp_levels=1, d2h_acks=True, **caps) == []
-    assert packed_forward_refusals(2, mtp_levels=1, d2h_acks=True, use_trace=True, **caps) == []
-
-
 def test_packed_forward_capabilities_name_every_flag():
     adapter = SimpleNamespace(
         supports_packed_forward=True,
@@ -424,14 +415,29 @@ def test_media_grid_words_round_trip(expect_error):
         decode_media_grids([4] + words[1:])
 
 
-def test_glm_adapter_packs_on_a_pipeline():
-    """GLM-5.3 passes indexer indices between ranks, and its prefill_forward carries them, traced, with D2H acks:
-    the manifest's PREFILL_USE_TRACE=1 + PREFILL_LAYER_ACK_D2H=1 on a multi-rank split are not refused at F > 1."""
-    from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
+@pytest.mark.parametrize(
+    "model,width,indices,mtp",
+    [
+        ("glm_5_3", 2, True, True),
+        ("glm_5_3", 4, True, True),
+        ("kimi_k3_1", 2, False, False),
+        ("kimi_k3_1", 4, False, False),
+        ("mistral_5_flash", 4, False, False),
+    ],
+)
+def test_packed_pipeline(model, width, indices, mtp):
+    """GLM passes indexer results between stages. Kimi and Flash run their own indexer per layer."""
+    from models.demos.common.prefill.adapter import get_adapter
 
-    assert GLM53Adapter.passes_indexer_indices
-    caps = packed_forward_capabilities(GLM53Adapter)
-    assert packed_forward_refusals(4, use_trace=True, d2h_acks=True, indexer_indices=True, **caps) == []
+    adapter = get_adapter(model)
+    caps = packed_forward_capabilities(adapter)
+    assert adapter.passes_indexer_indices is indices
+    assert caps["supports_packed_forward"] and caps["forward_mtp"] is mtp
+    assert not packed_forward_refusals(width, indexer_indices=indices, **caps)
+    assert not packed_forward_refusals(width, indexer_indices=indices, use_trace=True, d2h_acks=True, **caps)
+    for trace in (False, True):
+        refusals = packed_forward_refusals(width, mtp_levels=1, d2h_acks=True, use_trace=trace, **caps)
+        assert (not refusals) == mtp
 
 
 def test_packed_dflash_needs_traced_adapter_and_excludes_mtp():

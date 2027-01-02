@@ -255,6 +255,7 @@ struct SharedExpertArgs {
     WeightDtype w_dtype = WeightDtype::Bf8;
     // gate / up holds a DEST window over a shard's K, else wide passes (head_plan.hpp HeadShape)
     bool gate_up_holds_dest = false;
+    bool nongated = false;
     // the x family sizes divide half the whole K's steps (owners rotate over the shards), else half a shard's
     bool whole_k_families = false;
     uint32_t segment_steps = 0;  // Preserve a planned K segment, or derive one from the gate/up passes.
@@ -274,7 +275,7 @@ struct SharedExpertSizing {
     uint32_t max_column_pairs, max_down_column_tiles = 0, gate_up_pass_width, max_latent_column_tiles = 0,
                                latent_tiles = 0, w_ring_slots = 0, h_slots = 1, prep_full_column_tiles = 0,
                                prep_block_column_tiles = 0;
-    int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, accumulator_pages = 0;
+    int64_t latent_pages = 0, x_own_tiles = 0, w_own_tiles = 0, w_packed_tiles = 0, accumulator_pages = 0;
     std::vector<int64_t> weight_region_tiles;  // largest assignment per (column, logical weight row) across ranks
     std::vector<uint32_t> family0_columns, family1_columns;  // the x families' owner columns
     std::vector<uint32_t> column_pairs, column_first_pair, latent_column_tiles, latent_column_first_tile;
@@ -302,7 +303,9 @@ struct SharedExpertSizing {
     Regions offsets;  // region offsets, arena order
 
     int64_t dram_w_bytes() const {
-        return int64_t(hidden_tiles * 2 * shared_expert_tiles + shared_expert_tiles * hidden_tiles) * w_tile_bytes;
+        // The gated planner is calibrated on three dense matrices. A nongated
+        // head packs up, down and optionally latent tiles, including dummy passes.
+        return (args.nongated ? w_packed_tiles : int64_t(hidden_tiles) * 3 * shared_expert_tiles) * w_tile_bytes;
     }
     int64_t at(const std::string& region_name) const;  // offsets[region_name]
     bool in_family0(uint32_t column) const;

@@ -19,6 +19,7 @@ from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     torus_x_device_params,
     torus_xy_device_params,
 )
+from models.demos.deepseek_v3_d_p.tests.prefill_cases import get_case, stage_widths
 from models.demos.deepseek_v3_d_p.tests.sparse_mla.sparse_mla_reference import build_weights
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
@@ -257,18 +258,61 @@ def test_dense_mla_runner_kv_cache_table(
     )
 
 
-# sp x tp -- Kimi-K3 / K3.1 merged KV chunk table, published as the runner publishes it and read back by config kind.
-_K3_STAGE_LAYERS = 8  # layers 0-7: full-attention layers 3 and 7 (MLA on K3, Gated DSA on K3.1), KDA on the other six
-_K3_STAGE_USERS = 2
+@pytest.mark.parametrize(
+    "mesh_device, device_params, model, width",
+    [get_case(name).STAGE.device_case(name, width, id=f"allocation-f{width}") for name, width in stage_widths()],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.skipif(not is_blackhole(), reason="Two-stage Galaxy manifests require Blackhole")
+def test_two_stage_cache_footprint(mesh_device, device_params, model, width, rank, monkeypatch):
+    """Allocate one manifest stage, including any private packed slot. No weights or trace needed."""
+    from models.demos.common.prefill.adapter import get_adapter
+
+    case = get_case(model)
+    p = case.STAGE.params(rank, width)
+    if config := getattr(case, "CONFIG", None):
+        monkeypatch.setenv("PREFILL_HF_MODEL", str(config))
+    adapter = get_adapter(model)
+    hf = adapter.load_hf_config()
+
+    def usage():
+        ttnn.synchronize_device(mesh_device)
+        return ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank
+
+    before = usage()
+    state = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf, params=p)
+    allocated = usage() - before
+    kv_batch, idx_batch, estimate, snapshots, slabs, counts = case.stage_cache_layout(adapter, hf, p, state)
+    kv, index = state.kvpe.storage, state.index
+    assert (kv.dtype, kv.layout) == (ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT)
+    assert kv.buffer_aligned_page_size() * NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK == case.KV_RECORD_BYTES
+    assert (index.dtype, index.layout, index.buffer_aligned_page_size()) == (ttnn.bfloat8_b, ttnn.TILE_LAYOUT, 1088)
+    assert p.num_users == case.STAGE.slots[width]
+    for tensor, shape, dtype, page in snapshots:
+        assert (tuple(tensor.shape), tensor.dtype, tensor.buffer_aligned_page_size()) == (shape, dtype, page)
+    addresses = {t.buffer_address() for t in [kv, index, *(row[0] for row in snapshots)]}
+    assert len(addresses) == 2 + len(snapshots)
+    assert [s.count for s in slabs] == counts
+    if slabs:
+        assert {s.base_addr for s in slabs} == addresses
+    assert tuple(kv.shape) == (kv_batch, 1, 66560, case.KV_PACKED_BYTES)
+    assert tuple(index.shape) == (idx_batch, 1, 66560, 128)
+    logger.info(f"{model} rank={rank} F{width} slots={p.num_users} bank_bytes={allocated} estimated={estimate}")
+    assert estimate <= allocated < estimate + (64 << 10)
+
+
+# Hybrid state readback across SP and TP. Publish with the runner, then read every config by kind.
+_TABLE_USERS = 2
 # The K3.1 cache constraints: a multiple of the 8192-token bank stripe and of both chunks (5120 on 8x4, 2560 on 4x4).
-_K3_STAGE_SEQ_LEN = 40_960
+_TABLE_SEQ_LEN = 40_960
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, sp_axis, chunk, model",
+    "mesh_device, device_params, sp_axis, chunk, model, first_layer",
     [
         *(
-            pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, id=f"torus-xy-8x4-{model}")
+            pytest.param((8, 4), torus_xy_device_params(), 0, 5120, model, 0, id=f"torus-xy-8x4-{model}")
             for model in ("kimi_k3", "kimi_k3_1")
         ),
         # K3.1's manifest layout: one 4x4 stage (a Galaxy tray half, run_4x4_stage_tests.sh), SP on the axis-0
@@ -279,40 +323,33 @@ _K3_STAGE_SEQ_LEN = 40_960
             0,
             2560,
             "kimi_k3_1",
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
             id="torus-x-4x4-kimi_k3_1",
         ),
+        *get_case("mistral_5_flash").CACHE_PARAMS,
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.skipif(not is_blackhole(), reason="Kimi-K3 requires Blackhole")
+@pytest.mark.skipif(not is_blackhole(), reason="Published hybrid caches require Blackhole")
 @pytest.mark.timeout(0)
-def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model, tmp_path, monkeypatch):
+def test_hybrid_kv_cache_table(mesh_device, device_params, sp_axis, chunk, model, first_layer, tmp_path, monkeypatch):
     """Every chunk of every config of the published table holds the bytes of the cache it names.
 
-    The caches come from the adapter's allocator for a 0-7 stage, are filled with values distinct per slot, slab,
-    position and KDA segment, and the table is built by `setup_kv_chunk_table` in mock-migration mode (Gate 1's
-    runner side), then read back from the protobuf file it wrote. Configs are found by `cache_kind`, as every
-    consumer must: K3 publishes kvpe / KDA recurrent / KDA convolution as 00-02, K3.1 inserts its DSA index
-    cache at 01 and moves the KDA state to 02-03.
+    Exercise both the indexed and unindexed layouts using the same synthetic tokens, carry and history.
+    Each case specifies its local layer range and how to write and publish native state.
     """
     from types import SimpleNamespace
 
     from models.demos.common.prefill.adapter import get_adapter
-    from models.demos.common.prefill.runners.migration import setup_kv_chunk_table
     from models.demos.common.prefill.runners.prefill_producer import _decode_kv_chunk
-    from models.demos.deepseek_v3_d_p.tests.kda.utils import (
-        kda_state_patterns,
-        native_state_from_global,
-        write_slab_layer,
-    )
+    from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_state_patterns
     from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import (
         assemble_convolution,
         assemble_recurrent,
         convolution_segment_to_torch,
         recurrent_segment_to_torch,
     )
-    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import kda_position, kda_segments_per_layer
     from models.demos.deepseek_v3_d_p.utils.test_utils import gather_cache_natural, unrotate_cache_layer
     from tt_py_test_utils_common.measure import accuracy
@@ -321,12 +358,12 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     mesh_shape = tuple(mesh_device.shape)
     sp, tp = mesh_shape[sp_axis], mesh_shape[tp_axis]
     adapter = get_adapter(model)
-    hf_config = adapter.load_hf_config()
+    case = get_case(model)
     params = SimpleNamespace(
-        first_layer_idx=0,
-        num_layers=_K3_STAGE_LAYERS,
-        num_users=_K3_STAGE_USERS,
-        max_seq_len=_K3_STAGE_SEQ_LEN,
+        first_layer_idx=first_layer,
+        num_layers=case.TABLE_LAYERS,
+        num_users=_TABLE_USERS,
+        max_seq_len=_TABLE_SEQ_LEN,
         mesh_shape=mesh_shape,
         sp_axis=sp_axis,
         tp_axis=tp_axis,
@@ -339,13 +376,13 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         use_trace=False,
         forward_chunks=1,
     )
-    # The runtime below reads params as its config, whose cache_num_users the allocation sizes the caches by.
-    params.cache_num_users = adapter.kv_cache_slots(params)
-    caches = adapter.allocate_kv_cache(mesh_device=mesh_device, hf_config=hf_config, params=params)
+    fixture = case.hybrid_cache(mesh_device, adapter, params)
+    assert len(fixture.layers) == params.num_layers
+    caches = fixture.caches
     token_caches = {"kvpe": caches.kvpe.storage}
     if caches.index is not None:
         token_caches["index"] = caches.index
-    assert list(token_caches) == (["kvpe", "index"] if model == "kimi_k3_1" else ["kvpe"])
+    assert list(token_caches) == (["kvpe", "index"] if case.INDEXED else ["kvpe"])
     # The table builder reads the layout from the cache's declared topology: TP-deduped, as the model writes it.
     assert all(is_tp_deduped_kv_cache(cache, mesh_shape) for cache in token_caches.values())
 
@@ -367,7 +404,9 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
 
     batch, _, local_rows, _ = caches.kvpe.storage.shape
     rows_shape = (batch, tp, sp * local_rows)
-    latent, rope = (_on_device(torch.randn(*rows_shape, width)) for width in (512, 64))
+    geometry = caches.kvpe.geometry
+    latent = _on_device(torch.randn(*rows_shape, geometry.latent_dim))
+    rope = _on_device(torch.randn(*rows_shape, geometry.rope_dim)) if geometry.rope_dim else None
     sources = {"kvpe": caches.kvpe.pack(latent, rope)}
     if caches.index is not None:
         sources["index"] = _on_device(torch.randn(*rows_shape, caches.index.shape[-1]), dtype=ttnn.bfloat8_b)
@@ -378,7 +417,8 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         cache.update_tensor_topology(topology)
         ttnn.deallocate(source)
     ttnn.deallocate(latent)
-    ttnn.deallocate(rope)
+    if rope is not None:
+        ttnn.deallocate(rope)
 
     # KDA state: a per-(slot, layer) pattern written straight into the slabs.
     kda = caches.kda_states
@@ -388,16 +428,7 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         for slot in range(params.num_users)
         for layer in kda.layer_ids
     }
-    natives = {
-        key: native_state_from_global(mesh_device, geometry, recurrent, convolution, tp_axis)
-        for key, (recurrent, convolution) in patterns.items()
-    }
-    # The slabs store each head once on the mesh: each chip keeps its heads of the (SP-replicated) native carry.
-    for (slot, layer), state in natives.items():
-        write_slab_layer(mesh_device, kda, state, slot, layer)
-    for state in natives.values():
-        ttnn.deallocate(state.recurrent)
-        ttnn.deallocate(state.convolution)
+    fixture.write_state(patterns)
     ttnn.synchronize_device(mesh_device)
 
     # Publish exactly as the runner does at startup with PREFILL_ENABLE_MIGRATION=0.
@@ -406,19 +437,19 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     monkeypatch.setenv("PREFILL_MIGRATION_EXPORT_TO_FILE", "0")
     monkeypatch.setenv("PREFILL_MIGRATION_TABLE_PATH", str(table_path))
     monkeypatch.setenv("PREFILL_MIGRATION_DEVICE_MAP_PATH", str(tmp_path / "device_map.json"))
-    runtime = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
-    runtime.config, runtime.hf_config, runtime.mesh_device = params, hf_config, mesh_device
-    setup_kv_chunk_table(
-        runtime,
-        caches,
-        mesh_device,
-        mesh_shape,
-        rank=0,
-        num_ranks=1,
-        first_layer_idx=0,
-        num_my_layers=params.num_layers,
-    )
+    from models.demos.common.prefill.tests.producer_inputs import local_pages
+
+    fixture.publish(table_path)
     table = ttnn.experimental.disaggregation.import_from_protobuf_file(str(table_path))
+    read = local_pages(mesh_device, table)
+
+    def checked_pages(layer, slot, config_id, positions):
+        # Compare the producer's batched UMD reads against the independent direct device reader.
+        pages = read(layer, slot, config_id, positions)
+        for position, page in zip(positions, pages, strict=True):
+            direct = table.read_device_chunk(layer, position, slot, config_id)
+            assert page == direct, (layer, slot, config_id, position)
+            yield page
 
     kinds = [adapter.cache_kind(config_id) for config_id in range(table.num_configs())]
     token_kinds = list(token_caches)
@@ -426,22 +457,24 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
     config_of = {kind: config_id for config_id, kind in enumerate(kinds)}
 
     # Token configs: each 32-token chunk decodes (as the migration driver and producer decode it) to the cache's rows.
-    natural_positions = blockcyclic_positions(sp * tp, chunk, _K3_STAGE_SEQ_LEN)
+    natural_positions = blockcyclic_positions(sp * tp, chunk, _TABLE_SEQ_LEN)
     for kind in token_kinds:
         config_id = config_of[kind]
         cache = caches.kvpe if kind == "kvpe" else caches.index  # gather_cache_natural decodes an MlaKvCache
         head_dim = adapter.cache_head_dim(config_id)
         # [slot * slabs + slab, seq, D]
         shard_major, _ = gather_cache_natural(cache, mesh_device, tp_shard_kv=True, sp_axis=sp_axis)
-        layers = sorted(adapter.cache_layer_rows(config_id, params.num_layers))
-        assert layers == [3, 7], kind
+        layers = sorted(
+            set(adapter.cache_layer_rows(config_id, table.config(0).num_layers)).intersection(fixture.layers)
+        )
+        assert layers == fixture.token_layers, kind
         for slot in range(params.num_users):
             for slab, layer in enumerate(layers):
                 expected = unrotate_cache_layer(
-                    shard_major[slot * len(layers) + slab], natural_positions, _K3_STAGE_SEQ_LEN
+                    shard_major[slot * len(layers) + slab], natural_positions, _TABLE_SEQ_LEN
                 ).to(torch.bfloat16)
-                for position in range(0, _K3_STAGE_SEQ_LEN, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK):
-                    raw = table.read_device_chunk(layer=layer, position=position, slot=slot, config_id=config_id)
+                positions = range(0, _TABLE_SEQ_LEN, NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK)
+                for position, raw in zip(positions, checked_pages(layer, slot, config_id, positions), strict=True):
                     assert_equal(
                         _decode_kv_chunk(raw, head_dim).to(torch.bfloat16),
                         expected[position : position + NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK],
@@ -454,13 +487,16 @@ def test_kimi_k3_kv_cache_table(mesh_device, device_params, sp_axis, chunk, mode
         ("kda_convolution", convolution_segment_to_torch, assemble_convolution, 1),
     ):
         config_id = config_of[kind]
-        assert sorted(adapter.cache_layer_rows(config_id, params.num_layers)) == list(kda.layer_ids), kind
+        assert sorted(
+            set(adapter.cache_layer_rows(config_id, table.config(0).num_layers)).intersection(fixture.layers)
+        ) == list(kda.layer_ids), kind
         for (slot, layer), pattern in patterns.items():
+            positions = [
+                kda_position(geometry, kind, segment) for segment in range(kda_segments_per_layer(geometry, kind))
+            ]
             segments = {
-                segment: segment_to_torch(
-                    table.read_device_chunk(layer, kda_position(geometry, kind, segment), slot, config_id), geometry
-                )
-                for segment in range(kda_segments_per_layer(geometry, kind))
+                i: segment_to_torch(raw, geometry)
+                for i, raw in enumerate(checked_pages(layer, slot, config_id, positions))
             }
             accuracy.assert_equal(
                 pattern[part], assemble(segments, geometry), name=f"{kind} slot{slot} L{layer}", bitwise=True

@@ -6,18 +6,23 @@ Every head and tail slot is checked: a slot with a valid segment against the seg
 exact identity, (0, 0) in complement form [E | B], written with init.
 """
 
+
 import pytest
 import torch
 
 import ttnn
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
 from tests.ttnn.integration_tests.kda.recurrent_chunk_scan_test_utils import (
+    CHUNK_SIZE,
+    PROTOCOL_NAMES,
     device_protocol,
     host_protocol,
     pack_summary,
     summary_oracle,
 )
+from models.demos.deepseek_v3_d_p.tests.kda.utils import kda_mesh_param
 from tt_py_test_utils_common.measure.accuracy import assert_accurate, assert_equal
+
 
 pytestmark = run_for_blackhole()
 
@@ -213,3 +218,72 @@ def test_chronology_summaries_clipped_intervals_single_capture(
                             )
     finally:
         ttnn.release_trace(device, trace)
+
+
+@pytest.mark.parametrize(
+    "mesh_device,device_params",
+    [
+        kda_mesh_param((4, 4), "mesh-4x4", "galaxy4x4-SP4xTP4"),
+        kda_mesh_param((2, 4), "mesh-2x4", "loudbox-TP2xSP4"),
+    ],
+    indirect=True,
+)
+def test_emitted_summary_with_spilled_decay_under_trace(mesh_device: ttnn.MeshDevice, device_params: dict):
+    """Compare mixed placement with DRAM across empty ranks and a restart within the output stream."""
+    axis = 0 if mesh_device.shape[0] == 4 else 1
+    host = host_protocol(2, _CHUNKS_PER_GROUP, 128, 128, bf16_names={"kd", "q_decay", "final_decay"}, seed=207)
+    dram = device_protocol(host, mesh_device)
+    mixed = tuple(
+        x if name == "final_decay" else ttnn.to_memory_config(x, ttnn.L1_MEMORY_CONFIG)
+        for name, x in zip(PROTOCOL_NAMES, dram, strict=True)
+    )
+    actual_start = _scalar(mesh_device, 0)
+    actual_end = _scalar(mesh_device, 4 * _CHUNKS_PER_GROUP * CHUNK_SIZE)
+
+    def run(inputs):
+        return ttnn.experimental.kda.summarize_chunk_recurrence(
+            *inputs,
+            actual_start=actual_start,
+            actual_end=actual_end,
+            sequence_parallel_axis=axis,
+            tail=True,
+            init=True,
+            emit_outputs=True,
+        )
+
+    def _shards(outputs):
+        for shard in zip(*(ttnn.get_device_tensors(x) for x in outputs), strict=True):
+            yield tuple(ttnn.to_torch(tensor) for tensor in shard)
+
+    for inputs in (dram, mixed):
+        for tensor in run(inputs):
+            ttnn.deallocate(tensor)
+    trace = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+    reference, candidate = run(dram), run(mixed)
+    ttnn.end_trace_capture(mesh_device, trace, cq_id=0)
+    try:
+        oracles = {}
+        intervals = {
+            **_CLIPPED[1],
+            "reset-after-first": (3, 16, {0: ((0, 1), (1, 4)), 1: _FULL, 2: _FULL, 3: _FULL}),
+            "one-chunk": (11, 1, {2: ((0, 1), (0, 0))}),
+        }
+        for case, (start, length, ranks) in intervals.items():
+            for dst, chunk in ((actual_start, start), (actual_end, start + length)):
+                src = _scalar(mesh_device, chunk * CHUNK_SIZE)
+                ttnn.copy(src, dst)
+                ttnn.deallocate(src)
+            ttnn.execute_trace(mesh_device, trace, cq_id=0, blocking=True)
+            for idx, (ref, got) in enumerate(zip(_shards(reference), _shards(candidate), strict=True)):
+                label = f"{case} device={idx}"
+                segments = ranks.get(_rank(mesh_device, idx, axis), ((0, 0), (0, 0)))
+                _assert_slots(host, got[0].float(), 1, segments, label, oracles)
+                assert_equal(ref[0], got[0], name=f"{label} summary", bitwise=True)
+                # Only populated rows are defined. Empty ranks publish identity slots and no FP32 outputs.
+                rows = max(end for _, end in segments) * CHUNK_SIZE
+                if rows:
+                    assert_equal(ref[1][:, :, :rows], got[1][:, :, :rows], name=f"{label} terms", bitwise=True)
+                    assert_equal(ref[2], got[2], name=f"{label} final E", bitwise=True)
+                    assert_equal(ref[3], got[3], name=f"{label} final B", bitwise=True)
+    finally:
+        ttnn.release_trace(mesh_device, trace)

@@ -133,24 +133,26 @@ def test_scaled_fp8_sparse_kv_contract_owns_one_mixed_format_cache():
     assert cache.geometry.packed_row_bytes < 0.59 * cache.geometry.logical_width * 2
 
 
-def test_scaled_fp8_packed_host_codec_preserves_mixed_fields():
+@pytest.mark.parametrize("rope_dim", [64, 0])
+def test_scaled_fp8_packed_host_codec_preserves_mixed_fields(rope_dim):
+    geometry = MlaKvCacheGeometry(latent_dim=512, rope_dim=rope_dim)
     latent = torch.tensor([[0.5, -1.0, 2.0, -4.0]], dtype=torch.float8_e4m3fn).repeat(1, 128)
     scales = torch.tensor([[0.25, 0.5, 1.0, 2.0]], dtype=torch.float32)
-    rope = torch.arange(64, dtype=torch.float32).to(torch.bfloat16).unsqueeze(0)
+    rope = torch.arange(rope_dim, dtype=torch.float32).to(torch.bfloat16).unsqueeze(0)
     raw = torch.cat(
         (latent.view(torch.uint8), scales.view(torch.uint8), rope.view(torch.uint8)),
         dim=-1,
     )
     packed = raw.view(torch.float8_e4m3fn)
 
-    decoded_latent, decoded_scales, decoded_rope = unpack_scaled_fp8_kv_cache(packed, PRODUCTION_GEOMETRY)
+    decoded_latent, decoded_scales, decoded_rope = unpack_scaled_fp8_kv_cache(packed, geometry)
     torch.testing.assert_close(decoded_latent, latent.float(), rtol=0, atol=0)
     torch.testing.assert_close(decoded_scales, scales, rtol=0, atol=0)
     torch.testing.assert_close(decoded_rope, rope, rtol=0, atol=0)
 
     expected_latent = latent.float() * scales.repeat_interleave(128, dim=-1)
     expected = torch.cat((expected_latent.to(torch.bfloat16), rope), dim=-1)
-    torch.testing.assert_close(reconstruct_scaled_fp8_kv_cache(packed, PRODUCTION_GEOMETRY), expected, rtol=0, atol=0)
+    torch.testing.assert_close(reconstruct_scaled_fp8_kv_cache(packed, geometry), expected, rtol=0, atol=0)
 
 
 def test_scaled_fp8_packing_preserves_logical_kvpe_debug_intermediate(monkeypatch):

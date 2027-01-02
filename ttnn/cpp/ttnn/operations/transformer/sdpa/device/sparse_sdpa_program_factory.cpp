@@ -158,24 +158,14 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
     cb(cb_q_rm, d.k_dim * t.q.element_size(), tt::constants::TILE_HEIGHT, d.q_df);
     cb(cb_q_in, tt::tile_size(q_in_df), Sqt * DHt, q_in_df);
     if (d.scaled_kv) {
-        // One allocation of k_slabs 32-row slabs with an owning FP8 FIFO and a format-only BF16 RoPE alias. Both
-        // use the physical packed-page stride. Only cb_k_rm advances FIFO state; compute derives the alias read
-        // pointer from the owner before reading RoPE, so the alias cannot drift at the ring wrap. With a whole
-        // chunk of slabs the reader gathers the next chunk while compute runs QK, softmax and PV on this one.
-        cbs.push_back(tt::tt_metal::CBDescriptor{
-            .total_size = d.packed_page_bytes * tt::constants::TILE_HEIGHT * k_slabs,
-            .core_ranges = core_grid,
-            .format_descriptors = {{
-                tt::tt_metal::CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(cb_k_rm),
-                    .data_format = d.kv_df,
-                    .page_size = d.packed_page_bytes},
-                tt::tt_metal::CBFormatDescriptor{
-                    .buffer_index = static_cast<uint8_t>(cb_k_rope_rm),
-                    .data_format = bf,
-                    .page_size = d.packed_page_bytes},
-            }},
-        });
+        // The optional BF16 RoPE view aliases the FP8 slabs. Only cb_k_rm advances the FIFO.
+        cb(cb_k_rm, d.packed_page_bytes, tt::constants::TILE_HEIGHT * k_slabs, d.kv_df);
+        if (DHt > vDHt) {
+            cbs.back().format_descriptors.push_back(tt::tt_metal::CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_k_rope_rm),
+                .data_format = bf,
+                .page_size = d.packed_page_bytes});
+        }
     } else {
         cb(cb_k_rm, d.k_dim * t.kv.element_size(), d.k_chunk, d.kv_df);
     }
@@ -213,7 +203,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
             cb(cb_k_scale_bcast, tt::tile_size(fp32), scale_pages, fp32);
             cb(cb_k_latent_tile, k_in_tile_bytes, vDHt, tt::DataFormat::Bfp8_b);
         }
-        cb(cb_k_rope_tile, tile_bytes, Skt * (DHt - vDHt), bf);
+        if (DHt > vDHt) {
+            cb(cb_k_rope_tile, tile_bytes, Skt * (DHt - vDHt), bf);
+        }
     }
     if (d.use_attention_sink) {
         cb(cb_attention_sink, tile_bytes, Sqt, bf);

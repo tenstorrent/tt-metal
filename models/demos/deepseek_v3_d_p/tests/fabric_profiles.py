@@ -9,11 +9,14 @@ Return a fresh dictionary for every ``pytest.param`` so cases cannot share mutab
 import re
 from pathlib import Path
 
+import pytest
+
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import GLM54Config
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_1_config import KimiK31Config
 from models.demos.deepseek_v3_d_p.reference.mistral_large_4_config import MistralLarge4Config
+from models.demos.deepseek_v3_d_p.tt.mistral_5_flash.model_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config, get_max_payload_size
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_fabric_payload_size
 
@@ -23,6 +26,7 @@ MODEL_PAYLOAD_CONFIGS = {
     "glm_5_3": GLM53Config,
     "glm_5_4": GLM54Config,
     "mistral_large_4": MistralLarge4Config,
+    "mistral_5_flash": FlashConfig,
 }
 
 
@@ -31,7 +35,9 @@ def model_fabric_payload(variant_name):
     moe_impl.moe_block_fabric_payload_size for a model whose MoE is the MoE block - or None (the arch maximum) for a
     variant without one."""
     config = MODEL_PAYLOAD_CONFIGS.get(variant_name)
-    return moe_block_fabric_payload_size(config, config.FABRIC_PAYLOAD_SIZE) if config else None
+    if config is None:
+        return None
+    return moe_block_fabric_payload_size(config, config.FABRIC_PAYLOAD_SIZE, moe_impl=getattr(config, "MOE_IMPL", None))
 
 
 def fabric2d_device_params(*, fabric_payload_size=None, **overrides) -> dict:
@@ -234,3 +240,20 @@ def assert_requested_tp_wrap_was_realized(mesh_device) -> None:
             f"{ttnn.get_fabric_config(mesh_device)} was requested but mesh axis {axis} came up unwrapped; "
             f"this box cannot gate a wrap-direction bug -- check the wrap cabling"
         )
+
+
+def stage_mesh_4x4(test=None, *, payload, l1_small_size, name, **overrides):
+    """Build an independent Y-line × X-ring stage with the model’s production packet and L1 split."""
+    decorate = pytest.mark.parametrize(
+        "mesh_device,device_params",
+        [
+            pytest.param(
+                (4, 4),
+                torus_x_device_params(fabric_payload_size=payload, l1_small_size=l1_small_size, **overrides),
+                id=name,
+                marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
+            )
+        ],
+        indirect=True,
+    )
+    return decorate(test) if test is not None else decorate

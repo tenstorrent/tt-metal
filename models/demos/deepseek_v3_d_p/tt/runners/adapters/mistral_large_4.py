@@ -70,7 +70,7 @@ class MistralLarge4Adapter(MLAPrefillAdapter):
         "/mnt/weka/model-cache/scratch/mistralai/Mistral-Large-4-Cache/golden_traces/vllm-97854ebb-8192tok-serving"
     )
     # The tests' golden: the vLLM debug trace (bit_sculpt, 8xH200 TP8, bf16 streams, 8193 rows, the coherent prompt of
-    # the two), read with its own ChunkedTraceReader (tests/test_mistral_large_4_trace.py); PREFILL_TRACE_DIR overrides.
+    # the two), read with its own ChunkedTraceReader (tests/ml4_layer.py); PREFILL_TRACE_DIR overrides.
     test_prefill_trace_default = (
         "/mnt/weka/model-weights/llm/ref-data/debug_traces/mistral_large_4/vllm-97854ebb-8193tok"
     )

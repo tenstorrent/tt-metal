@@ -183,7 +183,6 @@ constexpr ckl::OutputSpec held_output(
 template <uint32_t cb_q, uint32_t q_row_tiles, uint32_t row_tiles, uint32_t latent_tiles>
 ALWI void prescale_q_rope() {
     constexpr uint32_t rope_tiles = row_tiles - latent_tiles;
-    static_assert(rope_tiles > 0, "the fused dequant needs a RoPE field to carry 2^OFFSET");
     constexpr uint32_t offset_fp32 = static_cast<uint32_t>(127 + FUSED_DEQUANT_EXP_OFFSET) << 23;
     // The caller owns cb_q's lifecycle; the RoPE tiles of tile row r are tiles r * row_tiles + latent_tiles + [0,
     // rope).

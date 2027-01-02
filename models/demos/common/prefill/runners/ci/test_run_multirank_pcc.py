@@ -347,6 +347,8 @@ class MultirankPccHarnessTests(unittest.TestCase):
             "glm54_mtp_kv_share.json",
             "glm54_mtp_kv_share_media.json",
             "mistral_large_4_4x4.json",
+            "mistral_5_flash_4x4.json",
+            "mistral_5_flash_4x4_packed.json",
         ):
             shutil.copyfile(REPO / MANIFESTS / name, manifest_dir / name)
         kv_bars = metal / KV_BARS
@@ -371,8 +373,16 @@ class MultirankPccHarnessTests(unittest.TestCase):
             (cache / "glm_5_3_bh_16dev" / "4x4" / "layer_0.tensorbin").touch()
             (cache / "mistral_large_4_bh_16dev/4x4").mkdir(parents=True)
             (cache / "mistral_large_4_bh_16dev/4x4/layer_0.tensorbin").touch()
+            flash = cache / "mistral_5_flash/4x4_sp0"
+            flash.mkdir(parents=True)
+            (flash / "identity.json").touch()
         golden = root / "golden"
+        (checkpoint / "params.json").touch()
         golden.mkdir()
+        if model == "mistral_5_flash":
+            n = 1044480 if config == "sc1_4x4_perf" else 7680
+            (golden / "metadata.json").write_text('{"token_ids":[' + "0," * (n - 1) + "0]}")
+            (golden / "manifest.json").touch()
         harness = metal / "run_multirank_pcc.sh"
         shutil.copyfile(HARNESS, harness)
         perf_gate = metal / "models/demos/common/prefill/runners/ci/perf_gate.py"
@@ -435,6 +445,78 @@ class MultirankPccHarnessTests(unittest.TestCase):
         matches = [record for record in records if record["kind"] == kind]
         self.assertEqual(len(matches), 1, (kind, records))
         return matches[0]
+
+    def test_flash_4x4_prefix_and_perf(self):
+        manifests = REPO / MANIFESTS
+        serial = json.loads((manifests / "mistral_5_flash_4x4.json").read_text())["env"]
+        packed_profile = json.loads((manifests / "mistral_5_flash_4x4_packed.json").read_text())["env"]
+        self.assertEqual(
+            packed_profile, {**serial, "PREFILL_NUM_USERS": "77", "PREFILL_FORWARD_TOKENS_BUDGET": "10240"}
+        )
+        self.assertEqual(serial["PREFILL_CHUNK_SIZE"], "2560")
+        self.assertEqual(serial["PREFILL_LAYER_ACK_D2H"], "1")
+        self.assertEqual(serial["TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES"], "0")
+        self.assertEqual(serial["PREFILL_FABRIC_MODE"], "2d_torus_x")
+        self.assertEqual(serial["PREFILL_PP_LAYER_COUNTS"], "26,26")
+        for config in ("sc1_4x4", "sc1_4x4_perf"):
+            perf = config.endswith("_perf")
+            for packed, users in ((False, None), (True, None), (True, "2")):
+                with self.subTest(config=config, packed=packed, users=users):
+                    result, records = self.run_harness(
+                        "mistral_5_flash",
+                        config=config,
+                        hosts=self.SC4_HOSTS[:1],
+                        args=("--variant", "packed") if packed else (),
+                        extra_env={
+                            "TEST_TPS": "1000" if perf else "",
+                            "TEST_READY_RANKS": "2",
+                            "PREFILL_NUM_USERS": users,
+                            "PREFILL_REQUIRE_BASELINE": "0" if perf else None,
+                        },
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    runner = self.one_record(records, "runner")["env"]
+                    producer = self.one_record(records, "producer")["env"]
+                    suffix = "_packed" if packed else ""
+                    self.assertTrue(runner["PREFILL_MANIFEST"].endswith(f"/mistral_5_flash_4x4{suffix}.json"))
+                    self.assertEqual(runner["PREFILL_TTNN_CACHE"], f"{self.root}/cache")
+                    self.assertEqual(producer["PREFILL_TRACE_DIR"], f"{self.root}/golden")
+                    self.assertEqual(runner["PREFILL_TRACE_DIR"], producer["PREFILL_TRACE_DIR"])
+                    self.assertEqual(producer["PREFILL_PRODUCER_MANIFEST"], runner["PREFILL_MANIFEST"])
+                    self.assertEqual(runner["PREFILL_MAX_SEQ_LEN"], "1064960")
+                    self.assertEqual(runner["PREFILL_NUM_USERS"], users or ("77" if packed else "78"))
+                    self.assertEqual(producer["PREFILL_NUM_USERS"], "1")
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHUNKS"], "408" if perf else "3")
+                    self.assertEqual(producer["PREFILL_PRODUCER_CHECK_PCC"], "0" if perf else "1")
+                    if perf:
+                        self.assertEqual(runner["PREFILL_CHECK_OUTPUT_FINITE"], "1")
+                    else:
+                        self.assertNotIn("PREFILL_PCC_GOLDEN_LEN", producer)
+                        self.assertEqual(producer["PREFILL_STANDALONE_CHUNKED_PCC"], "0.99")
+
+    def test_missing_flash_recording_fails_on_worker_before_launch(self):
+        result, records = self.run_harness(
+            "mistral_5_flash",
+            config="sc1_4x4",
+            hosts=self.SC4_HOSTS[:1],
+            extra_env={"PREFILL_TRACE_DIR": "/missing/flash reference"},
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing mistral_5_flash input /missing/flash reference/metadata.json", result.stderr)
+        self.assertFalse(any(r["kind"] == "runner" for r in records))
+
+    def test_flash_perf_rejects_a_repeated_token_pool(self):
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "metadata.json").write_text('{"token_ids":[1,2]}')
+            result, records = self.run_harness(
+                "mistral_5_flash",
+                config="sc1_4x4_perf",
+                hosts=self.SC4_HOSTS[:1],
+                extra_env={"PREFILL_TRACE_DIR": folder},
+            )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected 1044480 Flash token IDs, found 2", result.stderr)
+        self.assertFalse(any(r["kind"] == "runner" for r in records))
 
     def test_ml4_gates_every_layers_kv_error_bars_and_no_other_leg_sets_them(self):
         result, records = self.run_harness("mistral_large_4", config="sc1_4x4", hosts=self.SC4_HOSTS[:1])
@@ -753,7 +835,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
     def test_a_leg_without_a_baseline_fails_after_reporting_it(self):
-        """K3's, K3.1's, GLM-5.3's and ML4's legs must be gated by default (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
+        """K3, K3.1, GLM-5.3 and both Mistral models require performance baselines (PREFILL_REQUIRE_BASELINE unset, as in CI): with no
         baseline for <config><variant> the run fails, naming the key, after printing what it measured; accuracy-only legs
         still run without a baseline."""
         cases = (
@@ -764,6 +846,12 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 "kimi_k3 sc1_packed",
             ),
             ("kimi_k3_1", dict(hosts=self.SC4_HOSTS), "kimi_k3_1 sc4"),
+            ("mistral_5_flash", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_5_flash sc1_4x4_perf"),
+            (
+                "mistral_5_flash",
+                dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1], args=["--variant", "packed"]),
+                "mistral_5_flash sc1_4x4_perf_packed",
+            ),
             ("mistral_large_4", dict(config="sc1_4x4_perf", hosts=self.SC4_HOSTS[:1]), "mistral_large_4 sc1_4x4_perf"),
             (
                 "glm53",
@@ -1672,6 +1760,22 @@ class PerfGateTableTests(unittest.TestCase):
             },
         },
     }
+
+    def test_sc1_serial_and_packed_gate_every_reported_metric(self):
+        table = json.loads(HARNESS.with_name("perf_baselines.json").read_text())
+        for model, config, midpoint, tail in (
+            ("kimi_k3_1", "sc1", "@512k", "@1M"),
+            ("mistral_5_flash", "sc1_4x4_perf", "@510k", "@1020k"),
+        ):
+            for leg in (config, f"{config}_packed"):
+                with self.subTest(model=model, config=leg):
+                    gates = dict(self.perf_gate.lookup(table, model, leg, "14kw"))
+                    self.assertEqual(set(gates), {"@2k", "@50k", "@100k", "@252k", midpoint, tail})
+                    for label, metrics in gates.items():
+                        expected = {"throughput_tok_s", "chunk_time_ms"}
+                        if label != "@2k":  # The runner reports TTFT only after the first chunk.
+                            expected.add("ttft_s")
+                        self.assertEqual(set(metrics), expected, label)
 
     def gate(self, model, throughput, power="14kw", extra_args=(), env=None):
         temporary = tempfile.TemporaryDirectory()

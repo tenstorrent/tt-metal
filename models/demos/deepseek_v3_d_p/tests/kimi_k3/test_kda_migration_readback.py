@@ -42,6 +42,7 @@ from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.kda.kda_test_utils import decode_tail
 from models.demos.deepseek_v3_d_p.tests.kda.utils import read_slab_layer
+from models.demos.deepseek_v3_d_p.tests.prefill_cases.execution import metadata_msg
 from models.demos.deepseek_v3_d_p.tt.kda.state_adapter import deallocate_state
 from models.demos.deepseek_v3_d_p.tt.kda.state_contract import KDA_CONVOLUTION_PAGE_CHANNELS
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.kda_geometry import kimi_k3_kda_geometry
@@ -64,17 +65,6 @@ def _token_ids(trace_dir: Path, real_len: int = REAL_LEN) -> list[int]:
         ids = json.load(handle)["token_ids"]
     assert len(ids) >= real_len, f"{trace_dir} holds {len(ids)} tokens, need {real_len}"
     return ids[:real_len]
-
-
-def _packed_metadata_msg(mesh_device, slot_id: int, actual_start: int, actual_end: int) -> ttnn.Tensor:
-    return ttnn.from_torch(
-        torch.tensor([slot_id, actual_start, actual_end], dtype=torch.int64).reshape(1, 1, 1, 3),
-        device=mesh_device,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
-    )
 
 
 def _carry_as_global(mesh_device, geometry, carry, sp_axis: int = SP_AXIS):
@@ -189,7 +179,7 @@ def _prefill_publish_and_read_back(
         logger.info(f"captured; prefilling {num_chunks} chunks of {chunk} tokens, {num_layers} layers")
         for c in range(num_chunks):
             start, end = c * chunk, (c + 1) * chunk
-            msg = _packed_metadata_msg(mesh_device, SLOT, start, end)
+            msg = metadata_msg(mesh_device, (SLOT, start, end))
             runtime.prefill_chunk(
                 runtime.make_chunk_input(token_ids[start:end]),
                 kv_caches,

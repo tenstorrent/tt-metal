@@ -13,7 +13,6 @@
 #include <bit>
 #include <cstdint>
 #include <iterator>
-#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -26,6 +25,7 @@
 #include "ttnn/operations/ccl/ccl_common.hpp"
 #include "ttnn/operations/ccl/common/host/mesh_ring_plan.hpp"
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache {
 
@@ -100,8 +100,7 @@ constexpr uint32_t kQuantRopeOutCbIndex = 17;
 
 // A scaled-FP8 cache written from a BF16 latent: the op quantizes the latent itself.
 bool quantizes_latent(const UpdatePaddedKvCacheDeviceOperation::tensor_args_t& tensor_args) {
-    return tensor_args.cache.dtype() == DataType::FP8_E4M3 && tensor_args.input.dtype() == DataType::BFLOAT16 &&
-           tensor_args.rope.has_value();
+    return tensor_args.cache.dtype() == DataType::FP8_E4M3 && tensor_args.input.dtype() == DataType::BFLOAT16;
 }
 // The device's position on the linearized sp*tp axis.
 uint32_t linear_coord_of(
@@ -252,46 +251,47 @@ void validate_runtime_args(
         cache.dtype(),
         tensor_args.input.dtype());
     TT_FATAL(
-        tensor_args.rope.has_value() || cache.layout() == tensor_args.input.layout(),
+        quantize || tensor_args.rope.has_value() || cache.layout() == tensor_args.input.layout(),
         "cache and input layout must match (got {} and {})",
         cache.layout(),
         tensor_args.input.layout());
 
     // The quantizing write places each field at a fixed byte offset inside one cache page per token.
-    const auto holds_packed_rows = [](const Tensor& t) {
-        return t.logical_shape()[-1] == packed::PACKED_ROW_BYTES && t.padded_shape()[-1] == packed::PACKED_ROW_BYTES &&
-               t.mesh_buffer().page_size() == packed::PACKED_ROW_BYTES;
-    };
     if (quantize) {
-        const auto& input = tensor_args.input;
-        const auto& rope = *tensor_args.rope;
+        const uint32_t row_bytes = tensor_args.rope ? packed::PACKED_ROW_BYTES : packed::SCALED_LATENT_BYTES;
         TT_FATAL(
-            cache.layout() == Layout::ROW_MAJOR && holds_packed_rows(cache),
+            cache.layout() == Layout::ROW_MAJOR && cache.logical_shape()[-1] == row_bytes &&
+                cache.padded_shape()[-1] == row_bytes && cache.mesh_buffer().page_size() == row_bytes,
             "quantizing write requires a ROW_MAJOR scaled-FP8 cache whose pages each hold one {}-byte packed row",
-            packed::PACKED_ROW_BYTES);
-        for (const auto& [field, name, width] :
-             {std::tuple{&input, "latent", packed::LATENT_WIDTH}, std::tuple{&rope, "rope", packed::ROPE_WIDTH}}) {
+            row_bytes);
+        const auto check_field = [&](const Tensor& field, const char* name, uint32_t width) {
             TT_FATAL(
-                field->storage_type() == StorageType::DEVICE && field->device() == cache.device() &&
-                    field->is_allocated(),
+                field.storage_type() == StorageType::DEVICE && field.device() == cache.device() && field.is_allocated(),
                 "quantizing write {} must be allocated on the cache device",
                 name);
             TT_FATAL(
-                field->layout() == Layout::TILE && field->dtype() == DataType::BFLOAT16 && !field->is_sharded(),
+                field.layout() == Layout::TILE && field.dtype() == DataType::BFLOAT16 && !field.is_sharded(),
                 "quantizing write {} must be an interleaved TILE BF16 tensor",
                 name);
-            require_standard_tile(*field, name, true);
-            const auto& shape = field->padded_shape();
+            require_standard_tile(field, name, true);
+            const auto& shape = field.padded_shape();
             TT_FATAL(
                 shape.rank() == 4 && shape[0] == 1 && shape[1] == 1 && shape[-1] == width &&
-                    field->logical_shape()[-1] == width,
+                    field.logical_shape()[-1] == width,
                 "quantizing write {} must be [1, 1, seq, {}] without width padding",
                 name,
                 width);
+        };
+        const auto& input = tensor_args.input;
+        check_field(input, "latent", packed::LATENT_WIDTH);
+        if (tensor_args.rope) {
+            const auto& rope = *tensor_args.rope;
+            check_field(rope, "rope", packed::ROPE_WIDTH);
+            TT_FATAL(
+                rope.padded_shape()[2] == input.padded_shape()[2] &&
+                    rope.logical_shape()[2] == input.logical_shape()[2],
+                "quantizing write latent and rope must have identical sequence lengths");
         }
-        TT_FATAL(
-            rope.padded_shape()[2] == input.padded_shape()[2] && rope.logical_shape()[2] == input.logical_shape()[2],
-            "quantizing write latent and rope must have identical sequence lengths");
     } else if (tensor_args.rope.has_value()) {
         const auto& input = tensor_args.input;
         const auto& rope = *tensor_args.rope;
@@ -463,7 +463,7 @@ void UpdatePaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
     }
     if (has_input_window(args, input.padded_shape()[-2])) {
         TT_FATAL(
-            !tensor_args.rope.has_value() && !args.tp_axis.has_value() && !input.is_sharded(),
+            !quantizes_latent(tensor_args) && !tensor_args.rope && !args.tp_axis && !input.is_sharded(),
             "an input row window supports only the plain page copy of an interleaved input (no rope/tp_axis)");
     }
     // The per-element-tensor (metadata) path works in both layouts: the writer's page-row unit is the
@@ -474,7 +474,9 @@ void UpdatePaddedKvCacheDeviceOperation::validate_on_program_cache_miss(
     const auto& input_shape = input.padded_shape();
     TT_FATAL(cache_shape.rank() == 4, "cache must be 4D (got rank {})", cache_shape.rank());
     TT_FATAL(input_shape.rank() == 4, "input must be 4D (got rank {})", input_shape.rank());
-    TT_FATAL(tensor_args.rope.has_value() || cache_shape[-1] == input_shape[-1], "cache and input head dim must match");
+    TT_FATAL(
+        quantizes_latent(tensor_args) || tensor_args.rope || cache_shape[-1] == input_shape[-1],
+        "cache and input head dim must match");
     TT_FATAL(cache_shape[1] == input_shape[1], "cache and input num-heads dim must match");
 
     const uint32_t cache_seq = cache_shape[-2];
@@ -616,7 +618,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     // (plus the page byte size and the writer's tile_height compile arg). The seq/offset asserts keep
     // everything 32-row-aligned in both layouts, so the boundary math is identical.
     const bool quantize = quantizes_latent(tensor_args);
-    const bool has_rope = tensor_args.rope.has_value() && !quantize;
+    const bool untilize_bf16 = tensor_args.rope.has_value() && !quantize;
     const bool is_row_major = cache.layout() == Layout::ROW_MAJOR;
     namespace fp8 = ttnn::operations::experimental::deepseek_prefill::per_token_cast_to_fp8;
     // Quantizing write: one work unit per (tile row, 128-wide latent block), so a short chunk spreads over cores.
@@ -629,7 +631,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
     uint32_t input_Ht;          // input seq in page-rows
     uint32_t cache_HtWt;        // cache page-rows per head
     uint32_t writer_tile_height;
-    if (has_rope || quantize) {
+    if (untilize_bf16 || quantize) {
         // Split tiled inputs are streamed in complete 32-row blocks through untilize.
         single_page_size = tt::tile_size(data_format);
         Wt = 1;
@@ -676,7 +678,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
     tt::tt_metal::ProgramDescriptor desc;
 
-    const uint32_t block_tiles = quantize ? quant_block_wt : (has_rope ? cache_shape[-1] / TILE_WIDTH : 1);
+    const uint32_t block_tiles = quantize ? quant_block_wt : (untilize_bf16 ? cache_shape[-1] / TILE_WIDTH : 1);
 
     // CB for the input pages (a page is a tile in TILE layout, a token row in ROW_MAJOR).
     desc.cbs.push_back(CBDescriptor{
@@ -689,7 +691,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         }}},
     });
 
-    if (has_rope) {
+    if (untilize_bf16) {
         desc.cbs.push_back(CBDescriptor{
             .total_size = kNumInputPagesDoubleBuffered * block_tiles * single_page_size,
             .core_ranges = all_cores,
@@ -716,8 +718,10 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         const uint32_t fp32_tile = tt::tile_size(tt::DataFormat::Float32);
         const uint32_t bf16_tile = tt::tile_size(tt::DataFormat::Float16_b);
         const uint32_t e4m3_tile = TILE_HEIGHT * TILE_WIDTH;
-        add_cb(kRopeCbIndex, tt::DataFormat::Float16_b, kNumInputPagesDoubleBuffered * rope_wt, bf16_tile);
-        add_cb(kQuantRopeOutCbIndex, tt::DataFormat::Float16_b, kNumInputPagesDoubleBuffered * rope_wt, bf16_tile);
+        if (rope_wt != 0) {
+            add_cb(kRopeCbIndex, tt::DataFormat::Float16_b, kNumInputPagesDoubleBuffered * rope_wt, bf16_tile);
+            add_cb(kQuantRopeOutCbIndex, tt::DataFormat::Float16_b, kNumInputPagesDoubleBuffered * rope_wt, bf16_tile);
+        }
         add_cb(kQuantTileCbIndex, tt::DataFormat::Float32, quant_block_wt, fp32_tile);
         add_cb(kQuantScalerCbIndex, tt::DataFormat::Float32, 1, fp32_tile);
         // The abs and 1/scale tiles are produced and consumed within one compute unit: single-buffered.
@@ -746,22 +750,18 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
         }
     }
 
-    // Reader compile args: row height, metadata flag/CB, BF16 untilize flag, two tile widths.
+    // Reader compile args: row height, metadata flag/CB, RoPE flag, two tile widths.
     // Accessors follow for input, optional RoPE, and optional kv_actual_global metadata.
     KernelDescriptor::CompileTimeArgs reader_compile_args = {
         writer_tile_height,
         static_cast<uint32_t>(has_metadata),
         has_metadata ? kReaderMetaCbIndex : 0u,
-        static_cast<uint32_t>(has_rope),
-        (has_rope || quantize) ? input_shape[-1] / TILE_WIDTH : 0u,
-        (has_rope || quantize) ? rope_wt : 0u};
+        static_cast<uint32_t>(tensor_args.rope.has_value()),
+        (untilize_bf16 || quantize) ? input_shape[-1] / TILE_WIDTH : 0u,
+        rope_wt};
     TensorAccessorArgs(input.mesh_tensor()).append_to(reader_compile_args);
-    if (tensor_args.rope.has_value()) {
-        TensorAccessorArgs(tensor_args.rope->mesh_tensor()).append_to(reader_compile_args);
-    }
-    if (has_metadata) {
-        TensorAccessorArgs(tensor_args.kv_actual_global->mesh_tensor()).append_to(reader_compile_args);
-    }
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(tensor_args.rope)).append_to(reader_compile_args);
+    TensorAccessorArgs(ttnn::as_optional_mesh_tensor(tensor_args.kv_actual_global)).append_to(reader_compile_args);
 
     KernelDescriptor reader_kernel;
     reader_kernel.kernel_source = kReaderKernelPath;
@@ -772,19 +772,19 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
     // Writer kernel descriptor. Compile args (uniform leading layout so the kernel offsets are fixed):
     // [0]=kSrcCbIndex, [1]=has_metadata, [2]=kMetaCbIndex (placeholder 0 on scalar path),
-    // [3]=writer_tile_height, [4]=has_valid, [5]=BF16 untilize, [6]=block_pages, [7..]=cache accessor, then (metadata
+    // [3]=writer_tile_height, [4]=has_valid, [5]=RoPE, [6]=block_pages, [7..]=cache accessor, then (metadata
     // path only) ONE metadata accessor (the slot_idx and kv_actual_global tensors share an identical 1-element uint32
     // replicated-DRAM layout, so the same TensorAccessorArgs serves both reads). writer_tile_height divides kv tokens
     // into the page-row unit (TILE_HEIGHT for TILE, 1 for ROW_MAJOR). On the metadata path the writer
     // reads slot_idx then kv_actual_global (each element [0]) via this accessor against the two raw
     // addresses in common args 8/9; on the scalar path it reads them directly from common args 8/9.
     KernelDescriptor::CompileTimeArgs writer_compile_args = {
-        (has_rope || quantize) ? kUntilizedCbIndex : kSrcCbIndex,
+        (untilize_bf16 || quantize) ? kUntilizedCbIndex : kSrcCbIndex,
         static_cast<uint32_t>(has_metadata),
         has_metadata ? kMetaCbIndex : 0u,
         writer_tile_height,
         static_cast<uint32_t>(has_valid),
-        static_cast<uint32_t>(has_rope),
+        static_cast<uint32_t>(tensor_args.rope.has_value()),
         block_tiles};
     TensorAccessorArgs(cache.mesh_tensor()).append_to(writer_compile_args);
     if (has_metadata) {
@@ -911,7 +911,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
             rope_wt};
         // FP8 CBs need 32-bit DEST; it also keeps the reduce and divide in fp32.
         compute_kernel.config = ComputeConfigDescriptor{.fp32_dest_acc_en = true};
-    } else if (has_rope) {
+    } else if (untilize_bf16) {
         compute_kernel.kernel_source =
             "ttnn/cpp/ttnn/operations/data_movement/untilize/device/kernels/compute/untilize_variable_num_blocks.cpp";
         compute_kernel.core_ranges = all_cores;
@@ -933,7 +933,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
         if (quantize) {
             compute_kernel.emplace_runtime_args(core, {num_blocks_per_core, num_blocks_written});
-        } else if (has_rope) {
+        } else if (untilize_bf16) {
             compute_kernel.emplace_runtime_args(core, {num_blocks_per_core});
         }
         num_blocks_written += num_blocks_per_core;
@@ -941,7 +941,7 @@ tt::tt_metal::ProgramDescriptor UpdatePaddedKvCacheDeviceOperation::ProgramFacto
 
     desc.kernels.push_back(std::move(reader_kernel));
     desc.kernels.push_back(std::move(writer_kernel));
-    if (quantize || has_rope) {
+    if (quantize || untilize_bf16) {
         desc.kernels.push_back(std::move(compute_kernel));
     }
     return desc;

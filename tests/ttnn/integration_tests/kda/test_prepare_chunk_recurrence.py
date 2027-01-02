@@ -40,7 +40,8 @@ class _TestCase:
 
 
 _PERFORMANCE_MARGIN = 0.05
-_PRODUCTION_OUTPUT_BF16_MASK = 0x26
+_OUTPUT_BITS = {name: 1 << i for i, name in enumerate(OUTPUT_NAMES)}
+_PRODUCTION_OUTPUT_BF16_MASK = _OUTPUT_BITS["kd"] | _OUTPUT_BITS["q_decay"] | _OUTPUT_BITS["final_decay"]
 _PRODUCTION_EXPECTED_DURATION_NS = 165_095
 _T_INV_MAX_ABS = 0.01
 _UNIT_TEST_CASE = _TestCase("unit-h2-n4-k32-v64", 2, 4, 32, 64)
@@ -438,7 +439,7 @@ def test_prepare_chunk_recurrence_t_inv_is_stable_for_correlated_keys(device: tt
         ttnn.deallocate(output)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0, 0x26])
+@pytest.mark.parametrize("output_bf16_mask", [0, _PRODUCTION_OUTPUT_BF16_MASK])
 def test_prepare_chunk_recurrence_unbounded_legacy_call_matches_explicit_bounds(device, output_bf16_mask):
     case = _UNIT_TEST_CASE
     inputs = _device_inputs(_case_host_inputs(case, seed=1912), device)
@@ -759,6 +760,7 @@ def test_prepare_chunk_recurrence_rejects_host_inputs(
         ("rank", "rank 3 production-flat"),
         ("leading", "leading dimension 1"),
         ("qkg_shape", "q, k, and g must have matching shapes"),
+        ("scalar_gate", "q, k, and g must have matching shapes"),
         ("sequence", "matching sequence lengths"),
         ("sequence_chunk", "sequence length must be positive and divisible by 32"),
         ("head_divisibility", "flat widths must be divisible by num_heads"),
@@ -789,6 +791,8 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         inputs[1] = _to_device(host_inputs[1].reshape(1, 2, 32, 64), device, ttnn.bfloat16)
     elif case == "leading":
         inputs[0] = _to_device(host_inputs[0].expand(2, -1, -1).clone(), device, ttnn.bfloat16)
+    elif case == "scalar_gate":
+        inputs[3] = _to_device(host_inputs[3][:, :, :2].contiguous(), device, ttnn.bfloat16)
     elif case == "qkg_shape":
         inputs[3] = _to_device(host_inputs[3][:, :, :32], device, ttnn.bfloat16)
     elif case == "sequence":
@@ -827,12 +831,167 @@ def test_prepare_chunk_recurrence_rejects_invalid_inputs(
         _run(tuple(inputs), num_heads, beta_logits_column_offset=beta_logits_column_offset)
 
 
+def test_prepare_chunk_recurrence_output_placement(device: ttnn.Device) -> None:
+    """The scan may use the same terms with different placements on successive cache hits."""
+    case = _UNIT_TEST_CASE
+    inputs = _device_inputs(_case_host_inputs(case, seed=52797), device)
+    precision = _PRODUCTION_OUTPUT_BF16_MASK
+    baseline = _run(inputs, case.num_heads, output_bf16_mask=precision)
+    for placement in (ttnn.L1_MEMORY_CONFIG, ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG):
+        outputs = _run(inputs, case.num_heads, output_bf16_mask=precision, memory_config=placement)
+        for actual, expected in zip(outputs, baseline, strict=True):
+            assert actual.memory_config() == placement
+            assert actual.dtype == expected.dtype
+            torch.testing.assert_close(ttnn.to_torch(actual), ttnn.to_torch(expected), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "rows,heads,group,updates,key_dim,value_dim",
+    [
+        pytest.param(640, 12, 3, 3, 128, 64, id="stage"),
+        pytest.param(2560, 12, 3, 3, 128, 64, id="full"),
+        pytest.param(64, 24, 4, 2, 64, 32, id="two-updates-both-faces"),
+    ],
+)
+def test_prepare_chunk_recurrence_multi_update_terms(device, rows, heads, group, updates, key_dim, value_dim):
+    """Compare grouped K/V with a plain per-head layout and independently check the expanded scan."""
+    generator = torch.Generator().manual_seed(2945)
+
+    def rand(*shape):
+        return torch.randn(rows, *shape, generator=generator).bfloat16()
+
+    def owner_order(t):
+        return t.reshape(rows, updates, heads // group, group, -1).transpose(1, 2)
+
+    prepare = ttnn.experimental.kda.prepare_chunk_recurrence
+    for live in (rows, 1, 11, 22, 31, 32, 33, 638, 639) if rows == 640 else (rows, 33) if rows == 64 else (rows,):
+        q, k, v = rand(heads, key_dim), rand(updates, heads, key_dim), rand(updates, heads, value_dim)
+        decay, beta = -rand(heads).abs() * 0.125, rand(updates, heads)
+        # Slow, saturated, constant and alternating histories in one launch.
+        n = heads // 4
+        decay[:, :n] *= 0.08
+        decay[:, n : 2 * n], decay[:, 2 * n : 3 * n] = -20, 0
+        decay[:, 3 * n :] = (rand(n) > 0) * -20
+        for x in (k, v, decay, beta):
+            x[live:] = torch.nan
+        # The first update applies the decay, and only the last emits a query.
+        queries, gates = torch.zeros_like(k), torch.zeros_like(beta)
+        queries[:, -1], gates[:, 0] = q, decay
+        beta = torch.nn.functional.pad(beta, (0, CHUNK_SIZE - heads))
+        # A single KDA gate per key channel uses a different decay factorisation.
+        # Compare like for like bitwise, with a separate, ungrouped projection
+        # layout and explicit zero columns for the unused value channels.
+        gate = torch.nn.functional.pad(decay, (0, CHUNK_SIZE - heads))
+        plain = (q, k.transpose(1, 2), torch.nn.functional.pad(v.transpose(1, 2), (0, key_dim - value_dim)), gate, beta)
+        compact = (q, owner_order(k), owner_order(v), gate, beta)
+        inputs = _device_inputs(tuple(x.reshape(1, rows, -1) for x in plain), device)
+        packed = tuple(
+            _to_device(x.reshape(1, rows, -1), device, ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG)
+            for x in compact
+        )
+        opts = dict(
+            actual_start=make_actual_start(device, 0),
+            actual_end=make_actual_start(device, updates * live),
+            output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK,
+            compute_kernel_config=_production_compute_config(device),
+        )
+        expected = prepare(*inputs, heads, updates_per_token=updates, heads_per_group=1, **opts)
+        actual = prepare(*packed, heads, updates_per_token=updates, heads_per_group=group, **opts)
+        _check_multi_update_scan(device, actual, queries[:live], k[:live], v[:live], gates[:live], beta[:live], opts)
+        chunks = -(-(updates * live) // CHUNK_SIZE)
+        for a, b in zip(actual, expected, strict=True):
+            assert a.dtype == b.dtype and a.shape == b.shape
+            torch.testing.assert_close(ttnn.to_torch(a)[:, :chunks], ttnn.to_torch(b)[:, :chunks], atol=0, rtol=0)
+
+
+def _check_multi_update_scan(device, terms, q, k, v, gates, beta, opts):
+    """Check output and final carry against serial updates of just the live prefix, including partial chunks."""
+    from models.demos.deepseek_v3_d_p.reference.kda.ops import kda_recurrent_reference
+
+    rows, updates, heads, dim = q.shape
+    value_dim = v.shape[-1]
+    initial = torch.randn(1, heads, dim, dim, generator=torch.Generator().manual_seed(518))
+    initial[..., value_dim:] = 0
+    state = _to_device(initial[0], device, ttnn.float32)
+    output, carry = ttnn.experimental.kda.recurrent_chunk_scan(
+        *terms,
+        state,
+        groups_per_head=1,
+        tail_entry_states=state,
+        actual_start=opts["actual_start"],
+        actual_end=opts["actual_end"],
+        compute_kernel_config=opts["compute_kernel_config"],
+        sequence_parallel_axis=0,
+    )
+    expected, final = kda_recurrent_reference(
+        q.reshape(1, rows * updates, heads, dim),
+        k.reshape(1, rows * updates, heads, dim),
+        v.reshape(1, rows * updates, heads, value_dim),
+        gates.reshape(1, rows * updates, heads, 1).expand(-1, -1, -1, dim),
+        beta[:, :, :heads].float().sigmoid().reshape(1, rows * updates, heads),
+        initial[..., :value_dim],
+    )
+    actual = ttnn.to_torch(output).reshape(heads, -1, dim)[:, : rows * updates].transpose(0, 1)
+    assert not actual.reshape(rows, updates, heads, dim)[:, :-1].count_nonzero()
+    for got, want in (
+        (actual.transpose(0, 1), expected[0].transpose(0, 1)),
+        (ttnn.to_torch(carry).reshape(heads, dim, dim), final[0]),
+    ):
+        assert not got[..., value_dim:].count_nonzero()
+        # Check each family of decay inputs independently.
+        for actual_group, reference in zip(
+            got[..., :value_dim].float().chunk(4, dim=-3), want.chunk(4, dim=-3), strict=True
+        ):
+            assert (actual_group - reference).norm() <= 0.02 * reference.norm()
+
+
+def test_prepare_chunk_recurrence_multi_update_contract(device: ttnn.Device, expect_error: Callable) -> None:
+    """Only the explicit compact layout can reinterpret three updates as one row."""
+    prepare = ttnn.experimental.kda.prepare_chunk_recurrence
+    inputs = _device_inputs(tuple(torch.zeros(1, 64, w) for w in (1536, 4608, 2304, 32, 96)), device)
+    with expect_error(RuntimeError, "q, k, and g must have matching shapes"):
+        prepare(*inputs, 12)
+    options = dict(updates_per_token=3, heads_per_group=3)
+    with expect_error(RuntimeError, "multi-update"):
+        prepare(*inputs, 12, **options, beta_logits_column_offset=32)
+    for i, width in enumerate((1152, 1536, 5760, 64, 128)):
+        malformed = list(inputs)
+        malformed[i] = _to_device(torch.zeros(1, 64, width), device, ttnn.bfloat16)
+        with expect_error(RuntimeError, "multi-update"):
+            prepare(*malformed, 12, **options)
+    for updates, group in ((0, 1), (1, 3), (3, 0), (3, 5)):
+        with expect_error(RuntimeError, "multi-update"):
+            prepare(*inputs, 12, updates_per_token=updates, heads_per_group=group)
+    with expect_error(RuntimeError, "whole width"):
+        prepare(*inputs, 12, updates_per_token=5)
+    with expect_error(RuntimeError, "unpadded 32x32"):
+        gate = ttnn.from_torch(
+            torch.zeros(1, 64, 32),
+            dtype=ttnn.bfloat16,
+            device=device,
+            layout=ttnn.TILE_LAYOUT,
+            tile=ttnn.Tile([16, 32]),
+        )
+        prepare(*inputs[:3], gate, inputs[4], 12, **options)
+    for _ in range(2):
+        terms = prepare(*inputs, 12, **options, output_bf16_mask=_PRODUCTION_OUTPUT_BF16_MASK)
+        assert [tuple(t.shape) for t in terms] == [
+            (12, 6, 32, 128),
+            (12, 6, 32, 128),
+            (12, 6, 32, 128),
+            (12, 6, 32, 32),
+            (12, 6, 128, 32),
+            (12, 6, 128, 1),
+            (12, 6, 32, 32),
+        ]
+
+
 def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, expect_error: Callable) -> None:
     host_inputs = _host_inputs(2, 2, 32, 32)
     inputs = _device_inputs(host_inputs, device)
     with expect_error(RuntimeError, "num_heads must be positive"):
         _run(inputs, 0)
-    for mask in (0x08, 0x40):
+    for mask in (_OUTPUT_BITS["intra"], _OUTPUT_BITS["t_inv"]):
         with expect_error(RuntimeError, "unsupported KDA prep BF16 mask"):
             _run(inputs, 2, output_bf16_mask=mask)
 
@@ -846,7 +1005,11 @@ def test_prepare_chunk_recurrence_rejects_invalid_options(device: ttnn.Device, e
         _run(inputs, 2, memory_config=sharded)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x20, 0x26], ids=["all-fp32", "decay-bf16", "production"])
+@pytest.mark.parametrize(
+    "output_bf16_mask",
+    [0, _OUTPUT_BITS["final_decay"], _PRODUCTION_OUTPUT_BF16_MASK],
+    ids=["all-fp32", "decay-bf16", "production"],
+)
 def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_mask: int) -> None:
     """Keep row transactions contiguous after inverse scratch advances its DFB cursors."""
     grid = device.compute_with_storage_grid_size()
@@ -856,7 +1019,7 @@ def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_
     inputs = tuple(x.repeat(1, chunks, 1) for x in chunk)
     key_dim = chunk[3].shape[-1]
     expected = torch.expm1(chunk[3].sum(dim=1)).reshape(1, 1, key_dim, 1).repeat(1, chunks, 1, 1)
-    if output_bf16_mask & (1 << 5):
+    if output_bf16_mask & _OUTPUT_BITS["final_decay"]:
         expected = expected.to(torch.bfloat16).float()
     outputs = _run(
         _device_inputs(inputs, device),
@@ -873,7 +1036,7 @@ def test_prepare_chunk_recurrence_scratch_wrap(device: ttnn.Device, output_bf16_
     torch.testing.assert_close(actual, expected, rtol=0, atol=0.004)
 
 
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x20], ids=["fp32", "decay-bf16"])
+@pytest.mark.parametrize("output_bf16_mask", [0, _OUTPUT_BITS["final_decay"]], ids=["fp32", "decay-bf16"])
 def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Device, output_bf16_mask: int) -> None:
     """A tiny G_last gives final_decay = expm1(G_last) to relative precision, not exp(G_last) - 1 or zero."""
     num_heads, num_chunks, key_dim, value_dim = 2, 2, 64, 32
@@ -891,7 +1054,7 @@ def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Dev
         compute_kernel_config=_production_compute_config(device),
     )
     final_decay = ttnn.to_torch(outputs[5]).float()[..., 0]
-    bf16 = bool(output_bf16_mask & (1 << 5))
+    bf16 = bool(output_bf16_mask & _OUTPUT_BITS["final_decay"])
 
     # expm1(-2^-26) is -2^-26 in FP32 and BF16, while exp(-2^-26) rounds to 1 in FP32, so exp - 1 would give 0.
     tiny = final_decay[:, :, 1::4]
@@ -909,7 +1072,7 @@ def test_prepare_chunk_recurrence_final_decay_keeps_small_decay(device: ttnn.Dev
 
 
 @pytest.mark.parametrize("work_items_per_core,short", [(4, 1), (8, 13), (32, 61)])
-@pytest.mark.parametrize("output_bf16_mask", [0x00, 0x26], ids=["all-fp32", "production"])
+@pytest.mark.parametrize("output_bf16_mask", [0, _PRODUCTION_OUTPUT_BF16_MASK], ids=["all-fp32", "production"])
 def test_prepare_chunk_recurrence_uneven_split_inverse(
     device: ttnn.Device, work_items_per_core: int, short: int, output_bf16_mask: int
 ) -> None:

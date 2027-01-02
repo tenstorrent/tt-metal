@@ -74,7 +74,11 @@ void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
     const auto& weight_shape = in.weight.logical_shape();
     TT_FATAL(input_shape.rank() == 3, "sigmoid_gated_rms_norm: input must be [B*H,T,V]");
     TT_FATAL(gate_shape.rank() == 3, "sigmoid_gated_rms_norm: gate must be rank 3 [B,T,W]");
-    TT_FATAL(weight_shape.rank() == 1, "sigmoid_gated_rms_norm: weight must be [V]");
+    TT_FATAL(
+        (weight_shape.rank() == 1 && weight_shape[0] == attrs.value_dim) ||
+            (weight_shape.rank() == 3 && weight_shape[0] == attrs.num_heads && weight_shape[1] == 1 &&
+             weight_shape[2] == attrs.value_dim),
+        "sigmoid_gated_rms_norm: weight must be [V] or [H, 1, V]");
     TT_FATAL(
         input_shape[0] == attrs.batch * attrs.num_heads && input_shape[1] == attrs.sequence &&
             input_shape[2] == attrs.value_dim,
@@ -90,7 +94,6 @@ void SigmoidGatedRmsNormOperation::validate_on_program_cache_miss(
         gate_shape,
         gate_width,
         attrs.gate_column_offset);
-    TT_FATAL(in.weight.logical_volume() == attrs.value_dim, "sigmoid_gated_rms_norm: weight volume must equal V");
     TT_FATAL(attrs.batch > 0, "sigmoid_gated_rms_norm: batch must be positive");
     TT_FATAL(
         attrs.sequence > 0 && attrs.sequence % tt::constants::TILE_HEIGHT == 0,
@@ -139,7 +142,8 @@ Tensor sigmoid_gated_rms_norm(
     const DeviceComputeKernelConfig& compute_kernel_config,
     DataType output_dtype,
     uint32_t gate_column_offset,
-    bool silu_gate) {
+    bool silu_gate,
+    bool gate_before_norm) {
     const auto& input_shape = input.logical_shape();
     TT_FATAL(input_shape.rank() == 3, "sigmoid_gated_rms_norm: input must be [B*H,T,V]");
     TT_FATAL(num_heads > 0, "sigmoid_gated_rms_norm: num_heads must be positive");
@@ -157,7 +161,8 @@ Tensor sigmoid_gated_rms_norm(
             .output_dtype = output_dtype,
             .compute_kernel_config = compute_kernel_config,
             .gate_column_offset = gate_column_offset,
-            .silu_gate = silu_gate},
+            .silu_gate = silu_gate,
+            .gate_before_norm = gate_before_norm},
         SigmoidGatedRmsNormInputs{.input = input, .gate = gate, .weight = weight});
     return results[0];
 }

@@ -89,18 +89,18 @@ def _make_input(torch_chunk, dtype, layout, mesh_device, mesh_mapper):
     indirect=True,
 )
 @pytest.mark.timeout(0)
-def test_update_padded_kv_cache_scaled_fp8_packed_row(mesh_device):
-    """The update op preserves the complete 656-byte mixed-format row as one FP8-typed stream."""
+@pytest.mark.parametrize("rope_dim,head_dim", [(64, 656), (0, 528)])
+def test_update_padded_kv_cache_scaled_fp8_packed_row(mesh_device, rope_dim, head_dim, expect_error):
+    """Copy whole packed rows and reject quantizing writes with a mismatched RoPE field."""
     if not is_blackhole():
         pytest.skip("FP8_E4M3 is Blackhole-only")
 
-    head_dim = 656
     num_users, num_layers = 1, 2
     cache_tokens = 64
     chunk_tokens = 32
     sparse_cache = init_mla_kv_cache(
         cache_format=MlaKvCacheFormat.SCALED_FP8,
-        hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=64),
+        hf_config=SimpleNamespace(kv_lora_rank=512, qk_rope_head_dim=rope_dim),
         mesh_device=mesh_device,
         seq_len=cache_tokens,
         mesh_shape=list(mesh_device.shape),
@@ -112,26 +112,15 @@ def test_update_padded_kv_cache_scaled_fp8_packed_row(mesh_device):
 
     torch.manual_seed(17)
     source = torch.randn(1, 1, chunk_tokens, head_dim, dtype=torch.bfloat16)
-    tt_input = _make_input(
-        source,
-        ttnn.fp8_e4m3,
-        ttnn.ROW_MAJOR_LAYOUT,
-        mesh_device,
-        ttnn.ReplicateTensorToMesh(mesh_device),
-    )
+    mapper = ttnn.ReplicateTensorToMesh(mesh_device)
+    tt_input = _make_input(source, ttnn.fp8_e4m3, ttnn.ROW_MAJOR_LAYOUT, mesh_device, mapper)
     expected = ttnn.to_torch(tt_input, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).reshape(
         chunk_tokens, head_dim
     )
 
-    ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
-        cache,
-        tt_input,
-        slot_idx=0,
-        layer_idx=1,
-        num_layers=num_layers,
-        kv_actual_global=0,
-        cluster_axis=0,
-    )
+    update = ttnn.experimental.deepseek_prefill.update_padded_kv_cache
+    kwargs = dict(slot_idx=0, layer_idx=1, num_layers=num_layers, kv_actual_global=0, cluster_axis=0)
+    update(cache, tt_input, **kwargs)
     result = ttnn.to_torch(cache, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).reshape(
         num_users * num_layers, 1, cache_tokens, head_dim
     )
@@ -139,6 +128,15 @@ def test_update_padded_kv_cache_scaled_fp8_packed_row(mesh_device):
     assert torch.equal(result[1, 0, :chunk_tokens], expected)
     assert torch.count_nonzero(result[0].float()) == 0
     assert torch.count_nonzero(result[1, 0, chunk_tokens:].float()) == 0
+
+    latent = _make_input(source[..., :512].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
+    rope = (
+        None
+        if rope_dim
+        else _make_input(source[..., :64].contiguous(), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh_device, mapper)
+    )
+    with expect_error(RuntimeError, "byte packed row"):
+        update(cache, latent, rope=rope, **kwargs)
 
 
 @pytest.mark.parametrize(
@@ -1832,7 +1830,7 @@ def test_update_padded_kv_cache_on_offset_submesh(mesh_device, dtype, layout):
 @pytest.mark.parametrize("use_metadata", [False, True], ids=["scalar", "metadata"])
 @pytest.mark.parametrize("tp_dedup", [False, True], ids=["sp", "sp_tp"])
 @pytest.mark.timeout(0)
-@pytest.mark.parametrize("cache_format", ["bf16", "scaled_fp8"])
+@pytest.mark.parametrize("cache_format", ["bf16", "scaled_fp8", "scaled_fp8_no_rope"])
 @pytest.mark.parametrize("use_valid", [False, True], ids=["full", "clamped"])
 def test_update_padded_kv_cache_split_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid):
     _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format, use_valid)
@@ -1845,10 +1843,13 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
     Two calls use different buffers and scalar/metadata bindings with the same cached program.
     The metadata variant additionally replays a trace after replacing its start/slot/end values.
     """
-    scaled_fp8 = cache_format == "scaled_fp8"
+    scaled_fp8 = cache_format != "bf16"
+    has_rope = cache_format != "scaled_fp8_no_rope"
     if scaled_fp8 and not is_blackhole():
         pytest.skip("scaled FP8 cache requires Blackhole")
     sp, tp = mesh_device.shape
+    if not has_rope:
+        chunk_local = 160 * (tp if tp_dedup else 1)
     chunk_local = chunk_local or (256 if scaled_fp8 else 64) * tp
     stripe = chunk_local // tp if tp_dedup else chunk_local
     cache_local = stripe * 4
@@ -1856,9 +1857,9 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
     mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(2, None))
     composer = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=(2, 1))
 
-    def make_cache():
+    def make_cache(width):
         return init_kvpe_cache(
-            kvpe_cache_head_dim=656 if scaled_fp8 else 576,
+            kvpe_cache_head_dim=width,
             mesh_device=mesh_device,
             seq_len=cache_local * sp,
             mesh_shape=list(mesh_device.shape),
@@ -1868,7 +1869,16 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
             layout=ttnn.ROW_MAJOR_LAYOUT,
         )
 
-    fused, reference = make_cache(), make_cache()
+    # The compact row must match the latent and scales from the full, independently packed row.
+    full_width = 656 if scaled_fp8 else 576
+    width = full_width if has_rope else 528
+    fused, reference = make_cache(width), make_cache(full_width)
+
+    def check_rows():
+        actual = ttnn.to_torch(fused, mesh_composer=composer).view(torch.uint8)
+        expected = ttnn.to_torch(reference, mesh_composer=composer).view(torch.uint8)
+        assert torch.equal(actual, expected[..., : actual.shape[-1]])
+
     torch.manual_seed(17)
     trace_id = None
     try:
@@ -1901,7 +1911,7 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     slot_t,
                     start_t,
                     valid_global=valid_t if use_valid else None,
-                    rope=rope,
+                    rope=rope if has_rope else None,
                     **kwargs,
                 )
             else:
@@ -1911,13 +1921,10 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                     slot_idx=slot,
                     kv_actual_global=start,
                     valid_global=valid if use_valid else None,
-                    rope=rope,
+                    rope=rope if has_rope else None,
                     **kwargs,
                 )
-            assert torch.equal(
-                ttnn.to_torch(fused, mesh_composer=composer).view(torch.uint8),
-                ttnn.to_torch(reference, mesh_composer=composer).view(torch.uint8),
-            )
+            check_rows()
         if use_metadata:
             trace_id = ttnn.begin_trace_capture(mesh_device, cq_id=0)
             ttnn.experimental.deepseek_prefill.update_padded_kv_cache(
@@ -1926,7 +1933,7 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                 slot_t,
                 start_t,
                 valid_global=valid_t if use_valid else None,
-                rope=rope,
+                rope=rope if has_rope else None,
                 **kwargs,
             )
             ttnn.end_trace_capture(mesh_device, trace_id, cq_id=0)
@@ -1944,10 +1951,7 @@ def _check_split_cache_inputs(mesh_device, use_metadata, tp_dedup, cache_format,
                 valid_global=new_valid if use_valid else None,
                 **kwargs,
             )
-            assert torch.equal(
-                ttnn.to_torch(fused, mesh_composer=composer).view(torch.uint8),
-                ttnn.to_torch(reference, mesh_composer=composer).view(torch.uint8),
-            )
+            check_rows()
     finally:
         if trace_id is not None:
             ttnn.release_trace(mesh_device, trace_id)

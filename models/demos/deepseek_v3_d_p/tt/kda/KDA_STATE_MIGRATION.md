@@ -12,7 +12,7 @@ KV chunk address table that carries the MLA kvpe cache, as two extra configs:
 Kimi-K3.1 publishes four: its Gated DSA layers add the indexer key cache as `"01"` (tokens, 32 per chunk,
 `[32, 128]` bfp8, 4352 B, on the same layer rows and slabs as kvpe, whose chunk is scaled FP8, 32 x 704 B),
 and the two KDA configs move to `"02"` and `"03"` unchanged. Consumers find a config by the adapter's
-`cache_kind`, never by its number. `tests/test_kv_cache_table.py::test_kimi_k3_kv_cache_table` publishes
+`cache_kind`, never by its number. `tests/test_kv_cache_table.py::test_hybrid_kv_cache_table` publishes
 both tables from device caches through the runner's `setup_kv_chunk_table` and reads every chunk back.
 
 Every config is published on the model's layer axis (rows 3, 7, 11, ... for kvpe; every other row

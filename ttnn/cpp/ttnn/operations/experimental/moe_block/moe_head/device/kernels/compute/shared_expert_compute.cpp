@@ -37,6 +37,7 @@ constexpr uint32_t k_step_tiles = get_named_compile_time_arg_val(names::kKStepTi
 constexpr uint32_t gate_up_passes = get_named_compile_time_arg_val(names::kGateUpPasses);
 constexpr uint32_t row_chunks = get_named_compile_time_arg_val(names::kRowChunks);
 // (h tiles a row of a core, at most)
+constexpr uint32_t projections = activation == expert_activation::Kind::Relu2Softcap ? 1 : 2;
 constexpr uint32_t max_column_pairs = get_named_compile_time_arg_val(names::kMaxColumnPairs);
 constexpr uint32_t down_k_step_tiles = get_named_compile_time_arg_val(names::kDownKStepTiles);  // (K tiles a down step)
 constexpr uint32_t down_k_steps = get_named_compile_time_arg_val(names::kDownKSteps);
@@ -312,11 +313,11 @@ FORCE_INLINE void pack_gate_up_window(
     if (pair_columns) {
         expert_activation::tile_pairs_in_packer_half<activation>(row_tiles_per_core, dest_row_tiles, pair_columns);
         for (uint32_t row = 0; row < row_tiles_per_core; ++row) {
-            for (uint32_t column = 0; column < pair_columns; column += 2) {
+            for (uint32_t column = 0; column < pair_columns; column += projections) {
                 pack_tile<true>(
                     row * dest_row_tiles + column,
                     cb_h_local,
-                    (h_offset + (first_column + column) / 2) * row_tiles_per_core + row);
+                    (h_offset + (first_column + column) / projections) * row_tiles_per_core + row);
             }
         }
     }
@@ -558,7 +559,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                                 h_column_offset,
                                 latent_column_offset,
                                 0};
-                            h_column_offset += (pass_width - latent_width) / 2;
+                            h_column_offset += (pass_width - latent_width) / projections;
                             latent_column_offset += latent_width;
                         }
                         partial_offset += pass_tiles;
@@ -608,7 +609,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
                     const uint32_t latent_width = latent_enabled ? args.gate_up_pass_latent(pass) : 0;
                     pack_gate_up_window(
                         pass_width, 0, pass_width, pass_width - latent_width, h_column_offset, latent_column_offset);
-                    h_column_offset += (pass_width - latent_width) / 2;
+                    h_column_offset += (pass_width - latent_width) / projections;
                     latent_column_offset += latent_width;
                     tile_regs_release();
                     // The planner keeps the latent passes contiguous. Publish them once,

@@ -17,6 +17,11 @@ constexpr uint32_t TILE = 32;
 }  // namespace config_detail
 
 void ExpertActivation::check() const {
+    if (kind == ExpertActivationKind::Relu2Softcap) {
+        TT_FATAL(
+            limit && std::isfinite(*limit) && *limit > 0,
+            "moe_block: softcapped ReLU squared needs a finite positive limit");
+    }
     if (kind == ExpertActivationKind::ClampedSilu || kind == ExpertActivationKind::SwigluOai) {
         TT_FATAL(limit.has_value() && *limit > 0, "moe_block: this expert activation needs a positive limit");
     }
@@ -88,6 +93,7 @@ uint32_t expert_activation_code(ExpertActivationKind kind) {
         case ExpertActivationKind::SwigluOai: return 1;
         case ExpertActivationKind::Situ: return 2;
         case ExpertActivationKind::ClampedSilu: return 3;
+        case ExpertActivationKind::Relu2Softcap: return 4;
     }
     TT_THROW("moe_block: unknown expert activation");
 }
@@ -98,7 +104,12 @@ ExpertActivation default_expert_activation(uint32_t code) {
         case 1: return ExpertActivation{.kind = ExpertActivationKind::SwigluOai, .limit = 7.0f, .alpha = 1.702f};
         case 2: return ExpertActivation{.kind = ExpertActivationKind::Situ, .beta = 4.0f, .linear_beta = 25.0f};
         case 3: return ExpertActivation{.kind = ExpertActivationKind::ClampedSilu, .limit = 10.0f};
-        default: TT_THROW("moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU", code);
+        case 4: return ExpertActivation{.kind = ExpertActivationKind::Relu2Softcap, .limit = 16.0f};
+        default:
+            TT_THROW(
+                "moe_block: expert activation code {}: 0 SiLU, 1 SwiGLU-OAI, 2 SiTU, 3 clamped SiLU, 4 softcapped ReLU "
+                "squared",
+                code);
     }
 }
 
@@ -115,12 +126,13 @@ std::vector<std::pair<std::string, uint32_t>> expert_activation_constant_args(co
         {moe_block_expert_activation_names::kAlphaBits, bits(activation.alpha, defaults.alpha, 1.702f)}};
 }
 
-uint32_t routed_activation_code(const ExpertActivation& act) {
+ExpertActivation checked_routed_activation(const ExpertActivation& act) {
     act.check();
     auto is = [](const std::optional<float>& v, float want) {
         return v.has_value() && std::fabs(*v - want) <= 1e-6f * want;
     };
     switch (act.kind) {
+        case ExpertActivationKind::Relu2Softcap:
         case ExpertActivationKind::Silu: break;
         case ExpertActivationKind::SwigluOai:
             TT_FATAL(
@@ -143,7 +155,7 @@ uint32_t routed_activation_code(const ExpertActivation& act) {
                 act.limit.value_or(0.0f));
             break;
     }
-    return expert_activation_code(act.kind);
+    return act;
 }
 
 uint32_t MoEBlockConfig::snap_step_bits() const { return moe_block::snap_step_bits(combine_snap); }

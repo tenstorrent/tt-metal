@@ -384,17 +384,22 @@ void kernel_main() {
     // This core's slice: entries [slice_first, slice_end) below the valid length.
     const uint32_t slice_first = schedule.band_start * Slices::entries;
     const uint32_t slice_end = std::min(slice_first + Slices::entries, std::min(kv_len_tiles, k_len_tiles));
+    constexpr bool folded = get_named_compile_time_arg_val("folded_grid");
     if constexpr (block_max_out) {
-        constexpr uint32_t xs = max_arg0 + 5, ys = xs + schedule_cols;
+        constexpr uint32_t xs = max_arg0 + 5, ys = xs + schedule_cols + folded;
         slices.base = CircularBuffer(cb_max_slice).get_write_ptr();
         for (uint32_t lane = 0; lane < lanes; ++lane) {
             const uint32_t block = lane % schedule_blocks;  // lane = block + col * blocks (indexer_schedule)
-            slices.x[lane] = get_common_arg_val<uint32_t>(xs + lane / schedule_blocks);
-            slices.y[lane] = get_common_arg_val<uint32_t>(ys + block * group_stride + row_group0);
+            const auto [x, y] = indexer_ring_schedule::worker(
+                folded, group_stride, lane / schedule_blocks, block * group_stride + row_group0);
+            slices.x[lane] = get_common_arg_val<uint32_t>(xs + x);
+            slices.y[lane] = get_common_arg_val<uint32_t>(ys + y);
         }
     }
 
-    Noc noc;
+    const bool reverse = get_named_compile_time_arg_val("band_links") != 0 &&
+                         indexer_ring_schedule::reverse_nocs(folded, group_stride, schedule.col, schedule.row);
+    Noc noc(reverse ? 0 : noc_index);
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(kv_len_tiles);
@@ -436,20 +441,17 @@ void kernel_main() {
                 freed[phase % slice_phases].wait_min(lanes * (phase / slice_phases));
             }
         }
-        auto ring_schedule = indexer_ring_schedule::
-            for_lane<shard_physical_sp, k_len_tiles, k_tiles_per_unit, schedule_blocks, schedule_cols>(band0);
+        auto ring_schedule = shard_span.for_lane(band0);
         const uint32_t group = row_group0 + phase * group_stride;
         for (uint32_t band_i = 0; band_i < num_bands; ++band_i) {
             uint32_t band = band_i;
             uint32_t k_tile0 = 0;
             uint32_t valid_w = 0;
             if constexpr (fused_ring_enabled) {
-                uint32_t physical_start = 0;
-                ring_schedule.next(
-                    [](uint32_t shard) { return get_common_arg_val<uint32_t>(indexer_common::writer::Count + shard); },
-                    physical_start);
-                shard_span.set(group, physical_start, k_len_tiles / shard_physical_sp);
-                k_tile0 = physical_start;
+                if (!shard_span.next<indexer_common::writer::Count>(group, ring_schedule)) {
+                    break;
+                }
+                k_tile0 = shard_span.physical_tile_start;
                 valid_w = shard_span.k_tiles();
             } else {
                 span.set(group, band0 + band);

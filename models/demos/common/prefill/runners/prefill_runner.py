@@ -2359,15 +2359,12 @@ def _serve_request(
 
     # Stop the local router before scanning so a long read cannot delay its shutdown sentinel.
     if output_check.enabled() and runtime.config.is_last_rank:
-        kv = kv_caches.kvpe
-        num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
-        output_check.check_output_finite(
+        ADAPTER.check_output_finite(
             rank,
-            kv,
+            kv_caches,
             mesh_device,
-            layer=num_cache_layers - 1,
-            num_layers=num_cache_layers,
-            slot_extents=extents,
+            cache_num_users=runtime.config.cache_num_users,
+            slot_extents=output_check.validated_extents(runtime, extents),
             chunk_size=CHUNK_SIZE,
             sp_axis=SP_AXIS,
             tp_axis=TP_AXIS,

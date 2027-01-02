@@ -34,10 +34,9 @@ namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cac
 //
 // Optional `rope`: fuse TILE BF16 latent + RoPE packing/untilization into a ROW_MAJOR BF16 cache
 // write. Inputs are interleaved [1,1,chunk_local,width], with matching leading shapes and tile-aligned
-// widths summing to the cache width. With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows), the
-// TILE BF16 latent (512 values) is quantized inside the cache update instead, per token and 128-value
-// block with power-of-two scales, as per_token_cast_to_fp8 + pack_scaled_fp8_kv_cache would.
-// No packed intermediate is allocated.
+// widths summing to the cache width. For a ROW_MAJOR FP8_E4M3 cache, a TILE BF16 input is quantized
+// directly into 512 FP8 bytes and four FP32 power-of-two scales per token (528 bytes). Supplying
+// 64 BF16 RoPE values appends them unchanged (656 bytes total). No packed intermediate is allocated.
 //
 // In-place: returns a handle to `cache`. Two call forms (identical results):
 
