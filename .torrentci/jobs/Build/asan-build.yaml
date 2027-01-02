@@ -18,7 +18,7 @@ jobs:
           # Measured: 16 jobs peak at 13.2 GiB; a CPU limit throttled 53% of periods.
           requests:
             cpu: '16'
-            memory: 24Gi
+            memory: 16Gi
             ephemeral-storage: 100Gi
           limits:
             memory: 32Gi

@@ -16,7 +16,7 @@ jobs:
           # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
             cpu: '40'
-            memory: 80Gi
+            memory: 44Gi
             ephemeral-storage: 20Gi
           limits:
             memory: 80Gi
@@ -68,7 +68,7 @@ jobs:
           # The shard runs 40 forked xdist workers; one worker per CPU; 40Gi was OOM-killed.
           requests:
             cpu: '40'
-            memory: 80Gi
+            memory: 45Gi
             ephemeral-storage: 20Gi
           limits:
             memory: 80Gi
