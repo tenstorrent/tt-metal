@@ -24,6 +24,7 @@
  * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls precision of multiplication
  *     when input is Tf32 format. Only applicable for ELWMUL operations.
  * @tparam binary_reuse_dest: When not NONE, reuses the destination register as SrcA or SrcB
+ * @tparam src_dvalid: Unused tparam; only for API compatibility.
  * @param operand_A: Logical dataflow buffer id for input A, used to derive the tensor shape
  * @param operand_B: Logical dataflow buffer id for input B
  * @param acc_to_dest: Flag to control if the result should be accumulated with the current dest.
@@ -33,7 +34,8 @@ template <
     EltwiseBinaryType eltwise_binary_type,
     BroadcastType src_b_bcast_type,
     MathFidelity math_fidelity,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_math_eltwise_binary_init(
     const std::uint32_t operand_A, const std::uint32_t operand_B, const bool acc_to_dest = false) {
     const std::uint32_t operandA_id = get_operand_id(operand_A);
@@ -47,8 +49,8 @@ inline void llk_math_eltwise_binary_init(
     // An operand copied back from Dest reaches its source register in the Dest source format (Tf32 for Float16_b in a
     // 32-bit Dest). The Dest read format follows the SrcA format, so a copy from Dest into either source register moves
     // Dest-format data to a register declared in that same format: with reuse both ALU sources are declared in the Dest
-    // source format, as the reduce API does for its Dest-to-source moves. A Float16_b operand unpacked from L1 holds the
-    // same value in a Tf32 source register. The init takes the per-operand formats, which pick the phase schedule.
+    // source format, as the reduce API does for its Dest-to-source moves. A Float16_b operand unpacked from L1 holds
+    // the same value in a Tf32 source register. The init takes the per-operand formats, which pick the phase schedule.
     const DataFormat dest_src_format = ckernel::math::dest_src_format<DST_ACCUM_MODE>(srcA_format);
     const DataFormat init_format_a =
         binary_reuse_dest == EltwiseBinaryReuseDestType::DEST_TO_SRCA ? dest_src_format : srcA_format;
@@ -85,6 +87,7 @@ inline void llk_math_eltwise_binary_init(
  *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run, except for
  * ELWADD/ELWSUB with DEST_TO_SRCA and a 16-bit dest without acc_to_dest, which add SrcB into dest on the SrcA the
  * unpack zeroed, with no move.
+ * @tparam src_dvalid: Unused tparam; only for API compatibility.
  * @param dst_index: Tile index into the destination register
  * If dest reg in float16 mode -> values = [0 - 8] in double buffering mode, values = [0 - 16] in full mode
  * If dest reg in float32 mode -> values = [0 - 4] in double buffering mode, values = [0 - 8] in full mode
@@ -95,7 +98,8 @@ template <
     BroadcastType src_b_bcast_type,
     bool is_fp32_dest_acc_en,
     MathFidelity math_fidelity,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] const bool clear_fp32_dst_acc = true) {
     constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
     LLK_ASSERT(
@@ -130,6 +134,7 @@ inline void llk_math_eltwise_binary(std::uint32_t dst_index, [[maybe_unused]] co
  *     The MOVD2A/B instruction copies a face from dest to the source register before each MOP run, except for
  * ELWADD/ELWSUB with DEST_TO_SRCA and a 16-bit dest without acc_to_dest, which add SrcB into dest on the SrcA the
  * unpack zeroed, with no move.
+ * @tparam src_dvalid: Unused tparam; only for API compatibility.
  * @param operand_A: Logical dataflow buffer id for input A, used to derive the number of faces
  * @param operand_B: Unused param; only for API compatibility.
  * @param dst_index: Tile index into the destination register
@@ -142,7 +147,8 @@ template <
     BroadcastType src_b_bcast_type,
     bool is_fp32_dest_acc_en,
     MathFidelity math_fidelity,
-    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE>
+    EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
+    SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_math_eltwise_binary(
     const std::uint32_t operand_A,
     [[maybe_unused]] const std::uint32_t operand_B,
@@ -157,7 +163,8 @@ inline void llk_math_eltwise_binary(
         const std::uint32_t operand_id = get_operand_id(operand_A);
         const ckernel::TensorShape tensor_shape_A = get_operand_tensor_shape(operand_id);
         constexpr auto effective_math_fidelity = get_effective_math_fidelity<eltwise_binary_type, math_fidelity>();
-        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(dst_index, tensor_shape_A);
+        _llk_math_eltwise_binary_<eltwise_binary_type, effective_math_fidelity, binary_reuse_dest>(
+            dst_index, tensor_shape_A);
     } else {
         static_assert(
             binary_reuse_dest == EltwiseBinaryReuseDestType::NONE,

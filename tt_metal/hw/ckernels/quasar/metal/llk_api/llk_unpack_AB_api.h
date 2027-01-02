@@ -27,12 +27,13 @@
  * Tile shapes: any tile shape, except that MX operands with BType NONE must be 32x32 or 16x16.
  *
  * @tparam BType: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
+ * @tparam src_dvalid: Unused tparam; only for API compatibility.
  * @param operandA: The input operand dataflow buffer for source A
  * @param operandB: The input operand dataflow buffer for source B
  * @param transpose: Unused param; only for API compatibility.
  * @note Both operands must have the same tile shape; the unpack MOP is built from operandA's shape.
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(
     const std::uint32_t operandA, const std::uint32_t operandB, [[maybe_unused]] const ckernel::Transpose transpose) {
     // TODO (tt-metal #42916): Once runtime asserts are added for Quasar, assert that transpose is unused
@@ -70,9 +71,9 @@ inline void llk_unpack_AB_init(
     }
 }
 
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(const std::uint32_t operandA, const std::uint32_t operandB) {
-    llk_unpack_AB_init<BType>(operandA, operandB, ckernel::Transpose::None);
+    llk_unpack_AB_init<BType, src_dvalid>(operandA, operandB, ckernel::Transpose::None);
 }
 
 /**

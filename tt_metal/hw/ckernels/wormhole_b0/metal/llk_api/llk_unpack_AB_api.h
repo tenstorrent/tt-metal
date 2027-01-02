@@ -11,7 +11,8 @@
  * LLK UNPACK AB
  *************************************************************************/
 
-template <BroadcastType BType = BroadcastType::NONE>
+// src_dvalid: unused; Blackhole only.
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(
     const std::uint32_t operandA, const std::uint32_t operandB, const ckernel::Transpose transpose) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
@@ -41,9 +42,10 @@ inline void llk_unpack_AB_init(
     _llk_unpack_AB_init_<BType>(tensor_shape, get_operand_tensor_shape(operandB_id), transpose);
 }
 
-template <BroadcastType BType = BroadcastType::NONE>
+// src_dvalid: unused; Blackhole only.
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(const std::uint32_t operandA, const std::uint32_t operandB) {
-    llk_unpack_AB_init<BType>(operandA, operandB, ckernel::Transpose::None);
+    llk_unpack_AB_init<BType, src_dvalid>(operandA, operandB, ckernel::Transpose::None);
 }
 
 template <BroadcastType BType = BroadcastType::NONE>

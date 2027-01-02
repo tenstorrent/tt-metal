@@ -417,6 +417,14 @@ class PER_TILE_RECONFIG(TemplateParameter):
 
 
 @dataclass
+class PER_FACE_HANDOFF(TemplateParameter):
+    """Force eltwise_binary_test.cpp's per-face source hand-off where Blackhole takes the per-tile one."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define PER_FACE_HANDOFF"
+
+
+@dataclass
 class INP_FLOAT32(TemplateParameter):
     """ttnn's float32-input tag: kernels that branch on it (erf, gelu, ...) build their float32 arm."""
 

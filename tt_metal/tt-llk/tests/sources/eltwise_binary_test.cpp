@@ -27,12 +27,34 @@ std::uint32_t math_sync_tile_dst_index = 0;
 #error "PER_TILE_RECONFIG reconfigures around the two-operand unpack; the dest-reuse fold unpacks one operand"
 #endif
 
-template <bool Produce, ckernel::BroadcastType BType, PerfRunType RUN_TYPE>
-inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_t num_tiles, const std::uint32_t num_faces_r, const std::uint32_t num_faces_c)
+// Source hand-off of the two-operand unpack and math, as api/compute/eltwise_binary.h picks it. PER_FACE_HANDOFF forces the
+// per-face program, the reference the per-tile one is compared with.
+#if defined(ARCH_BLACKHOLE) && !defined(PER_FACE_HANDOFF)
+constexpr ckernel::SrcDvalid SRC_DVALID =
+    (BROADCAST_TYPE == ckernel::BroadcastType::NONE && !is_fp32_dest_acc_en) ? ckernel::SrcDvalid::PerTile : ckernel::SrcDvalid::PerFace;
+#else
+constexpr ckernel::SrcDvalid SRC_DVALID = ckernel::SrcDvalid::PerFace;
+#endif
+
+template <bool Produce, ckernel::BroadcastType BType, PerfRunType RUN_TYPE, ckernel::SrcDvalid Dvalid = SRC_DVALID>
+inline void perf_binary_mock(
+    const std::uint32_t loop_factor,
+    const std::uint32_t num_tiles,
+    const std::uint32_t num_faces_r,
+    const std::uint32_t num_faces_c,
+    [[maybe_unused]] const std::uint32_t face_r_dim)
 {
+    if constexpr (Dvalid == ckernel::SrcDvalid::PerTile)
+    {
+        if (face_r_dim == ckernel::FACE_R_DIM) // one hand-off per tile, as for a one-face tile
+        {
+            return perf_binary_mock<Produce, BType, RUN_TYPE, ckernel::SrcDvalid::PerFace>(loop_factor, num_tiles, 1, 1, face_r_dim);
+        }
+    }
+
     const std::uint32_t num_faces = num_faces_r * num_faces_c;
 
-    if constexpr (perf_mock_mop<RUN_TYPE>()) // Wormhole isolate mocks: the handshakes below as one MOP stream (perf.h)
+    if constexpr (perf_mock_mop<RUN_TYPE>()) // Isolate mocks: the handshakes below as one MOP stream (perf.h)
     {
         return _perf_mock_binary_<Produce, BType>(loop_factor * num_tiles, num_faces_r, num_faces_c);
     }
@@ -85,12 +107,44 @@ inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_
     }
 }
 
+#ifdef EN_DEST_REUSE
+// The seed tiles go through the two-operand unpack and math; the fold tiles always hand over one face at a time.
+template <bool Produce, PerfRunType RUN_TYPE>
+inline void perf_dest_reuse_mock(
+    const std::uint32_t loop_factor, const std::uint32_t num_input_tiles, const std::uint32_t num_seed_tiles, const ckernel::TensorShape tensor_shape)
+{
+    const auto mock = [&]<ckernel::SrcDvalid Dvalid>(const std::uint32_t num_tiles)
+    {
+        perf_binary_mock<Produce, BROADCAST_TYPE, RUN_TYPE, Dvalid>(
+            loop_factor, num_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim, tensor_shape.face_r_dim);
+    };
+    if constexpr (SRC_DVALID == ckernel::SrcDvalid::PerTile)
+    {
+        mock.template operator()<ckernel::SrcDvalid::PerTile>(num_seed_tiles);
+        mock.template operator()<ckernel::SrcDvalid::PerFace>(num_input_tiles - num_seed_tiles);
+    }
+    else
+    {
+        mock.template operator()<ckernel::SrcDvalid::PerFace>(num_input_tiles);
+    }
+}
+#endif
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "llk_unpack_A.h"
 #include "llk_unpack_AB.h"
 #include "llk_unpack_common.h"
 #include "params.h"
+
+inline void unpack_AB_init(const ckernel::TensorShape tensor_shape, const ckernel::TensorShape tensor_shape_b, const ckernel::Transpose transpose)
+{
+#if defined(ARCH_BLACKHOLE)
+    _llk_unpack_AB_init_<BROADCAST_TYPE, SRC_DVALID>(tensor_shape, tensor_shape_b, transpose);
+#else
+    _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+#endif
+}
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -164,7 +218,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
         // Must follow HW configure, which overwrites the ALU stoch-rnd bits.
         _llk_unpack_configure_stoch_rnd_<StochRndType::None>();
-        _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+        unpack_AB_init(tensor_shape, tensor_shape_b, transpose);
         PROFILER_SYNC();
     }
     {
@@ -174,7 +228,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            perf_binary_mock<true, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_total_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+#ifdef EN_DEST_REUSE
+            perf_dest_reuse_mock<true, PERF_RUN_TYPE>(LOOP_FACTOR, num_total_tiles, output_tiles_in_block * INPUT_NUM_BLOCKS, tensor_shape);
+#else
+            perf_binary_mock<true, BROADCAST_TYPE, PERF_RUN_TYPE>(
+                LOOP_FACTOR, num_total_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim, tensor_shape.face_r_dim);
+#endif
         }
 #ifdef EN_DEST_REUSE
         else
@@ -192,7 +251,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t block = 0; block < num_input_blocks; ++block)
                 {
                     const std::uint32_t first = block * input_tiles_in_block;
-                    _llk_unpack_AB_init_<BROADCAST_TYPE>(tensor_shape, tensor_shape_b, transpose);
+                    unpack_AB_init(tensor_shape, tensor_shape_b, transpose);
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
                     {
                         _llk_unpack_AB_<BROADCAST_TYPE>(L1_ADDRESS(buffer_A[first + tile]), L1_ADDRESS(buffer_B[first + tile]));
@@ -244,6 +303,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "params.h"
 
 using namespace ckernel;
+
+inline void math_binary_init(const TensorShape tensor_shape)
+{
+#if defined(ARCH_BLACKHOLE)
+    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, SRC_DVALID>(tensor_shape, ACC_TO_DEST);
+#else
+    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(tensor_shape, ACC_TO_DEST);
+#endif
+}
+
+inline void math_binary(const TensorShape tensor_shape, const std::uint32_t tile)
+{
+#if defined(ARCH_BLACKHOLE)
+    _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, BROADCAST_TYPE, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE, SRC_DVALID>(
+        tensor_shape, tile, false /* clear_fp32_dst_acc */);
+#else
+    _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, BROADCAST_TYPE, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
+        tensor_shape, tile, false /* clear_fp32_dst_acc */);
+#endif
+}
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -297,8 +376,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(srca_format, srcb_format);
 #ifndef EN_DEST_REUSE
-        constexpr auto REUSE_DEST_TYPE = ckernel::EltwiseBinaryReuseDestType::NONE;
-        _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
+        math_binary_init(tensor_shape);
 #endif
         PROFILER_SYNC();
     }
@@ -311,7 +389,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            perf_binary_mock<false, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+            perf_dest_reuse_mock<false, PERF_RUN_TYPE>(LOOP_FACTOR, num_input_tiles, output_tiles_in_block * num_blocks, tensor_shape);
         }
         else
         {
@@ -326,20 +404,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_wait_for_dest_available_<dest_sync>();
                     }
 
-                    _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, EltwiseBinaryReuseDestType::NONE>(
-                        tensor_shape, ACC_TO_DEST);
+                    math_binary_init(tensor_shape);
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; ++tile)
                     {
                         LLK_ASSERT(
                             (tile < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
-                        _llk_math_eltwise_binary_<
-                            ELTWISE_BINARY_OP,
-                            BROADCAST_TYPE,
-                            dest_sync,
-                            is_fp32_dest_acc_en,
-                            MATH_FIDELITY,
-                            EltwiseBinaryReuseDestType::NONE>(tensor_shape, tile, false /* clear_fp32_dst_acc */);
+                        math_binary(tensor_shape, tile);
                     }
 
                     _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
@@ -365,14 +436,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #else
         LLK_ASSERT(output_tiles_in_block > 0, "Output block must contain at least one tile");
         LLK_ASSERT(input_tiles_in_block % output_tiles_in_block == 0, "Input tiles must divide evenly among accumulated output tiles");
-        constexpr auto REUSE_DEST_TYPE = ckernel::EltwiseBinaryReuseDestType::NONE;
 
         if constexpr (PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
         {
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            perf_binary_mock<false, BROADCAST_TYPE, PERF_RUN_TYPE>(LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim);
+            perf_binary_mock<false, BROADCAST_TYPE, PERF_RUN_TYPE>(
+                LOOP_FACTOR, num_input_tiles, tensor_shape.num_faces_r_dim, tensor_shape.num_faces_c_dim, tensor_shape.face_r_dim);
         }
         else
         {
@@ -395,8 +466,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             // Math half of the per-tile reconfig_data_format(srca, srcb) issued by unpack.
                             _llk_math_reconfig_data_format_<is_fp32_dest_acc_en>(srca_format, srcb_format);
 #endif
-                            _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, BROADCAST_TYPE, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY, REUSE_DEST_TYPE>(
-                                tensor_shape, tile, false /* clear_fp32_dst_acc */);
+                            math_binary(tensor_shape, tile);
                         }
                     }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)

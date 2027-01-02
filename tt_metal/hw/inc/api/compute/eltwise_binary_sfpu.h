@@ -38,6 +38,10 @@ namespace ckernel {
  * | idst1          | The index of the tile in DST register buffer to use as second operand | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | odst           | The index of the tile in DST register buffer to use as output         | uint32_t | Must be less than the size of the DST register buffer | True     |
  *
+ * On Blackhole, add_binary_tile, sub_binary_tile, rsub_binary_tile and mul_binary_tile may overwrite SFPU
+ * InstructionTemplate 0, Macros 0 and 1 and the SFPLOADMACRO Misc config. Other ops that use SFPLOADMACRO (e.g. where,
+ * recip, typecast, max/min, mul_int) program that state only in their init: call that init again after any of these.
+ *
  * add_binary_tile, sub_binary_tile and mul_binary_tile also take the extent of the tile they touch:
  *
  * | Argument       | Description                                                           | Type       | Valid Range                                           | Required |

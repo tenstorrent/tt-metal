@@ -42,10 +42,79 @@ inline constexpr hal::Operation unpack_srcb = hal::unpack::Unpacker1.operation()
 // Z += 2 moves down a column of faces (transpose allows at most two face columns).
 inline constexpr std::uint32_t unpack_srca_transpose = hal::unpack::Unpacker0.operation().transfer<unpack_face(2)>();
 
+// Whole operand tile as one source bank (SrcDvalid::PerTile): x_end spans every face, so one UNPACR reads the tile.
+constexpr hal::unpack::Transfer unpack_tile()
+{
+    return {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid};
+}
+
+// One face of a tile that shares one source bank: channel-0 Z picks the next L1 face, channel-1 Z the next 16 source rows.
+constexpr hal::unpack::Transfer unpack_face_of_tile(const std::uint8_t z_increment, const hal::unpack::SrcHandoff handoff)
+{
+    return {
+        .increments = {.channel0 = {.z = z_increment}, .channel1 = {.z = 1}},
+        .handoff    = handoff,
+    };
+}
+
+inline constexpr hal::Operation unpack_srca_tile = hal::unpack::Unpacker0.operation().transfer<unpack_tile()>();
+inline constexpr hal::Operation unpack_srcb_tile = hal::unpack::Unpacker1.operation().transfer<unpack_tile()>();
+
 // SrcA face (channel-0 Z) counter to 1, i.e. the top of the next column of faces.
-inline constexpr std::uint32_t setadc_srca_z1 = adc::AddrCounter {.channel0 = {.z = 1}}.for_clients<adc::Client::Unpacker0>().operation();
+inline constexpr hal::Operation setadc_srca_z1 = adc::AddrCounter {.channel0 = {.z = 1}}.for_clients<adc::Client::Unpacker0>().operation();
 // SrcB face counter back to 0.
 inline constexpr std::uint32_t setadc_srcb_z0 = adc::AddrCounter {.channel0 = {.z = 0}}.for_clients<adc::Client::Unpacker1>().operation();
+
+/**
+ * @brief Program the MOP that unpacks one tile of 16-row faces as one bank of SrcA and one of SrcB (SrcDvalid::PerTile).
+ *
+ * Without transpose one UNPACR per source reads the tile. With transpose SrcA is read face by face into one bank, because
+ * the within-face transpose works on one face, and the bank is handed over with the last face.
+ *
+ * @param transpose_of_faces: Whether to transpose faces (reorder faces 0,2,1,3)
+ * @param within_face_16x16_transpose: Whether each SrcA face is transposed
+ * @param tensor_shape: Tensor shape of both sources
+ */
+inline void program_unpack_AB_per_tile_mop(const bool transpose_of_faces, const bool within_face_16x16_transpose, const ckernel::TensorShape tensor_shape)
+{
+    using hal::unpack::SrcHandoff;
+    if (!transpose_of_faces && !within_face_16x16_transpose)
+    {
+        hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, unpack_srca_tile, unpack_srcb_tile)));
+        return;
+    }
+
+    static constexpr hal::Operation srca_next_face = hal::unpack::Unpacker0.operation().transfer<unpack_face_of_tile(1, SrcHandoff::Keep)>();
+    static constexpr hal::Operation srca_face_down = hal::unpack::Unpacker0.operation().transfer<unpack_face_of_tile(2, SrcHandoff::Keep)>();
+    static constexpr hal::Operation srca_last_face = hal::unpack::Unpacker0.operation().transfer<unpack_face_of_tile(1, SrcHandoff::FlipAndSetDataValid)>();
+
+    // Faces 0, 2, 1, 3 for a 2x2 transpose of faces; face order is L1 order otherwise.
+    const bool reorder_faces      = transpose_of_faces && tensor_shape.num_faces_c_dim > 1;
+    const std::uint32_t num_faces = tensor_shape.total_num_faces();
+    // The SrcB tile, one UNPACR per SrcA face, and the step to the second column of faces.
+    const hal::replay::BufferRange replay_range {0 /*start*/, 1 + num_faces + (reorder_faces ? 1u : 0u)};
+    hal::replay::record(
+        replay_range,
+        [num_faces, reorder_faces]
+        {
+            hal::run(unpack_srcb_tile);
+            for (std::uint32_t face = 0; face + 1 < num_faces; ++face)
+            {
+                if (!reorder_faces)
+                {
+                    hal::run(srca_next_face);
+                    continue;
+                }
+                hal::run(srca_face_down);
+                if (face == 1)
+                {
+                    hal::run(setadc_srca_z1);
+                }
+            }
+            hal::run(srca_last_face);
+        });
+    hal::mop::program(hal::mop::loop(1, hal::mop::loop(1, hal::replay::get_operation(replay_range))));
+}
 
 } // namespace hal_lib
 
@@ -86,12 +155,18 @@ inline std::uint32_t _llk_unpack_AB_srcb_face_r_dim_(const ckernel::TensorShape 
  * own SrcA and SrcB banks before each face, because the FPU reads at least MAX_FPU_ROWS rows per face.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast only) hands a tile of 16-row faces
+ * to math as one bank of each source; shorter faces are always handed over one by one. Must match the math init and execute.
  * @param transpose_of_faces: Whether to transpose faces (reorder faces 0,2,1,3)
  * @param tensor_shape_a: Tensor shape of source A
  * @param tensor_shape_b: Tensor shape of source B
  */
-template <BroadcastType BType = BroadcastType::NONE>
-inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b)
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
+inline void _llk_unpack_AB_mop_config_(
+    const bool transpose_of_faces,
+    const ckernel::TensorShape tensor_shape_a,
+    const ckernel::TensorShape tensor_shape_b,
+    [[maybe_unused]] const bool within_face_16x16_transpose = false)
 {
     const std::uint32_t num_faces_r_dim = tensor_shape_a.num_faces_r_dim;
     const std::uint32_t num_faces_c_dim = tensor_shape_a.num_faces_c_dim;
@@ -138,6 +213,14 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
     }
     else // BType == BroadcastType::NONE
     {
+        if constexpr (src_dvalid == SrcDvalid::PerTile)
+        {
+            if (tensor_shape_a.face_r_dim == FACE_R_DIM)
+            {
+                hal_lib::program_unpack_AB_per_tile_mop(transpose_of_faces, within_face_16x16_transpose, tensor_shape_a);
+                return;
+            }
+        }
         LLK_ASSERT(tensor_shape_b.total_num_faces() >= tensor_shape_a.total_num_faces(), "SrcB needs a face for every SrcA face");
         if (!transpose_of_faces && tensor_shape_a.face_r_dim < MAX_FPU_ROWS)
         {
@@ -170,6 +253,8 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
  * set by @ref _llk_unpack_AB_srcb_face_r_dim_.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast only) hands a tile of 16-row faces
+ * to math as one bank of each source; shorter faces are always handed over one by one. Must match the math init and execute.
  * @param tensor_shape_a: Tensor shape of source A
  * @param tensor_shape_b: Tensor shape of source B, e.g. [1,32] for ROW/SCALAR broadcast
  * @param transpose: Transpose mode for SrcA face order and/or within-face transpose, values = <None/IntraFace/InterFace/Both>
@@ -180,9 +265,10 @@ inline void _llk_unpack_AB_mop_config_(const bool transpose_of_faces, const cker
  * @ref _llk_unpack_AB_ is the matching execute call.
  * @ref _llk_math_eltwise_binary_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, const ckernel::TensorShape tensor_shape_b, const ckernel::Transpose transpose)
 {
+    namespace adc = hal::counters::adc;
     namespace cfg = hal::cfg;
 
     // TODO: Remove this assert after testing >4 num_faces because there is no reason to limit this for non-broadcast versions
@@ -192,6 +278,22 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, cons
     const bool transpose_of_faces          = transpose == ckernel::Transpose::InterFace || transpose == ckernel::Transpose::Both;
     // transpose within the face
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0>(within_face_16x16_transpose);
+
+    if constexpr (src_dvalid == SrcDvalid::PerTile)
+    {
+        static_assert(BType == BroadcastType::NONE, "SrcDvalid::PerTile supports BroadcastType::NONE only");
+        if (tensor_shape_a.face_r_dim == FACE_R_DIM)
+        {
+            // B is always read as a whole tile. A transposed A is still read face by face, into one bank.
+            LLK_ASSERT(tensor_shape_b.face_r_dim == FACE_R_DIM, "SrcB needs as many rows per face as SrcA");
+            const std::uint32_t tile_x_end = tensor_shape_a.total_num_faces() * FACE_R_DIM * FACE_C_DIM - 1;
+            const std::uint32_t srca_x_end = transpose == ckernel::Transpose::None ? tile_x_end : FACE_R_DIM * FACE_C_DIM - 1;
+            adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = srca_x_end}}.for_clients<adc::Client::Unpacker0>());
+            adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = tile_x_end}}.for_clients<adc::Client::Unpacker1>());
+            _llk_unpack_AB_mop_config_<BType, src_dvalid>(transpose_of_faces, tensor_shape_a, tensor_shape_b, within_face_16x16_transpose);
+            return;
+        }
+    }
 
     const std::uint32_t srcb_face_r_dim = _llk_unpack_AB_srcb_face_r_dim_<BType>(tensor_shape_a, tensor_shape_b);
     if (srcb_face_r_dim == tensor_shape_a.face_r_dim)
@@ -204,22 +306,24 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape_a, cons
         hal_lib::config_unpacker_x_end<p_setadc::UNP_B>(srcb_face_r_dim);
     }
 
-    _llk_unpack_AB_mop_config_<BType>(transpose_of_faces, tensor_shape_a, tensor_shape_b);
+    _llk_unpack_AB_mop_config_<BType, src_dvalid>(transpose_of_faces, tensor_shape_a, tensor_shape_b, within_face_16x16_transpose);
 }
 
 /**
  * @brief Initialize unpacker for operands A and B that share one tensor shape.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast only) hands a tile of 16-row faces
+ * to math as one bank of each source; shorter faces are always handed over one by one. Must match the math init and execute.
  * @param tensor_shape: Tensor shape of both sources (face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim)
  * @param transpose: Transpose mode for SrcA face order and/or within-face transpose, values = <None/IntraFace/InterFace/Both>
  * @note Calls the two-shape @ref _llk_unpack_AB_init_; its notes apply.
  * @ref _llk_unpack_AB_ is the matching execute call.
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape, const ckernel::Transpose transpose)
 {
-    _llk_unpack_AB_init_<BType>(tensor_shape, tensor_shape, transpose);
+    _llk_unpack_AB_init_<BType, src_dvalid>(tensor_shape, tensor_shape, transpose);
 }
 
 /**
@@ -228,14 +332,16 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape, const 
  * Convenience overload that forwards to the transpose-aware init with @ref ckernel::Transpose::None.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast only) hands a tile of 16-row faces
+ * to math as one bank of each source; shorter faces are always handed over one by one. Must match the math init and execute.
  * @param tensor_shape: Tensor shape describing tile dimensions (face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim)
  * @note Calls the two-shape @ref _llk_unpack_AB_init_; its notes apply.
  * @ref _llk_unpack_AB_ is the matching execute call.
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
-    _llk_unpack_AB_init_<BType>(tensor_shape, ckernel::Transpose::None);
+    _llk_unpack_AB_init_<BType, src_dvalid>(tensor_shape, ckernel::Transpose::None);
 }
 
 /**
@@ -245,15 +351,17 @@ inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape = ckern
  * zero selects @ref ckernel::Transpose::None.
  *
  * @tparam BType: Broadcast type for source B, values = <NONE/COL/ROW/SCALAR>
+ * @tparam src_dvalid: Source hand-off, values = <PerFace/PerTile>. PerTile (no broadcast only) hands a tile of 16-row faces
+ * to math as one bank of each source; shorter faces are always handed over one by one. Must match the math init and execute.
  * @param tensor_shape: Tensor shape describing tile dimensions (face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim)
  * @param transpose: Nonzero to enable both inter-face and within-face transpose, zero for none.
  * @note Calls the two-shape @ref _llk_unpack_AB_init_; its notes apply.
  * @ref _llk_unpack_AB_ is the matching execute call.
  */
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void _llk_unpack_AB_init_(const ckernel::TensorShape tensor_shape, const std::uint32_t transpose)
 {
-    _llk_unpack_AB_init_<BType>(tensor_shape, transpose > 0 ? ckernel::Transpose::Both : ckernel::Transpose::None);
+    _llk_unpack_AB_init_<BType, src_dvalid>(tensor_shape, transpose > 0 ? ckernel::Transpose::Both : ckernel::Transpose::None);
 }
 
 /**
@@ -293,6 +401,12 @@ inline void _llk_unpack_AB_(
 {
     namespace sync = hal::sync;
 
+    // Contexts in use. The load takes several cycles to return, so issue it before work that does not depend on it. Only
+    // this thread acquires contexts, so by the time the count is used it can only be too high.
+    // Do not add another semaphore read before the wait below uses this value: a TRISC that starts a second semaphore
+    // load while one is pending can hang.
+    std::uint32_t contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+
     // Reset Z and W of both unpackers, channels 0 and 1
     hal::counters::adc::set<hal::counters::adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}
                                 .for_clients<hal::counters::adc::Client::Unpacker0, hal::counters::adc::Client::Unpacker1>()>();
@@ -329,7 +443,10 @@ inline void _llk_unpack_AB_(
 
     const hal::cfg::StateBank bank = hal::cfg::state_bank();
     // Wait for free context
-    hal_lib::wait_for_next_context(2);
+    while (contexts_in_use >= 2)
+    {
+        contexts_in_use = sync::semaphore::read<hal_lib::UNPACK_SYNC_SEM>();
+    }
 
     // Validate and configure addresses
     _llk_unpack_configure_addresses_(address_a, address_b, bank);

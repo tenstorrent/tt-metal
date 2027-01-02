@@ -18,17 +18,17 @@
 // formats are programmed once at compute_kernel_hw_startup, so the op needs only the two L1 addresses (plus
 // the SrcB source format for the ROW-broadcast path).
 
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init_impl(
     const ckernel::TensorShape& tensor_shape_a,
     const ckernel::TensorShape& tensor_shape_b,
     const ckernel::Transpose transpose) {
-    _llk_unpack_AB_init_<BType>(tensor_shape_a, tensor_shape_b, transpose);
+    _llk_unpack_AB_init_<BType, src_dvalid>(tensor_shape_a, tensor_shape_b, transpose);
 }
 
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init_impl(const ckernel::TensorShape& tensor_shape, const ckernel::Transpose transpose) {
-    _llk_unpack_AB_init_<BType>(tensor_shape, transpose);
+    _llk_unpack_AB_init_<BType, src_dvalid>(tensor_shape, transpose);
 }
 
 template <BroadcastType BType = BroadcastType::NONE>
@@ -46,7 +46,7 @@ inline void llk_unpack_AB_impl(
     WAYPOINT("UABD");
 }
 
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(
     const std::uint32_t operandA, const std::uint32_t operandB, const ckernel::Transpose transpose) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
@@ -73,12 +73,12 @@ inline void llk_unpack_AB_init(
         StateVal<Operand<Exu::Unpack>::FaceHeightB>(get_operand_face_r_dim(operandB_id)),
         StateVal<Operand<Exu::Unpack>::NumFacesB>(get_operand_num_faces(operandB_id))));
 
-    llk_unpack_AB_init_impl<BType>(tensor_shape, get_operand_tensor_shape(operandB_id), transpose);
+    llk_unpack_AB_init_impl<BType, src_dvalid>(tensor_shape, get_operand_tensor_shape(operandB_id), transpose);
 }
 
-template <BroadcastType BType = BroadcastType::NONE>
+template <BroadcastType BType = BroadcastType::NONE, SrcDvalid src_dvalid = SrcDvalid::PerFace>
 inline void llk_unpack_AB_init(const std::uint32_t operandA, const std::uint32_t operandB) {
-    llk_unpack_AB_init<BType>(operandA, operandB, ckernel::Transpose::None);
+    llk_unpack_AB_init<BType, src_dvalid>(operandA, operandB, ckernel::Transpose::None);
 }
 
 template <BroadcastType BType = BroadcastType::NONE>

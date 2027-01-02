@@ -59,6 +59,15 @@ enum class EltwiseBinaryReuseDestType
     DEST_TO_SRCB = 2,
 };
 
+// Hand-off of an operand tile from the unpacker to the math thread: one source bank and data valid per face, or one per
+// tile. The unpack init, the math init and the math execute of an op must be given the same value. Blackhole only;
+// the wrappers here accept it so that the compute API has one call for every architecture, and ignore it.
+enum class SrcDvalid : std::uint8_t
+{
+    PerFace = 0,
+    PerTile = 1,
+};
+
 enum class DstSync : std::uint8_t
 {
     SyncHalf = 0,
