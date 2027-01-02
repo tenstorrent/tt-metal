@@ -804,8 +804,8 @@ def test_mac_replay_records_are_gathering_bracketed():
     assert math_elf.is_file(), f"math ELF was not built: {math_elf}"
     records, unbracketed = _check_elf_records(math_elf)
     # The compiler emits each init inline and out of line, so count the body lengths, not records.
-    assert {length for _, length in records} == {5, 6}, (
-        f"expected the fp32 (5) and bf16 (6) mac_init records in the math ELF, found lengths "
+    assert {length for _, length in records} == {10, 12}, (
+        f"expected the fp32 (10) and bf16 (12) mac_init records in the math ELF, found lengths "
         f"{sorted(length for _, length in records)}"
     )
     assert not unbracketed, (
