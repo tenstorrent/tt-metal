@@ -29,9 +29,16 @@ ALWI void identity_tile(uint32_t idst) {
 }
 
 /**
- * Please refer to documentation for any_init.
+ * Please refer to documentation for any_init. On Blackhole identity_tile and identity_tile_uint32 run an SFPLOADMACRO
+ * program that this init writes: call it before them, and again after the init of any other SFPLOADMACRO operation.
  */
-ALWI void identity_tile_init() { MATH(SFPU_UNARY_INIT(unused)); }
+ALWI void identity_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH(SFPU_UNARY_INIT(identity));
+#else
+    MATH(SFPU_UNARY_INIT(unused));
+#endif
+}
 
 // clang-format off
 /**
