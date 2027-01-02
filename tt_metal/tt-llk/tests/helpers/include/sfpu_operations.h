@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <utility>
 
 #include "ckernel_sfpu.h"
 #include "llk_sfpu/ckernel_sfpu_add_top_row.h"
@@ -140,6 +141,7 @@
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
 #include "sfpu/macro/prelu.h"
+#include "sfpu/macro/relu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -724,6 +726,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk::sfpu::Prelu::init();
     }
+    else if constexpr (OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min)
+    {
+        llk::sfpu::Relu::init();
+    }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION>(xielu_init<APPROX_MODE>);
@@ -852,14 +858,13 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     }
     else if constexpr (
         OPERATION == SfpuType::floor || OPERATION == SfpuType::ceil || OPERATION == SfpuType::trunc || OPERATION == SfpuType::frac ||
-        OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::relu_max || OPERATION == SfpuType::relu_min ||
-        OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp || OPERATION == SfpuType::identity || OPERATION == SfpuType::cast_fp32_to_fp16a ||
-        OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
+        OPERATION == SfpuType::round || OPERATION == SfpuType::add1 || OPERATION == SfpuType::hardtanh || OPERATION == SfpuType::clamp ||
+        OPERATION == SfpuType::identity || OPERATION == SfpuType::cast_fp32_to_fp16a || OPERATION == SfpuType::sqrt_custom || OPERATION == SfpuType::expm1_cw)
     {
         // These ops need only the generic per-op init (SFPU config reg from
         // llk_math_sfpu_init_once() above, plus a dest RWC counter reset), so route them through
         // the bare `unused` init. The reason each op is safe to route this way varies:
-        //   - floor/ceil/trunc/frac/round/relu_max/relu_min/hardtanh/clamp: their production/metal
+        //   - floor/ceil/trunc/frac/round/hardtanh/clamp: their production/metal
         //     <op>_init() genuinely reduces to math::reset_counters, so the bare init here
         //     matches production behavior.
         //   - add1/identity/cast_fp32_to_fp16a/sqrt_custom/expm1_cw: the
@@ -896,6 +901,23 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     {
         llk_math_eltwise_unary_sfpu_init<OPERATION, is_fp32_dest_acc_en>();
     }
+}
+
+/**
+ * Calls functor with the TensorShape an llk::sfpu op class walks for this test's ITERATIONS and vector_mode.
+ * A test that covers the whole tile in one call passes DEST_TILE_SIZE_VECTORS iterations, which for an op class is
+ * VectorMode::RC at MAX_FACE_VECTORS per face. Any other count is per face and keeps vector_mode.
+ *
+ * @tparam ITERATIONS Number of SFPU iterations, as passed to call_unary_sfpu_operation()
+ * @param vector_mode Faces to walk; ignored when ITERATIONS covers the whole tile
+ * @param functor Reads the shape as decltype(shape)::value
+ */
+template <int ITERATIONS, typename Functor>
+inline __attribute__((always_inline)) void with_op_class_shape(const VectorMode vector_mode, Functor&& functor)
+{
+    constexpr bool WHOLE_TILE         = ITERATIONS == static_cast<int>(llk::sfpu::DEST_TILE_SIZE_VECTORS);
+    constexpr int ITERATIONS_PER_FACE = WHOLE_TILE ? static_cast<int>(llk::sfpu::MAX_FACE_VECTORS) : ITERATIONS;
+    llk::sfpu::detail::with_legacy_shape<ITERATIONS_PER_FACE>(WHOLE_TILE ? VectorMode::RC : vector_mode, std::forward<Functor>(functor));
 }
 
 /**
@@ -1422,8 +1444,13 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 #else
         constexpr std::uint32_t RELU_MAX_THRESHOLD_BITS = 0x40A00000u; // 5.0f
 #endif
-        SFPU_UNARY_CALL(
-            DST_SYNC_MODE, DST_ACCUM_MODE, _relu_max_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, std::uint32_t), dst_index, vector_mode, RELU_MAX_THRESHOLD_BITS);
+        with_op_class_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            {
+                llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Max, DST_SYNC_MODE, decltype(shape)::value>(
+                    dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MAX_THRESHOLD_BITS);
+            });
     }
     else if constexpr (OPERATION == SfpuType::relu_min)
     {
@@ -1440,8 +1467,19 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
         }
         else
         {
-            SFPU_UNARY_CALL(
-                DST_SYNC_MODE, DST_ACCUM_MODE, _relu_min_, (sfpi::vFloat, APPROX_MODE, ITERATIONS, float), dst_index, vector_mode, 5.0f /* threshold */);
+            // As SFPU_RELU_MAX_THRESHOLD, for relu_min; a zero threshold is relu_tile.
+#ifdef SFPU_RELU_MIN_THRESHOLD
+            constexpr std::uint32_t RELU_MIN_THRESHOLD_BITS = SFPU_RELU_MIN_THRESHOLD;
+#else
+            constexpr std::uint32_t RELU_MIN_THRESHOLD_BITS = 0x40A00000u; // 5.0f
+#endif
+            with_op_class_shape<ITERATIONS>(
+                vector_mode,
+                [&](auto shape) __attribute__((always_inline))
+                {
+                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Min, DST_SYNC_MODE, decltype(shape)::value>(
+                        dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MIN_THRESHOLD_BITS);
+                });
         }
     }
     else if constexpr (OPERATION == SfpuType::add_int32)
@@ -1667,10 +1705,8 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     {
         // leaky_relu_tile runs on the Prelu op class.
         constexpr std::uint32_t slope = OPERATION == SfpuType::prelu ? 0x3e800000u /* 0.25f */ : 0x3dcccccdu /* 0.1f */;
-        // 32 iterations cover the whole tile in one call, which is RC at 8 per face.
-        constexpr bool WHOLE_TILE = ITERATIONS == 32;
-        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? 8 : ITERATIONS>(
-            WHOLE_TILE ? VectorMode::RC : vector_mode,
+        with_op_class_shape<ITERATIONS>(
+            vector_mode,
             [&](auto shape) __attribute__((always_inline))
             { llk::sfpu::Prelu::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET, slope); });
     }

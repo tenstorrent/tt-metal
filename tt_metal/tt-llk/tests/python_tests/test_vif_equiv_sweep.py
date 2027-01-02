@@ -81,8 +81,7 @@ _FACE_ELEMENTS = 16 * 16
 # ─────────────────────────────────────────────────────────────────────────────
 # The metal comparison kernels, grouped by the input domain they need.
 #
-# relu_min/relu_max are absent: relu.h calls _relu_min_/_relu_max_ and sfpu::relu_min/relu_max
-# have no caller; test_eltwise_unary_sfpu already exercises the _relu_min_/_relu_max_ pair.
+# relu_min/relu_max are absent: test_eltwise_unary_sfpu already exercises their class, llk::sfpu::Relu.
 # ─────────────────────────────────────────────────────────────────────────────
 
 _FLOAT_OPS = {

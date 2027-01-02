@@ -95,6 +95,7 @@ from helpers.test_variant_parameters import (
     SFPU_POLYGAMMA_ORDER,
     SFPU_RELU_MAX_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
+    SFPU_RELU_MIN_THRESHOLD,
     SFPU_SCAN_CHAIN,
     SFPU_SHIFT_AMOUNT,
     SFPU_SOFTPLUS_PARAMS,
@@ -1112,12 +1113,36 @@ def test_eltwise_unary_sfpu_relu_min_int_threshold(
 # for a +0.0 and a flushed subnormal for the subnormal.
 _RELU_MAX_THRESHOLDS = [6.0, 0.0, -1.0, -0.0]
 
+# relu_tile is relu_min at zero, so that is the threshold production runs most.
+_RELU_MIN_THRESHOLDS = [0.0, 5.0, -1.0]
+
 _FP32_MIN_SUBNORMAL = struct.unpack("<f", struct.pack("<I", 0x00000001))[0]
 _FP32_MAX_SUBNORMAL = struct.unpack("<f", struct.pack("<I", 0x007FFFFF))[0]
 _NEGATIVE_NAN = struct.unpack("<f", struct.pack("<I", 0xFFC00000))[0]
 
 
-def _relu_max_probe_spec(threshold, formats, dest_acc):
+def _assert_same_bits(res_tensor, golden_tensor, formats):
+    """Every lane equal to the golden bit for bit, so a -0.0 is not a +0.0."""
+    torch_format = format_dict[formats.output_format]
+    int_format = torch.int32 if torch_format == torch.float32 else torch.int16
+    res_bits = res_tensor.to(torch_format).contiguous().view(int_format)
+    golden_bits = (
+        golden_tensor.to(torch_format).contiguous().view(int_format)
+        if isinstance(golden_tensor, torch.Tensor)
+        else torch.tensor(golden_tensor, dtype=torch_format).view(int_format)
+    )
+    mismatch = torch.nonzero(res_bits != golden_bits).flatten()
+    mask = 0xFFFFFFFF if int_format == torch.int32 else 0xFFFF
+    assert mismatch.numel() == 0, (
+        f"{mismatch.numel()} lane(s) differ from the golden bit for bit; first: "
+        + ", ".join(
+            f"[{i}] got {int(res_bits[i]) & mask:#x} want {int(golden_bits[i]) & mask:#x}"
+            for i in mismatch[:8].tolist()
+        )
+    )
+
+
+def _relu_probe_spec(threshold, formats, dest_acc):
     """The probe values for one (threshold, pipeline), as a per-face custom spec.
 
     Each group is added only where the pipeline delivers it intact, on the same rules the
@@ -1408,28 +1433,45 @@ def test_eltwise_unary_sfpu_relu_max_threshold(
         MathOperation.ReluMax,
         FastMode.No,
         input_dimensions,
-        spec_A=_relu_max_probe_spec(threshold, formats, dest_acc),
+        spec_A=_relu_probe_spec(threshold, formats, dest_acc),
         relu_max_threshold=threshold,
         return_golden=True,
     )
 
-    torch_format = format_dict[formats.output_format]
-    int_format = torch.int32 if torch_format == torch.float32 else torch.int16
-    res_bits = res_tensor.to(torch_format).contiguous().view(int_format)
-    golden_bits = (
-        golden_tensor.to(torch_format).contiguous().view(int_format)
-        if isinstance(golden_tensor, torch.Tensor)
-        else torch.tensor(golden_tensor, dtype=torch_format).view(int_format)
+    _assert_same_bits(res_tensor, golden_tensor, formats)
+
+
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
+    threshold=_RELU_MIN_THRESHOLDS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    input_dimensions=[[64, 64]],
+)
+def test_eltwise_unary_sfpu_relu_min_threshold(
+    formats: list[InputOutputFormat],
+    threshold: float,
+    dest_acc: DestAccumulation,
+    input_dimensions: list[int],
+):
+    """relu_min against both signs of threshold and zero, which is relu_tile, checked bit for bit."""
+    _skip_bh_unless_fp32(formats, dest_acc)
+
+    res_tensor, golden_tensor = eltwise_unary_sfpu(
+        "sources/eltwise_unary_sfpu_test.cpp",
+        formats,
+        dest_acc,
+        ApproximationMode.No,
+        MathOperation.ReluMin,
+        FastMode.No,
+        input_dimensions,
+        spec_A=_relu_probe_spec(threshold, formats, dest_acc),
+        relu_min_threshold=threshold,
+        return_golden=True,
     )
-    mismatch = torch.nonzero(res_bits != golden_bits).flatten()
-    mask = 0xFFFFFFFF if int_format == torch.int32 else 0xFFFF
-    assert mismatch.numel() == 0, (
-        f"{mismatch.numel()} lane(s) differ from sfpu_relu_max bit for bit; first: "
-        + ", ".join(
-            f"[{i}] got {int(res_bits[i]) & mask:#x} want {int(golden_bits[i]) & mask:#x}"
-            for i in mismatch[:8].tolist()
-        )
-    )
+    if threshold < 0.0:
+        # A zero passes through with its sign, which the golden's flush to zero drops.
+        res_tensor = torch.where(res_tensor == 0.0, 0.0, res_tensor)
+    _assert_same_bits(res_tensor, golden_tensor, formats)
 
 
 # Cat E: the shift amount itself, which SFPU_SHIFT_AMOUNT makes reachable. The amounts are
@@ -2297,6 +2339,8 @@ _UNARY_VECTOR_MODES = {
     MathOperation.Lrelu: [VectorMode.RC],
     MathOperation.Prelu: [VectorMode.RC],
     MathOperation.Reciprocal: [VectorMode.RC, VectorMode.C],
+    MathOperation.ReluMax: [VectorMode.RC],
+    MathOperation.ReluMin: [VectorMode.RC],
     MathOperation.Rsqrt: [VectorMode.RC],
     MathOperation.Sigmoid: [VectorMode.RC, VectorMode.C, VectorMode.R],
     MathOperation.Silu: [VectorMode.RC],
@@ -2361,7 +2405,12 @@ def test_eltwise_unary_sfpu_vector_mode(
 
 
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [
+    MathOperation.Lrelu,
+    MathOperation.Prelu,
+    MathOperation.ReluMax,
+    MathOperation.ReluMin,
+]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
@@ -2416,6 +2465,7 @@ def eltwise_unary_sfpu(
     shift_amount=None,
     relu_min_int_threshold=None,
     relu_max_threshold=None,
+    relu_min_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
@@ -2542,6 +2592,11 @@ def eltwise_unary_sfpu(
                 if relu_max_threshold is None
                 else {"relu_max_threshold": relu_max_threshold}
             ),
+            **(
+                {}
+                if relu_min_threshold is None
+                else {"relu_min_threshold": relu_min_threshold}
+            ),
             **({} if polygamma_order is None else {"polygamma_order": polygamma_order}),
             **(
                 {}
@@ -2585,6 +2640,7 @@ def eltwise_unary_sfpu(
         shift_amount=shift_amount,
         relu_min_int_threshold=relu_min_int_threshold,
         relu_max_threshold=relu_max_threshold,
+        relu_min_threshold=relu_min_threshold,
         polygamma_order=polygamma_order,
         softplus_beta=softplus_beta,
         softplus_threshold=softplus_threshold,
@@ -2683,6 +2739,7 @@ def build_eltwise_unary_sfpu_config(
     shift_amount=None,
     relu_min_int_threshold=None,
     relu_max_threshold=None,
+    relu_min_threshold=None,
     polygamma_order=None,
     softplus_beta=None,
     softplus_threshold=None,
@@ -2747,6 +2804,11 @@ def build_eltwise_unary_sfpu_config(
                 []
                 if relu_max_threshold is None
                 else [SFPU_RELU_MAX_THRESHOLD(relu_max_threshold)]
+            ),
+            *(
+                []
+                if relu_min_threshold is None
+                else [SFPU_RELU_MIN_THRESHOLD(relu_min_threshold)]
             ),
             *(
                 []

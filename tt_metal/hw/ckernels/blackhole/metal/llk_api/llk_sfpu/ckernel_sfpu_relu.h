@@ -11,15 +11,11 @@
 #include "ckernel_defs.h"
 #include "cmath_common.h"
 #include "sfpi.h"
-#include "sfpu/ckernel_sfpu_converter.h"
 
 using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
-
-template <typename T>
-constexpr bool is_supported_relu_type_v = std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>;
 
 // relu_max(x) = max(min(x, threshold), 0): two SFPSWAP min/max folds in place of two predicated
 // blocks (SFPGT/SFPMOV/SFPENCC each), 9 -> 5 instructions per row when `threshold` is a literal or
@@ -39,72 +35,6 @@ sfpi_inline sfpi::vFloat _relu_max_body_(sfpi::vFloat val, sfpi::vFloat threshol
     return sfpi::max(sfpi::min(val, threshold), 0.0f);
 }
 
-// Float relu_max with a per-call scalar threshold. The threshold is parked in vConstFloatPrgm1
-// (LREG13) for the duration of the call: SFPSWAP writes both of its operands, so a threshold held
-// in a general LReg costs an SFPMOV copy per row, while a write to a constant register is dropped.
-// One SFPCONFIG (+2 SFPLOADI) per call buys one instruction per row: 5 instead of 6, 9 before.
-//
-// Prgm1 is call-scoped here. relu_max_init programs nothing, and every production caller runs its
-// init next to its call (ttnn unary chains emit `<op>_init(); <op>(idst);` per op per tile), so no
-// kernel relies on Prgm1 surviving across a relu_max call. A fused kernel that programs Prgm1 in
-// its own init and calls relu_max_tile before its own compute would have to re-init.
-//
-// sfpi 7.83.0 compiles exactly this shape -- max(min(v, Prgm), literal) -- to SFPSWAP against
-// LREG13 and LREG9; the bare min/max/clamp(v, vFloat(vConstFloatPrgmN)) forms hit an internal
-// compiler error (lra-constraints), so do not "simplify" this into _relu_max_body_.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _relu_max_float_impl_(const int iterations, const float threshold) {
-    sfpi::vConstFloatPrgm1 = threshold;
-    for (int d = 0; d < iterations; d++) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
-        sfpi::dst_reg[0] = sfpi::max(sfpi::min(v, sfpi::vFloat(sfpi::vConstFloatPrgm1)), 0.0f);
-        sfpi::dst_reg++;
-    }
-}
-
-// Integer relu_max. No production caller on Blackhole (relu_max_tile_int32 uses the metal
-// relu_clamp_int); kept as it was.
-template <typename VecType, bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _relu_max_impl_(const int iterations, VecType threshold) {
-    for (int d = 0; d < iterations; d++) {
-        VecType result = sfpi::dst_reg[0];
-        v_if(result > threshold) { result = threshold; }
-        v_endif;
-        v_if(result < 0) { result = 0; }
-        v_endif;
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
-    }
-}
-
-// Wrappers
-template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
-inline void _relu_max_(T threshold) {
-    static_assert(
-        std::is_same_v<VectorType, sfpi::vFloat> || std::is_same_v<VectorType, sfpi::vInt>,
-        "VectorType must be sfpi::vFloat or sfpi::vInt");
-
-    static_assert(
-        std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>, "Threshold type must be float or uint32_t");
-
-    if constexpr (std::is_same_v<VectorType, sfpi::vFloat>) {
-        float f;
-        if constexpr (std::is_same_v<T, float>) {
-            f = threshold;
-        } else {
-            f = Converter::as_float(threshold);
-        }
-        _relu_max_float_impl_<APPROXIMATION_MODE, ITERATIONS>(ITERATIONS, f);
-    } else {
-        static_assert(
-            std::is_same_v<T, std::uint32_t>,
-            "A float threshold requires VectorType == sfpi::vFloat: sfpi::vInt has no float constructor, so the "
-            "conversion below would otherwise be ambiguous");
-        const sfpi::vInt v_threshold = int(Converter::as_float(threshold));
-        _relu_max_impl_<VectorType, APPROXIMATION_MODE, ITERATIONS>(ITERATIONS, v_threshold);
-    }
-}
-
 // Dst holds int32 in whatever encoding the caller put there, and ttnn's is two's complement,
 // which is what the compares below assume. Named rather than left to sfpi's default, because
 // that default is per-arch -- I32 here, SM32 (converting) on Wormhole.
@@ -118,89 +48,58 @@ inline constexpr ThresholdSign threshold_sign_of(const int scalar) {
     return scalar < 0 ? ThresholdSign::Negative : scalar == 0 ? ThresholdSign::Zero : ThresholdSign::Positive;
 }
 
-template <typename VecType, bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _relu_min_impl_(const int iterations, VecType threshold, const ThresholdSign threshold_sign) {
-    if constexpr (std::is_same_v<VecType, sfpi::vInt>) {
-        // A plain `a < threshold` is not a safe compare over the full int32 range: the signed
-        // compare subtracts, so it inverts its answer once the operands are 2^31 or more apart.
-        // Splitting on the sign of the threshold leaves only same-sign operands to it, whose
-        // difference cannot overflow. Wormhole compares differently and needs no split.
-        if (threshold_sign == ThresholdSign::Negative) {
-            for (int d = 0; d < iterations; d++) {
-                sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
-                // a >= 0 > threshold keeps a, so only the negative lanes can lose, and there
-                // both operands are negative.
-                v_if(a < 0) {
-                    v_if(a < threshold) { a = threshold; }
-                    v_endif;
-                }
-                v_endif;
-                sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
-                sfpi::dst_reg++;
-            }
-        } else if (threshold_sign == ThresholdSign::Zero) {
-            // The sign test is the whole compare, which is the form relu_tile_int32 takes.
-            for (int d = 0; d < iterations; d++) {
-                sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
-                v_if(a < 0) { a = threshold; }
-                v_endif;
-                sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
-                sfpi::dst_reg++;
-            }
-        } else {
-            for (int d = 0; d < iterations; d++) {
-                sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
-                // Lifting the negative lanes to a positive threshold first is the whole answer
-                // for them, and it leaves only non-negative operands to the compare.
-                v_if(a < 0) { a = threshold; }
-                v_endif;
+// Int32 relu_min; the float one is llk::sfpu::Relu.
+template <bool APPROXIMATION_MODE, int ITERATIONS>
+inline void _relu_min_impl_(const int iterations, const sfpi::vInt threshold, const ThresholdSign threshold_sign) {
+    // A plain `a < threshold` is not a safe compare over the full int32 range: the signed compare
+    // subtracts, so it inverts its answer once the operands are 2^31 or more apart. Splitting on the
+    // sign of the threshold leaves only same-sign operands to it, whose difference cannot overflow.
+    // Wormhole compares differently and needs no split.
+    if (threshold_sign == ThresholdSign::Negative) {
+        for (int d = 0; d < iterations; d++) {
+            sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
+            // a >= 0 > threshold keeps a, so only the negative lanes can lose, and there both operands
+            // are negative.
+            v_if(a < 0) {
                 v_if(a < threshold) { a = threshold; }
                 v_endif;
-                sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
-                sfpi::dst_reg++;
             }
+            v_endif;
+            sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
+            sfpi::dst_reg++;
+        }
+    } else if (threshold_sign == ThresholdSign::Zero) {
+        // The sign test is the whole compare, which is the form relu_tile_int32 takes.
+        for (int d = 0; d < iterations; d++) {
+            sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
+            v_if(a < 0) { a = threshold; }
+            v_endif;
+            sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
+            sfpi::dst_reg++;
         }
     } else {
         for (int d = 0; d < iterations; d++) {
-            VecType a = sfpi::dst_reg[0];
-            v_if(a < threshold) { sfpi::dst_reg[0] = threshold; }
+            sfpi::vInt a = sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>();
+            // Lifting the negative lanes to a positive threshold first is the whole answer for them, and
+            // it leaves only non-negative operands to the compare.
+            v_if(a < 0) { a = threshold; }
             v_endif;
+            v_if(a < threshold) { a = threshold; }
+            v_endif;
+            sfpi::dst_reg[0].mode<INT_DEST_LAYOUT>() = a;
             sfpi::dst_reg++;
         }
     }
 }
 
-// Wrappers
+// Wrapper
 template <typename VectorType, bool APPROXIMATION_MODE, int ITERATIONS, typename T>
 inline void _relu_min_(T threshold) {
-    static_assert(
-        std::is_same_v<VectorType, sfpi::vFloat> || std::is_same_v<VectorType, sfpi::vInt>,
-        "VectorType must be sfpi::vFloat or sfpi::vInt");
+    static_assert(std::is_same_v<VectorType, sfpi::vInt>, "VectorType must be sfpi::vInt");
+    static_assert(std::is_same_v<T, std::uint32_t>, "Threshold type must be uint32_t");
 
-    VectorType v_threshold;
-    // The integer path alone reads this; its compare is the one that splits on the sign.
-    ThresholdSign threshold_sign = ThresholdSign::Zero;
-    if constexpr (std::is_same_v<T, float>) {
-        static_assert(
-            std::is_same_v<VectorType, sfpi::vFloat>,
-            "A float threshold requires VectorType == sfpi::vFloat: sfpi::vInt has no float constructor, so the "
-            "assignment below would otherwise fail as an "
-            "ambiguous conversion");
-        v_threshold = threshold;
-    } else if constexpr (std::is_same_v<T, std::uint32_t>) {
-        if constexpr (std::is_same_v<VectorType, sfpi::vInt>) {
-            const int scalar = static_cast<int>(threshold);
-            v_threshold = scalar;
-            threshold_sign = threshold_sign_of(scalar);
-        } else {
-            v_threshold = Converter::as_float(threshold);
-        }
-    } else {
-        static_assert(
-            std::is_same_v<T, float> || std::is_same_v<T, std::uint32_t>, "Threshold type must be float or uint32_t");
-    }
-
-    _relu_min_impl_<VectorType, APPROXIMATION_MODE, ITERATIONS>(ITERATIONS, v_threshold, threshold_sign);
+    const int scalar = static_cast<int>(threshold);
+    _relu_min_impl_<APPROXIMATION_MODE, ITERATIONS>(ITERATIONS, scalar, threshold_sign_of(scalar));
 }
 
 // Full-range unsigned clamp against a threshold, shared by relu_min and relu_max/relu6.
@@ -326,35 +225,6 @@ inline void relu_clamp_int(uint threshold) {
                 dst_reg++;
             }
         }
-    }
-}
-inline void relu_min_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-template <bool APPROXIMATION_MODE>
-inline void relu_min(uint uint_threshold) {
-    vFloat threshold = Converter::as_float(uint_threshold);
-    for (int d = 0; d < 8; d++) {
-        vFloat a = dst_reg[0];
-        v_if(a < threshold) { a = threshold; }
-        v_endif;
-        dst_reg[0] = a;
-        dst_reg++;
-    }
-}
-
-inline void relu_max_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
-
-template <bool APPROXIMATION_MODE>
-inline void relu_max(uint uint_threshold) {
-    vFloat threshold = Converter::as_float(uint_threshold);
-    for (int d = 0; d < 8; d++) {
-        vFloat a = dst_reg[0];
-        v_if(a > threshold) { a = threshold; }
-        v_endif;
-        v_if(a < 0.0f) { a = 0.0f; }
-        v_endif;
-        dst_reg[0] = a;
-        dst_reg++;
     }
 }
 

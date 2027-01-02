@@ -3,13 +3,15 @@ relu_tile
 
 .. doxygenfunction:: relu_tile_init()
 .. doxygenfunction:: relu_tile(uint32_t idst)
+.. doxygenfunction:: relu_tile(uint32_t output, uint32_t input)
 .. doxygenfunction:: relu_tile_int32(uint32_t idst)
 
 relu_max_tile
 =============
 
 .. doxygenfunction:: relu_max_tile_init()
-.. doxygenfunction:: relu_max_tile(uint32_t idst, uint32_t upper_limit)
+.. doxygenfunction:: relu_max_tile(uint32_t idst, uint32_t param0)
+.. doxygenfunction:: relu_max_tile(uint32_t output, uint32_t input, uint32_t threshold)
 .. doxygenfunction:: relu_max_tile_int32(uint32_t idst, uint32_t param0)
 
 
@@ -17,7 +19,8 @@ relu_min_tile
 =============
 
 .. doxygenfunction:: relu_min_tile_init()
-.. doxygenfunction:: relu_min_tile(uint32_t idst, uint32_t lower_limit)
+.. doxygenfunction:: relu_min_tile(uint32_t idst, uint32_t param0)
+.. doxygenfunction:: relu_min_tile(uint32_t output, uint32_t input, uint32_t threshold)
 .. doxygenfunction:: relu_min_tile_int32(uint32_t idst, uint32_t param0)
 
 
