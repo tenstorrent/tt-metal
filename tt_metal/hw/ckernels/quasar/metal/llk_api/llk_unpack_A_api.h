@@ -47,7 +47,8 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool hold_unused_src = false>
 inline void llk_unpack_A_init_route(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
@@ -90,11 +91,16 @@ inline void llk_unpack_A_init_route(
                 // which may hold another operand's Float32. Each init that unpacks an operand into SrcB sets it back.
                 llk_unpack_set_unp1_format(operand_id);
                 if (transpose_of_faces && within_face_16x16_transpose) {
+                    LLK_ASSERT(!hold_unused_src, "hold_unused_src is not supported with transpose");
                     _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true, DST_ACCUM_MODE, binary_reuse_dest>(
                         bfd_id, tensor_shape, 1);
                 } else {
-                    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, false, DST_ACCUM_MODE, binary_reuse_dest>(
-                        bfd_id, tensor_shape, 1);
+                    _llk_unpack_unary_operand_init_<
+                        p_unpacr::UNP_A,
+                        false,
+                        DST_ACCUM_MODE,
+                        binary_reuse_dest,
+                        hold_unused_src>(bfd_id, tensor_shape, 1);
                 }
             }
         } else {
@@ -145,19 +151,20 @@ template <
     BroadcastType BType = BroadcastType::NONE,
     bool acc_to_dest = false,
     EltwiseBinaryReuseDestType binary_reuse_dest = EltwiseBinaryReuseDestType::NONE,
-    bool unpack_to_dest = false>
+    bool unpack_to_dest = false,
+    bool hold_unused_src = false>
 inline void llk_unpack_A_init(
     const std::uint32_t transpose_of_faces,
     const std::uint32_t within_face_16x16_transpose,
     const std::uint32_t operand) {
     if constexpr (unpack_to_dest) {
         if (operand_fits_unpack_to_dest<(BType != BroadcastType::NONE)>(get_operand_id(operand))) {
-            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true>(
+            llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, true, false>(
                 transpose_of_faces, within_face_16x16_transpose, operand);
             return;
         }
     }
-    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false>(
+    llk_unpack_A_init_route<BType, acc_to_dest, binary_reuse_dest, false, hold_unused_src>(
         transpose_of_faces, within_face_16x16_transpose, operand);
 }
 
