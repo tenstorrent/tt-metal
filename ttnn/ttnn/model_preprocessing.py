@@ -54,15 +54,18 @@ def fold_batch_norm2d_into_conv2d(conv, bn):
     running_mean = bn.running_mean
     running_var = bn.running_var
     eps = bn.eps
-    scale = bn.weight
-    shift = bn.bias
+    # BatchNorm2d(affine=False) has no weight or bias: scale by 1 and shift by 0
+    scale = bn.weight if bn.weight is not None else torch.ones_like(running_var)
+    shift = bn.bias if bn.bias is not None else torch.zeros_like(running_mean)
     weight = weight * (scale / torch.sqrt(running_var + eps))[:, None, None, None]
     if bias is not None:
         bias = (bias - running_mean) * (scale / torch.sqrt(running_var + eps)) + shift
     else:
         bias = shift - running_mean * (scale / torch.sqrt(running_var + eps))
 
-    return weight, bias
+    # The running stats can be wider than the convolution, which accepts only its own dtype
+    bias_dtype = conv.bias.dtype if conv.bias is not None else conv.weight.dtype
+    return weight.to(conv.weight.dtype), bias.to(bias_dtype)
 
 
 class ParameterList(list):
@@ -601,7 +604,9 @@ def from_torch(
             else:
                 cached_version = None
 
-            version_matches = version == cached_version
+            # version.txt is written after the weights, so it also marks the cache as complete. Without a current
+            # version (git unavailable) any complete cache is reused.
+            version_matches = cached_version is not None and version in (None, cached_version)
         else:
             version_matches = False
 
@@ -631,7 +636,7 @@ def from_torch(
             _dump_parameters(model_cache_path, model)
 
             with open(version_file_path, "w") as f:
-                f.write(version)
+                f.write(version if version is not None else "")
 
             logger.debug(f'Saved model weights to cache: {model_cache_path} (version "{version}")')
 
