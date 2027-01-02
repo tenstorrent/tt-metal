@@ -677,24 +677,6 @@ class SFPU_UNARY_SCALAR(TemplateParameter):
 
 
 @dataclass
-class SFPU_UNARY_THRESHOLD(TemplateParameter):
-    """Threshold operand for a unary op that clamps against a scalar, as raw fp32 bits.
-
-    Same contract as :class:`SFPU_UNARY_SCALAR` -- emit the bit pattern rather than a
-    decimal literal so the kernel and the torch golden agree exactly. Separate from
-    SFPU_UNARY_SCALAR so a driver can carry both at once.
-    """
-
-    # Field name is deliberately not `value_bits`: test_perf_header_gate requires every
-    # parameter field name in the tree to be unique, because the perf CSV takes its column
-    # headers from them and SFPU_UNARY_SCALAR already owns `value_bits`.
-    threshold_bits: int = 0x40A00000  # 5.0f
-
-    def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t SFPU_UNARY_THRESHOLD = {self.threshold_bits}u;"
-
-
-@dataclass
 class RAND_RANGE(TemplateParameter):
     """rand output interval ``[from, from + scale]`` as fp32 bits; emitted as macros over the dispatcher defaults."""
 
