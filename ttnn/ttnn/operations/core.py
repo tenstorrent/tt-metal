@@ -1015,6 +1015,21 @@ def as_tensor(
         logger.warning(f"Failed to load cache for {cache_file_name}: {e}")
         tensor = from_torch_and_dump(torch_tensor, dtype, layout, cache_file_name, mesh_mapper)
 
+    if loaded_from_cache and torch_tensor is not None and preprocess is None and mesh_mapper is None:
+        # The cache file name does not encode the shape, so a different input with the same name would get the
+        # shape the first call stored. preprocess and mesh_mapper can change the shape themselves, so only the
+        # plain path can be compared against the input.
+        if tuple(tensor.shape) != tuple(torch_tensor.shape):
+            message = (
+                f"Cache for {cache_file_name} holds shape {tensor.shape}, but the input has shape "
+                f"{tuple(torch_tensor.shape)}."
+            )
+            if not _as_tensor_cache_repair:
+                raise RuntimeError(f"{message} Delete it to regenerate.")
+            logger.warning(f"{message} Regenerating it.")
+            tensor = from_torch_and_dump(torch_tensor, dtype, layout, cache_file_name, mesh_mapper)
+            loaded_from_cache = False
+
     if loaded_from_cache and device is not None and memory_config is not None:
         # The cache file name does not encode memory_config, so a hit is placed with the memory config the first
         # call stored. Move it to the one this call asked for.
