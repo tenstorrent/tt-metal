@@ -15,6 +15,7 @@ import inspect
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.chat import EOS_TOKEN_IDS
@@ -29,6 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.sampling import (
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as step
 from models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_protocol import THINK_END_ID
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import speculative_sampling as spec
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
@@ -518,6 +520,7 @@ def test_traces_hold_one_verify_form_beside_the_commit_form(expect_error) -> Non
             mtp_v2.Qwen38TTNNMTPTraces(**kwargs)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_verify_forms_table_and_the_capacity_admission_count_every_form(expect_error) -> None:
     """The admission counts the verify forms a chain captures, from one table keyed by (mtp_sampled,
     mtp_device_accept): the fused verify alone, the split head + tail beside it, the device-decided form beside both."""

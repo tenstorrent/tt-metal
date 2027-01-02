@@ -1,26 +1,32 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""``gr_fold``: the line transports the fused GR read's front (``gr_recip_last``) runs its two gathers on.
+"""``gr_fold``: the TP line transport library, with the two gathers of the fused GR read's front (``gr_recip_last``).
 
-One transport core per fabric link sends this device's tiles to the other devices of the TP4 line over the 1D fabric,
-into the DRAM pages the chain's all-gather writes (page ``4b + d`` for the stats, ``12d + t`` for the partials), so a
-gather phase is bitwise by construction. ``kernels/transport_phase.h`` states the semaphore protocol; ``line`` and
-``line_semaphores`` are per mesh and must be created before any trace capture.
+One transport core per fabric link sends this device's tiles to the other devices of the ``TP_SIZE`` line over the 1D
+fabric (the 1xTP_SIZE ring when ``ring_route()``), into the DRAM pages the chain's all-gather writes (page
+``TP_SIZE * b + d`` for the stats, ``PARTIAL_TILES * d + t`` for the partials), so a gather phase is bitwise by
+construction. ``kernels/transport_phase.h`` states the semaphore protocol; ``line`` and ``line_semaphores`` are per
+mesh and must be created before any trace capture. A one-phase program names its own transport kernel (``Transport.
+kernel``, with ``extra_args``); the two-phase front runs ``kernels/transport2.cpp``, whose phases can send only the valid
+rows of a tile (``Transport.rows``, ``ROW_MODE``). ``row_gather``, ``row_gather2``, ``row_reduce``, ``gr_recip_last``,
+``qsa_trim`` and ``moe_experts`` build on it.
 """
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any
 
 import ttnn
 
+from ...contracts import TP_SIZE
+from .. import gr_read
 from .. import program as fp
 
 NAME = "gr_fold"
-TP_SIZE = 4
 TP_AXIS = 1
 SEM_GO, SEM_SCRATCH, SEM_DONE = (
     0,
@@ -32,12 +38,16 @@ PHASES = (
     "stats",
     "partials",
 )  # one (barrier, data) global semaphore pair per gather phase, never cycled (kernels/transport_phase.h)
+EXTRA_PHASES = ("rowgather",)  # the semaphore pairs of other programs on the line transport (row_gather)
 PARTIALS_SCRATCH_CB = 11  # beside normalize_down's CBs 0-10, 16, 17
 # the transport cores, one per link: clear of normalize_down's 6x2 worker rectangle and its producers on row 2
 TRANSPORT = {"partials": (ttnn.CoreCoord(6, 0), ttnn.CoreCoord(7, 0))}
 PARTIALS_SEMAPHORES = (1, 2, 3)  # normalize_down's in0 multicast owns program semaphore 0
 # the front's one program: the transport cores run both phases on one connection per link (kernels/transport2.cpp),
 # the stats phase with its own scratch semaphore; the norm cores' reader waits on FRONT_STATS_READY
+# row-trimmed transport (transport_phase.h): 0 whole tiles, 1 one packet spanning the valid rows, 2 one packet per
+# chunk, 3 packed (all tiles in one packet into the peer's L1, unpacked there)
+ROW_MODE = int(os.environ.get("QWEN38_GR_ROW_MODE", "3"))
 TRANSPORT2_KERNEL = fp.kernel_source(NAME, "transport2.cpp")
 FRONT_STATS_SCRATCH_SEM = 4  # on the transport cores, beside the partials' (go, scratch, done) = 1, 2, 3
 FRONT_STATS_READY = 5  # on the norm cores, beside the in0 multicast's 0
@@ -47,6 +57,9 @@ FRONT_STATS_CBS = (
     22,
     23,
 )  # the stats phase's scaler (fp32), x^2 (fp32), stats tile (bf16), transport scratch (bf16)
+# The caches below are keyed by id(mesh): a strong reference to every mesh they have seen keeps a closed mesh's id from
+# being reused by a new mesh (a stale entry would hand out freed L1 addresses). One mesh per process in the model.
+_MESH_KEEP: list = []
 _SEMAPHORES: dict[int, "LineSemaphores"] = {}
 _LINES: dict[int, "Line"] = {}
 
@@ -60,7 +73,7 @@ class LineSemaphores:
         cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
         self.handles = {
             phase: (ttnn.create_global_semaphore(mesh, cores, 0), ttnn.create_global_semaphore(mesh, cores, 0))
-            for phase in PHASES
+            for phase in PHASES + EXTRA_PHASES
         }
         self.addresses = {
             phase: (int(ttnn.get_global_semaphore_address(barrier)), int(ttnn.get_global_semaphore_address(data)))
@@ -74,6 +87,7 @@ class LineSemaphores:
 def line_semaphores(mesh) -> LineSemaphores:
     key = id(mesh)
     if key not in _SEMAPHORES:
+        _MESH_KEEP.append(mesh)
         _SEMAPHORES[key] = LineSemaphores(mesh)
     return _SEMAPHORES[key]
 
@@ -81,7 +95,7 @@ def line_semaphores(mesh) -> LineSemaphores:
 class Line:
     """The TP line as the fabric sees it: rank r -> (mesh coordinate, fabric node id), checked once per mesh.
 
-    The mesh must be the model's ``(1, 4)`` line along axis 1 with one hop per neighbour pair in a consistent
+    The mesh must be the model's ``(1, TP_SIZE)`` line along axis 1 with one hop per neighbour pair in a consistent
     direction; ``links`` is the link count every neighbour pair offers."""
 
     def __init__(self, mesh) -> None:
@@ -114,11 +128,12 @@ class Line:
                     degree[rank] += 1
         # every rank can forward to every other on a line; the immediate-neighbour count is what the transport uses
         neighbours = {rank: (rank > 0) + (rank + 1 < TP_SIZE) for rank in range(TP_SIZE)}
-        if Counter(neighbours.values()) != Counter({1: 2, 2: 2}) or any(
+        if Counter(neighbours.values()) != Counter({1: 2, 2: TP_SIZE - 2}) or any(
             degree[r] != TP_SIZE - 1 for r in range(TP_SIZE)
         ):
             raise RuntimeError(
-                f"line degree histogram is not {{1: 2, 2: 2}}: neighbours {neighbours} reachable {dict(degree)}"
+                f"line degree histogram is not {{1: 2, 2: {TP_SIZE - 2}}}: "
+                f"neighbours {neighbours} reachable {dict(degree)}"
             )
         link_counts = {
             len(ttnn.get_forwarding_link_indices(mesh, self.nodes[a], self.nodes[b]))
@@ -136,6 +151,7 @@ class Line:
 def line(mesh) -> Line:
     key = id(mesh)
     if key not in _LINES:
+        _MESH_KEEP.append(mesh)
         _LINES[key] = Line(mesh)
     return _LINES[key]
 
@@ -160,23 +176,59 @@ class Transport:
     consumers: tuple = ()
     consumer_sem: int = 0
     delays: Any = None
+    kernel: Any = None  # single-phase programs: the transport kernel source (same runtime args); required there
+    extra_args: tuple = ()  # with ``kernel``: compile args after the page strides, before the accessors
+    pack_cb: int = 0  # row mode 3: CB id of the raw L1 buffer (landing slots + staging) on the transport cores
+    rows: int = 0  # valid rows per tile (two-phase transport only): 0 or >= TILE sends whole tiles
+
+
+def _row_mode(t, links, mode=None):
+    """(mode, slot bytes) of one phase of a two-phase program: 0 = whole tiles (rows unknown or a full tile),
+    ``ROW_MODE`` otherwise; mode 3 falls back to mode 1 (one span packet per tile) when the core's packed tiles exceed
+    one fabric packet payload (``ttnn.get_tt_fabric_max_payload_size_bytes``)."""
+
+    want = ROW_MODE if mode is None else mode
+    if not 0 < t.rows < fp.TILE or want == 0:
+        return 0, 0
+    if want != 3:
+        return want, 0
+    tile_bytes = fp.TILE_BYTES[t.out.dtype]
+    face, row = tile_bytes // 4, tile_bytes // 64
+    packed = 2 * t.rows * row if t.rows <= 16 else 2 * face + 2 * (t.rows - 16) * row
+    my_tiles = -(-t.tiles // links)
+    if my_tiles * packed > int(ttnn.get_tt_fabric_max_payload_size_bytes()):
+        return 1, 0
+    return 3, -(-(my_tiles * packed) // 16) * 16
+
+
+def ring_route() -> bool:
+    """Every custom fabric exchange routes over the 1xTP_SIZE ring (wrap connections rank 0 <-> rank TP_SIZE - 1, the
+    ring ranges in ``LineSender::open``) when ``contracts.ring_enabled()`` (``QWEN38_RING``)."""
+
+    from ...contracts import ring_enabled
+
+    return ring_enabled()
 
 
 def transport_mesh_program(
-    mesh, transports, *, semaphores, cbs, kernels=lambda rank: [], links: int = 1
+    mesh, transports, *, semaphores, cbs, kernels=lambda rank: [], links: int = 1, ring: bool | None = None
 ) -> "ttnn.MeshProgramDescriptor":
     """One ProgramDescriptor per mesh coordinate: ``kernels(rank)`` plus each link's transport reader (NCRISC,
     backward) and writer (BRISC, forward).
 
-    Both ``Transport`` phases run ``kernels/transport2.cpp`` on the same cores and connection (a link has one worker
-    sender channel per direction). The program's own ``semaphores`` (fixed ids) precede the connection semaphores
+    One ``Transport`` runs its own ``kernel``; two run ``kernels/transport2.cpp`` on the same cores and connection (a
+    link has one worker sender channel per direction), sharing ``go`` and ``done`` with distinct scratch semaphores and
+    phases. ``ring`` (default ``ring_route()``) adds the wrap connections and the ring ranges
+    (``QWEN38_RING_ROUTE``). The program's own ``semaphores`` (fixed ids) precede the connection semaphores
     ``setup_fabric_connection`` adds (backward, then forward), so ids are stable across builds; that call mutates the
     descriptor and returns the runtime args, so the transport kernels are built twice."""
 
     geometry = line(mesh)
-    if len(transports) != 2:
-        raise ValueError(f"a program carries two transports (one per phase), got {len(transports)}")
+    if not 1 <= len(transports) <= 2:
+        raise ValueError(f"a program carries one or two transports, got {len(transports)}")
     first = transports[0]
+    if len(transports) == 1 and first.kernel is None:
+        raise ValueError("a one-phase transport names its kernel source (Transport.kernel)")
     cores = first.cores[:links]
     for t in transports:
         if not 1 <= links <= min(len(t.cores), geometry.links, t.tiles):
@@ -195,6 +247,20 @@ def transport_mesh_program(
         raise ValueError("one transport per phase per program, each with its own scratch semaphore")
     addresses = {t.phase: line_semaphores(mesh).pair(t.phase) for t in transports}
     go, done = first.semaphore_ids[0], first.semaphore_ids[2]
+    modes = [_row_mode(t, links) for t in transports] if len(transports) == 2 else []
+    cbs = list(cbs)
+    for t, (mode, slot) in zip(transports, modes):
+        if mode == 3:  # the landing slots plus one staging slot per RISC: one raw L1 buffer on the transport cores
+            cbs.append(
+                fp.cb_descriptor(
+                    t.pack_cb,
+                    gr_read.BF16,
+                    (TP_SIZE + 2) * slot,
+                    1,
+                    ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores]),
+                )
+            )
+    ring = ring_route() if ring is None else ring
     mesh_program = ttnn.MeshProgramDescriptor()
     for rank, (coordinate, node) in enumerate(geometry.ranks()):
         before, after = (first.delays or {}).get(rank, (0, 0))
@@ -205,20 +271,41 @@ def transport_mesh_program(
             base += [v for xy in t.consumers for v in xy]
         compile_args = []
         for i in range(links):
-            args = [go, TP_SIZE, done, i, links]
-            for t in transports:
-                args += [t.scratch_cb, t.tiles, t.source, t.semaphore_ids[1], *t.page_strides]
+            if len(transports) == 1:
+                args = [
+                    first.scratch_cb,
+                    first.tiles,
+                    go,
+                    TP_SIZE,
+                    first.source,
+                    first.semaphore_ids[1],
+                    done,
+                    i,
+                    links,
+                    *first.page_strides,
+                    *first.extra_args,
+                ]
+            else:
+                args = [go, TP_SIZE, done, i, links]
+                for t in transports:
+                    args += [t.scratch_cb, t.tiles, t.source, t.semaphore_ids[1], *t.page_strides]
+                args += [t.rows if 0 < t.rows < fp.TILE else fp.TILE for t in transports]
+                args += [m for m, _ in modes]
+                args += [t.pack_cb for t in transports]
+                args += [slot for _, slot in modes]
             for t in transports:
                 args += fp.accessor_args(t.out) + fp.accessor_args(t.local)
             compile_args.append(args)
+        kernel = first.kernel if len(transports) == 1 else TRANSPORT2_KERNEL
 
         def transport(build, per_link_args):
             return [
                 build(
-                    TRANSPORT2_KERNEL,
+                    kernel,
                     ttnn.CoreRangeSet([ttnn.CoreRange(cores[i], cores[i])]),
                     compile_args[i],
                     [(cores[i], base + list(per_link_args[i]))],
+                    defines=[("QWEN38_RING_ROUTE", "1")] if ring else (),
                 )
                 for i in range(links)
             ]
@@ -231,13 +318,17 @@ def transport_mesh_program(
             semaphores=semaphores,
         )
         backward = [
-            ttnn.setup_fabric_connection(mesh, node, geometry.nodes[rank - 1], i, seed, cores[i]) if rank > 0 else []
+            (
+                ttnn.setup_fabric_connection(mesh, node, geometry.nodes[(rank - 1) % TP_SIZE], i, seed, cores[i])
+                if (rank > 0 or ring)
+                else []
+            )
             for i in range(links)
         ]
         forward = [
             (
-                ttnn.setup_fabric_connection(mesh, node, geometry.nodes[rank + 1], i, seed, cores[i])
-                if rank + 1 < TP_SIZE
+                ttnn.setup_fabric_connection(mesh, node, geometry.nodes[(rank + 1) % TP_SIZE], i, seed, cores[i])
+                if (rank + 1 < TP_SIZE or ring)
                 else []
             )
             for i in range(links)

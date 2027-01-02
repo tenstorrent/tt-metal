@@ -34,6 +34,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     seed_ple_state,
 )
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
@@ -92,6 +93,7 @@ def test_gdn_long_select_tiles_pick_the_window_rows_and_the_last_three_new_rows(
 # --------------------------------------------------------------------------- GDN, PLE: 128 rows vs four 32-row chunks
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_gdn_long_chunk_matches_four_chunks_and_commits_every_row(expect_error, rows_fake) -> None:
     module = make_gdn_module(device_gdn_weights(gdn_oracle_weights()))
     torch.manual_seed(128)
@@ -156,6 +158,7 @@ def test_gdn_long_chunk_matches_four_chunks_and_commits_every_row(expect_error, 
     assert short_state.history.alive is False and rows_state.output.alive is False
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_ple_long_chunk_matches_four_chunks_and_commits_the_last_nine_rows(expect_error, rows_fake) -> None:
     module = make_ple_module()
     torch.manual_seed(130)

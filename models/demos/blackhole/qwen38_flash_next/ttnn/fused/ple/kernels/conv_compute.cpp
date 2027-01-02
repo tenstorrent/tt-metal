@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 // SPDX-License-Identifier: Apache-2.0
 //
-// PLE `_convolve` + the delta add, one core per column block of tiles_per_core tiles, 16-bit dest (every op's output
-// is bf16).
-// Per column tile of the [1,1,4,640] row-block, each step is the LLK the chain's op runs:
+// PLE `_convolve` + the delta add, one core per column block of tiles_per_core tiles (the local tiles: 20 cores at
+// TP=4, 10 at TP=8), 16-bit dest (every op's output is bf16). Per column tile of the [1,1,4,640] row-block, each step
+// is the LLK the chain's op runs:
 //   acc = multiply(conv[0], tap0)            binary_ng bf16 x bf16 -> SFPU mul_binary_tile, packed bf16
 //   acc = mac(row_k, tap_k, acc), k = 1..3   ttnn.mac on bf16 -> SFPU mac_tile<Float16_b> = a*b + c (mac_form 0);
 //                                            mac_form 1 is the FPU sequence mul_tiles + add_reuse_dest

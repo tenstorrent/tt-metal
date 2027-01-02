@@ -22,6 +22,8 @@ enum : uint32_t {
     NumLayers,
     LayerIndex,
     ValidEnd,
+    PageTable,
+    ValidLength,
     Count
 };
 }

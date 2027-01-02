@@ -1890,6 +1890,9 @@ def release_lane_draft_state(
     )
 
 
+# --------------------------------------------------------------------------- width views (a W-lane pass of the parent)
+
+
 def forward_draft_history_lanes(
     model: Qwen38TTNNTextModel, verify: Qwen38TTNNMTPLaneVerifyState, draft: Qwen38TTNNMTPLaneDraftState
 ) -> None:
@@ -2186,6 +2189,10 @@ class Qwen38TTNNMTPLaneChain:
             len(self.next_tokens) != verify.lanes or any(len(block) != verify.rows for block in self.next_tokens)
         ):
             raise ValueError(f"next_tokens need {verify.lanes} lanes of {verify.rows} tokens, got {next_tokens!r}")
+
+    @property
+    def contexts(self) -> tuple[int, ...]:
+        return tuple(sorted({context for _, context in self.context_sets}))
 
     def _require_room(self) -> None:
         positions = self.verify.positions.positions

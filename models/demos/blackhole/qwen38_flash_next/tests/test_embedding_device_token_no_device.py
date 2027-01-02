@@ -362,6 +362,7 @@ def _embed_on_fake_ttnn(monkeypatch, method: str, partial_shape, **token_row_con
     return calls, marked
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_embed_device_token_consumes_the_rank_three_fused_embedding_output(monkeypatch) -> None:
     """The op returns [1, 32, 2560]; the path must still hand the collective a [1,1,1,2560] view."""
 
@@ -436,6 +437,7 @@ def test_token_row_constants_carry_the_lane_localizer() -> None:
     assert '("vocab_localize_row", "vocab_localize_lanes")' in validate
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_embed_device_token_rows_keeps_all_32_rows_and_sums_per_row(monkeypatch) -> None:
     lanes = _FakeTensor("localize-lanes", (1, 1, 1, 32), dtype="float32", layout="tile")
     calls, marked = _embed_on_fake_ttnn(
@@ -461,6 +463,7 @@ def test_embed_device_token_rows_is_token_invariant_with_no_host_io() -> None:
     assert "rows: int = 1" in helper and "(1, 1, rows, HIDDEN_SIZE)" in helper
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_model_embeds_residual_rows_from_the_device_token_rows() -> None:
     embed = " ".join(inspect.getsource(model_module.Qwen38TTNNTextModel._embed_residual_rows_from_device_token).split())
     assert "embed_device_token_rows(token_row)" in embed

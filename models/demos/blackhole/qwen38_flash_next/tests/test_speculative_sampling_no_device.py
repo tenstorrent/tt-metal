@@ -19,6 +19,7 @@ import torch
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.mtp_verify import accept_select
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.sampling import sampling_host_rows, sampling_logits
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_sampling as step
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
 from models.demos.blackhole.qwen38_flash_next.ttnn import speculative_sampling as spec
 from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import SAMPLING_CANDIDATE_ROW_SHAPE, ZERO_EMBEDDING_TOKEN
@@ -295,6 +296,7 @@ def test_decide_greedy_equals_the_device_accept_model_for_every_pattern(expect_e
 
 
 @pytest.mark.parametrize("k", mtp_v2.SUPPORTED_DRAFTS)
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_head_readback_parses_and_its_width_is_pinned(expect_error, k: int) -> None:
     rows = k + 1
     assert mtp_v2.head_readback_width(rows) == 2 + 32 + rows * 256

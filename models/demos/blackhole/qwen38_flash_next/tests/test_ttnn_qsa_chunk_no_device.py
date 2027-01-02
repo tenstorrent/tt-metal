@@ -1,6 +1,3 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
-# SPDX-License-Identifier: Apache-2.0
-
 """Prefill chunks (32 and 128 rows) of the QSA layer: the chunk inputs, constants and RoPE rows, without a device.
 
 The chunk inputs are the 1-row position-generic derivation on same-shape templates: the torch emulation of
@@ -8,6 +5,9 @@ row j must equal the 1-row emulation at P + j field for field, the 128-row emula
 The two bf16 select tiles (block-mean pooling and the per-block row pick) are checked under the device's matmul
 arithmetic model.
 """
+# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
+# SPDX-License-Identifier: Apache-2.0
+
 
 from __future__ import annotations
 
@@ -306,6 +306,8 @@ DERIVE_CASES = [(CHUNK_ROWS, 32_768, CHUNK_ROWS * k) for k in (1, 2, 4, 63, 64, 
 DERIVE_CASES += [(CHUNK_ROWS, 65_536, 32_768), (CHUNK_ROWS, 65_536, 65_504), (CHUNK_ROWS, 131_072, 65_536)]
 DERIVE_CASES += [(CHUNK_ROWS, 131_072, 131_040), (CHUNK_ROWS, 262_144, 131_072), (CHUNK_ROWS, 262_144, 262_112)]
 DERIVE_CASES += [(LONG_CHUNK_ROWS, 32_768, position) for position in (0, 2048, 32640)]
+DERIVE_CASES += [(CHUNK_ROWS, 65_536, 32_768), (CHUNK_ROWS, 65_536, 65_504), (CHUNK_ROWS, 131_072, 65_536)]
+DERIVE_CASES += [(CHUNK_ROWS, 65_536, 32_768), (CHUNK_ROWS, 65_536, 65_504), (CHUNK_ROWS, 131_072, 65_536)]
 
 
 @pytest.fixture

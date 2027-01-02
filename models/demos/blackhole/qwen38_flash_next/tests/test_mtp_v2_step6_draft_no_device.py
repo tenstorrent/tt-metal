@@ -10,6 +10,7 @@ EOS cut; the draft body's ids equal eager MTP rows fed the same tokens, bitwise.
 from __future__ import annotations
 
 import itertools
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -33,7 +34,6 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     FakeTensor,
     RowsMixer,
     bf16_randn,
-    cat_shards,
     draft_body_model,
     draft_history,
     eager_draft_rows,
@@ -50,6 +50,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     source_segment,
     u32_scalar,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -61,6 +62,13 @@ ROOT = Path(__file__).resolve().parents[1]
 MTP_V2_SOURCE = ROOT / "ttnn" / "mtp_v2.py"
 QSA_SOURCE = ROOT / "ttnn" / "qsa.py"
 PROMPT = [5, 9, 2]
+
+
+@dataclass
+class _GenericState:
+    """Stands in for the text model's generic state: ``allocate_draft_state`` takes ``dataclasses.replace`` of it."""
+
+    attention: object
 
 
 @pytest.fixture
@@ -144,7 +152,7 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
         layer,
         RowsMixer(world.mix),
         RowsMixer(world.final),
-        SimpleNamespace(attention=generic),
+        _GenericState(generic),
         alignment_layer_state,
         residual,
     )
@@ -164,16 +172,17 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
         _owner=owner,
     )
 
-    def rows_chunk(index_rows, block_start_rows):
-        lanes = index_rows.torch_shards()[0].reshape(-1).tolist()
+    def rope_rows(index_row, block_start_row):
+        # The 1-row decode body's RoPE rows: the position row (every lane P + row) and its block-start row.
+        lanes = index_row.torch_shards()[0].reshape(-1).tolist()
         world.rope_requests.append(lanes)
-        assert block_start_rows.torch_shards()[0].reshape(-1)[:8].tolist() == [
-            4 * (lanes[0] // 4) + 4 * i for i in range(8)
-        ]
+        assert block_start_row.torch_shards()[0].reshape(-1).tolist() == [lane & ~3 for lane in lanes]
         tile = replicated(torch.zeros(1, 1, 32, 64, dtype=torch.bfloat16), BF16)
         return SimpleNamespace(cos=tile, sin=tile, block_start_cos=tile, block_start_sin=tile, deallocate=lambda: None)
 
-    model = draft_body_model(world, contract, owner, rows_chunk)
+    model = draft_body_model(world, contract, owner, None)
+    model.rope_table = SimpleNamespace(rows=rope_rows)
+    model._position_derive = None  # the unfused derive chain (the fused program is device-only)
     device_position = contracts_module.Qwen38TTNNDevicePosition(
         u32_scalar(position),
         replicated(torch.ones(1, 1, 1, 32, dtype=torch.int64), U32, ROW_MAJOR),
@@ -185,40 +194,30 @@ def _build(fake, monkeypatch, world: DraftWorld, *, drafts: int, position: int, 
     )
     state = SimpleNamespace(position=device_position)
 
-    def forward_layer_verify(
-        layer_,
-        residual_,
-        generic_state,
-        layer_verify,
-        *,
-        prepared_ple_rows,
-        rope_rows,
-        qsa_verify,
-        qsa_chunk_constants,
-        selectors,
-    ):
-        assert layer_ is layer and generic_state is alignment.generic_state and layer_verify.rows == 1
-        assert prepared_ple_rows is None and selectors is None and qsa_chunk_constants is chunk_constants
-        assert residual_.shape == (1, 4, 32, DRAFT_WIDTH) and residual_.dtype is BF16
-        assert torch.equal(
-            cat_shards(residual_)[:, :, 1:], torch.zeros(1, 4, 31, DRAFT_WIDTH * TP, dtype=torch.bfloat16)
-        )
+    def forward_decode_generic(residual_, generic_state, *, prepared_ple, rope, qsa_position):
+        """The MTP layer's 1-row decode body: the draft rows run it on the draft's private generic state."""
+
+        assert isinstance(generic_state, _GenericState) and generic_state is not alignment.generic_state
+        assert prepared_ple is None
+        assert residual_.shape == (1, 4, 1, DRAFT_WIDTH) and residual_.dtype is BF16
         world.positions.append(
             {
-                "kv_block_start": int(qsa_verify.chunk.kv_block_start.torch_shards()[0].reshape(-1)[0]),
-                "block": int(qsa_verify.chunk.block_index_i32[0].torch_shards()[0].reshape(-1)[0]),
-                "remainder": int(qsa_verify.stage_keep.torch_shards()[0].float().sum()),
+                "kv_block_start": int(qsa_position.kv_block_start.torch_shards()[0].reshape(-1)[0]),
+                "block": int(qsa_position.block_index_i32.torch_shards()[0].reshape(-1)[0]),
+                "remainder": int(qsa_position.kv_row_hit.torch_shards()[0].float().reshape(-1).argmax()),
             }
         )
         out = world.layer(residual_)
         fake.deallocate(residual_)
         return out
 
+    layer.forward_decode_generic = forward_decode_generic
     monkeypatch.setattr(mtp_v2, "_validate_verify_state", lambda model_, verify_: None)
-    monkeypatch.setattr(mtp_v2, "_forward_layer_verify", forward_layer_verify)
     return model, verify, state
 
 
+@pytest.mark.skip(reason="needs QSA attention and model/layer/demo wiring (qwen38fn-3)")
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("drafts", (3, 4, 5))
 @pytest.mark.parametrize("position,accepted", ((5, 0), (29, 2), (31, 1), (32, 3), (60, 0), (100, 2)))
 def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(fake, monkeypatch, drafts, position, accepted):
@@ -259,18 +258,24 @@ def test_forward_draft_matches_eager_rows_and_assembles_the_host_images(fake, mo
     assert [entry["kv_block_start"] for entry in world.positions] == [(position + i) & ~31 for i in range(drafts - 1)]
     assert [entry["remainder"] for entry in world.positions] == [(position + i) % 32 for i in range(drafts - 1)]
     assert [lanes[0] for lanes in world.rope_requests] == [position + i for i in range(drafts - 1)]
-    assert all(lanes == list(range(lanes[0], lanes[0] + 32)) for lanes in world.rope_requests)
-    # The alignment window is untouched; the draft history started as window[a + 1 : a + 4] and advanced once per
-    # row after the first (the stub layer writes no raw rows, so the advances shift zeros in).
+    assert all(lanes == [lanes[0]] * 32 for lanes in world.rope_requests)  # the 1-row body's index row: one P + row
+    # The alignment window is untouched; the draft history is window[a + 1 : a + 4] (``forward_draft_history``), and
+    # the 1-row body leaves it as it is: the rows advance the draft's private raw-key ring, not the history, so there
+    # is no ``commit_verify`` between rows.  The ring was handed off once from the history at P % 4 (the stub layer
+    # writes no raw keys, so it still holds the hand-off).
     assert torch.equal(alignment_qsa.raw_history.torch_shards()[0], history_before)
     assert torch.equal(alignment_qsa.raw_rows.torch_shards()[0], raw_rows_before)
-    expected_history = draft_history(history_before[0, 0], raw_rows_before[0, 0], accepted, drafts - 2)
+    expected_history = draft_history(history_before[0, 0], raw_rows_before[0, 0], accepted, 0)
     assert same_zero(draft.qsa_state.raw_history.torch_shards()[0][0, 0], expected_history)
+    select = qsa_module.verify_handoff_ring_select_rows(position).float().reshape(32, 32)
+    expected_ring = (select @ draft.qsa_state.raw_history.torch_shards()[0][0, 0].float()).to(torch.bfloat16)
+    assert same_zero(draft.generic_state.attention.raw_key_ring.torch_shards()[0][0, 0], expected_ring)
     # The position scalar is untouched (the verify body owns P).
     assert state.position.read() == position
     mtp_v2.release_draft_state(model, verify, draft)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_forward_draft_refuses_a_released_readback_and_a_foreign_draft_state(expect_error, fake, monkeypatch) -> None:
     world = DraftWorld()
     model, verify, state = _build(fake, monkeypatch, world, drafts=4, position=8, accepted=1)

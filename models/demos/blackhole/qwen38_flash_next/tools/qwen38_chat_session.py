@@ -722,6 +722,9 @@ class Qwen38TeacherForcedRows:
     full_logits_seconds: float = 0.0
 
 
+# -- the teacher-forced verify gate's bookkeeping (host only; the session wires the chain's calls in) -----------
+
+
 @dataclass
 class Qwen38MTPPassRun:
     """The pass loop's last pass until :meth:`Qwen38ChatSession._mtp_settle` commits it: rows fed
@@ -1975,11 +1978,27 @@ class Qwen38TracedChain:
     slab_capture_ms: float = 0.0
     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
     chunk_gdn_step_anchor: bool = False
+    # The allocation tracker verified every trace once after the captures; per-prefill re-verification (140-290 ms
+    # in the full-model gate) is a diagnostic switch.
+    verify_each_prefill: bool = False
+    # (``greedy_tail_set``) the greedy HEAD / TAIL set per residue beside head_trace_ids / tail_trace_ids (the sampler
+    # set); empty when the chain has one set.
+    greedy_head_trace_ids: list[int] = field(default_factory=list)
+    greedy_tail_trace_ids: list[int] = field(default_factory=list)
     sampling: sampling_step.Qwen38SamplingChainExtension | None = None
+    ttsampler: Any = None  # (``open(ttsampler=True)``) the standard sampler of the sampler set; None: the model's own
+    ttsampler_out_tok: Any = None
     mtp: Qwen38ChainMTP | None = None
     # The prompt-end snapshot buffers, allocated before the warm pass.
     snapshot: Any = None
     closed: bool = field(default=False, repr=False)
+    # The index paging of the KV and index pools (None: unpaged) and the pools themselves (kept alive for the chain's
+    # lifetime); ``pools_owned`` when open allocated them (close releases them), else the caller owns them.
+    paging_config: Any = None
+    paged_pools: Any = None
+    pools_owned: bool = False
+    mtp_paged_pools: Any = None  # the MTP layer's pools (paged chain with MTP); always allocated, so owned, by open
+    _page_table_ids: tuple[int, ...] | None = field(default=None, repr=False)
 
     @property
     def mesh(self) -> Any:

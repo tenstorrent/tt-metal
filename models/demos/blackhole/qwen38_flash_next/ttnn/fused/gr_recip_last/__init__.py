@@ -14,12 +14,12 @@ from __future__ import annotations
 
 import ttnn
 
+from ...contracts import TP_SIZE
 from .. import gr_fold, gr_read
 from .. import program as fp
 from ..registry import COMPONENT, FusedKernel, register
 
 NAME = "gr_recip_last"
-TP_SIZE = gr_fold.TP_SIZE
 STATS_U_RECIP = fp.kernel_source(NAME, "stats_u_recip_compute.cpp")
 DOWN_STREAMS = fp.kernel_source(NAME, "down_streams_compute.cpp")
 MCAST_READER2 = fp.kernel_source(NAME, "mcast_reader2.cpp")
@@ -41,9 +41,10 @@ CB_SSCALER, CB_X2, CB_SOUT, CB_SSCRATCH = gr_fold.FRONT_STATS_CBS  # 20-23: the 
 CB_IN0, CB_W, CB_INTERM, CB_OUT = 8, 9, 10, 17
 CB_RECIP_W = 12  # the four recip tiles landing (fp32)
 CB_PROD = 13  # the four scaled partials (fp32)
+CB_PACK_STATS, CB_PACK_PARTIALS = 24, 25  # the transport cores' packed-row landing/staging buffers (row mode 3)
 CB_ZERO = 14  # the fold's zero tile (fp32)
 WEIGHT_BATCH = 8  # weight tiles per push, as gr_read.normalize_down
-U_BLOCK = 4  # tiles per fp32 dest block on the norm cores
+U_BLOCK = gr_read.ROW_BATCH  # tiles per fp32 dest block on the norm cores
 
 
 def _mcast_reader2(cores, streams, runtime, *, recv, recv2, zero_cb=gr_read.NONE_CB):
@@ -132,8 +133,8 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
                 core,
                 (
                     [
-                        gr_read._stream(residual, 1, HT, b * HT, 1, 0, 4),
-                        gr_read._stream(norm_scale, 1, HT, b * HT, 1, 0, 4),
+                        gr_read._stream(residual, 1, HT, b * HT, 1, 0, gr_read.ROW_BATCH),
+                        gr_read._stream(norm_scale, 1, HT, b * HT, 1, 0, gr_read.ROW_BATCH),
                         gr_read._stream(gathered_stats, 1, ST, b * ST, 1, 0, ST),
                     ],
                     [gr_read._bits(1.0), gr_read.AVG_SCALER_BITS, gr_read._bits(gr_read.EPS)],
@@ -176,7 +177,7 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
 
     def kernels(rank):
         # the norm cores' three-phase writer: A = the stats tile into transport core (b % links)'s scratch slot
-        # b // links and the device's own page 4b + rank, then the core's own gate signal; B = the u row into the
+        # b // links and the device's own page TP_SIZE * b + rank, then the core's own gate signal; B = the u row into the
         # workers' CB at tile offset b * HT; C = the recip tile into the workers' recip CB at offset b, and the
         # normalized' row written to the normalized tensor (pages b * HT ..) as the phase's extra stream
         runtime = []
@@ -184,7 +185,7 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
             x, y = noc[(transports[b % links].x, transports[b % links].y)]
             phase_a = [b // links, x, y, x, y, gathered_stats.buffer_address(), b * TP_SIZE + rank, 1, 0, 0, 0, 1, 1]
             phase_b = [b * HT, *rect, 0, 0, 0, 0, 0, 0, 1, 1]
-            phase_c = [b, *rect, 0, 0, 0, normalized.buffer_address(), HT, b * HT, 1, 4]
+            phase_c = [b, *rect, 0, 0, 0, normalized.buffer_address(), HT, b * HT, 1, gr_read.ROW_BATCH]
             runtime.append((core, phase_a + phase_b + phase_c + list(noc[(core.x, core.y)])))
         writer3 = fp.writer_kernel(
             MCAST_WRITER3,
@@ -197,7 +198,7 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
             runtime,
         )
         # the workers' writer: the partial tile into transport core (w % links)'s partials scratch slot w // links and
-        # the device's own page 12 * rank + w
+        # the device's own page PARTIAL_TILES * rank + w
         runtime = []
         for w, core in enumerate(workers):
             x, y = noc[(transports[w % links].x, transports[w % links].y)]
@@ -234,6 +235,8 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
             semaphore_ids=(p_go, s_scratch, p_done),
             consumers=tuple(noc[(c.x, c.y)] for c in producers),
             consumer_sem=gr_fold.FRONT_STATS_READY,
+            rows=rows,
+            pack_cb=CB_PACK_STATS,
         ),
         gr_fold.Transport(
             gathered,
@@ -245,6 +248,8 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
             transports,
             semaphore_ids=gr_fold.PARTIALS_SEMAPHORES,
             page_strides=(1, PT),
+            rows=rows,
+            pack_cb=CB_PACK_PARTIALS,
         ),
     ]
     meta = fp.program_meta(
@@ -260,18 +265,40 @@ def stats_recip_down_gather(residual, norm_scale, down_inject, *, links: int | N
     return gathered_stats, normalized, gathered
 
 
-def read_front(residual, gamma_rows, down_inject):
+def prepare_front(mesh) -> None:
+    """Create the persistent landing buffers of the selected front (v3) at model construction, before any warm
+    pass; the default front has none."""
+
+    from . import front3
+
+    front3.prepare(mesh)
+
+
+def read_front(residual, gamma_rows, down_inject, live_rows=None):
     """``gr_read_fused``'s ``read_front`` hook: the front above; the gathered stats stay internal."""
 
-    gathered_stats, normalized, gathered_partials = stats_recip_down_gather(residual, gamma_rows, down_inject)
+    from . import front3
+
+    # front3.py: front v2 with the reader reordered and per-source token unpack; rows above its limits take the default front
+    gathered_stats, normalized, gathered_partials = front3.stats_recip_down_gather(
+        residual, gamma_rows, down_inject, live_rows=live_rows
+    )
     ttnn.deallocate(gathered_stats)
     return normalized, gathered_partials
 
 
-def gr_read_recip_last(module, residual):
+def gr_read_recip_last(module, residual, live_rows=None):
     """``gr_read``'s read with this front (two programs per read: the front and ``low_rank_gate``)."""
 
-    return gr_read.gr_read_fused(module, residual, read_front=read_front)
+    if live_rows is not None:  # the verify's live-row form: front v3 and gate v3 only, else the 32-row read as before
+        from . import front3
+
+        if not front3.fits(live_rows):
+            live_rows = None
+    return gr_read.gr_read_fused(module, residual, read_front=read_front, live_rows=live_rows)
+
+
+gr_read_recip_last.supports_live_rows = True
 
 
 register(
@@ -283,7 +310,7 @@ register(
         tolerance=COMPONENT,
         fused=gr_read_recip_last,
         composed=gr_read.gr_read_fused,
-        gate=None,  # needs the TP4 line; checked by the mesh replica against the oracle
+        gate=None,  # needs the TP_SIZE line; checked by the mesh replica against the oracle
         component_proof="the mesh replica's block input against the CPU oracle on captured residual rows",
     )
 )

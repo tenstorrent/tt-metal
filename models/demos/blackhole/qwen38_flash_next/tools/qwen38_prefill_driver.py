@@ -1,21 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Chunked prefill of one prompt on the generic chain: alignment steps, traced chunks (the slab rows, then 128, then
-32), the padded tail, the hand-off.
-
-:meth:`Qwen38ChunkPrefill.run` prefills ``token_ids`` from ``start_position``: forced steps up to ``P % 32 == 0``,
-the chunk carry seeded from the decode buffers, slabs and 128-row chunks where the chain captured them, full 32-row
-chunks (accept scalar 31), one padded tail chunk (accept scalar ``r - 1``), then ``finish_prefill`` from the 32-row
-state.  Each chunk's host inputs are prepared while the previous chunk replays.  An event every ``event_interval``
-chunks (or ``event_rows`` rows) bounds the run-ahead, and ``between_chunks`` runs after each such event.  The eager
-seed and hand-off run only after a device synchronize: their transients must not land in a running trace's addresses.
-Per-chunk replay times are blocking replays, recorded only with ``time_each_chunk``.
-
-``gdn_step_anchor`` must match what the chunk trace was captured with; the 128-row form has no anchor, so a chain with
-the anchor on runs 32-row chunks only.  ``mtp`` / ``long_mtp`` are the MTP-drafting chain's chunk extensions (the
-32-row and the 128-row twin) the chunk traces were captured with; a slab runs the 128-row twin's slab form.
-"""
 
 from __future__ import annotations
 
@@ -31,7 +16,7 @@ import ttnn
 from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, LONG_CHUNK_ROWS, is_slab_rows
 
-# Rows past the prompt in the padded tail chunk: any in-vocabulary id; their state is never read after the hand-off.
+# Rows past the prompt in the padded last pass: any in-vocabulary id; their state is never read after the hand-off.
 CHUNK_PAD_TOKEN_ID = 0
 CHUNK_EVENT_INTERVAL = 4
 

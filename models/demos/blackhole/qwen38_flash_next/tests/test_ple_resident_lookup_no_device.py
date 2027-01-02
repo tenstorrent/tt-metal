@@ -25,6 +25,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import (
     qwen4_exp_transformers,
     requires_transformers,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.ple import Qwen38HostPLEEmbedding, Qwen38PLE, Qwen38PLEWeights
 from models.demos.blackhole.qwen38_flash_next.ttnn.ple import Qwen38ResidentPLELookup, ngram_token_ids_decode_step
 
@@ -73,6 +74,7 @@ def test_random_access_rows_match_safetensors_slice_without_materializing_table(
     torch.testing.assert_close(got, expected, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_host_ngram_lookup_is_split_invariant_and_shards_640_per_device(embedding):
     tokens = torch.tensor([[17, 29, 31, 248044, 43, 47]])
     full, full_context = embedding.lookup(tokens)
@@ -513,17 +515,33 @@ def _hashed_rows(host, tokens, context=None) -> list[int]:
     return hashed
 
 
+def _reference_payload(resident, hashed):
+    """The per-part checked reads' bytes for ``hashed`` in request order, duplicates included."""
+
+    distinct = list(dict.fromkeys(hashed))
+    expected = bytearray()
+    checked = {}
+    for part in sorted({index // ROWS_PER_PART for index in distinct}):
+        rows = [index % ROWS_PER_PART for index in distinct if index // ROWS_PER_PART == part]
+        for row, payload in zip(rows, resident.readers[part].read_rows(rows)):
+            checked[part * ROWS_PER_PART + row] = payload
+    for index in hashed:
+        expected += checked[index]
+    return bytes(expected)
+
+
 @pytest.mark.parametrize("parts_per_file", (1, 2))
 def test_resident_batch_proves_each_touched_file_once_and_reads_each_distinct_row_once(
     tmp_path, monkeypatch, parts_per_file
 ):
-    """One MTP pass's rows through ``_read_rows``: one ``fstat`` per touched shard file before and after the batch,
-    one WILLNEED per distinct row before any row is read, then one ``pread`` each; the bytes are the per-part checked
-    reads' bytes in request order, duplicates included."""
+    """Synchronous mode (``defer_proofs=False``, the default): one MTP pass's rows through ``_read_rows``: one ``fstat``
+    per touched shard file before and after the batch, one WILLNEED per distinct row before any row is read, then one
+    ``pread`` each; the bytes are the per-part checked reads' bytes in request order, duplicates included."""
 
     checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=parts_per_file)
     host = _synthetic_host_embedding(checkpoint)
     resident = Qwen38ResidentPLELookup(host)
+    assert resident.defer_proofs is False
     assert len({reader.shard for reader in resident.readers}) == PARTS // parts_per_file
     tokens = [17, 29, 31, EOS, 43]  # a k = 4 pass: 5 tokens, 80 hashed rows
     hashed = _hashed_rows(host, tokens)
@@ -531,20 +549,11 @@ def test_resident_batch_proves_each_touched_file_once_and_reads_each_distinct_ro
     parts = {index // ROWS_PER_PART for index in distinct}
     files = {resident.readers[part].shard for part in parts}
     assert len(hashed) == 16 * len(tokens) and len(distinct) < len(hashed) or len(distinct) == len(hashed)
-
-    # The reference bytes: the per-part checked calls, the same rows in the same order.
-    expected = bytearray()
-    checked = {}
-    for part in sorted(parts):
-        rows = [index % ROWS_PER_PART for index in distinct if index // ROWS_PER_PART == part]
-        for row, payload in zip(rows, resident.readers[part].read_rows(rows)):
-            checked[part * ROWS_PER_PART + row] = payload
-    for index in hashed:
-        expected += checked[index]
+    expected = _reference_payload(resident, hashed)
 
     log = _SyscallLog(monkeypatch)
     payload, contexts = resident.lookup_tokens(tokens, None)
-    assert bytes(payload) == bytes(expected)
+    assert bytes(payload) == expected
     assert len(contexts) == len(tokens) + 1 and contexts[0] is None
     assert log.count("fstat") == 2 * len(files), log.calls
     assert log.count("posix_fadvise") == len(distinct) and log.count("pread") == len(distinct)
@@ -555,11 +564,50 @@ def test_resident_batch_proves_each_touched_file_once_and_reads_each_distinct_ro
     # The proof is per file: every touched file's descriptor is proved, none twice per side.
     proved = [descriptor for name, descriptor in log.calls if name == "fstat"]
     assert len(set(proved[: len(files)])) == len(files) and proved[: len(files)] == proved[len(files) :]
+    assert not resident._outstanding  # nothing is left to prove: the payload was returned proven
+    resident.close()
+
+
+@pytest.mark.parametrize("parts_per_file", (1, 2))
+def test_deferred_batch_is_the_same_bytes_with_the_after_proof_outstanding_until_run(
+    expect_error, tmp_path, monkeypatch, parts_per_file
+):
+    """Deferred mode (``defer_proofs=True``): the payload is the synchronous mode's bytes, a file's first touch proves it
+    once, no ``pread``; the proof after the reads is outstanding and further reads proceed (same bytes); once deferral is
+    switched off the next read refuses until ``prove_touched`` ran it (one ``fstat`` per touched file)."""
+
+    checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=parts_per_file)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host, defer_proofs=True)
+    tokens = [17, 29, 31, EOS, 43]
+    hashed = _hashed_rows(host, tokens)
+    files = {resident.readers[index // ROWS_PER_PART].shard for index in hashed}
+    expected = _reference_payload(resident, hashed)
+
+    log = _SyscallLog(monkeypatch)
+    payload, _ = resident.lookup_tokens(tokens, None)
+    assert bytes(payload) == expected
+    assert log.count("pread") == 0 and log.count("fstat") == len(files)  # the first touch's proof only
+    assert set(resident._outstanding) == files
+    second, _ = resident.lookup_tokens(tokens, None)  # reads proceed inside a request
+    assert bytes(second) == expected
+    resident.lookup_token(tokens[0], None)
+    resident.defer_proofs = False  # outside a request the unproved reads refuse every read
+    with expect_error(RuntimeError, match="proofs outstanding"):
+        resident.lookup_tokens(tokens, None)
+    with expect_error(RuntimeError, match="proofs outstanding"):
+        resident.lookup_token(tokens[0], None)
+    resident.defer_proofs = True
+    log.calls.clear()
+    resident.prove_touched("at the request end")
+    assert log.count("fstat") == len(files) and not resident._outstanding
+    payload_again, _ = resident.lookup_tokens(tokens, None)
+    assert bytes(payload_again) == expected
     resident.close()
 
 
 def test_resident_batch_fails_closed_when_a_touched_file_drifts_and_reads_the_others(expect_error, tmp_path) -> None:
-    """The per-file proof keeps the fail-closed contract: a batch touching a rewritten file is refused before any
+    """Synchronous mode keeps the fail-closed contract: a batch touching a rewritten file is refused before any
     read (and a rewrite between the proofs would be refused after); a batch over the untouched files still reads."""
 
     checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=2)
@@ -581,6 +629,78 @@ def test_resident_batch_fails_closed_when_a_touched_file_drifts_and_reads_the_ot
     resident.close()
     with expect_error(RuntimeError, match="closed"):
         resident._read_rows(rows_file_1)
+
+
+def test_deferred_batch_fails_closed_when_a_touched_file_drifts(expect_error, tmp_path) -> None:
+    """Deferred mode: a file rewritten after its first touch is not seen by the read that returns the payload, but the
+    outstanding proof refuses the next read, and the failed ``prove_touched`` leaves it outstanding (every later read
+    refuses too).  A file first touched after the rewrite is refused at its first read; untouched files still read."""
+
+    checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=2)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host, defer_proofs=True)
+    rows_file_0 = [1, 5, ROWS_PER_PART + 7]
+    rows_file_1 = [2 * ROWS_PER_PART + 3, 3 * ROWS_PER_PART + 9]
+    before_1 = bytes(resident._read_rows(rows_file_1))
+    resident.prove_touched("at the request start")
+    time.sleep(0.05)
+    with open(tmp_path / "part-0.safetensors", "r+b") as stream:
+        stream.seek(8)
+        stream.write(b"!")
+    with expect_error(RuntimeError, match="identity drifted before"):
+        resident._read_rows(rows_file_0)  # first touch of the rewritten file
+    assert bytes(resident._read_rows(rows_file_1)) == before_1  # the other file's identity stands
+    assert set(resident._outstanding) == {"part-2.safetensors"}
+    resident.prove_touched("at the request end")
+    # a file touched, then rewritten, inside one request: the outstanding proof catches it
+    resident2 = Qwen38ResidentPLELookup(host, defer_proofs=True)
+    resident2._read_rows(rows_file_1)
+    resident2.prove_touched("at the request start")
+    resident2._read_rows(rows_file_1)
+    time.sleep(0.05)
+    with open(tmp_path / "part-2.safetensors", "r+b") as stream:
+        stream.seek(8)
+        stream.write(b"!")
+    resident2._read_rows(rows_file_1)  # deferred: the read inside the request proceeds
+    with expect_error(RuntimeError, match="identity drifted"):
+        resident2.prove_touched("at the request end")
+    with expect_error(RuntimeError, match="identity proof failed"):
+        resident2._read_rows(rows_file_1)  # the failed proof refuses every later read
+    resident2.defer_proofs = False
+    with expect_error(RuntimeError, match="identity proof failed"):
+        resident2._read_rows(rows_file_1)
+    resident.close()
+    resident2.close()
+    with expect_error(RuntimeError, match="closed"):
+        resident._read_rows(rows_file_1)
+
+
+def test_explicit_proof_lists_are_enforced_at_the_next_read(expect_error, tmp_path) -> None:
+    """``lookup_token(..., proofs)`` hands the proofs to the caller: the next read refuses until ``prove_deferred`` ran
+    them, and a failed proof stays in the list."""
+
+    checkpoint = _synthetic_checkpoint(tmp_path, parts_per_file=1)
+    host = _synthetic_host_embedding(checkpoint)
+    resident = Qwen38ResidentPLELookup(host)
+    proofs: list = []
+    payload, _ = resident.lookup_token(17, None, proofs)
+    assert proofs
+    with expect_error(RuntimeError, match="deferred identity proofs outstanding"):
+        resident.lookup_token(17, None)
+    resident.prove_deferred(proofs)
+    assert proofs == [] and bytes(resident.lookup_token(17, None)[0]) == bytes(payload)
+    proofs = []
+    resident.lookup_token(17, None, proofs)
+    time.sleep(0.05)
+    with open(tmp_path / "part-0.safetensors", "r+b") as stream:
+        stream.seek(8)
+        stream.write(b"!")
+    with expect_error(RuntimeError, match="identity drifted"):
+        resident.prove_deferred(proofs)
+    assert proofs
+    with expect_error(RuntimeError, match="deferred identity proofs outstanding"):
+        resident.lookup_token(17, None, [])
+    resident.close()
 
 
 def test_row_reader_proven_forms_are_the_checked_forms_without_the_fstat(expect_error, tmp_path, monkeypatch) -> None:

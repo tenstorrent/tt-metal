@@ -14,9 +14,12 @@ from __future__ import annotations
 
 import ast
 import functools
+import importlib
 import inspect
 import itertools
 import math
+import pkgutil
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -517,6 +520,21 @@ def _compare(torch_op, u32=False):
     return op
 
 
+def _where(condition, true_value, false_value, *, memory_config=None, output_tensor=None):
+    """``ttnn.where``: ``true_value`` where the condition is non-zero, else ``false_value`` (a tensor or a scalar); the
+    output keeps the dtype of the tensor operand, and a NaN in the unselected branch reaches no result."""
+
+    reference = true_value if isinstance(true_value, FakeTensor) else false_value
+    results = []
+    for index, cond in enumerate(condition.torch_shards()):
+        on, off = _operand(true_value, index), _operand(false_value, index)
+        on = on if isinstance(on, torch.Tensor) else torch.tensor(on)
+        off = off if isinstance(off, torch.Tensor) else torch.tensor(off)
+        target = reference.dtype.torch
+        results.append(torch.where(cond != 0, on.to(target), off.to(target)).to(target))
+    return _into(results, reference.dtype, reference.layout, output_tensor)
+
+
 def _linear(acc):
     """Every row on its own in ``acc``, rounded once to the output dtype."""
 
@@ -671,9 +689,21 @@ def _fast_reduce_nc(pad_rows=False):
 
 
 def _indexer_score_dsa(
-    q, k, gate, *, chunk_start_idx, compute_kernel_config, seq_shard_axes, cache_batch_idx=None, kv_len=None
+    q,
+    k,
+    gate,
+    *,
+    chunk_start_idx,
+    compute_kernel_config,
+    seq_shard_axes,
+    cache_batch_idx=None,
+    kv_len=None,
+    consumed_rows=None,
+    valid_length_lane_rows=None,
 ):
-    """Per head ReLU(q . k) times the gate, summed over the local heads, causal past ``chunk_start_idx + s``."""
+    """Per head ReLU(q . k) times the gate, summed over the local heads, causal past ``chunk_start_idx + s``.  Every row
+    is computed: the op writes only the ``consumed_rows`` the caller reads (the others are left unwritten), and no caller
+    reads the rest."""
 
     results = []
     for qs, ks, gs in zip(q.torch_shards(), k.torch_shards(), gate.torch_shards()):
@@ -844,6 +874,7 @@ def make_rows_ttnn(chunk: FakeChunk) -> SimpleNamespace:
         bitwise_right_shift=_elementwise(torch.bitwise_right_shift),
         unsqueeze_to_4D=_mapped(lambda x: x.reshape(1, 1, *x.shape[-2:]).clone()),
         sum=_sum(),
+        where=_where,
         linear=_linear(torch.float32),
         matmul=_matmul,
         rms_norm=_rms_norm(torch.float32),
@@ -920,6 +951,7 @@ def make_qsa_ttnn() -> SimpleNamespace:
         sigmoid=_unary(torch.sigmoid, torch.float64),
         sum=_sum(torch.float64),
         rms_norm=_rms_norm(torch.float64),
+        where=_where,
         linear=_linear(torch.float64),
         matmul=_matmul_per_tile,
         all_reduce=_all_reduce(torch.float64),
@@ -1163,6 +1195,7 @@ def make_gdn_module(weights) -> gdn_module.Qwen38TTNNGDN:
     module.collective_topology = "linear"
     for name in (
         "compute_config",
+        "norm_compute_config",
         "projection_compute_config",
         "in_proj_act_memory_config",
         "in_proj_program_config",
@@ -1648,12 +1681,54 @@ def function_calls(function) -> list[str]:
 # --------------------------------------------------------------------------- installing the fakes
 
 
+_FUSED_PACKAGE = "models.demos.blackhole.qwen38_flash_next.ttnn.fused"
+
+
 def patch_ttnn(monkeypatch, fake_ttnn, *modules) -> None:
     """``modules`` run on ``fake_ttnn``; their replicate mesh mapper hands the fake's "replicate" tag."""
 
     for module in modules:
         monkeypatch.setattr(module, "ttnn", fake_ttnn)
         monkeypatch.setattr(module, "replicate_tensor_2d_mesh_mapper", lambda device: "replicate", raising=False)
+    monkeypatch.setenv("QWEN38_EDGE_TRIM_OPTS", "")  # the merged PLE key|value matmul / embed reduce are device-only
+    _patch_fused_ttnn(monkeypatch, fake_ttnn)
+
+
+def _patch_fused_ttnn(monkeypatch, fake_ttnn) -> None:
+    """The fused kernels' modules (``ttnn/fused/<name>``) bind their own ``ttnn``: every loaded one runs on the fake too.
+    A module that imports ttnn inside its functions (``edge_trim``) has no name to set, so its public functions run with
+    ``sys.modules["ttnn"]`` swapped to the fake for the call."""
+
+    package = importlib.import_module(_FUSED_PACKAGE)
+    for info in pkgutil.iter_modules(package.__path__):  # the lazily imported ones (mm_stream2, row_gather2, ...) too
+        importlib.import_module(f"{_FUSED_PACKAGE}.{info.name}")
+    for name, module in list(sys.modules.items()):
+        if module is None or not name.startswith(_FUSED_PACKAGE + "."):
+            continue
+        if hasattr(module, "ttnn"):
+            monkeypatch.setattr(module, "ttnn", fake_ttnn)
+            if name.rsplit(".", 1)[-1] == "mm_stream2":  # the re-laid streamed matmul is device-only: the stock linear
+                monkeypatch.setattr(module, "admits", lambda *args, **kwargs: False)
+            continue
+        for attr, function in list(vars(module).items()):
+            if attr.startswith("_") or not inspect.isfunction(function) or function.__module__ != name:
+                continue
+            try:
+                local_import = "\n    import ttnn" in inspect.getsource(function)
+            except (OSError, TypeError):
+                continue
+            if local_import:
+                monkeypatch.setattr(module, attr, _with_fake_ttnn_module(monkeypatch, fake_ttnn, function))
+
+
+def _with_fake_ttnn_module(monkeypatch, fake_ttnn, function):
+    @functools.wraps(function)
+    def run(*args, **kwargs):
+        with monkeypatch.context() as scope:
+            scope.setitem(sys.modules, "ttnn", fake_ttnn)
+            return function(*args, **kwargs)
+
+    return run
 
 
 def install_rows_fake(monkeypatch):

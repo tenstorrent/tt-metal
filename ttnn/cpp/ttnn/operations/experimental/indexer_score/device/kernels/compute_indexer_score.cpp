@@ -377,6 +377,17 @@ void kernel_main() {
         bounds.straddle_jump_tiles = word(indexer_score_straddle_jump_tiles_word);
         cb_derived.pop_front(1);
     }
+    // Length-aware lanes: per-lane live-tile bounds published by the reader. Read before the zero-work return so the
+    // mailbox is always consumed; every TRISC gets the same words through read_tile_value.
+    [[maybe_unused]] uint32_t idx_bounds[len_bounds_cap] = {};
+    if constexpr (len_enabled) {
+        CircularBuffer cb_len(cb_len_compute);
+        cb_len.wait_front(1);
+        for (uint32_t i = 0; i < len_lanes; ++i) {
+            idx_bounds[i] = ckernel::read_tile_value(cb_len_compute, 0, i);
+        }
+        cb_len.pop_front(1);
+    }
     if (group_phases == 0 || num_bands == 0) {
         return;
     }
@@ -391,6 +402,9 @@ void kernel_main() {
 
     WorkUnitSpan span;
     span.set_valid_k_len_tiles(bounds.kv_len_tiles);
+    if constexpr (len_enabled) {
+        span.lane_bounds = idx_bounds;
+    }
     ShardMajorWorkUnitSpan<shard_block_cyclic, shard_chunk_local, shard_key_stripes, shard_physical_sp> shard_span;
     shard_span.set_valid_k_len_tiles(bounds.kv_len_tiles);
 

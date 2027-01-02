@@ -1,9 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import qwen4_exp_transformers, requires_transformers
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.model import (
     Qwen38FinalMixer,
     Qwen38FinalMixerWeights,
@@ -37,6 +39,7 @@ def test_exact_final_mixer_and_rope_match_pinned_transformers(release_checkpoint
     torch.testing.assert_close(actual_rope[1], reference_rope[1], rtol=0.0, atol=0.0)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_model_io_uses_sparse_embedding_lookup_and_explicit_vocab_shards(release_checkpoint, release_placement):
     checkpoint = release_checkpoint
     model_io = Qwen38ModelIO(checkpoint, release_placement)
@@ -62,6 +65,7 @@ def test_model_io_uses_sparse_embedding_lookup_and_explicit_vocab_shards(release
     torch.testing.assert_close(embedded.view(2, 2560), selected, rtol=0.0, atol=0.0)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_final_mixer_tp4_decomposition_matches_full_path(release_checkpoint, release_placement):
     mixer = Qwen38FinalMixer(Qwen38FinalMixerWeights.from_checkpoint(release_checkpoint, release_placement))
     generator = torch.Generator().manual_seed(59)

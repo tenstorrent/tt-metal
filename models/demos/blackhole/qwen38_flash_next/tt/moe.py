@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact Qwen4Exp MoE semantics and non-replicated four-device placement.
+"""Exact Qwen4Exp MoE semantics and non-replicated TP-device placement.
 
-The CPU implementation is the numerical oracle for the device paths. Each device holds 128 of the 512 routed
-experts, localizes the global top-10 and reduce-scatters the four partial outputs.
+The CPU implementation is the numerical oracle for the device paths. Each device holds 512 // TP of the 512 routed
+experts, localizes the global top-10 and reduce-scatters the TP partial outputs.
 
 All-to-all dispatch defines global batch as ``tokens_per_device * dispatch_devices``, so it cannot represent a
-global B=1 over four devices; ``admit_moe_compute_global_batch`` fails closed on that.
+global B=1 over TP devices; ``admit_moe_compute_global_batch`` fails closed on that.
 """
 
 from __future__ import annotations
@@ -20,8 +20,8 @@ import torch.nn.functional as F
 
 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 
-TP_SIZE = 4
 BF4_TILE_BYTES = 576
 TILE_ELEMENTS = 32 * 32
 
@@ -241,7 +241,7 @@ class Qwen38MoEWeights:
         return cached
 
     def routed_device_shard(self, device_index: int) -> Qwen38RoutedDeviceShard:
-        """Load one 128-expert host shard in ``sparse_matmul`` orientation.
+        """Load one 512 // TP-expert host shard in ``sparse_matmul`` orientation.
 
         Allocates the whole shard as BF16 staging memory: for sequential BF4_B conversion, not unit-test setup.
         """

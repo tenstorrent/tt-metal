@@ -71,7 +71,7 @@ def test_a_private_lane_of_another_known_host_refuses(expect_error) -> None:
 def test_an_unknown_name_lists_the_table(expect_error) -> None:
     with expect_error(
         HardwareProfileError,
-        match=r"unknown hardware profile 'nowhere', expected one of \[.*'p150-line', 'tt-quietbox'",
+        match=r"unknown hardware profile 'nowhere', expected one of \[.*'p150-line', 'p150-x8', 'tt-quietbox'",
     ):
         _resolve("nowhere", host="host-one")
 

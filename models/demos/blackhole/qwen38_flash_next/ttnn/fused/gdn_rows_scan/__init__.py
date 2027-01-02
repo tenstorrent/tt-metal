@@ -22,16 +22,7 @@ from .. import program as fp
 from .. import gdn_rows_wrap as wrap
 from .. import gdn_step
 from .. import gr_read
-from ..gdn_step import (
-    A_COLUMN,
-    B_COLUMN,
-    HEAD_DIM,
-    HEADS,
-    PROJECTION_WIDTH,
-    QKV_WIDTH,
-    STATE_TILES,
-    VALUE_WIDTH,
-)
+from ..gdn_step import A_COLUMN, B_COLUMN, HEAD_DIM, HEADS, PROJECTION_WIDTH, QKV_WIDTH, STATE_TILES, VALUE_WIDTH
 from ..registry import COMPONENT, FusedKernel, enabled, register
 
 NAME = "gdn_rows_scan"
@@ -494,7 +485,7 @@ class LaneBuffers:
 
     ``prefix`` is ``[B * R, 12, 128, 128]`` fp32; ``constants`` are shared with the decode step, not owned here."""
 
-    __slots__ = ("prefix", "constants", "gated_memory_config", "lanes", "rows")
+    __slots__ = ("prefix", "constants", "gated_memory_config", "lanes", "rows", "is_view")
 
     def __init__(self, *, prefix, constants, gated_memory_config, lanes: int, rows: int):
         self.prefix, self.constants, self.gated_memory_config = prefix, constants, gated_memory_config

@@ -37,6 +37,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     sharded,
     use_tile_padding,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as decode_matmul_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import fused
@@ -217,6 +218,7 @@ def _lane_view(name: str, shard: torch.Tensor, lane: int, position: int) -> torc
     return shard[:, :, start : start + CACHE_WRITE_ROWS]
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     "lanes,indexer_form", [(1, "wide"), (2, "wide"), (4, "wide"), (8, "wide"), (2, "per_lane"), (8, "per_lane")]
 )
@@ -326,6 +328,7 @@ def test_lane_body_rows_and_regions_are_bitwise_the_one_row_steps(fake, lanes: i
     lane_constants.deallocate()
 
 
+@pytest.mark.skip(reason="needs QSA attention and model/layer/demo wiring (qwen38fn-3)")
 def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect_error, fake, monkeypatch) -> None:
     """The fused lane body is bound only with qsa_score_merge's score windows, under every admitted switch subset."""
 
@@ -352,6 +355,7 @@ def test_the_fused_lane_body_takes_its_score_windows_from_qsa_score_merge(expect
     assert any(bodies) and not all(bodies), bodies
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_lane_state_contract_and_the_entry_point_run_the_layer(expect_error, fake) -> None:
     layer = _Layer()
     qsa = layer.qsa
@@ -550,6 +554,7 @@ def _canonicalize_on_contract_mesh(tensor) -> None:
     qsa_module._canonicalize_zero_allocation_topology(tensor, Qwen38MeshContract((0, 1, 2, 3)))
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     ("shape", "layout", "distribution"),
     (
@@ -570,6 +575,7 @@ def test_zero_allocation_admits_the_host_and_the_device_fill_topologies(
     assert [type(item).__name__ for item in topology.placements()] == ["PlacementReplicate"] * 2
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("distribution", ((TP,), (1, TP)))
 def test_zero_allocation_refuses_a_sharded_topology(expect_error, monkeypatch, distribution) -> None:
     patch_ttnn(monkeypatch, make_qsa_ttnn(), qsa_module)

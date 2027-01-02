@@ -30,6 +30,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     patch_ttnn,
     use_tile_padding,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -334,6 +335,7 @@ def test_rope_rows_chunk_reads_each_lanes_position_and_block_start(lane_fake) ->
 # --------------------------------------------------------------------------- MoE rows 1..32
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_moe_row_contract_admits_every_lane_count_and_keeps_the_one_row_shapes(expect_error) -> None:
     assert moe_module.ROWS5_HARDWARE_PROVEN is True and moe_module.ROWS32_HARDWARE_PROVEN is True
     one = moe_module.Qwen38TTNNMoERowContract(1)
@@ -353,6 +355,7 @@ def test_moe_row_contract_admits_every_lane_count_and_keeps_the_one_row_shapes(e
 # --------------------------------------------------------------------------- greedy resolve per lane
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows", [1, 5, 8, 32])
 def test_lane_greedy_resolve_puts_row_u_in_lane_u(expect_error, lane_fake, rows: int) -> None:
     contract = FakeContract()

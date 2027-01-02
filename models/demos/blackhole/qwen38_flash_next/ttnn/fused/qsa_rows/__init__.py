@@ -9,6 +9,7 @@ verify tile; every program masks or ignores them exactly as its chain does.
 
 from __future__ import annotations
 
+
 import ttnn
 
 from .. import program as fp
@@ -59,6 +60,9 @@ def score_blocks_rows(score_rows, mask, *, cluster_axis: int):
     masked = qsa_block.score_merge(gathered, mask)
     ttnn.deallocate(gathered)
     return masked
+
+
+# --- the indexer's rows as the gather's pages: the chain's slice + reshape (no fused repaging program) -----------------
 
 
 def score_blocks_rows_composed(score_rows, mask, *, cluster_axis: int, topology=None):
@@ -121,8 +125,8 @@ register(
 # through sys.modules)
 from .main_tail_rows import kv_stage, main_tail_rows, main_tail_rows_composed  # noqa: E402
 
-# program 5: the post-attention glue as one 48-core program; kernels, input contract and composed chain live in
-# post_attention_rows.py, the launch here
+# program 5: the post-attention glue on the tile as one program (LOCAL_HEADS * 8 cores) (default, qsa_rows_post_attention); the
+# kernels, the input contract and the composed chain live in post_attention_rows.py, the launch here
 from .post_attention_rows import (  # noqa: E402
     ITEMS as PA_ITEMS,
     PA_COMPUTE,

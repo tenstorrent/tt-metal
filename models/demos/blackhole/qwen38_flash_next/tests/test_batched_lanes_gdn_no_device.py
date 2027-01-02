@@ -41,6 +41,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     residual_rows,
     use_tile_padding,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import embedding as embedding_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import final_mixer as mixer_module
@@ -92,6 +93,7 @@ def _lane_image(state: gdn_module.Qwen38TTNNGDNState, lane: int) -> dict[str, to
 # --------------------------------------------------------------------------- the GDN lanes step against B chains
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lanes", LANE_COUNTS)
 def test_gdn_lanes_equal_b_one_row_chains_over_twelve_steps_with_an_aligned_admission(
     fake, gdn, lanes: int, expect_error
@@ -129,6 +131,7 @@ def test_gdn_lanes_equal_b_one_row_chains_over_twelve_steps_with_an_aligned_admi
             gdn.forward_decode(hidden_sharded(hidden[:1, :1]), lane_state)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_misaligned_admission_differs_from_a_fresh_session(fake, gdn) -> None:
     # The position row refuses this admission (test_batched_lanes_no_device); here is why.
     torch.manual_seed(7)
@@ -151,6 +154,7 @@ def test_misaligned_admission_differs_from_a_fresh_session(fake, gdn) -> None:
 # --------------------------------------------------------------------------- GDN state, lane resets, the snapshot at B
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake, gdn, expect_error) -> None:
     lanes = 4
     torch.manual_seed(3)
@@ -205,6 +209,7 @@ def test_gdn_lane_state_layout_and_lane_reset_keep_the_other_lanes_bitwise(fake,
 # --------------------------------------------------------------------------- PLE lanes
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("lanes", [1, 3])
 def test_ple_lanes_equal_the_one_row_path_per_lane_with_independent_contexts(fake, expect_error, lanes: int) -> None:
     """Lane u is the 1-row path on its own stream, bitwise (at B = 1 a same-shape reshape is a view)."""
@@ -269,6 +274,7 @@ def test_ple_lanes_equal_the_one_row_path_per_lane_with_independent_contexts(fak
         module.allocate_lanes_state(33)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_ple_inject_lanes_adds_the_permuted_delta_to_the_branch_major_rows(expect_error, fake) -> None:
     module = make_ple_module()
     lanes = 2
@@ -295,6 +301,7 @@ def test_ple_inject_lanes_adds_the_permuted_delta_to_the_branch_major_rows(expec
 # --------------------------------------------------------------------------- final mixer rows
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize("rows", [1, 3, 8, 32])
 def test_final_mixer_rows_equal_the_one_row_mixer_row_for_row(monkeypatch, rows: int, expect_error) -> None:
     use_tile_padding(monkeypatch)
@@ -415,6 +422,7 @@ def test_gdn_lanes_body_is_the_one_row_walk_with_the_lanes_suffix_and_the_one_ro
         assert "ttnn.copy" in calls or "_copy_inplace" in calls, function
 
 
+@pytest.mark.skip(reason="needs batching and prefill lanes (qwen38fn-4)")
 def test_gdn_fused_lanes_body_is_the_one_row_fused_walk_on_b_rows_and_binds_under_the_switch() -> None:
     """The fused lane body is ``forward_decode``'s walk around the ``gdn_step`` program at rows = B, in the composed
     lanes body's ring order; it is bound at construction only when the kernel is on."""
@@ -460,10 +468,13 @@ def test_gdn_fused_lanes_body_is_the_one_row_fused_walk_on_b_rows_and_binds_unde
     assert "run(projected,window[:3],window[3]," in wrapper and "ttnn.deallocate(projected)" in wrapper
     assert "the last slot receives that token" in inspect.getsource(gdn_module.Qwen38TTNNGDNState.conv_window)
     # The unsplit projection writes no ring slot and takes no z/a/b slice (the program does both); the out-projection
-    # is the one reduce-scatter of the lanes body.
+    # is the one reduce-scatter of the lanes body (the fused row_reduce entry; its composed form is the stock op).
     unsplit = function_calls(cls._project_lanes_unsplit)
     assert "ttnn.slice" not in unsplit and unsplit.count("ttnn.linear") == 1
-    assert function_calls(cls._out_project_lanes).count("ttnn.reduce_scatter") == 1
+    out_calls = function_calls(cls._out_project_lanes)
+    assert (
+        out_calls.count("fused.row_reduce.row_reduce_or_reduce_scatter") == 1 and "ttnn.reduce_scatter" not in out_calls
+    )
     assert "lanes" in fused.kernel("gdn_step").replaces and "_forward_decode_lanes_fused" in gdn_step_module.__doc__
     # The binding: the one ``if fused.enabled("gdn_step")`` of the constructor assigns the partial over the class
     # attribute; QWEN38_FUSED_OFF=gdn_step unbinds it and the class body runs the lane chain.

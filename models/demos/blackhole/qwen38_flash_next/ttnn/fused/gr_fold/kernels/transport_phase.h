@@ -22,6 +22,26 @@
 // arrives go out at kernel start, and the barrier argument holds per counter.  After the data wait BRISC raises each
 // listed consumer's semaphore once.  The two delay arguments (spin cycles) are for skew testing; both 0 in the model.
 //
+// Row-trimmed sends (`row_mode`, with `rows` < 32 valid rows per tile; 0 or rows >= 32 sends whole tiles): 1 = one
+// packet spanning the valid rows, 2 = one packet per chunk, 3 = packed (the valid chunks of all this core's tiles go
+// as ONE packet per direction into the peers' transport-core L1, landing slot rank * slot_bytes of the `pack_cb`
+// buffer: line_devices landing slots, then one staging slot per RISC; the peer's BRISC waits for one packet per source
+// device and unpacks every slot into the destination pages at the byte offsets of the full-tile send), 4 = packed
+// without the barrier (below). Tile = 4 faces of 16x16 stored face after face, each face row-major; rows >= `rows` of a
+// destination page are not rewritten. Every row is 32 B (bf16) or 64 B (fp32), so every offset and size is a multiple
+// of the 16 B NoC write alignment of Blackhole.
+//
+// row_mode 4 (no barrier): the landing slots are two sets (set = call parity) of a persistent L1 buffer at `land_addr`
+// (a call counter word, then set 0, then set 1, line_devices slots each) and each parity has its own data semaphore
+// (the runtime block's `data` = parity 0, `data1_addr` = parity 1). BRISC steps the counter at the very end (after
+// `done`, i.e. after NCRISC's read); it is never reset, so a trace replay continues the parity. A device sends call
+// n + 2 into a peer only after it received that peer's call n + 1 data, which the peer sends after its call n
+// program ended, so a slot set and a data semaphore are reused only after the owner is done with them.
+//
+// `QWEN38_RING_ROUTE` (the ring fabric, host `ring_route()`): ranks form a ring of line_devices, both connections
+// exist on every rank, odd ranks forward line_devices / 2 hops and even ranks line_devices / 2 - 1 (stock
+// static_alternate).
+//
 // Runtime block of a phase at `first_arg`: 0 gathered tensor address, 1 local tensor address, 2 barrier semaphore
 // address, 3 data semaphore address, 4 consumer count N, 5 consumer semaphore id, 6..6+2N the consumers' NoC (x, y).
 
@@ -30,6 +50,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
 #include "api/semaphore.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
@@ -41,6 +62,7 @@
 using namespace tt::tt_fabric::linear::experimental;
 
 constexpr uint32_t phase_runtime_args = 6;  // before the consumers' coordinates
+constexpr uint32_t PHASE_RT_ARGS = phase_runtime_args;  // the name the kernels ported from the PR use
 
 // This RISC's connection along the line: BRISC forward (the ranks above), NCRISC backward (the ranks below).
 // The 1D fabric sender (WorkerToFabricEdmSender, PacketHeaderPool, fabric_multicast_noc_*) has no Device 2.0
@@ -55,7 +77,14 @@ struct LineSender {
     template <uint32_t line_devices>
     FORCE_INLINE void open(uint32_t my_rank, size_t& connection_arg) {
         rank = my_rank;
+#if defined(QWEN38_RING_ROUTE)
+        constexpr uint32_t half = line_devices / 2;
 #if defined(COMPILE_FOR_BRISC)
+        range = (rank & 1) ? half : line_devices - 1 - half;
+#else
+        range = (rank & 1) ? line_devices - 1 - half : half;
+#endif
+#elif defined(COMPILE_FOR_BRISC)
         range = line_devices - 1 - rank;  // forward: the ranks above
 #else
         range = rank;  // backward: the ranks below
@@ -108,6 +137,12 @@ template <
     uint32_t scratch_semaphore_id,
     uint32_t done_semaphore_id,
     bool close_connection,
+    uint32_t rows = 32,
+    uint32_t row_mode = 0,
+    uint32_t pack_cb = 0,
+    uint32_t slot_bytes = 0,
+    uint32_t land_addr = 0,
+    uint32_t data1_addr = 0,
     typename OutArgs,
     typename LocalArgs>
 FORCE_INLINE void transport_phase(
@@ -121,7 +156,11 @@ FORCE_INLINE void transport_phase(
     const uint32_t out_addr = get_arg_val<uint32_t>(first_arg + 0);
     const uint32_t local_addr = get_arg_val<uint32_t>(first_arg + 1);
     const uint32_t barrier_addr = get_arg_val<uint32_t>(first_arg + 2);
-    const uint32_t data_addr = get_arg_val<uint32_t>(first_arg + 3);
+    constexpr bool no_barrier = row_mode == 4;
+    // no_barrier: the call parity of this phase (the counter is stepped after both RISCs read it, see the end)
+    volatile tt_l1_ptr uint32_t* call_counter = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(land_addr);
+    const uint32_t parity = no_barrier ? (*call_counter & 1) : 0;
+    const uint32_t data_addr = (no_barrier && parity) ? data1_addr : get_arg_val<uint32_t>(first_arg + 3);
     const uint32_t consumers = get_arg_val<uint32_t>(first_arg + 4);
     const uint32_t consumer_semaphore_id = get_arg_val<uint32_t>(first_arg + 5);
     const auto out = TensorAccessor(out_args, out_addr);
@@ -138,10 +177,53 @@ FORCE_INLINE void transport_phase(
     const uint64_t data_noc_addr = safe_get_noc_addr(my_x[0], my_y[0], data_addr, 0);
     const uint32_t rank = line.rank;
 
+    constexpr bool trim = row_mode != 0 && rows < 32;
+    constexpr uint32_t face_rows = 16;
+    constexpr bool packed = trim && (row_mode == 3 || row_mode == 4);
+    constexpr uint32_t chunks = !trim ? 1 : (row_mode == 1 ? 1 : (rows <= face_rows ? 2 : 3));
+    constexpr uint32_t packets = packed ? 1 : chunks;
+    const uint32_t face_bytes = tile_bytes / 4;
+    const uint32_t row_bytes = face_bytes / face_rows;  // one row of one face
+    uint32_t chunk_off[3] = {0, 0, 0};
+    uint32_t chunk_len[3] = {tile_bytes, 0, 0};
+    if constexpr (trim) {
+        if constexpr (row_mode == 1) {
+            chunk_len[0] =
+                rows <= face_rows ? face_bytes + rows * row_bytes : 3 * face_bytes + (rows - face_rows) * row_bytes;
+        } else if constexpr (rows <= face_rows) {  // modes 2, 3 and 4
+            chunk_len[0] = rows * row_bytes;       // face 0 rows [0, rows)
+            chunk_off[1] = face_bytes;
+            chunk_len[1] = rows * row_bytes;  // face 1 rows [0, rows)
+        } else {
+            chunk_len[0] = 2 * face_bytes;  // faces 0 and 1, contiguous
+            chunk_off[1] = 2 * face_bytes;
+            chunk_len[1] = (rows - face_rows) * row_bytes;  // face 2 rows [0, rows - 16)
+            chunk_off[2] = 3 * face_bytes;
+            chunk_len[2] = (rows - face_rows) * row_bytes;  // face 3 rows [0, rows - 16)
+        }
+    }
+    uint32_t pack_off[3] = {0, 0, 0};  // chunk k's offset inside one packed tile
+    uint32_t pack_tile_bytes = tile_bytes;
+    uint32_t pack_base = 0;
+    if constexpr (packed) {
+        pack_tile_bytes = 0;
+        for (uint32_t k = 0; k < chunks; ++k) {
+            pack_off[k] = pack_tile_bytes;
+            pack_tile_bytes += chunk_len[k];
+        }
+        DataflowBuffer pack(pack_cb);
+        pack_base = pack.get_write_ptr();
+    }
+    // where the landing slots of this call are: row_mode 3 the CB buffer's first line_devices slots, row_mode 4 the
+    // persistent buffer's slot set of this call's parity
+    const uint32_t land_base = no_barrier ? land_addr + 16 + parity * line_devices * slot_bytes : pack_base;
+
 #if defined(COMPILE_FOR_BRISC)
     // `barrier` is a GlobalSemaphore word (see above).
-    noc_semaphore_wait_min(barrier, line_devices - 1);
-    noc_semaphore_set(barrier, 0);  // FACT 2: reset before the release below; the sends follow the release
+    if constexpr (!no_barrier) {
+        noc_semaphore_wait_min(barrier, line_devices - 1);
+        noc_semaphore_set(barrier, 0);  // FACT 2: reset before the release below; the sends follow the release
+    }
     if (delay_after_reset != 0) {
         riscv_wait(delay_after_reset);
     }
@@ -185,22 +267,55 @@ FORCE_INLINE void transport_phase(
     }
 #endif
 
-    if (line.has_peers) {
-        for (uint32_t i = 0; i < carried_tiles; ++i) {
+    if constexpr (packed) {
+        if (line.has_peers) {
+#if defined(COMPILE_FOR_BRISC)
+            const uint32_t stage = pack_base + (no_barrier ? 0 : line_devices) * slot_bytes;
+#else
+            const uint32_t stage = pack_base + (no_barrier ? 1 : line_devices + 1) * slot_bytes;
+#endif
+            // the valid chunks of every carried tile, packed into this RISC's staging slot of this core's own L1
+            UnicastEndpoint self;
+            for (uint32_t i = 0; i < carried_tiles; ++i) {
+                for (uint32_t k = 0; k < chunks; ++k) {
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(scratch_addr + i * tile_bytes + chunk_off[k]),
+                        self,
+                        chunk_len[k],
+                        {},
+                        {.noc_x = my_x[noc.get_noc_id()],
+                         .noc_y = my_y[noc.get_noc_id()],
+                         .addr = stage + i * pack_tile_bytes + pack_off[k]});
+                }
+            }
+            noc.async_write_barrier();
             noc.async_writes_flushed();
-            // The fabric write takes the page's raw NoC address.
             fabric_multicast_noc_fused_unicast_with_atomic_inc(
                 &line.connection,
                 line.header,
-                scratch_addr + i * tile_bytes,
-                tile_bytes,
+                stage,
+                carried_tiles * pack_tile_bytes,
                 tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
-                    out.get_noc_addr((first_tile + i * tile_step) * page_tile_stride + rank * page_rank_stride, 0, 0),
-                    data_noc_addr,
-                    1,
-                    true},
+                    safe_get_noc_addr(my_x[0], my_y[0], land_base + rank * slot_bytes, 0), data_noc_addr, 1, true},
                 1,
                 line.range);
+        }
+    } else if (line.has_peers) {
+        for (uint32_t i = 0; i < carried_tiles; ++i) {
+            const uint32_t page = (first_tile + i * tile_step) * page_tile_stride + rank * page_rank_stride;
+            for (uint32_t k = 0; k < packets; ++k) {
+                noc.async_writes_flushed();
+                // The fabric write takes the page's raw NoC address.
+                fabric_multicast_noc_fused_unicast_with_atomic_inc(
+                    &line.connection,
+                    line.header,
+                    scratch_addr + i * tile_bytes + chunk_off[k],
+                    chunk_len[k],
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                        out.get_noc_addr(page, chunk_off[k], 0), data_noc_addr, 1, true},
+                    1,
+                    line.range);
+            }
         }
     }
     if constexpr (close_connection) {
@@ -208,8 +323,27 @@ FORCE_INLINE void transport_phase(
     }
 #if defined(COMPILE_FOR_BRISC)
     // `data` is a GlobalSemaphore word (see above).
-    noc_semaphore_wait_min(data, (line_devices - 1) * carried_tiles);  // FACT 3: every peer's every tile
+    noc_semaphore_wait_min(data, (line_devices - 1) * (packed ? 1 : carried_tiles * packets));  // FACT 3: every packet
     noc_semaphore_set(data, 0);
+    if constexpr (packed) {  // unpack every source slot into the destination pages, then release the consumers
+        for (uint32_t r = 0; r < line_devices; ++r) {
+            if (r == rank) {
+                continue;
+            }
+            for (uint32_t i = 0; i < carried_tiles; ++i) {
+                const uint32_t page = (first_tile + i * tile_step) * page_tile_stride + r * page_rank_stride;
+                for (uint32_t k = 0; k < chunks; ++k) {
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(land_base + r * slot_bytes + i * pack_tile_bytes + pack_off[k]),
+                        out,
+                        chunk_len[k],
+                        {},
+                        {.page_id = page, .offset_bytes = chunk_off[k]});
+                }
+            }
+        }
+        noc.async_write_barrier();
+    }
     for (uint32_t c = 0; c < consumers; ++c) {  // the gathered pages are complete: release this program's consumers
         Semaphore<> ready(consumer_semaphore_id);
         ready.up(
@@ -225,6 +359,9 @@ FORCE_INLINE void transport_phase(
         done.wait(1);
         done.set(0);
         scratch_ready.set(0);
+    }
+    if constexpr (no_barrier) {
+        *call_counter = *call_counter + 1;  // after NCRISC's read (its done.set(1) follows it): the next call's parity
     }
 #else
     if constexpr (source != 0) {

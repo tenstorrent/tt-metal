@@ -13,7 +13,6 @@ kernel's arithmetic in torch.
 
 from __future__ import annotations
 
-import os
 
 import torch
 import torch.nn.functional as F

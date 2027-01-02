@@ -4,9 +4,9 @@
 """Exact TP4 token embedding and vocabulary-parallel LM head.
 
 The untied ``[248320, 2560]`` input and output tables are sharded by contiguous vocabulary rows over mesh axis 1.
-Each embedding shard holds ``62080`` rows plus one zero sentinel row on either side, so a non-owning coordinate's
-lookup is exactly zero; the four partials are owner-selected or summed into hidden-sharded ``[1, 1, S, 640]``. The LM
-head computes only its local vocabulary columns; greedy decode reads back one ``(value, index)`` candidate per shard
+Each embedding shard holds ``248320 // TP_SIZE`` (62080 at TP=4) rows plus one zero sentinel row on either side, so a
+non-owning coordinate's lookup is exactly zero; the ``TP_SIZE`` partials are owner-selected or summed into
+hidden-sharded ``[1, 1, S, 2560 // TP_SIZE]``. The LM head computes only its local vocabulary columns; greedy decode reads back one ``(value, index)`` candidate per shard
 (lowest global index on ties) and never gathers the logits. There is no standalone final RMSNorm: the terminal
 normalization lives in the final GR mixer (:func:`validate_terminal_architecture`).
 """
@@ -40,6 +40,7 @@ from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256, Qwen3
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     chunk_row_tiles,
@@ -57,7 +58,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.ttt_compat.tt.ccl import tt_all_reduce
 
 TP_AXIS = 1
-TP_SIZE = 4
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 VOCAB_SIZE = 248_320
@@ -65,8 +65,9 @@ LOCAL_VOCAB_SIZE = VOCAB_SIZE // TP_SIZE
 RMS_NORM_EPS = 1e-6
 # Owner tie-break of resolve_greedy_on_device: owner d's bf16 maximum is lowered by d * GREEDY_TIE_BREAK_EPS in FP32 so
 # equal maxima leave a unique maximum at the lowest owner (torch.argmax's rule). 2**-16 is the FP32 ulp of |v| in
-# [128, 256): the shifts are exact and ordered for |v| < 256, and 3 * 2**-16 is below the spacing of distinct bf16
-# values >= 2**-6, so distinct candidates keep their order.
+# [128, 256): the shifts d * 2**-16 (d < TP_SIZE) are exact and ordered for |v| < 256, and (TP_SIZE - 1) * 2**-16 is
+# below the spacing of distinct bf16 values >= 2**-6 (TP_SIZE = 4: 3 * 2**-16 < 2**-14) or >= 2**-5 (TP_SIZE = 8:
+# 7 * 2**-16 < 2**-13), so distinct candidates keep their order.
 GREEDY_TIE_BREAK_EPS = 2.0**-16
 
 EMBEDDING_NAME = "model.language_model.embed_tokens.weight"
@@ -96,8 +97,9 @@ IO_CACHE_LOCK_TIMEOUT_SECONDS = 60.0
 
 # LM-head column chunks: each stays under the wide-N L1 limits and spans a multiple of four tiles per DRAM bank, so the
 # two-tile K blocks page at the 16 KB NOC burst (must match dram_sharded_matmul_configs over 40 storage cores).
-# 5 * 8192 + 3 * 7040 = 62080 pads the fewest tiles of any such split.
-LM_HEAD_CHUNK_COLUMNS = (8192,) * 5 + (7040,) * 3
+# TP=4: 5 * 8192 + 3 * 7040 = 62080 pads the fewest tiles of any such split. TP=8: 3 * 8000 + 7040 = 31040.
+LM_HEAD_CHUNK_COLUMNS = {4: (8192,) * 5 + (7040,) * 3, 8: (8000,) * 3 + (7040,)}[TP_SIZE]
+assert sum(LM_HEAD_CHUNK_COLUMNS) == LOCAL_VOCAB_SIZE
 TILE_SIZE = 32
 
 # A "token row" is a replicated FP32 TILE [1,1,1,32] holding one global token id
@@ -114,6 +116,11 @@ ZERO_EMBEDDING_TOKEN = -1
 # k is a tile width so the pack is a tile-aligned concat; 32 covers the card profiles' top_k 20.
 SAMPLING_CANDIDATES_PER_DEVICE = 32
 SAMPLING_CANDIDATE_ROW_SHAPE = (1, 1, 1, 2 * TP_SIZE * SAMPLING_CANDIDATES_PER_DEVICE)
+# P3g-2: the full-row normalizer of the sampled lanes.  The LM head's padded columns (global ids >= the tokenizer's size, the
+# same ids the host masks to -inf) are left out of the sum; a masked column holds this large negative number, which the
+# multiply-add keeps finite (exp underflows to exactly 0 against any real row maximum).
+TOKENIZER_VOCAB_SIZE = 248_077  # equals chat.TOKENIZER_SIZE (a no-device test pins it)
+SAMPLING_NORMALIZER_MASK_VALUE = -1.0e30
 
 
 def _shape(tensor) -> tuple[int, ...]:
@@ -209,6 +216,24 @@ def _all_reduce_owner_select_hidden(
         raise RuntimeError("device-token owner select requires Linear topology")
     mesh_contract.validate_tensor(local_partial, placement=TensorPlacement.LOCAL_PARTIAL)
     mesh_contract.validate_tensor(replicated_reference, placement=TensorPlacement.REPLICATED)
+    from models.demos.blackhole.qwen38_flash_next.ttnn.fused import edge_trim, row_reduce
+
+    if (
+        rows == 1
+        and edge_trim.on("embed_reduce")
+        and row_reduce.admits(local_partial, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+    ):
+        # edge_trim embed_reduce: the all-reduce + mesh_partition below is the reduce-scatter of the row (the partials are
+        # exact zeros but one): one row_reduce program, the same bits
+        hidden = row_reduce.row_reduce(local_partial, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        _deallocate(local_partial)
+        mesh_contract.mark_collective_shard(
+            hidden,
+            replicated_reference=replicated_reference,
+            shard_dim=3,
+            expected_local_shape=(1, 1, rows, LOCAL_HIDDEN_SIZE),
+        )
+        return hidden
     reduced = ttnn.all_reduce(
         local_partial,
         cluster_axis=TP_AXIS,
@@ -451,7 +476,7 @@ def _localize_token_ids_on_host(input_ids: torch.Tensor) -> torch.Tensor:
     if int(global_ids.min()) < 0 or int(global_ids.max()) >= VOCAB_SIZE:
         raise IndexError(f"token ID is outside the exact vocabulary [0, {VOCAB_SIZE})")
 
-    # Padded local embedding row 0 is the below-range sentinel, rows 1..62080
+    # Padded local embedding row 0 is the below-range sentinel, rows 1..LOCAL_VOCAB_SIZE
     # are real vocabulary rows, and row 62081 is the above-range sentinel.
     starts_minus_one = torch.arange(TP_SIZE, dtype=torch.int64).reshape(1, TP_SIZE, 1) * LOCAL_VOCAB_SIZE - 1
     localized = torch.clamp(global_ids - starts_minus_one, min=0, max=LOCAL_VOCAB_SIZE + 1)
@@ -513,8 +538,8 @@ class Qwen38TTNNTokenRowConstants:
     # subtracts so clamp([0, LOCAL_VOCAB_SIZE + 1]) selects the sentinel-padded row.
     vocab_localize_row: Any
     vocab_localize_lanes: Any  # the same offset in all 32 columns: localizes a 32-lane token row (prefill chunk)
-    owner_tie_break: Any  # replicated [1,1,1,4] ROW_MAJOR: d * GREEDY_TIE_BREAK_EPS, subtracted before the argmax
-    lm_head_vocab_starts: Any  # replicated [1,1,1,4] ROW_MAJOR: shard d's first global vocab id, d * LOCAL_VOCAB_SIZE
+    owner_tie_break: Any  # replicated [1,1,1,TP_SIZE] ROW_MAJOR: d * GREEDY_TIE_BREAK_EPS, subtracted before the argmax
+    lm_head_vocab_starts: Any  # replicated [1,1,1,TP_SIZE] ROW_MAJOR: shard d's first vocab id, d * LOCAL_VOCAB_SIZE
     unit_column: Any  # replicated [1,1,1,32] ROW_MAJOR: 1.0 at column 0, splats the resolved id into a token row
 
     @classmethod
@@ -767,7 +792,7 @@ class Qwen38IOCacheIdentity:
     tt_metal_revision: str
     ttnn_runtime_sha256: str
     mesh_shape: tuple[int, int]
-    physical_ids: tuple[int, int, int, int]
+    physical_ids: tuple[int, ...]
     dtype: str = "BFLOAT16"
     format_version: int = IO_CACHE_FORMAT_VERSION
 
@@ -793,7 +818,7 @@ class Qwen38IOCacheIdentity:
             or len(set(self.physical_ids)) != TP_SIZE
             or any(not isinstance(device_id, int) or device_id < 0 for device_id in self.physical_ids)
         ):
-            raise ValueError(f"model I/O cache requires four distinct physical IDs, got {self.physical_ids}")
+            raise ValueError(f"model I/O cache requires {TP_SIZE} distinct physical IDs, got {self.physical_ids}")
         if self.dtype != "BFLOAT16" or self.format_version != IO_CACHE_FORMAT_VERSION:
             raise ValueError("model I/O cache dtype or format version is unsupported")
 
@@ -1132,9 +1157,11 @@ class Qwen38TTNNModelIOWeights:
             mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3))
             tensor = cache.load_or_create(
                 # a converted chunk carries the dtype tag in its artifact name; the BF16 artifacts keep theirs
-                name=f"lm-head-chunk-dram-sharded-{chunk_index:02d}-cols-{chunk_offset}-{chunk_offset + chunk_size}"
-                if lm_head_dtype == ttnn.bfloat16
-                else f"lm-head-chunk-dram-sharded-{lm_head_tag}-{chunk_index:02d}-cols-{chunk_offset}-{chunk_offset + chunk_size}",
+                name=(
+                    f"lm-head-chunk-dram-sharded-{chunk_index:02d}-cols-{chunk_offset}-{chunk_offset + chunk_size}"
+                    if lm_head_dtype == ttnn.bfloat16
+                    else f"lm-head-chunk-dram-sharded-{lm_head_tag}-{chunk_index:02d}-cols-{chunk_offset}-{chunk_offset + chunk_size}"
+                ),
                 mesh_device=mesh_device,
                 host_factory=build_chunk,
                 mapper=mapper,
@@ -1971,7 +1998,7 @@ class Qwen38TTNNLMHead:
         if _shape(owner) != (1, 1, 1, 1) or owner.dtype != ttnn.uint32:
             raise RuntimeError(f"greedy owner argmax must be UINT32 [1,1,1,1], got {_metadata(owner)}")
 
-        # Gather the four local indices and rebase each to its global vocabulary id.
+        # Gather the TP_SIZE local indices and rebase each to its global vocabulary id.
         index_scalar = ttnn.reshape(candidates.local_indices, (1, 1, 1, 1))
         gathered_indices = ttnn.all_gather(
             index_scalar, dim=3, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG
@@ -2058,6 +2085,118 @@ class Qwen38TTNNLMHead:
         self.mesh_contract.validate_tensor(row, placement=TensorPlacement.REPLICATED)
         ttnn.copy(row, target)
         return row
+
+    def sampling_normalizer_mask(self):
+        """The padding mask of :meth:`sampling_normalizer`: vocab-sharded FP32 TILE ``[1,1,1,VOCAB_SIZE]`` (``[1,1,1,62080]``
+        per shard) holding 0 for a real column and ``SAMPLING_NORMALIZER_MASK_VALUE`` for a padded one (global id >=
+        ``TOKENIZER_VOCAB_SIZE``).  Persistent; built before any capture."""
+
+        mask = torch.zeros(1, 1, 1, VOCAB_SIZE, dtype=torch.float32)
+        mask[..., TOKENIZER_VOCAB_SIZE:] = SAMPLING_NORMALIZER_MASK_VALUE
+        return ttnn.from_torch(
+            mask,
+            dtype=ttnn.float32,
+            layout=ttnn.TILE_LAYOUT,
+            device=self.mesh_device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(self.mesh_device, mesh_shape=MESH_SHAPE, dims=(None, 3)),
+        )
+
+    def sampling_normalizer(self, logits: Qwen38ShardedLogits, inv_temperature, mask, *, into):
+        """P3g-2: per lane the full-row softmax normalizer, ``log sum_j exp(logit_j / T)`` over the real vocabulary, as one
+        FP32 per lane and vocabulary shard (the host adds the four with a logsumexp).
+
+        Per shard: the bf16 logits to FP32, times the lane's ``1 / T`` (``inv_temperature``: replicated FP32 TILE
+        ``[1,1,rows,1]``, a persistent input the host writes before the replay), plus ``mask`` (padded columns), the row
+        maximum, ``exp(x - max)`` in the accurate mode (not the fast approximate one), the FP32 sum (HiFi4, FP32
+        accumulation), ``log`` and ``+ max``.  The four per-shard values of a lane are all-gathered into ``into``
+        (replicated FP32 ROW_MAJOR ``[1,1,rows,4]``).  No id is involved; a lane's row is independent of the others.
+        Measured on QB2 against a float64 ``torch.logsumexp`` of the same bf16 logits (real model logits, T 0.5 .. 1.5):
+        max error 8.8e-6 at 8 rows, 1.2e-5 at 32 rows in the LSE."""
+
+        rows = self._validate_logits(logits)
+        if not 1 <= rows <= TILE_SIZE:
+            raise TypeError(f"sampling normalizer requires 1..{TILE_SIZE}-row logits, got {rows} rows")
+        if self.collective_topology != ttnn.Topology.Linear:
+            raise RuntimeError("sampling normalizer requires Linear topology")
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        if _shape(inv_temperature) != (1, 1, rows, 1) or inv_temperature.dtype != ttnn.float32:
+            raise RuntimeError(f"inverse temperatures must be FP32 [1,1,{rows},1], got {_metadata(inv_temperature)}")
+        if _shape(into) != (1, 1, rows, TP_SIZE) or into.dtype != ttnn.float32 or into.layout != ttnn.ROW_MAJOR_LAYOUT:
+            raise RuntimeError(
+                f"normalizer readback must be FP32 ROW_MAJOR [1,1,{rows},{TP_SIZE}], got {_metadata(into)}"
+            )
+        config = ttnn.init_device_compute_kernel_config(
+            self.mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi4,
+            fp32_dest_acc_en=True,
+            math_approx_mode=False,
+        )
+        wide = ttnn.typecast(logits.tensor, ttnn.float32, memory_config=dram)
+        scaled = ttnn.multiply(wide, inv_temperature, memory_config=dram)
+        _deallocate(wide)
+        masked = ttnn.add(scaled, mask, memory_config=dram)
+        _deallocate(scaled)
+        peak = ttnn.max(masked, dim=-1, keepdim=True, memory_config=dram, compute_kernel_config=config)
+        shifted = ttnn.subtract(masked, peak, memory_config=dram)
+        _deallocate(masked)
+        weights = ttnn.exp(shifted, fast_and_approximate_mode=False, memory_config=dram)
+        _deallocate(shifted)
+        total = ttnn.sum(weights, dim=-1, keepdim=True, memory_config=dram, compute_kernel_config=config)
+        _deallocate(weights)
+        logged = ttnn.log(total, memory_config=dram)
+        _deallocate(total)
+        lse = ttnn.add(logged, peak, memory_config=dram)
+        _deallocate(logged, peak)
+        column = ttnn.to_layout(lse, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        _deallocate(lse)
+        if _shape(column) != (1, 1, rows, 1) or column.dtype != ttnn.float32:
+            raise RuntimeError(f"shard normalizer must be FP32 [1,1,{rows},1], got {_metadata(column)}")
+        row = ttnn.all_gather(column, dim=3, cluster_axis=TP_AXIS, memory_config=dram)
+        _deallocate(column)
+        self.mesh_contract.validate_tensor(row, placement=TensorPlacement.REPLICATED)
+        if _shape(row) != (1, 1, rows, TP_SIZE):
+            raise RuntimeError(f"normalizer gather returned {_shape(row)}, expected [1,1,{rows},{TP_SIZE}]")
+        ttnn.copy(row, into)
+        return row
+
+    def select_logits_rows(self, logits: Qwen38ShardedLogits, lane_indices, *, into):
+        """P3g-3: ``k`` chosen rows of the vocabulary-sharded lane logits as one ROW_MAJOR bf16 row block per shard, for
+        the host's fallback read of only the lanes that need the full row (no all-gather, no fp32 copy on the device).
+
+        The bf16 shard logits are relaid to ROW_MAJOR (a 32-row table) and ``ttnn.embedding`` gathers the rows named by
+        ``lane_indices`` (replicated UINT32 ROW_MAJOR ``[1,1,k]``, a persistent input the host writes before the replay)
+        into ``into`` (``[1,k,LOCAL_VOCAB_SIZE]`` bf16 ROW_MAJOR, one block per shard).  A table lookup copies a row:
+        the selected rows are the lane logits bit for bit, whatever their values (a matmul with a one-hot selector would
+        turn an infinity
+        into NaN).  Slot ``j`` of a shard's block is lane ``lane_indices[j]``'s row of that shard.  Returns ``into``."""
+
+        rows = self._validate_logits(logits)
+        count = int(_shape(into)[1])
+        if _shape(lane_indices) != (1, 1, count) or lane_indices.dtype != ttnn.uint32:
+            raise RuntimeError(f"lane indices must be UINT32 [1,1,{count}], got {_metadata(lane_indices)}")
+        if (
+            _shape(into) != (1, count, LOCAL_VOCAB_SIZE)
+            or into.dtype != ttnn.bfloat16
+            or into.layout != ttnn.ROW_MAJOR_LAYOUT
+            or not 1 <= count <= rows
+        ):
+            raise RuntimeError(
+                f"logits row block must be BF16 ROW_MAJOR [1,k,{LOCAL_VOCAB_SIZE}] with k in 1..{rows}, "
+                f"got {_metadata(into)}"
+            )
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        table = ttnn.to_layout(logits.tensor, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
+        ttnn.embedding(
+            lane_indices,
+            table,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            dtype=ttnn.bfloat16,
+            memory_config=dram,
+            output_tensor=into,
+        )
+        _deallocate(table)
+        return into
 
     def resolve_greedy_rows_on_device(self, candidates: Qwen38GreedyCandidates):
         """:meth:`resolve_greedy_on_device` for ``rows`` candidate rows (1 .. 32): one FP32 ROW_MAJOR ``[1,1,1,rows]``

@@ -16,6 +16,7 @@ with ``program_meta`` and ``run_program`` stamps them after the launch.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -150,11 +151,19 @@ def accessor_args(tensor) -> list[int]:
     return list(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
 
 
-def cb_descriptor(index: int, dtype, page_bytes: int, pages: int, cores: ttnn.CoreRangeSet) -> ttnn.CBDescriptor:
+def cb_descriptor(
+    index: int, dtype, page_bytes: int, pages: int, cores: ttnn.CoreRangeSet, tile_rows: int | None = None
+) -> ttnn.CBDescriptor:
+    """``tile_rows`` (default None = the 32 x 32 tile): the tile height of a narrow tile, 1 for the 1 x 32 tiles whose
+    ``page_bytes`` is 64 (BF16) or 128 (FP32): the two valid-row chunks of row 0, face 0 then face 1."""
+
+    tile = {} if tile_rows is None else {"tile": ttnn.TileDescriptor(tile_rows, TILE)}
     return ttnn.CBDescriptor(
         total_size=pages * page_bytes,
         core_ranges=cores,
-        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes)],
+        format_descriptors=[
+            ttnn.CBFormatDescriptor(buffer_index=index, data_format=dtype, page_size=page_bytes, **tile)
+        ],
     )
 
 
@@ -233,6 +242,97 @@ def allocate(shape: Sequence[int], dtype, layout, mesh, memory_config=ttnn.DRAM_
     return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, layout, mesh, memory_config)
 
 
+# ---------------------------------------------------------------- pinned zero-padded outputs
+#
+# A program that writes only row 0 of an output at rows == 1 leaves tile rows 1..31 as whatever the allocation held before.
+# Row-local consumers do not care; the GDN step at ROWTRIM level 2 does (it must see finite dead rows).  A buffer allocated
+# inside a trace capture cannot be zeroed once: the capture frees and reuses addresses, so another tenant of the address
+# writes its bytes back in at every replay.  So the GDN decode's two row-0-only buffers (the projection;
+# the gathered hidden is not pinned: a pinned gather output made the slab capture miss the program cache) are PINNED: one zero-padded tensor per (shape, dtype, layout, memory config), made eagerly before any capture
+# and shared by all GDN layers (they run in stream order; each is dead before the next layer's call).  A pinned tensor is
+# never deallocated (``is_pinned`` lets the model's deallocate helpers skip it) and no other tensor can take its address.
+
+_PINNED: dict[tuple, "ttnn.Tensor"] = {}
+_PINNED_IDS: set[int] = set()
+_SCOPE_DEPTH = 0
+_CAPTURE_DEPTH = 0
+
+
+def _wrap_capture_calls() -> None:
+    begin, end = ttnn.begin_trace_capture, ttnn.end_trace_capture
+    if getattr(begin, "_pinned_wrapped", False):
+        return
+
+    def begin_wrapped(*args, **kwargs):
+        global _CAPTURE_DEPTH
+        result = begin(*args, **kwargs)
+        _CAPTURE_DEPTH += 1
+        return result
+
+    def end_wrapped(*args, **kwargs):
+        global _CAPTURE_DEPTH
+        try:
+            return end(*args, **kwargs)
+        finally:
+            _CAPTURE_DEPTH = max(0, _CAPTURE_DEPTH - 1)
+
+    begin_wrapped._pinned_wrapped = True
+    ttnn.begin_trace_capture, ttnn.end_trace_capture = begin_wrapped, end_wrapped
+
+
+_wrap_capture_calls()
+
+
+class pinned_scope:
+    """Inside this scope a pin-aware program (``mm_stream``, ``mm_stream2``) at rows == 1 takes its output
+    from ``pinned_output`` instead of ``allocate``.  The caller must not hold two live results of one call site."""
+
+    def __enter__(self):
+        global _SCOPE_DEPTH
+        _SCOPE_DEPTH += 1
+
+    def __exit__(self, *exc):
+        global _SCOPE_DEPTH
+        _SCOPE_DEPTH -= 1
+
+
+def is_pinned(tensor) -> bool:
+    return id(tensor) in _PINNED_IDS
+
+
+def pinned_output(shape: Sequence[int], dtype, layout, mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG):
+    """``allocate`` for a row-0-only output; inside ``pinned_scope`` (rows == 1) the shared
+    zero-padded tensor of this shape and layout.  Outside it, or when it is first asked for inside a trace capture, a plain
+    allocation (not zeroed)."""
+
+    if _SCOPE_DEPTH == 0 or int(shape[-2]) != 1:
+        return allocate(shape, dtype, layout, mesh, memory_config)
+    key = (tuple(int(v) for v in shape), dtype, layout, id(mesh), repr(memory_config))
+    tensor = _PINNED.get(key)
+    if tensor is None:
+        if _CAPTURE_DEPTH:
+            return allocate(shape, dtype, layout, mesh, memory_config)
+        import torch
+
+        tensor = ttnn.from_torch(  # from_torch pads the tile with zeros
+            torch.zeros(tuple(shape), dtype=torch.float32),
+            dtype=dtype,
+            layout=layout,
+            device=mesh,
+            memory_config=memory_config,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+        )
+        _PINNED[key] = tensor
+        _PINNED_IDS.add(id(tensor))
+    return tensor
+
+
+def mark_pinned(tensor) -> None:
+    """Declare ``tensor`` a zero padded input (tests; the model's pinned tensors come from ``pinned_output``)."""
+
+    _PINNED_IDS.add(id(tensor))
+
+
 def stamp_topology(tensor, reference, shard_dim: int | None = None):
     """Give a program's output the topology the chain's op would have produced; returns ``tensor``.
 
@@ -265,7 +365,44 @@ class FusedProgramMeta:
     outputs: tuple
 
 
-def program_meta(kernel: str, variant: str, *, outputs: Iterable) -> FusedProgramMeta:
+def tensor_bytes(tensor) -> int:
+    """The bytes of ``tensor``'s padded volume in its dtype (block floats by whole tiles)."""
+
+    volume = math.prod(int(v) for v in _padded_shape(tensor))
+    if tensor.dtype in ELEMENT_BYTES:
+        return volume * ELEMENT_BYTES[tensor.dtype]
+    if tensor.dtype in TILE_BYTES:
+        return volume // (TILE * TILE) * TILE_BYTES[tensor.dtype]
+    raise ValueError(f"no byte size for dtype {tensor.dtype}")
+
+
+def in_l1(tensor) -> bool:
+    """Whether ``tensor``'s buffer lives in L1 (a host fake without a memory config counts as DRAM)."""
+
+    try:
+        return tensor.memory_config().buffer_type == ttnn.BufferType.L1
+    except (AttributeError, RuntimeError, TypeError):
+        return False
+
+
+def program_meta(
+    kernel: str,
+    variant: str,
+    rows: int | None = None,
+    *,
+    reads: Iterable = (),
+    writes: Iterable = (),
+    partial: Iterable = (),
+    flops: int = 0,
+    dram_bytes: int = 0,
+    l1_bytes: int = 0,
+    cores: int = 0,
+    outputs: Iterable = (),
+) -> FusedProgramMeta:
+    """The meta of one program: ``outputs`` the written buffers' declared placements.  ``rows`` and the byte/FLOP
+    accounting keywords (``reads``, ``writes``, ``partial``, ``flops``, ``dram_bytes``, ``l1_bytes``, ``cores``) are
+    accepted for the builders that state them and are not recorded: the census accounting is not part of this build."""
+
     declared = []
     for entry in outputs:
         tensor, placement = entry

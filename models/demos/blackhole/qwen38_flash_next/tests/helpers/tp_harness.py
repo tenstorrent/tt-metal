@@ -37,7 +37,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPE
 
 HIDDEN_SIZE = 2560
 RESIDUAL_BRANCHES = 4
-# open_partition_b_mesh's parameters (tools/qwen38_chat_session.py) with the second command queue of the MTP form.
+# The demo's mesh parameters (demo/text_demo.py DEVICE_PARAMS: the vLLM launch's tt config).
 DEVICE_PARAMS = {
     "l1_small_size": 24576,
     "num_command_queues": 2,

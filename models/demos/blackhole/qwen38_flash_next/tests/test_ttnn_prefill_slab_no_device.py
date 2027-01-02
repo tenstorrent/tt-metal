@@ -17,6 +17,7 @@ import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.prefill import prefill_context_after
 from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import contracts as contracts_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as decode_matmul_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
@@ -43,6 +44,7 @@ BLOCKS = 8192  # the 32k context's compressed blocks
 # --------------------------------------------------------------------------- contracts
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_slab_row_contract(expect_error) -> None:
     assert (MIN_SLAB_ROWS, MAX_SLAB_ROWS) == (256, 2048), (MIN_SLAB_ROWS, MAX_SLAB_ROWS)
     assert CHUNK_ROW_COUNTS == (32, 128)  # the chunk forms are untouched

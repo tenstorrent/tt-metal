@@ -2,12 +2,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import pytest
 import torch
 
 from models.demos.blackhole.qwen38_flash_next.tests.helpers.model import qsa_causal_mask, qsa_position_embeddings
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.tt.layer import Qwen38DecoderLayer
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_gdn_decoder_layer_prefill_equals_tokenwise_state_transition(release_checkpoint, release_placement):
     layer = Qwen38DecoderLayer.from_checkpoint(release_checkpoint, release_placement, layer_index=0)
     generator = torch.Generator().manual_seed(43)
@@ -26,6 +29,7 @@ def test_exact_gdn_decoder_layer_prefill_equals_tokenwise_state_transition(relea
     assert aux.routing.scores.shape == (1, 10)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_ple_layer_and_qsa_layer_form_a_short_alternating_stack(release_checkpoint, release_placement):
     ple_layer = Qwen38DecoderLayer.from_checkpoint(release_checkpoint, release_placement, layer_index=1)
     qsa_layer = Qwen38DecoderLayer.from_checkpoint(release_checkpoint, release_placement, layer_index=3)

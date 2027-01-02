@@ -26,6 +26,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
     CHUNK_ROW_COUNTS,
     CHUNK_ROWS,
     MESH_SHAPE,
+    TP_SIZE,
     Qwen38MeshContract,
     TensorPlacement,
     is_slab_rows,
@@ -42,7 +43,6 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
 from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
 
 TP_AXIS = 1
-TP_SIZE = 4
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4
@@ -170,7 +170,7 @@ def _cache_dir(
         / f"index-{INDEX_SHA256}"
         / f"config-{checkpoint.config.config_sha256}"
         / f"tt-metal-{tt_metal_sha}"
-        / f"mesh-1x4-physical-{physical}"
+        / f"mesh-1x{TP_SIZE}-physical-{physical}"
         / namespace
         / f"layer-{layer_index:02d}"
         / f"{block}-gr"
@@ -458,6 +458,16 @@ class Qwen38TTNNGatedResidual:
         # composed chain the fused kernel is gated against.
         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
 
+        fused_kernels.row_reduce.prepare(
+            mesh_device
+        )  # the row-packed output reduce's global semaphores, before any trace capture
+        fused_kernels.row_gather.prepare(
+            mesh_device, LOCAL_HIDDEN_SIZE // 32
+        )  # the barrier-free gather's landing buffer + semaphores
+        if fused_kernels.enabled("gr_read") and fused_kernels.enabled("gr_recip_last"):
+            fused_kernels.gr_recip_last.prepare_front(
+                mesh_device
+            )  # front v2 / v3 (flag on): the landing buffers of the decode row counts, not at the first warm call
         self._read_fused = None
         if fused_kernels.enabled("gr_read"):
             name = "gr_read"
@@ -477,6 +487,31 @@ class Qwen38TTNNGatedResidual:
             self._write_fused = fused_gr_write.gr_write
             self.write = functools.partial(fused_gr_write.write_fused, self)
             self.write_rows = functools.partial(fused_gr_write.write_rows_fused, self)
+        # The row_reduce program also writes the new residual that
+        # gr_write would.  read / read_rows leave their (residual, injection) state for the block's reduce
+        # (row_reduce.PENDING); write / write_rows hand back the residual that program wrote for the block output, and run the
+        # write program only when there is none.
+        rr_module = fused_kernels.row_reduce
+
+        def _after_read(inner):
+            def read(*args, **kwargs):
+                result = inner(*args, **kwargs)
+                rr_module.set_pending(result[1])
+                return result
+
+            return read
+
+        def _written(inner):
+            def write(block_output, state, *args, **kwargs):
+                written = rr_module.take_written(block_output, state)
+                return written if written is not None else inner(block_output, state, *args, **kwargs)
+
+            return write
+
+        self.read = _after_read(self.read)
+        self.read_rows = _after_read(self.read_rows)
+        self.write = _written(self.write)
+        self.write_rows = _written(self.write_rows)
 
     def _validate_residual(self, residual) -> None:
         if _shape(residual) != RESIDUAL_LOCAL_SHAPE:
@@ -763,7 +798,9 @@ class Qwen38TTNNGatedResidual:
             )
         self.mesh_contract.validate_tensor(tensor, placement=TensorPlacement.HIDDEN_SHARDED, shard_dim=3)
 
-    def read_rows(self, residual_rows, *, flat_views: bool = False) -> tuple[Any, Qwen38TTNNGatedResidualState]:
+    def read_rows(
+        self, residual_rows, *, flat_views: bool = False, live_rows: int | None = None
+    ) -> tuple[Any, Qwen38TTNNGatedResidualState]:
         """:meth:`read` for the residual rows ``[1,4,rows,640]`` of a chunk -> block rows ``[1,1,rows,640]``.
 
         ``flat_views`` (at most 32 rows) walks branch-major <-> flat through ``ttnn.experimental.view`` (the same
@@ -774,6 +811,8 @@ class Qwen38TTNNGatedResidual:
         rows = _shape(residual_rows)[2]  # residual_rows_shape admits 1..32, 128 and the slab counts
         self._validate_rows(residual_rows, residual_rows_shape(rows), label="GR residual rows")
         if flat_views and getattr(self, "_read_fused", None) is not None:
+            if live_rows is not None and getattr(self._read_fused, "supports_live_rows", False):
+                return self._read_fused(self, residual_rows, live_rows=live_rows)
             return self._read_fused(self, residual_rows)
         flat_rows_shape = (1, 1, rows, FLAT_LOCAL_WIDTH)
         tile_rows = max(rows, CHUNK_ROWS)
@@ -921,7 +960,7 @@ class Qwen38TTNNGatedResidual:
         _deallocate(partial)
         if slab and _shape(gathered) != (TP_SIZE, 1, rows, PARTIAL_WIDTH):
             raise RuntimeError(
-                f"GR rows partial gather returned {_shape(gathered)}, expected [4,1,{rows},{PARTIAL_WIDTH}]"
+                f"GR rows partial gather returned {_shape(gathered)}, expected [{TP_SIZE},1,{rows},{PARTIAL_WIDTH}]"
             )
         reduced = ttnn.experimental.fast_reduce_nc(
             gathered, dims=[0], output=None, compute_kernel_config=self.compute_config, memory_config=dram

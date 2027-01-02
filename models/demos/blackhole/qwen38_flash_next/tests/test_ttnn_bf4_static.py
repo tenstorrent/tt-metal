@@ -24,6 +24,7 @@ from models.demos.blackhole.qwen38_flash_next.checkpoint import (
     PINNED_CHECKPOINT_REVISION,
 )
 from models.demos.blackhole.qwen38_flash_next.config import CONFIG_SHA256
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
     BF4Artifact,
     BF4CacheIdentity,
@@ -338,6 +339,7 @@ def _second_load_fails(layer, message: str):
     return load_tensor
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_replication_mapper_is_explicit_two_axis_topology():
     mesh = object()
     mapper = object()
@@ -353,6 +355,7 @@ def test_replication_mapper_is_explicit_two_axis_topology():
     create.assert_called_once_with(mesh, "explicit-config")
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_exact_packer_storage_not_raw_bf4_storage():
     # moe_compute's compact owned-column layout: the 8-bank ring stores the 2560/640 expert without padding
     # (3,200 gate/up + 1,600 W2 tiles, 20-tile transactions, a half-width last W2 iteration); the 7-bank ring
@@ -422,6 +425,7 @@ def test_tensorbin_header_and_exact_payload_contract_rejects_size_aliases(expect
             validate(name, **sizes)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_self_hashed_tiny_tensorbin_cannot_claim_a_canonical_global_shape(expect_error, tmp_path):
     identity = _identity()
     cache = Qwen38BF4Cache(tmp_path, identity, Qwen38MeshContract(identity.physical_ids))
@@ -468,6 +472,7 @@ def test_self_hashed_tiny_tensorbin_cannot_claim_a_canonical_global_shape(expect
         ),
     ],
 )
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_cache_identity_rejects_aliases_stale_layouts_partial_rings_and_malformed_pins(expect_error, changes, match):
     with expect_error(ValueError, match):
         replace(_identity(), **changes)
@@ -505,6 +510,7 @@ def test_canonical_shapes_are_the_layout_packers_output():
         assert w2_bytes == packed["w2"].numel() // 1024 * 576
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_manifest_round_trip_preserves_tuple_contract_and_hashes(expect_error, tmp_path):
     identity = _identity()
     contract = Qwen38MeshContract(identity.physical_ids)
@@ -538,6 +544,7 @@ def test_manifest_round_trip_preserves_tuple_contract_and_hashes(expect_error, t
         assert sha256.call_count == 6, "fresh cache state must not inherit another object's trust"
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_complete_backbone_hashes_once_then_streams_by_verified_identity(expect_error, layer0):
     cache, mesh, contract = layer0.cache, layer0.mesh, layer0.contract
     for layer_index in range(1, BACKBONE_LAYERS):
@@ -579,6 +586,7 @@ def test_complete_backbone_hashes_once_then_streams_by_verified_identity(expect_
         assert not any(fd.open for fd in layer0.retained)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_load_retains_verified_fds_through_topology_validation(layer0):
     original_validate = layer0.contract.validate_tensor
 
@@ -605,6 +613,7 @@ def test_bf4_load_retains_verified_fds_through_topology_validation(layer0):
     ],
     ids=["wrong shape", "bool alias", "float alias", "string alias"],
 )
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_load_rejects_a_wrong_or_aliased_loaded_shape_and_releases_both_tensors(
     expect_error, layer0, name, shape, match
 ):
@@ -614,6 +623,7 @@ def test_bf4_load_rejects_a_wrong_or_aliased_loaded_shape_and_releases_both_tens
     assert [call.args[0] for call in deallocate.call_args_list] == layer0.loaded
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_load_rejects_path_replacement_after_native_reads_and_closes_fds(expect_error, layer0):
     artifact = layer0.paths["w0_w1"]
 
@@ -634,6 +644,7 @@ def test_bf4_load_rejects_path_replacement_after_native_reads_and_closes_fds(exp
     assert not any(fd.open for fd in layer0.retained)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_load_rechecks_in_place_mutation_after_topology_validation(expect_error, layer0):
     contract = layer0.contract
     original_validate = contract.validate_tensor
@@ -656,6 +667,7 @@ def test_bf4_load_rechecks_in_place_mutation_after_topology_validation(expect_er
     assert not any(fd.open for fd in layer0.retained)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_load_failure_closes_both_fds_and_releases_first_tensor(expect_error, layer0):
     with _patched_load(layer0, _second_load_fails(layer0, "synthetic second load failure")) as deallocate, expect_error(
         RuntimeError, "synthetic second load failure"
@@ -666,6 +678,7 @@ def test_bf4_load_failure_closes_both_fds_and_releases_first_tensor(expect_error
     assert not any(fd.open for fd in layer0.retained)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_cache_load_aggregates_load_and_cleanup_failures(layer0):
     cache = layer0.cache
     assert cache.verify_layer("backbone", 0) == layer0.record
@@ -696,6 +709,7 @@ def test_bf4_cache_load_aggregates_load_and_cleanup_failures(layer0):
     assert not any(fd.open for fd in layer0.retained)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_bf4_verification_rejects_symlink_artifact_without_loading(expect_error, layer0):
     artifact = layer0.paths["w0_w1"]
     target = artifact.with_name("target.tensorbin")
@@ -707,6 +721,7 @@ def test_bf4_verification_rejects_symlink_artifact_without_loading(expect_error,
     assert layer0.loaded == []
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_manifest_mutation_cannot_redirect_verified_or_loaded_layer(expect_error, layer0):
     cache = layer0.cache
     cache.verify_layer("backbone", 0)
@@ -736,6 +751,7 @@ def test_manifest_mutation_cannot_redirect_verified_or_loaded_layer(expect_error
     assert layer0.loaded == []
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_cache_rejects_layer_aliases_and_non_target_slots_before_manifest_access(expect_error, tmp_path):
     identity = _identity()
     cache = Qwen38BF4Cache(tmp_path, identity, Qwen38MeshContract(identity.physical_ids))
@@ -749,6 +765,7 @@ def test_cache_rejects_layer_aliases_and_non_target_slots_before_manifest_access
             cache.verify_layer("mtp", 1)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_layer_host_packing_fills_four_canonical_ranges_without_cat():
     shapes = bf4_module.canonical_packed_shapes(ring_size=7)
     allocations = []
@@ -872,6 +889,7 @@ def _convert_layer0(root, *, uploaded_shapes=None, as_tensor=None, deallocate_er
     return SimpleNamespace(cache=cache, result=result, uploaded=uploaded, deallocate=deallocate)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_fresh_conversion_aggregates_second_upload_and_first_tensor_cleanup_failures(tmp_path):
     first_tensor = _FakeBF4Tensor(MEMORY_CONFIGS.w0_w1, bf4_module.canonical_packed_shapes(ring_size=7)["w0_w1"])
     run = _convert_layer0(
@@ -887,6 +905,7 @@ def test_fresh_conversion_aggregates_second_upload_and_first_tensor_cleanup_fail
     run.deallocate.assert_called_once_with(first_tensor)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_fresh_conversion_records_the_slot_shape_and_accepts_coordinate_local_shards(tmp_path):
     identity = _identity()
     logical_shapes = bf4_module.canonical_packed_shapes(ring_size=identity.ring_size)
@@ -904,6 +923,7 @@ def test_fresh_conversion_records_the_slot_shape_and_accepts_coordinate_local_sh
     assert published == sorted([record.w0_w1.relative_path, record.w2.relative_path, "manifest.json"])
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_fresh_conversion_refuses_a_global_shaped_upload_and_publishes_nothing(tmp_path):
     run = _convert_layer0(tmp_path, uploaded_shapes=bf4_module.canonical_packed_shapes(ring_size=7))
     assert re.search("BF4 conversion w0_w1 loaded shape .* coordinate-local slot shape", str(run.result))
@@ -925,6 +945,7 @@ def _layer7_streamer():
     return Qwen38BF4Streamer(cache, object()), tensors
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_streamer_attempts_both_releases_and_clears_active_slot(expect_error):
     streamer, (w01, w2) = _layer7_streamer()
     released = []
@@ -941,6 +962,7 @@ def test_streamer_attempts_both_releases_and_clears_active_slot(expect_error):
     assert streamer._active is None
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_streamer_aggregates_body_and_all_cleanup_failures():
     streamer, (w01, w2) = _layer7_streamer()
     released = []
@@ -971,6 +993,7 @@ converter_from_this_checkout = pytest.mark.skipif(
 
 
 @converter_from_this_checkout
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_converter_source_identity_pins_this_module_the_layout_packer_and_the_bfp4_packers():
     identity = bf4_module.bf4_converter_source_identity()
     assert [path for path, _ in identity] == [
@@ -1002,6 +1025,7 @@ def test_converter_sources_cover_every_caller_of_the_bfp_tile_encoder():
     assert callers and callers <= pinned, sorted(callers - pinned)
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_legacy_slots_keyed_by_the_revision_or_the_worker_coordinates_are_adopted_in_place(tmp_path):
     identity = _identity()
     contract = Qwen38MeshContract(identity.physical_ids)
@@ -1114,6 +1138,7 @@ def test_expert_byte_ranges_walk_the_tiled_shards_one_run_per_ring_bank():
         assert middle == tuple((shard + (ring_bank * 128 + 72) * run, run) for ring_bank in range(7)), name
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_admission_compares_one_expert_with_a_fresh_packing_and_names_the_differing_bank(expect_error, tmp_path):
     identity = _identity()
     shapes = bf4_module.canonical_packed_shapes(ring_size=7)
@@ -1230,6 +1255,7 @@ def test_ring_order_is_the_bank_order_the_packing_produces():
     ],
     ids=["uniform", "mixed harvesting", "odd die first"],
 )
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_one_ring_order_is_accepted(dies):
     assert bf4_module.qualify_live_bf4_ring(_RingMeshDevice(dies)) == QB2_RING_ORDER
 
@@ -1247,6 +1273,7 @@ def test_one_ring_order_is_accepted(dies):
     ],
     ids=["mixed ring order", "mixed ring size", "unsupported ring size"],
 )
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_mixed_or_unsupported_rings_are_rejected(expect_error, dies, match):
     with expect_error(RuntimeError, match):
         bf4_module.qualify_live_bf4_ring(_RingMeshDevice(dies))

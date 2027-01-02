@@ -98,11 +98,27 @@ class Qwen38LanesSession:
     output: Any = None
     lane_chain: Any = None
     eager_next_tokens: Any = None
+    # The lane widths (``QWEN38_MTP_LANE_BUCKETS``; ``(lanes,)`` = today's single set, no views) and the narrow widths'
+    # trace sets / views by width; ``verify`` / ``draft`` / ``traces`` / ``output`` above stay the full width's.
+    environ: Mapping[str, str] | None = None
+    buckets: tuple[int, ...] = ()
+    width_sets: dict[int, Any] = field(default_factory=dict)
+    dropped_widths: list[int] = field(default_factory=list)
+    # The context-width sets (``QWEN38_MTP_CONTEXT_BUCKETS``; paged only): the narrower contexts and the sets by
+    # (width, context), each the width's states with the QSA constants rebuilt at that context.
+    contexts: tuple[int, ...] = ()
+    context_sets: dict[tuple[int, int], Any] = field(default_factory=dict)
+    dropped_contexts: list[tuple[int, int]] = field(default_factory=list)
     dram: dict[str, dict[str, int]] = field(default_factory=dict)
     capture_ms: dict[str, float] = field(default_factory=dict)
     warmup_ms: dict[str, float] = field(default_factory=dict)
     program_cache_entries: dict[str, int] = field(default_factory=dict)
     closed: bool = False
+    # Paged mode (the chain runs shared pools): the host mirror of the lane page table (lane -> block ids, a lane
+    # without an entry is parked: its rows are zeros) and what the device table holds (None: unknown, write next sync).
+    paged: bool = False
+    lane_pages: dict[int, list[int]] = field(default_factory=dict)
+    synced_pages: tuple[tuple[int, tuple[int, ...]], ...] | None = None
 
     def __post_init__(self) -> None:
         self.lanes, self.rows = lane_geometry(self.lanes, self.drafts)
@@ -236,6 +252,8 @@ class Qwen38LanesSession:
         self.program_cache_entries["after_prepare"] = resident_decode.program_cache_count(mesh)
         self.dram["after_prepare"] = _dram_view(mesh)
         self.marker("after-lanes-prepare")
+
+    # -- the lane page table (paged mode) ----------------------------------------------------------
 
     # -- the captures after the chain's --------------------------------------------------------
 

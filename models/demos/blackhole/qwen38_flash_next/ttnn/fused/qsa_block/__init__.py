@@ -22,6 +22,10 @@ from ..registry import BITWISE, FusedKernel, register
 NAME = "qsa_block"
 RMS_NORM = fp.kernel_source(NAME, "rms_norm_compute.cpp")
 ROPE = fp.kernel_source(NAME, "rope_compute.cpp")
+
+
+# index_tail's reader_norm / writer_norm / writer_rope and main_tail's staging reader / writer read only their own lane's
+# position (tile `lane` of kv_row_hit and the block-start row) instead of all `rows` hit tiles (kernels_q1/own_position.h).
 INDEX_TAIL = {
     role: fp.kernel_source(NAME, f"index_tail_{role}.cpp")
     for role in ("reader_norm", "compute_norm", "writer_norm", "reader_rope", "compute_rope", "writer_rope")
@@ -47,6 +51,16 @@ MAIN_TAIL = {
         "writer_staging",
     )
 }
+# With one lane (rows == 1, no KV stage) main_tail's staging core runs the one-row kernels: the readers build the new row [v | k] in L1 with the value rule the
+# 16-tile path stores (exponent 0 -> +0.0, NaN -> Inf, exponents 1..8 -> RNE(x + 2^-127); main_tail_row.h) and the writer
+# puts it into the KV cache row P (paged: the page pool's row of P) and into row P % 32 of the 16 staging tiles; no compute kernel on that core, no staging
+# read, no 32-row write.  Every other call keeps the kernels above.
+INDEX_TAIL = {
+    role: fp.kernel_source(NAME, f"index_tail_{role}.cpp")
+    for role in ("reader_norm", "compute_norm", "writer_norm", "reader_rope", "compute_rope", "writer_rope")
+}
+
+
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
 ROPE_DIM = 64

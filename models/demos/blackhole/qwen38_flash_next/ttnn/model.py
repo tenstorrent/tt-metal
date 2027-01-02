@@ -76,6 +76,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
 )
 
 TP_SIZE = 4
+
 HIDDEN_SIZE = 2560
 LOCAL_HIDDEN_SIZE = HIDDEN_SIZE // TP_SIZE
 RESIDUAL_BRANCHES = 4

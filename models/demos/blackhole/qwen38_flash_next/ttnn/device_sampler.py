@@ -34,7 +34,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import (
 )
 from models.demos.blackhole.qwen38_flash_next.ttnn.sampling import UNIFORM_BITS, Qwen38SamplingParameters, UniformStream
 
-LANES = TP_SIZE * SAMPLING_CANDIDATES_PER_DEVICE  # 128 candidates per row
+LANES = TP_SIZE * SAMPLING_CANDIDATES_PER_DEVICE  # 128 candidates per row at TP=4
 LANE_SHAPE = (1, 1, 1, LANES)
 SCALAR_SHAPE = (1, 1, 1, 1)
 MATRIX_SHAPE = (1, 1, LANES, LANES)

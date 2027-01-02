@@ -29,6 +29,7 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     make_gr_ttnn,
     use_tile_padding,
 )
+from models.demos.blackhole.qwen38_flash_next.tp import TP_SIZE
 from models.demos.blackhole.qwen38_flash_next.ttnn import decode_matmul as decode_matmul_module
 from models.demos.blackhole.qwen38_flash_next.ttnn import gr as gr_module
 from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, LONG_CHUNK_ROWS
@@ -48,6 +49,7 @@ def gr_fake(monkeypatch):
     return fake_ttnn
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 def test_gr_rows_shapes_follow_the_row_count_and_keep_the_chunk_constants(expect_error) -> None:
     assert RESIDUAL_ROWS_LOCAL_SHAPE == (1, 4, 32, 640) and BLOCK_ROWS_LOCAL_SHAPE == (1, 1, 32, 640)
     chunk = gr_module.gr_rows_shapes(32)
@@ -66,6 +68,7 @@ def test_gr_rows_shapes_follow_the_row_count_and_keep_the_chunk_constants(expect
         gr_module.gr_rows_shapes((1, 4, 640))
 
 
+@pytest.mark.skipif(TP_SIZE != 4, reason="hard-coded TP=4 local shapes")
 @pytest.mark.parametrize(
     "rows,flat_views",
     [(1, False), (1, True), (2, True), (8, False), (8, True), (32, False), (32, True), (LONG_CHUNK_ROWS, False)],

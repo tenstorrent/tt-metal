@@ -101,6 +101,36 @@ void bind_indexer_score(nb::module_& mod) {
                 across ALL sp*tp devices (linear chip = sp_coord*tp + tp_coord), so only the invP key
                 remap moves to (sp*tp, block_cyclic_chunk_local/tp) -- the causal geometry is unchanged.
                 Needs block_cyclic_chunk_local divisible by tp with a tile-aligned quotient.
+            page_table: optional INT32 ROW_MAJOR DRAM-interleaved block table, logical shape
+                [R, W] (its last two dims). With paged_block_rows it switches k to a block
+                pool: k is then [NB, 1, paged_block_rows, D] (tiled, same dtypes) and the op
+                scores the LOGICAL k [R, 1, W*paged_block_rows, D]; row b of the table holds
+                the pool block ids of logical batch b in order. T, the batch-slot bound
+                (cache_batch_idx < R), kv_len, chunk_start_idx and the output width all use
+                the logical shape. Classic (unfused) path only; incompatible with the
+                block-cyclic arguments. The table address is re-applied each dispatch.
+            paged_block_rows: optional int, REQUIRED with page_table. Rows per pool block;
+                a power of two and a multiple of 32.
+            paged_user_rows: optional int S (multiple of 32, 0 < S <= W*paged_block_rows; default
+                W*paged_block_rows). Logical rows per user: the logical k becomes [R, 1, S, D]
+                (row j of user b is in block page_table[b][j // paged_block_rows]). The table
+                keeps W entries per user, independent of S.
+            paged_wide: optional bool (default False). Wide form: the logical k is
+                [1, 1, R*S, D], users back to back (global row g -> user g // S). Needs
+                cache_batch_idx absent; chunk_start_idx, kv_len and the output width then
+                use the R*S extent.
+            valid_length_tensor: optional UINT32 ROW_MAJOR interleaved DRAM tensor [1,1,1,N], N <= 32, one valid
+                length per lane (pass the same tensor topk_large_indices receives as valid_length_tensor). The
+                reader, compute and writer read it at kernel start and skip every K work unit whose key tiles
+                all lie at or past the lane's bound of (value >> 5) + 1 tiles; skipped output columns are left
+                UNWRITTEN. Tracing-safe (the value is read on device each replay). Classic factory only.
+            valid_length_lane_rows: key rows per lane when K is the flat cache of several lanes (lane u's keys
+                start at row u * valid_length_lane_rows; tile multiple dividing T). 0 = one lane spanning K
+                (then valid_length_tensor holds exactly 1 value).
+            consumed_rows: optional (default 0 = write all 32 rows of every key tile). c > 0: the writer scatters
+                only c rows per key tile -- rows lane*c .. lane*c+c-1 with lane = key_tile / (valid_length_lane_rows
+                / 32) when valid_length_lane_rows != 0 (wide lanes form), else rows 0..c-1. All other rows of the
+                output are left UNWRITTEN; only for callers that read just those rows. Classic factory only.
 
         Returns: score [B, 1, Sq, T] bf16 row-major; future/pad columns -inf.
         )doc",
@@ -118,7 +148,14 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("seq_shard_axes") = std::nullopt,
         nb::arg("block_cyclic_sp_axis") = std::nullopt,
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
-        nb::arg("block_cyclic_cache_tp_sharded") = false);
+        nb::arg("block_cyclic_cache_tp_sharded") = false,
+        nb::arg("page_table") = std::nullopt,
+        nb::arg("paged_block_rows") = std::nullopt,
+        nb::arg("paged_user_rows") = std::nullopt,
+        nb::arg("paged_wide") = false,
+        nb::arg("valid_length_tensor") = std::nullopt,
+        nb::arg("valid_length_lane_rows") = 0,
+        nb::arg("consumed_rows") = 0);
 
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,

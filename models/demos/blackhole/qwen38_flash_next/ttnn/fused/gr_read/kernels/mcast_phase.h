@@ -17,6 +17,24 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 
+#ifdef GR_LIVE_ROWS
+// Verify rows (GR_LIVE_ROWS valid rows of the 32-row tile): the rows past them are overwritten with zeros in the L1
+// tile before it is written, so the output page keeps the 32-row contract (dead rows exact zeros) although the program
+// computed only the live rows. GR_LIVE_ZERO_CB is a CB of a core-local zero tile (>= 1024 B). A BF16 tile: face 0 =
+// rows 0..15 of columns 0..15 (32 B a row) at byte 0, face 1 at byte 512, faces 2 and 3 (rows 16..31) at 1024.
+FORCE_INLINE void zero_dead_rows(uint32_t tile_addr) {
+    constexpr uint32_t face = 512, live = GR_LIVE_ROWS * 32;
+    const Noc noc;
+    DataflowBuffer zero(GR_LIVE_ZERO_CB);
+    UnicastEndpoint self;
+    const uint32_t x = my_x[noc.get_noc_id()], y = my_y[noc.get_noc_id()];
+    noc.async_write(zero, self, face - live, {}, {.noc_x = x, .noc_y = y, .addr = tile_addr + live});
+    noc.async_write(zero, self, face - live, {}, {.noc_x = x, .noc_y = y, .addr = tile_addr + face + live});
+    noc.async_write(zero, self, 2 * face, {}, {.noc_x = x, .noc_y = y, .addr = tile_addr + 2 * face});
+    noc.async_write_barrier();
+}
+#endif
+
 template <
     uint32_t src_cb,
     uint32_t dst_cb,
@@ -81,6 +99,11 @@ FORCE_INLINE void mcast_phase(const TilesArgs& tiles_args, const ExtraArgs& extr
         const uint32_t extra_bytes = get_tile_size(extra_cb);
         for (uint32_t done = 0; done < count; done += batch) {
             extra_stream.wait_front(batch);
+#ifdef GR_LIVE_ROWS
+            for (uint32_t t = 0; t < batch; ++t) {
+                zero_dead_rows(extra_stream.get_read_ptr() + t * extra_bytes);
+            }
+#endif
             for (uint32_t t = 0; t < batch; ++t) {
                 noc.async_write(
                     extra_stream,
