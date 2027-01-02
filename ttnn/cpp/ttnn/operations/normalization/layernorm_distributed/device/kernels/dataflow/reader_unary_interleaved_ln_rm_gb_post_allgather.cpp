@@ -48,7 +48,7 @@ void async_read_row_to_tile(
         noc.async_read(
             self,
             CoreLocalMem<uint32_t>(L1_dst_addr + face_bytes),
-            row_bytes,
+            half_row_bytes,
             {.noc_x = my_x[noc.get_noc_id()], .noc_y = my_y[noc.get_noc_id()], .addr = L1_dst_addr + half_row_bytes},
             {});
     } else {
