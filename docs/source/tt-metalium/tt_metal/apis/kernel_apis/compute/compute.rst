@@ -160,6 +160,7 @@ Hyperbolic functions
 .. toctree::
 
   asinh_tile
+  asinh_bw_tile
   atanh_tile
 
 Special mathematical functions
