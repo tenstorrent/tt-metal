@@ -129,6 +129,14 @@ inline void calculate_typecast_fp32_to_uint16() {
 #endif
 }
 
+// BFloat16 needs ties to even, and SFPSTOCHRND rounds a tie away from zero on Wormhole and Blackhole.
+// The integer to BFloat16 conversions below round with two fused multiply-adds instead. Both steps are exact.
+// Step 1: x is the FP32 value of the integer.
+// Step 2: c = x * -65535.0, rounded to FP32. One FP32 ulp of c is one bf16 step of x.
+// Step 3: hi = x * 65536.0 + c. This is exact and gives x rounded to 8 significant bits with ties to even.
+// Step 4: store hi. Its low 16 bits are zero. The store and the packer do not round it again.
+// LREG12 holds -65535.0 and LREG13 holds 65536.0. The init functions set them with preload_bf16_rne_constants.
+
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_typecast_uint16_to_fp16b() {
 #ifdef DISABLE_SFPLOADMACRO
@@ -136,29 +144,53 @@ inline void calculate_typecast_uint16_to_fp16b() {
     for (int d = 0; d < ITERATIONS; d++) {
         TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::UINT16, ADDR_MOD_3, 0);
         TTI_SFPCAST(p_sfpu::LREG0, p_sfpu::LREG0, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);  // c = x * -65535.0
+        TTI_SFPNOP;
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG0, 0);  // hi = x * 65536.0 + c
+        TTI_SFPNOP;
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
     }
 #else
-    // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.
+    // This uses SFPLOADMACRO to achieve a throughput of 2 cycles per input row.
     //
-    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x. Rows a and b form a group of 4 slots.
+    // The slots of a group are: load a, load b, MAD a, MAD b. Row b trails row a by one slot.
+    // The rows rotate through LREG0-LREG3. c is LREG4 and is written one row per slot.
     //
-    // t | Load | Simple        | MAD | Round            | Store   |
-    // - | ---- | ------------- | --- | ---------------- | ------- |
-    // 0 | [v]  |               |     |                  |         |
-    // 0 | ...  | [v] = cast(v) |     |                  |         |
-    // 0 | ...  |               |     | [v] L16 = rnd(v) |         |
-    // 0 | ...  |               |     |                  | [v] L16 |
+    // t | Load | Simple        | MAD                    | Store |
+    // - | ---- | ------------- | ---------------------- | ----- |
+    // 0 | [v]  |               |                        |       |
+    // 1 |      | [v] = cast(v) |                        |       |
+    // 2 |      |               | c = v * -65535.0       |       |
+    // 4 |      |               | [v] = v * 65536.0 + c  |       |
+    // 6 |      |               |                        | [v]   |
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int v = d & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, v >> 2);
+    constexpr int kGroups = (ITERATIONS + 1) / 2;
+#pragma GCC unroll 16
+    for (int g = 0; g < kGroups; g++) {
+        const int va = (2 * g) & 3;
+        const int vb = (2 * g + 1) & 3;
+        const bool has_b = 2 * g + 1 < ITERATIONS;
+        TT_SFPLOADMACRO((0 << 2) | (va & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, va >> 2);
+        if (has_b) {
+            TT_SFPLOADMACRO((0 << 2) | (vb & 3), InstrModLoadStore::UINT16, ADDR_MOD_2, vb >> 2);
+        } else {
+            TTI_SFPNOP;
+        }
+        TT_SFPMAD(va, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);  // c = v * -65535.0
+        if (has_b) {
+            TT_SFPMAD(vb, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+        } else {
+            TTI_SFPNOP;
+        }
     }
+    // Wait for the last store.
     TTI_SFPNOP;
     TTI_SFPNOP;
     TTI_SFPNOP;
+    if constexpr (ITERATIONS % 2 == 0) {
+        TTI_SFPNOP;
+    }
 #endif
 }
 
@@ -174,50 +206,90 @@ inline void calculate_typecast_int32_to_fp16b() {
         TTI_SFPSETCC(0, p_sfpu::LREG1, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);  // cc = lreg[1] < 0
         TTI_SFPADDI(0xcf00, p_sfpu::LREG0, 0);                            // lreg[0] += -2**31
         TTI_SFPENCC(0, 0, 0, 0);                                          // restore cc
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG0, p_sfpu::LREG0, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);  // c = x * -65535.0
+        TTI_SFPNOP;
+        TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG13, p_sfpu::LREG3, p_sfpu::LREG0, 0);  // hi = x * 65536.0 + c
+        TTI_SFPNOP;
         TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
     }
 #else
-    // This uses SFPLOADMACRO to achieve a throughput of 4 cycles per input row.
+    // This uses SFPLOADMACRO for the SETSGN and the fix-up. The rest is plain instructions.
+    // It takes 7 instruction slots per input row. Rows start 7 slots apart and overlap.
+    // Every slot holds one plain instruction. The slots that no row uses are filled with SFPNOP.
     //
-    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x. t is the slot after the load of the row.
     //
-    // Note: L0=0.0 and L1=-2**31.  The sign bit of abs(v) is stored in L7 and
+    // Note: L0=0.0 and L1=-2**31. The sign bit of abs(v) is stored in L7 and
     // used to pick L0 or L1 for SFPMAD's VA:
     //
     // - if sign bit is 0, then compute L0*1.0 + v = v
     // - if sign bit is 1, then compute L1*1.0 + v = -2**31 + 0.0 = -2**31
     //
-    // t | Load | Simple             | MAD                 | Round            | Store   |
-    // - | ---- | ------------------ | ------------------- | ---------------- | ------- |
-    // 0 | [v]  |                    |                     |                  |         |
-    // 1 |      | t = abs(v)         |                     |                  |         |
-    // 2 |      |                    |                     | L7 = t >> 31     |         |
-    // 3 |      | t = cast(t)        |                     |                  |         |
-    // 0 | ...  | [v] = setsgn(t, v) |                     |                  |         |
-    // 1 | ...  |                    | [v] = L[L7]*1.0 + v |                  |         |
-    // 2 | ...  |                    |                     |                  |         |
-    // 3 | ...  |                    |                     | [v] L16 = rnd(v) |         |
-    // 0 | ...  |                    |                     |                  | [v] L16 |
+    // t  | Load | Simple             | MAD                  | Round        | Store |
+    // -- | ---- | ------------------ | -------------------- | ------------ | ----- |
+    //  0 | [v]  |                    |                      |              |       |
+    //  1 |      | t = abs(v)         |                      |              |       |
+    //  3 |      |                    |                      | L7 = t >> 31 |       |
+    //  5 |      | t = cast(t)        |                      |              |       |
+    //  6 |      | [v] = setsgn(t, v) |                      |              |       |
+    //  7 |      |                    | [v] = L[L7]*1.0 + v  |              |       |
+    //  9 |      |                    | c = v * -65535.0     |              |       |
+    // 11 |      |                    | v = v * 65536.0 + c  |              |       |
+    // 13 |      |                    |                      |              | v     |
+    //
+    // The 2 rows in flight use LREG2 and LREG3. t is LREG4 and c is LREG5.
 
     constexpr int t = p_sfpu::LREG4;
+    constexpr int c = p_sfpu::LREG5;
 
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0);
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0xcf00);  // -2**31
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int v = 2 + (d & 1);  // alternate between p_sfpu::LREG2 and p_sfpu::LREG3
-        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::INT32, ADDR_MOD_2, v >> 2);
+    // Pass g issues 7 instructions. They belong to row g (load, abs, shift, cast) and to row g-1 (the two
+    // multiply-adds and the store). The store of row g-1 also advances the Dest address by one row. The load
+    // of row g is ahead at offset 2. Pass 0 has no store and loads at offset 0. The rows use the 2 registers
+    // in turn. Passes 1 and 2 are recorded in the replay buffer
+    static_assert(ITERATIONS >= 4 && ITERATIONS % 2 == 0, "the replayed passes must be whole pairs");
+
+    // Pass 0: row 0 is in LREG2.
+    TTI_SFPLOADMACRO((0 << 2) | 2, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
+    TTI_SFPABS(0, p_sfpu::LREG2, t, 0);
+    TTI_SFPNOP;
+    TTI_SFPSHFT2(t, p_sfpu::LREG14, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+    TTI_SFPNOP;
+    TTI_SFPCAST(t, t, 0);
+    TTI_SFPNOP;
+
+    // Passes 1 and 2 run while they are recorded
+    TTI_REPLAY(0, 14, 1, 1);
+#pragma GCC unroll 2
+    for (int g = 1; g < 3; g++) {
+        const int v = 2 + (g & 1);             // row g
+        const int v_prev = 2 + ((g + 1) & 1);  // row g-1
+        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::INT32, ADDR_MOD_3, 2 | (v >> 2));
         TT_SFPABS(0, v, t, 0);
-        TTI_SFPSHFT2(t, p_sfpu::LREG12, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+        TT_SFPMAD(v_prev, p_sfpu::LREG12, p_sfpu::LCONST_0, c, 0);
+        TTI_SFPSHFT2(t, p_sfpu::LREG14, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+        TT_SFPMAD(v_prev, p_sfpu::LREG13, c, v_prev, 0);
         TTI_SFPCAST(t, t, 0);
+        TT_SFPSTORE(v_prev, InstrModLoadStore::DEFAULT, ADDR_MOD_2, 0);
     }
+
+    // Passes 3 to ITERATIONS - 2, then pass ITERATIONS - 1, which is the first recorded pass again
+#pragma GCC unroll 16
+    for (int r = 0; r < (ITERATIONS - 4) / 2; r++) {
+        TTI_REPLAY(0, 14, 0, 0);
+    }
+    TTI_REPLAY(0, 7, 0, 0);
+
+    // Pass ITERATIONS: the last row is in LREG3.
     TTI_SFPNOP;
     TTI_SFPNOP;
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LCONST_0, c, 0);
     TTI_SFPNOP;
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG13, c, p_sfpu::LREG3, 0);
     TTI_SFPNOP;
-    TTI_SFPNOP;
+    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_3, 0);
 #endif
 }
 
@@ -430,46 +502,94 @@ inline void calculate_typecast_uint32_to_fp16b() {
         TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_LT0);
         TTI_SFPADDI(0x4f00, p_sfpu::LREG1, 0);  // 2^31
         TTI_SFPENCC(0, 0, 0, 0);
-        TTI_SFP_STOCH_RND(0, 0, p_sfpu::LCONST_0, p_sfpu::LREG1, p_sfpu::LREG1, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);  // c = x * -65535.0
+        TTI_SFPNOP;
+        TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG2, p_sfpu::LREG1, 0);  // hi = x * 65536.0 + c
+        TTI_SFPNOP;
         TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_2, 0);
     }
 #else
-    // This uses SFPLOADMACRO to achieve a throughput of 3 cycles per input row.
+    // This uses two SFPLOADMACRO loads of the same row into the same register. The rest is plain instructions.
+    // It takes 5 instruction slots per input row. Rows start 5 slots apart and overlap.
     //
     // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
     //
-    // Note: L0=0.0 and L1=2**31.  The sign bit is stored in L7 and used to pick L0 or L1
+    // Note: L0=0.0 and L1=2**31. The sign bit is stored in L7 and used to pick L0 or L1
     // for SFPMAD's VA:
     //
     // - if sign bit is 0, then compute L0*1.0 + v = v
     // - if sign bit is 1, then compute L1*1.0 + v = 2**31 + v
     //
-    // t | Load | Simple             | MAD                     | Round            | Store   |
-    // - | ---- | ------------------ | ----------------------- | ---------------- | ------- |
-    // 0 | [v]  |                    |                         |                  |         |
-    // 1 |      |                    |                         | L7 = v >> 31     |         |
-    // 2 |      | v = setsgn(v, 0)   |                         |                  |         |
-    // 0 | ...  | [v] = cast(v)      |                         |                  |         |
-    // 1 | ...  |                    | [v] v = L[L7]*1.0 + v   |                  |         |
-    // 2 | ...  |                    |                         |                  |         |
-    // 0 | ...  |                    |                         | [v] L16 = rnd(v) |         |
-    // 1 | ...  |                    |                         |                  | [v] L16 |
+    // The second load comes before any scheduled instruction has changed v. It loads the same value again.
+    //
+    // t  | Load | Simple             | MAD                   | Round        | Store |
+    // -- | ---- | ------------------ | --------------------- | ------------ | ----- |
+    //  0 | [v]  |                    |                       |              |       |
+    //  1 |      |                    |                       | L7 = v >> 31 |       |
+    //  2 | [v]  |                    |                       |              |       |
+    //  4 |      | [v] = setsgn(v, 0) |                       |              |       |
+    //  5 |      | [v] = cast(v)      |                       |              |       |
+    //  6 |      |                    | [v] = L[L7]*1.0 + v   |              |       |
+    //  8 |      |                    | c = v * -65535.0      |              |       |
+    // 10 |      |                    | [v] = v * 65536.0 + c |              |       |
+    // 14 |      |                    |                       |              | v     |
+    //
+    // The 3 rows in flight use LREG2, LREG3 and LREG4. c is LREG5.
+
+    constexpr int c = p_sfpu::LREG5;
 
     TTI_SFPLOADI(p_sfpu::LREG0, sfpi::SFPLOADI_MOD0_USHORT, 0);
     TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x4f00);  // 2**31
 
-#pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        int v = 2 + (d & 1);  // alternate between p_sfpu::LREG2 and p_sfpu::LREG3
-        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::INT32, ADDR_MOD_2, v >> 2);
-        TT_SFPSHFT2(v, p_sfpu::LREG12, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
-        TT_SFPSETSGN(0, v, v, 1);
+    // Pass g issues 5 instructions (row g: two loads and the shift; row g-1: the multiply-add that makes c;
+    // row g-2:the store). From pass 2 on, the store of row g-2 also advances the Dest address by one row.
+    // The loads of row g are at offset 4. Passes 0 and 1 have no store and load at offsets 0 and 2.
+    // The rows use the 3 registers in turn. Passes 2, 3 and 4 are recorded in the replay buffer.
+    static_assert(ITERATIONS >= 5 && (ITERATIONS - 2) % 3 == 0, "the replayed passes must be whole groups of 3");
+
+    // Pass 0: row 0 is in LREG2
+    TTI_SFPLOADMACRO((0 << 2) | 2, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
+    TTI_SFPSHFT2(p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+    TTI_SFPLOADMACRO((1 << 2) | 2, InstrModLoadStore::INT32, ADDR_MOD_3, 0);
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+
+    // Pass 1: row 1 is in LREG3, row 0 in LREG2
+    TTI_SFPLOADMACRO((0 << 2) | 3, InstrModLoadStore::INT32, ADDR_MOD_3, 2);
+    TTI_SFPSHFT2(p_sfpu::LREG3, p_sfpu::LREG14, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+    TTI_SFPLOADMACRO((1 << 2) | 3, InstrModLoadStore::INT32, ADDR_MOD_3, 2);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG12, p_sfpu::LCONST_0, c, 0);
+    TTI_SFPNOP;
+
+    // Passes 2, 3 and 4 run while they are recorded
+    TTI_REPLAY(0, 15, 1, 1);
+#pragma GCC unroll 3
+    for (int g = 2; g < 5; g++) {
+        const int v = 2 + (g % 3);              // row g
+        const int v_prev = 2 + ((g + 2) % 3);   // row g-1
+        const int v_prev2 = 2 + ((g + 1) % 3);  // row g-2
+        TT_SFPLOADMACRO((0 << 2) | (v & 3), InstrModLoadStore::INT32, ADDR_MOD_3, 4 | (v >> 2));
+        TT_SFPSHFT2(v, p_sfpu::LREG14, p_sfpu::LREG7, sfpi::SFPSHFT2_MOD1_SHFT_LREG);
+        TT_SFPLOADMACRO((1 << 2) | (v & 3), InstrModLoadStore::INT32, ADDR_MOD_3, 4 | (v >> 2));
+        TT_SFPMAD(v_prev, p_sfpu::LREG12, p_sfpu::LCONST_0, c, 0);
+        TT_SFPSTORE(v_prev2, InstrModLoadStore::FP32, ADDR_MOD_2, 0);
     }
+
+    // Passes 5 to ITERATIONS - 1
+#pragma GCC unroll 16
+    for (int r = 1; r < (ITERATIONS - 2) / 3; r++) {
+        TTI_REPLAY(0, 15, 0, 0);
+    }
+
+    // Pass ITERATIONS: the last row is in LREG3, the row before it in LREG2
     TTI_SFPNOP;
     TTI_SFPNOP;
     TTI_SFPNOP;
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LCONST_0, c, 0);
+    TTI_SFPSTORE(p_sfpu::LREG2, InstrModLoadStore::FP32, ADDR_MOD_2, 0);
     TTI_SFPNOP;
     TTI_SFPNOP;
+    TTI_SFPSTORE(p_sfpu::LREG3, InstrModLoadStore::FP32, ADDR_MOD_3, 0);
 #endif
 }
 
@@ -682,9 +802,15 @@ inline void init_typecast_uint16_to_uint32() {
 
 // SFPCAST interprets its input as sign-magnitude, so bit 31 of the source flags the case
 // that needs a post-cast fixup. vConstIntPrgm0 (LREG12) is preloaded with -31 -- the shift
-// amount used by init_typecast_int32_to_fp32 and init_typecast_{uint32,int32}_to_fp16b
-// to extract that bit.
+// amount used by init_typecast_int32_to_fp32 to extract that bit.
 inline void preload_sign_magnitude_cast_fixup() { sfpi::vConstIntPrgm0 = -31; }
+
+// The uint16, int32 and uint32 to BFloat16 inits call this. It puts -65535.0 in LREG12 and 65536.0 in LREG13
+// for the two multiply-adds of the rounding.
+inline void preload_bf16_rne_constants() {
+    sfpi::vConstFloatPrgm0 = -65535.0f;
+    sfpi::vConstFloatPrgm1 = 65536.0f;
+}
 
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint32_to_fp32() {
@@ -765,10 +891,10 @@ inline void init_typecast_int32_to_fp32() {
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_int32_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
+    preload_bf16_rne_constants();
+    sfpi::vConstIntPrgm2 = -31;  // LREG14, the shift that extracts the sign bit
 #ifndef DISABLE_SFPLOADMACRO
     constexpr int t = p_sfpu::LREG4;
-
-    preload_sign_magnitude_cast_fixup();
 
     // InstructionTemplate[0]
     TTI_SFPSETSGN(0, t, 12, 0);
@@ -776,15 +902,12 @@ inline void init_typecast_int32_to_fp16b() {
     // InstructionTemplate[1]
     TTI_SFPMAD(0, p_sfpu::LCONST_1, 0, 13, 4);  // SFPMAD_MOD1_INDIRECT_VA
 
-    // InstructionTemplate[2]
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 14, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
-
     // Macro 0: [v]
     {
-        constexpr std::uint32_t simple_bits = 0x80 | 0x00 | (3 << 3) | (4 + 0);
-        constexpr std::uint32_t mad_bits = 0x00 | 0x00 | (4 << 3) | (4 + 1);
-        constexpr std::uint32_t round_bits = 0x00 | 0x40 | (6 << 3) | (4 + 2);
-        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (7 << 3) | 3;
+        constexpr std::uint32_t simple_bits = 0x80 | 0x00 | (5 << 3) | (4 + 0);
+        constexpr std::uint32_t mad_bits = 0x00 | 0x00 | (6 << 3) | (4 + 1);
+        constexpr std::uint32_t round_bits = 7 << 3;  // not used
+        constexpr std::uint32_t store_bits = 7 << 3;  // not used, the kernel stores with SFPSTORE
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
@@ -794,9 +917,9 @@ inline void init_typecast_int32_to_fp16b() {
     // Misc: {
     //   StoreMod0: DEFAULT,
     //   UsesLoadMod0ForStore: {0},
-    //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1)
+    //   UnitDelayKind: {1,1,1,1}, (WaitForElapsedInstructions=1 for all units)
     // }
-    TTI_SFPCONFIG(0x100 | InstrModLoadStore::DEFAULT, 8, 1);
+    TTI_SFPCONFIG(0xf00 | InstrModLoadStore::DEFAULT, 8, 1);
 #endif
 }
 
@@ -841,19 +964,20 @@ inline void init_typecast_uint16_to_fp32() {
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint16_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
+    preload_bf16_rne_constants();
 #ifndef DISABLE_SFPLOADMACRO
     // InstructionTemplate[0]
     TTI_SFPCAST(0, 12, 0);
 
-    // InstructionTemplate[1]
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 13, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+    // InstructionTemplate[1]: VA = 65536.0, VB = the row (bit 7 of the MAD byte), VC = c
+    TTI_SFPMAD(p_sfpu::LREG13, 0, p_sfpu::LREG4, 13, 0);
 
     // Macro 0
     {
         constexpr std::uint32_t simple_bits = 0x00 | 0x00 | (0 << 3) | (4 + 0);
-        constexpr std::uint32_t mad_bits = 0;
-        constexpr std::uint32_t round_bits = 0x00 | 0x40 | (1 << 3) | (4 + 1);
-        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (2 << 3) | 3;
+        constexpr std::uint32_t mad_bits = 0x80 | 0x00 | (3 << 3) | (4 + 1);
+        constexpr std::uint32_t round_bits = 7 << 3;  // not used
+        constexpr std::uint32_t store_bits = 0x00 | 0x00 | (5 << 3) | 3;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
@@ -872,36 +996,55 @@ inline void init_typecast_uint16_to_fp16b() {
 template <bool APPROXIMATION_MODE>
 inline void init_typecast_uint32_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
+    preload_bf16_rne_constants();
+    sfpi::vConstIntPrgm2 = -31;  // LREG14, the shift that extracts the sign bit
 #ifndef DISABLE_SFPLOADMACRO
-    preload_sign_magnitude_cast_fixup();
-
     // InstructionTemplate[0]
-    TTI_SFPCAST(0, 12, 0);
+    TTI_SFPSETSGN(0, 0, 12, 1);  // clear the sign bit
 
     // InstructionTemplate[1]
-    TTI_SFPMAD(0, p_sfpu::LCONST_1, 0, 13, 4);  // SFPMAD_MOD1_INDIRECT_VA
+    TTI_SFPCAST(0, 13, 0);
 
     // InstructionTemplate[2]
-    TTI_SFP_STOCH_RND(0, 0, 0, 0, 14, sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+    TTI_SFPMAD(0, p_sfpu::LCONST_1, 0, 14, 4);  // SFPMAD_MOD1_INDIRECT_VA
 
-    // Macro 0
+    // InstructionTemplate[3]: VA = 65536.0, VB = the row (bit 7 of the MAD byte), VC = c (LREG5)
+    TTI_SFPMAD(p_sfpu::LREG13, 0, p_sfpu::LREG5, 15, 0);
+
+    // A disabled unit must also use delay 7, otherwise it can cancel a pending
+    // instruction from an earlier load macro at the same delay.
+    constexpr std::uint32_t disabled = 7 << 3;
+
+    // Macro 0: set sign at delay 3 (slot 4), fix-up at delay 5 (slot 6).
     {
-        constexpr std::uint32_t simple_bits = 0x00 | 0x00 | (2 << 3) | (4 + 0);
-        constexpr std::uint32_t mad_bits = 0x00 | 0x00 | (3 << 3) | (4 + 1);
-        constexpr std::uint32_t round_bits = 0x00 | 0x40 | (5 << 3) | (4 + 2);
-        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (6 << 3) | 3;
+        constexpr std::uint32_t simple_bits = 0x00 | 0x00 | (3 << 3) | (4 + 0);
+        constexpr std::uint32_t mad_bits = 0x00 | 0x00 | (5 << 3) | (4 + 2);
+        constexpr std::uint32_t round_bits = disabled;
+        constexpr std::uint32_t store_bits = disabled;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
         TTI_SFPCONFIG(0, 4 + 0, 0);
     }
 
+    // Macro 1: the second load of the row. Cast at delay 2 (slot 5), second multiply-add at delay 7 (slot 10).
+    {
+        constexpr std::uint32_t simple_bits = 0x00 | 0x00 | (2 << 3) | (4 + 1);
+        constexpr std::uint32_t mad_bits = 0x80 | 0x00 | (7 << 3) | (4 + 3);
+        constexpr std::uint32_t round_bits = disabled;
+        constexpr std::uint32_t store_bits = disabled;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 1, 0);
+    }
+
     // Misc: {
-    //   StoreMod0: FP32,  (changed from the historical DEFAULT to match the plain loop's FP32 store)
+    //   StoreMod0: FP32,
     //   UsesLoadMod0ForStore: {0},
-    //   UnitDelayKind: {1}, (WaitForElapsedInstructions=1)
+    //   UnitDelayKind: {1,1,1,1}, (WaitForElapsedInstructions=1 for all units)
     // }
-    TTI_SFPCONFIG(0x100 | InstrModLoadStore::FP32, 8, 1);
+    TTI_SFPCONFIG(0xf00 | InstrModLoadStore::FP32, 8, 1);
 #endif
 }
 
