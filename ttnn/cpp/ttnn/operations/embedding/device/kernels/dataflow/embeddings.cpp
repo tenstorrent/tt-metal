@@ -23,6 +23,7 @@ void kernel_main() {
 
     constexpr uint32_t input_page_size = get_arg(args::input_page_size);
     constexpr uint32_t weight_stick_size = get_arg(args::weight_stick_size);
+    constexpr uint32_t num_embeddings = get_arg(args::num_embeddings);
 
     constexpr uint32_t rows_per_block = get_arg(args::rows_per_block);  // Input elems per block
     constexpr uint32_t input_block_size_bytes = get_arg(args::input_block_size_bytes);
@@ -107,13 +108,13 @@ void kernel_main() {
                     noc.async_read(prev_mem, l1_write_mem, current_chunk_size, {.offset_bytes = 0}, {});
                 }
             } else {
-                read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+                read_token_async(noc, token, weights, num_embeddings, l1_write_mem, current_chunk_size, chunk_offset);
             }
             prev_mem = l1_write_mem;
             prev_token = token;
             have_prev = true;
 #else
-            read_token_async(noc, token, weights, l1_write_mem, current_chunk_size, chunk_offset);
+            read_token_async(noc, token, weights, num_embeddings, l1_write_mem, current_chunk_size, chunk_offset);
 #endif
             noc.async_read_barrier();
 #ifdef OUTPUT_SHARDED

@@ -127,7 +127,7 @@ void EmbeddingsDeviceOperation::validate_on_program_cache_miss(
             break;
         case EmbeddingsType::BINARY:
             TT_FATAL(
-                weights.padded_shape()[-2] == 2, "Weight tensor must have 2 embeddings for BINARY Embeddings Type");
+                weights.logical_shape()[-2] == 2, "Weight tensor must have 2 embeddings for BINARY Embeddings Type");
             break;
         default:
             TT_FATAL(
@@ -152,7 +152,7 @@ void EmbeddingsDeviceOperation::validate_on_program_cache_hit(
     TT_FATAL(a.padded_shape()[1] == 1 && a.padded_shape()[2] == 1, "Only dim 0 && 3 for the input can be non 1");
     if (operation_attributes.embeddings_type == EmbeddingsType::BINARY) {
         // The reader copies rows 0 and 1 of the table into its local cache.
-        TT_FATAL(weights.padded_shape()[-2] == 2, "Weight tensor must have 2 embeddings for BINARY Embeddings Type");
+        TT_FATAL(weights.logical_shape()[-2] == 2, "Weight tensor must have 2 embeddings for BINARY Embeddings Type");
     }
     if (tensor_args.optional_output_tensor.has_value()) {
         // The writer emits the folded [batch * length, width] tile grid in order, whatever the output's rank

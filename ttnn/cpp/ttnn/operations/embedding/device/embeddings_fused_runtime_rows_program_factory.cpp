@@ -24,6 +24,8 @@ namespace {
 // The one common runtime word, 32-index blocks per index row (S / 32). Every kernel derives its
 // per-core block range from it and a static core index.
 constexpr const char* kLengthArg = "blocks_per_batch";
+// The table's row count, which also varies per call: the reader zeroes any index at or past it.
+constexpr const char* kTableRowsArg = "num_embeddings";
 
 uint32_t fused_blocks_per_batch(const EmbeddingInputs& tensor_args) {
     return tensor_args.input_tensor_arg.padded_shape()[-1] / TILE_HEIGHT;
@@ -251,6 +253,7 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedRuntimeRowsProgramFactor
     };
 
     KernelSpec::RuntimeArgSchema reader_runtime_arg_schema = split_runtime_arg_schema;
+    reader_runtime_arg_schema.common_runtime_arg_names.push_back(kTableRowsArg);
     if (embeddings_type == EmbeddingsType::PADDED) {
         reader_runtime_arg_schema.runtime_arg_names.push_back("pad_token");
     }
@@ -363,7 +366,8 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsFusedRuntimeRowsProgramFactor
     KernelRunArgs reader_run_args{.kernel = READER};
     KernelRunArgs writer_run_args{.kernel = WRITER};
     KernelRunArgs compute_run_args{.kernel = COMPUTE};
-    reader_run_args.common_runtime_arg_values = {{kLengthArg, num_blocks_per_batch}};
+    reader_run_args.common_runtime_arg_values = {
+        {kLengthArg, num_blocks_per_batch}, {kTableRowsArg, weights.logical_shape()[-2]}};
     writer_run_args.common_runtime_arg_values = {{kLengthArg, num_blocks_per_batch}};
     compute_run_args.common_runtime_arg_values = {{kLengthArg, num_blocks_per_batch}};
     for (uint32_t i = 0; i < cores.size(); ++i) {
@@ -397,6 +401,8 @@ tt::tt_metal::ProgramRunArgs EmbeddingsFusedRuntimeRowsProgramFactory::override_
         params.kernel_run_args.push_back(KernelRunArgs{
             .kernel = KernelSpecName{kernel}, .common_runtime_arg_values = {{kLengthArg, blocks_per_batch}}});
     }
+    params.kernel_run_args.front().common_runtime_arg_values.emplace(
+        kTableRowsArg, tensor_args.weight_arg.logical_shape()[-2]);
     params.tensor_args.emplace(TensorParamName{"input"}, tensor_args.input_tensor_arg.mesh_tensor());
     params.tensor_args.emplace(TensorParamName{"weights"}, tensor_args.weight_arg.mesh_tensor());
     params.tensor_args.emplace(TensorParamName{"output"}, tensor_return_value.mesh_tensor());
