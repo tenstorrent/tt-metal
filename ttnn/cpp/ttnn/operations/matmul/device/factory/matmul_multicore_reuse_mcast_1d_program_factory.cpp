@@ -8,6 +8,7 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <set>
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
@@ -2187,9 +2188,8 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     uint32_t per_core_N_size_bytes = per_core_N * in1_single_tile_size;
     uint32_t max_packet_size = 8192;
     uint32_t in1_block_page_size = per_core_N_size_bytes > max_packet_size ? max_packet_size : per_core_N_size_bytes;
-    uint32_t in1_block_page_size_last =
-        per_core_N_size_bytes > max_packet_size ? per_core_N_size_bytes % max_packet_size : per_core_N_size_bytes;
     uint32_t in1_block_width_num_pages = (per_core_N_size_bytes + in1_block_page_size - 1) / in1_block_page_size;
+    uint32_t in1_block_page_size_last = per_core_N_size_bytes - (in1_block_width_num_pages - 1) * in1_block_page_size;
     uint32_t in1_shard_width_in_dram = 0;
     if (in1_is_dram_sharded) {
         in1_shard_width_in_dram = in1_tensor.shard_spec()->shape[1] / in1_tile.get_width();
@@ -2610,7 +2610,9 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             in1_tensor.shard_spec()->grid.num_cores());
         num_receiver_cores_per_dram = ring_size / in1_tensor.shard_spec()->grid.num_cores();
         if (device.arch() == tt::ARCH::WORMHOLE_B0) {
+            // Row 3 takes row 9's banks on grids without a row 9 (test_ring_matmul.py).
             worker_y_to_dram_bank_first_col[0] = 1;
+            worker_y_to_dram_bank_first_col[3] = 0;
             worker_y_to_dram_bank_first_col[4] = 2;
             worker_y_to_dram_bank_first_col[5] = 3;
             worker_y_to_dram_bank_first_col[9] = 0;
@@ -2618,6 +2620,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             worker_y_to_dram_bank_second_col[0] = 4;
             worker_y_to_dram_bank_second_col[1] = 6;
             worker_y_to_dram_bank_second_col[2] = 9;
+            worker_y_to_dram_bank_second_col[3] = 5;
             worker_y_to_dram_bank_second_col[4] = 10;
             worker_y_to_dram_bank_second_col[5] = 11;
             worker_y_to_dram_bank_second_col[6] = 8;
@@ -2682,6 +2685,7 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
     uint32_t bank_id = 0;
     std::vector<uint32_t> bank_ids;
     bank_ids.reserve(num_cores);
+    std::set<std::pair<uint32_t, uint32_t>> bank_offsets_read;
     for (uint32_t i = 0; i < num_cores; ++i) {
         bool send_to_hop_core = i == 0 && use_hop_cores;
         const auto& core = worker_cores_vec[i];
@@ -2722,31 +2726,19 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             // Look up bank_id based on core.y and which column group core.x belongs to
             if (core.x <= first_col_max_x) {
                 auto it = worker_y_to_dram_bank_first_col.find(core.y);
-                if (it == worker_y_to_dram_bank_first_col.end()) {
-                    log_info(
-                        tt::LogOp,
-                        "ERROR: Worker core ({}, {}) y={} NOT FOUND in first-col map! Available y values:",
-                        core.x,
-                        core.y,
-                        core.y);
-                    for (const auto& [y, bank] : worker_y_to_dram_bank_first_col) {
-                        log_info(tt::LogOp, "  y={}", y);
-                    }
-                }
+                TT_FATAL(
+                    it != worker_y_to_dram_bank_first_col.end(),
+                    "Ring matmul worker core ({}, {}) has no DRAM bank in the first-column map",
+                    core.x,
+                    core.y);
                 bank_id = it->second;
             } else {
                 auto it = worker_y_to_dram_bank_second_col.find(core.y);
-                if (it == worker_y_to_dram_bank_second_col.end()) {
-                    log_info(
-                        tt::LogOp,
-                        "ERROR: Worker core ({}, {}) y={} NOT FOUND in second-col map! Available y values:",
-                        core.x,
-                        core.y,
-                        core.y);
-                    for (const auto& [y, bank] : worker_y_to_dram_bank_second_col) {
-                        log_info(tt::LogOp, "  y={}", y);
-                    }
-                }
+                TT_FATAL(
+                    it != worker_y_to_dram_bank_second_col.end(),
+                    "Ring matmul worker core ({}, {}) has no DRAM bank in the second-column map",
+                    core.x,
+                    core.y);
                 bank_id = it->second;
             }
 
@@ -2767,6 +2759,14 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
                 dram_read_offset = i % num_receiver_cores_per_dram;
             }
 
+            TT_FATAL(
+                bank_offsets_read.insert({bank_id, dram_read_offset}).second,
+                "Ring matmul worker core ({}, {}) reads DRAM bank {} at offset {}, which another worker core already "
+                "reads",
+                core.x,
+                core.y,
+                bank_id,
+                dram_read_offset);
             bank_ids.push_back(bank_id);
             uint32_t vc = 0;
             for (uint32_t j = 0; j < i; ++j) {
@@ -2796,6 +2796,19 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_gather_in0
             unpadded_in0_shard_widths_in_tiles.end());
 
         tt_metal::SetRuntimeArgs(program, mm_kernel, core, mm_kernel_compute_args);
+    }
+
+    std::map<uint32_t, uint32_t> cores_per_bank;
+    for (uint32_t id : bank_ids) {
+        cores_per_bank[id]++;
+    }
+    for (const auto& [id, count] : cores_per_bank) {
+        TT_FATAL(
+            count <= num_receiver_cores_per_dram,
+            "Ring matmul maps {} worker cores to DRAM bank {}, but each bank serves at most {}",
+            count,
+            id,
+            num_receiver_cores_per_dram);
     }
 
     // Runtime args for hop cores
