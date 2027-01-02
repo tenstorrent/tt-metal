@@ -245,3 +245,55 @@ def test_paged_fused_update_cache_rejects_mixed_dtypes(cache_dtypes, input_dtype
 
     with expect_error(RuntimeError, error):
         ttnn.experimental.paged_fused_update_cache(caches[0], inputs[0], caches[1], inputs[1], update_idxs=[5])
+
+
+def _single_row_update(device, core, value, row_major, head_dim):
+    rows = 8 if row_major else 32
+    update = torch.zeros((1, 1, rows, head_dim))
+    update[0, 0, 0, :] = value
+    update_tt = ttnn.Tensor(update, ttnn.bfloat16).to(ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT)
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(core, 0), ttnn.CoreCoord(core, 0))})
+    shard_spec = ttnn.ShardSpec(grid, [rows, head_dim], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    return update_tt.to(device, memory_config)
+
+
+@pytest.mark.parametrize("variant", ["paged_update_cache", "fused_tiled", "fused_row_major"])
+def test_paged_update_cache_skips_position_past_page_table(variant, device):
+    """A device-tensor position past the user's page-table row is skipped like -1. The kernels used to look its
+    block up past the row and write to whatever block id they found there (#71816)."""
+    torch.manual_seed(0)
+    block_size, blocks_per_seq, num_blocks, head_dim = 64, 4, 8, 128
+    fused = variant != "paged_update_cache"
+    row_major = variant == "fused_row_major"
+    caches = [torch.randn((num_blocks, 1, block_size, head_dim)).bfloat16().float() for _ in range(2 if fused else 1)]
+    caches_tt = [ttnn.Tensor(c, ttnn.bfloat16).to(ttnn.TILE_LAYOUT).to(device) for c in caches]
+    inputs = [_single_row_update(device, core, 3.0 + core, row_major, head_dim) for core in range(len(caches))]
+
+    def update(position, page_table):
+        kwargs = {
+            "update_idxs_tensor": ttnn.Tensor(torch.tensor([position], dtype=torch.int32), ttnn.int32).to(device),
+            "page_table": ttnn.Tensor(page_table, ttnn.int32).to(device),
+        }
+        if fused:
+            ttnn.experimental.paged_fused_update_cache(caches_tt[0], inputs[0], caches_tt[1], inputs[1], **kwargs)
+        else:
+            ttnn.experimental.paged_update_cache(caches_tt[0], inputs[0], **kwargs)
+
+    # The user owns physical blocks 1..4. An update through a wider row first leaves block 0 in the reader's L1 just
+    # past the narrow row, so a lookup past it reliably hits a block this user doesn't own.
+    page_table = torch.arange(1, blocks_per_seq + 1, dtype=torch.int32).reshape(1, blocks_per_seq)
+    wide_page_table = torch.cat([page_table, torch.zeros_like(page_table)], dim=1)
+    last = blocks_per_seq * block_size - 1
+    update(0, wide_page_table)
+    update(last, page_table)
+    for i, cache in enumerate(caches):
+        cache[1, 0, 0, :] = 3.0 + i
+        cache[blocks_per_seq, 0, block_size - 1, :] = 3.0 + i
+    for cache, cache_tt in zip(caches, caches_tt):
+        assert torch.equal(ttnn.to_torch(cache_tt).float(), cache), f"wrong cache after positions 0 and {last}"
+
+    for position in (last + 1, last + block_size + 5, 1 << 20):
+        update(position, page_table)
+        for cache, cache_tt in zip(caches, caches_tt):
+            assert torch.equal(ttnn.to_torch(cache_tt).float(), cache), f"position {position} changed the cache"

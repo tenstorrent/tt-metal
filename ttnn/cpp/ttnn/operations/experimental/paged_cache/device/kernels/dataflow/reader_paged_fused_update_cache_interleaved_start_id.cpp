@@ -136,9 +136,13 @@ void kernel_main() {
                 }
 
                 const uint32_t virtual_block_id = update_idx / block_size;
-                const uint32_t physical_block_id = (page_table_is_dram)
-                                                       ? page_table_ptr_u32[virtual_block_id]
-                                                       : static_cast<uint32_t>(page_table_ptr_u16[virtual_block_id]);
+                // A position past this user's page-table row is skipped like -1: its lookup would read past the row and
+                // the block id found there would send the cache write to another sequence's block.
+                skip_update = virtual_block_id >= max_blocks_per_seq;
+                const uint32_t physical_block_id =
+                    skip_update ? 0
+                                : (page_table_is_dram ? page_table_ptr_u32[virtual_block_id]
+                                                      : static_cast<uint32_t>(page_table_ptr_u16[virtual_block_id]));
 
                 const uint32_t block_start_id = physical_block_id * num_heads * block_size_t * Wt;
                 const uint32_t block_row_tile = (update_idx % block_size) / TILE_HEIGHT;
