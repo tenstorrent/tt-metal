@@ -45,6 +45,8 @@
 #include <tt-umd/types/arch.hpp>
 
 #include "device_fixture.hpp"
+#include "llk_device_fixture.hpp"
+#include "single_node_dfb_program.hpp"
 #include "test_golden_impls.hpp"
 
 namespace tt::tt_metal {
@@ -62,11 +64,13 @@ enum class BinOp : uint8_t {
     MUL = 2,
 };
 
-// Which part of the data tile the column broadcast writes.
+// Which part of the data tile the column broadcast writes, numbered as the kernel's FORM_VAL. A SfpuBcastConfig
+// takes FULL, ROWS_0_15 or BAND.
 enum class Form : uint8_t {
     FULL = 0,       // the whole tile (sfpu_*_bcast_{col,row})
     ROWS_0_15 = 1,  // rows 0..15 (sfpu_*_bcast_col with VectorMode::R)
     BAND = 2,       // rows 4 * data_band .. +3 from column 0 rows 4 * bcast_band .. +3 (sfpu_*_bcast_col_band)
+    SCALAR = 3,     // the parked scalar (sfpu_bcast_scalar_load / sfpu_mul_bcast_scalar)
 };
 
 struct SfpuBcastConfig {
@@ -97,6 +101,58 @@ const std::map<Form, std::string> form_name = {
     {Form::ROWS_0_15, "R"},
     {Form::BAND, "BAND"},
 };
+
+// The compute kernel's parameters. The defaults are the kernel's defaults.
+struct KernelParams {
+    Form form = Form::FULL;
+    BcastDim bcast_dim = BcastDim::COL;
+    BinOp binop = BinOp::ADD;
+    uint32_t data_band = 0;
+    uint32_t bcast_band = 0;
+    uint32_t scalar_iter = 8;
+    uint32_t scalar_mode = 0;
+    uint32_t dst_data = 0;
+    uint32_t dst_scalar = 1;
+    uint32_t dst_coldata = 2;
+    uint32_t scalar_variant = 0;
+    uint32_t num_out_tiles = 1;
+};
+
+// The defines of sfpu_binary_bcast.cpp (Wormhole B0 / Blackhole).
+std::map<std::string, std::string> kernel_defines(const KernelParams& kp) {
+    return {
+        {"FORM_VAL", std::to_string(static_cast<int>(kp.form))},
+        {"BCAST_DIM_VAL", std::to_string(static_cast<int>(kp.bcast_dim))},
+        {"BINOP_VAL", std::to_string(static_cast<int>(kp.binop))},
+        {"DATA_BAND_VAL", std::to_string(kp.data_band)},
+        {"BCAST_BAND_VAL", std::to_string(kp.bcast_band)},
+        {"SCALAR_ITER_VAL", std::to_string(kp.scalar_iter)},
+        {"SCALAR_MODE_VAL", std::to_string(kp.scalar_mode)},
+        {"DST_DATA_VAL", std::to_string(kp.dst_data)},
+        {"DST_SCALAR_VAL", std::to_string(kp.dst_scalar)},
+        {"DST_COLDATA_VAL", std::to_string(kp.dst_coldata)},
+        {"SCALAR_VARIANT_VAL", std::to_string(kp.scalar_variant)},
+        {"NUM_OUT_TILES_VAL", std::to_string(kp.num_out_tiles)},
+    };
+}
+
+// The named compile-time args of sfpu_binary_bcast_2_0.cpp (Quasar).
+KernelSpec::CompileTimeArgs kernel_compile_time_args(const KernelParams& kp) {
+    return {
+        {"form", static_cast<uint32_t>(kp.form)},
+        {"bcast_dim", static_cast<uint32_t>(kp.bcast_dim)},
+        {"binop", static_cast<uint32_t>(kp.binop)},
+        {"data_band", kp.data_band},
+        {"bcast_band", kp.bcast_band},
+        {"scalar_iter", kp.scalar_iter},
+        {"scalar_mode", kp.scalar_mode},
+        {"dst_data", kp.dst_data},
+        {"dst_scalar", kp.dst_scalar},
+        {"dst_coldata", kp.dst_coldata},
+        {"scalar_variant", kp.scalar_variant},
+        {"num_out_tiles", kp.num_out_tiles},
+    };
+}
 
 constexpr uint32_t kTileHW = 32 * 32;
 constexpr uint32_t kNumInTiles = 1;  // one tile per input
@@ -157,6 +213,7 @@ bool form_writes_row(const SfpuBcastConfig& cfg, uint32_t r) {
         case Form::FULL: return true;
         case Form::ROWS_0_15: return r < 16;
         case Form::BAND: return r / 4 == cfg.data_band;
+        case Form::SCALAR: break;
     }
     return true;
 }
@@ -178,6 +235,7 @@ bool form_reads_bcast(const SfpuBcastConfig& cfg, uint32_t r, uint32_t c) {
         case Form::FULL: return true;
         case Form::ROWS_0_15: return r < 16;
         case Form::BAND: return r / 4 == cfg.bcast_band;
+        case Form::SCALAR: break;
     }
     return true;
 }
@@ -249,16 +307,57 @@ std::vector<float> widen_to_floats(const std::vector<uint32_t>& tiled, bool is_f
     return out;
 }
 
+// Quasar: the same program over dataflow buffers (sfpu_binary_bcast_2_0.cpp).
+std::vector<float> run_bcast_program_quasar(
+    distributed::MeshDevice& mesh_device,
+    tt::DataFormat df,
+    const KernelParams& kp,
+    std::vector<uint32_t> src_a_tiled,
+    std::vector<uint32_t> src_b_tiled,
+    bool dst_full_sync) {
+    namespace sn = unit_tests::llk::single_node_dfb;
+    const bool is_fp32 = (df == tt::DataFormat::Float32);
+    ComputeHardwareConfig::ComputeUnpackModes unpack_modes{};
+    if (is_fp32) {
+        unpack_modes = {
+            {sn::input_dfb_name(0), UnpackMode::UnpackToDest}, {sn::input_dfb_name(1), UnpackMode::UnpackToDest}};
+    }
+    const std::vector<uint32_t> device_tiled = sn::run(
+        mesh_device,
+        {.name = "sfpu_binary_bcast",
+         .inputs =
+             {{.data = std::move(src_a_tiled),
+               .format = df,
+               .num_tiles = kNumInTiles,
+               .accessor = "in_a",
+               .num_entries = 1},
+              {.data = std::move(src_b_tiled),
+               .format = df,
+               .num_tiles = kNumInTiles,
+               .accessor = "in_b",
+               .num_entries = 1}},
+         .output = {.format = df, .num_tiles = kp.num_out_tiles, .accessor = "out", .num_entries = kp.num_out_tiles},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/sfpu_binary_bcast_2_0.cpp",
+         .compile_time_args = kernel_compile_time_args(kp),
+         .hw_config = ComputeHardwareConfig{
+             .enable_32_bit_dest = true, .double_buffer_dest = !dst_full_sync, .unpack_modes = unpack_modes}});
+    return widen_to_floats(device_tiled, is_fp32);
+}
+
 // One program on core (0, 0): c_0 = tile A, c_1 = tile B (one tile each, format `df`), the compute kernel built
-// with `defines`, c_16 = `num_out_tiles` output tiles read back and widened. fp32 unpacks straight to DEST.
+// from `kp`, c_16 = `kp.num_out_tiles` output tiles read back and widened. fp32 unpacks straight to DEST.
 std::vector<float> run_bcast_program(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     tt::DataFormat df,
-    const std::map<std::string, std::string>& defines,
-    uint32_t num_out_tiles,
+    const KernelParams& kp,
     std::vector<uint32_t> src_a_tiled,  // by value: WriteShard takes a mutable vector
     std::vector<uint32_t> src_b_tiled,
     bool dst_full_sync) {
+    if (mesh_device->arch() == tt::ARCH::QUASAR) {
+        return run_bcast_program_quasar(
+            *mesh_device, df, kp, std::move(src_a_tiled), std::move(src_b_tiled), dst_full_sync);
+    }
+    const uint32_t num_out_tiles = kp.num_out_tiles;
     auto& cq = mesh_device->mesh_command_queue(0);
     auto zero_coord = distributed::MeshCoordinate(0, 0);
     auto device_range = distributed::MeshCoordinateRange(zero_coord, zero_coord);
@@ -332,7 +431,7 @@ std::vector<float> run_bcast_program(
             .unpack_to_dest_mode = unpack_to_dest_mode,
             .math_approx_mode = false,
             .compile_args = {},
-            .defines = defines});
+            .defines = kernel_defines(kp)});
 
     distributed::WriteShard(cq, src_data_buffer, src_a_tiled, zero_coord);
     distributed::WriteShard(cq, src_bcast_buffer, src_b_tiled, zero_coord);
@@ -408,12 +507,12 @@ bool run_sfpu_binary_bcast(const std::shared_ptr<distributed::MeshDevice>& mesh_
     const tt::DataFormat df = cfg.df;
     const bool is_fp32 = (df == tt::DataFormat::Float32);
 
-    std::map<std::string, std::string> compute_defines = {
-        {"FORM_VAL", std::to_string(static_cast<int>(cfg.form))},
-        {"BCAST_DIM_VAL", std::to_string(static_cast<int>(cfg.bcast_dim))},
-        {"BINOP_VAL", std::to_string(static_cast<int>(cfg.binop))},
-        {"DATA_BAND_VAL", std::to_string(cfg.data_band)},
-        {"BCAST_BAND_VAL", std::to_string(cfg.bcast_band)},
+    const KernelParams kp{
+        .form = cfg.form,
+        .bcast_dim = cfg.bcast_dim,
+        .binop = cfg.binop,
+        .data_band = cfg.data_band,
+        .bcast_band = cfg.bcast_band,
     };
 
     // Stimulus (row-major FP32). For bfloat16 we quantize inputs up-front so the host-side
@@ -440,7 +539,7 @@ bool run_sfpu_binary_bcast(const std::shared_ptr<distributed::MeshDevice>& mesh_
     auto src_b_tiled = ::unit_tests::compute::gold_standard_tilize(to_tile_input(src_b_rm), gc);
     auto golden_tiled = ::unit_tests::compute::gold_standard_tilize(to_tile_input(golden_rm), gc);
 
-    const auto device_f = run_bcast_program(mesh_device, df, compute_defines, 1, src_a_tiled, src_b_tiled, false);
+    const auto device_f = run_bcast_program(mesh_device, df, kp, src_a_tiled, src_b_tiled, false);
     const auto golden_f = widen_to_floats(golden_tiled, is_fp32);
     return compare_tiles(golden_f, device_f, is_fp32, "bcast");
 }
@@ -514,15 +613,15 @@ bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_
     const tt::DataFormat df = tt::DataFormat::Float32;
     const uint32_t num_out_tiles = (sc.variant == 1 || sc.variant == 2) ? 2 : 1;
 
-    std::map<std::string, std::string> compute_defines = {
-        {"FORM_VAL", "3"},
-        {"SCALAR_VARIANT_VAL", std::to_string(sc.variant)},
-        {"SCALAR_ITER_VAL", std::to_string(sc.iterations)},
-        {"SCALAR_MODE_VAL", std::to_string(sc.mode)},
-        {"DST_DATA_VAL", std::to_string(sc.dst_data)},
-        {"DST_SCALAR_VAL", std::to_string(sc.dst_scalar)},
-        {"DST_COLDATA_VAL", std::to_string(sc.dst_coldata)},
-        {"NUM_OUT_TILES_VAL", std::to_string(num_out_tiles)},
+    const KernelParams kp{
+        .form = Form::SCALAR,
+        .scalar_iter = static_cast<uint32_t>(sc.iterations),
+        .scalar_mode = sc.mode,
+        .dst_data = sc.dst_data,
+        .dst_scalar = sc.dst_scalar,
+        .dst_coldata = sc.dst_coldata,
+        .scalar_variant = sc.variant,
+        .num_out_tiles = num_out_tiles,
     };
 
     // Fixed seeds: a failure must reproduce.
@@ -542,8 +641,7 @@ bool run_sfpu_bcast_scalar(const std::shared_ptr<distributed::MeshDevice>& mesh_
     auto a_tiled_f =
         widen_to_floats(::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(src_a_rm), gc), true);
 
-    const auto device_f =
-        run_bcast_program(mesh_device, df, compute_defines, num_out_tiles, src_a_tiled, src_b_tiled, sc.full_sync);
+    const auto device_f = run_bcast_program(mesh_device, df, kp, src_a_tiled, src_b_tiled, sc.full_sync);
     if (device_f.size() != num_out_tiles * kTileHW) {
         log_error(tt::LogTest, "{}: device returned {} elements", sc.name, device_f.size());
         return false;
@@ -658,15 +756,16 @@ using unit_tests::compute::sfpu_binary_bcast::bcast_config_name;
 using unit_tests::compute::sfpu_binary_bcast::ScalarCase;
 using unit_tests::compute::sfpu_binary_bcast::SfpuBcastConfig;
 
-class SfpuBinaryBcastFixture : public MeshDeviceFixture, public ::testing::WithParamInterface<SfpuBcastConfig> {};
+class SfpuBinaryBcastFixture : public LLKMeshDeviceFixtureSlowDispatchOnly,
+                               public ::testing::WithParamInterface<SfpuBcastConfig> {};
 
 TEST_P(SfpuBinaryBcastFixture, TensixSfpuBinaryBcast) {
-    // These SFPU bcast LLKs are only defined on Wormhole B0 / Blackhole.
-    if (this->arch_ != tt::ARCH::WORMHOLE_B0 && this->arch_ != tt::ARCH::BLACKHOLE) {
-        GTEST_SKIP() << "SFPU binary-bcast kernels are only supported on Wormhole B0 and Blackhole";
+    const SfpuBcastConfig cfg = GetParam();
+    // Quasar has the whole-tile forms only. The rows 0..15 and band forms do not build there yet.
+    if (this->arch_ == tt::ARCH::QUASAR && cfg.form != unit_tests::compute::sfpu_binary_bcast::Form::FULL) {
+        GTEST_SKIP() << "The rows 0..15 and band column-broadcast forms are not supported on Quasar";
     }
 
-    const SfpuBcastConfig cfg = GetParam();
     log_info(tt::LogTest, "Testing SFPU binary bcast: {}", bcast_config_name(cfg));
 
     for (auto& device : this->devices_) {
