@@ -120,8 +120,9 @@ TopKDeviceOperation::program_factory_t TopKDeviceOperation::select_program_facto
     const uint32_t reduced_width = input_shape[args.dim];
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
-    bool multicore_supported = topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k);
-    multicore_supported &= multicore_factory_supported_on_arch(input_tensor.device()->arch());
+    const tt::ARCH arch = input_tensor.device()->arch();
+    bool multicore_supported = topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k, arch);
+    multicore_supported &= multicore_factory_supported_on_arch(arch);
 
     // The multi-core path takes the first (and only supported) core range below; a
     // malformed grid (zero or multiple ranges) falls back to single-core here and is
@@ -361,7 +362,7 @@ void TopKDeviceOperation::validate_on_program_cache_miss(
     const uint32_t tile_height = input_tensor.tensor_spec().tile().get_height();
     const uint32_t num_tile_rows = input_shape.volume() / reduced_width / tile_height;
     if (multicore_factory_supported_on_arch(input_tensor.device()->arch()) &&
-        topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k)) {
+        topk_multicore_structurally_eligible(reduced_width, num_tile_rows, args.k, input_tensor.device()->arch())) {
         auto* device = input_tensor.device();
 
         // Set up data formats for memory cost calculations
