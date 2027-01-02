@@ -20,8 +20,8 @@ What this covers that the existing suites do not:
   rewrite is exactly the kind of change that would disturb them.
 * **Int32 boundaries.** `test_unary_zero_comp_ttnn` covers the six
   `calculate_comp_int` modes end to end, but draws `randint(-5, 5)`, so it never
-  sees INT_MIN, INT_MAX or 0x80000000 -- the sign-magnitude trap the
-  `relu_clamp_int` comment calls out. Those are pinned here.
+  sees INT_MIN, INT_MAX or 0x80000000, which is -0 in sign-magnitude. Those are
+  pinned here.
 
 Output format is bf16 in / fp32 out throughout: that shows the kernel's own
 result before the pack quantises it, so a one-bit difference cannot hide. A
