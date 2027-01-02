@@ -45,8 +45,9 @@ _TOOL_CALL = re.compile(
     r"<tool_call>\s*<function=([A-Za-z_][A-Za-z0-9_.-]{0,127})>\s*(.*?)\s*</function>\s*</tool_call>",
     re.DOTALL,
 )
+# The template puts one newline on each side of a value; any other whitespace belongs to the value.
 _PARAMETER = re.compile(
-    r"<parameter=([A-Za-z_][A-Za-z0-9_.-]{0,127})>\s*(.*?)\s*</parameter>",
+    r"<parameter=([A-Za-z_][A-Za-z0-9_.-]{0,127})>\n?(.*?)\n?</parameter>",
     re.DOTALL,
 )
 _TERMINATORS = ("<|im_end|>", "<|endoftext|>")
@@ -310,13 +311,11 @@ def _parse_argument(value: str, declared: Any = None) -> Any:
     stripped = value.strip()
     types = {declared} if isinstance(declared, str) else set(declared) if isinstance(declared, list) else set()
     if "string" in types and not (stripped == "null" and "null" in types):
-        return stripped
-    if not stripped:
-        return ""
+        return value
     try:
         return json.loads(stripped, parse_constant=_reject_constant)
     except ValueError:
-        return stripped
+        return value
 
 
 def _parameter_types(tools: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
