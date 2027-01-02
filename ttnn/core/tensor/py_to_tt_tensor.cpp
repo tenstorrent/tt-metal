@@ -9,6 +9,7 @@
 #include "ttnn/operations/core/core.hpp"
 
 #include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/experimental/tensor_apis_with_pad_values.hpp>
 #include <tt-metalium/experimental/per_core_allocation/memory_config.hpp>
 #include <tt_stl/unreachable.hpp>
 
@@ -296,7 +297,7 @@ Tensor create_tt_tensor_from_host_data(
                 *mesh_mapper,
                 device != nullptr ? std::make_optional(std::ref(*device)) : std::nullopt,
                 cq_id,
-                static_cast<T>(pad_value));
+                saturating_cast<T>(pad_value));
         }
 
         auto src_tensor_layout =
@@ -332,7 +333,7 @@ Tensor create_tt_tensor_from_host_data(
             tt::tt_metal::TensorSpec(tensor_shape, dst_tensor_layout),
             nullptr,
             std::nullopt,
-            static_cast<T>(pad_value));
+            saturating_cast<T>(pad_value));
     };
 
     switch (src_dtype) {
