@@ -62,7 +62,8 @@ It decides once per matmul, in `bound_matmul`, on the inputs, bias and attribute
   path's HiFi2 rather than the LoFi an explicit program config would get.
 
 `linear` is treated the same as `matmul`. On a mesh, the config is chosen from the per-device shapes, the device's
-`compute_with_storage_grid_size` and its free L1, the same view the default selection uses.
+`compute_with_storage_grid_size` and its free L1. (The default selection sizes its blocking against a fixed L1 budget
+instead and shrinks to the free L1 only when that blocking does not fit: `get_program_config`, #48275.)
 
 ## How it chooses
 
@@ -85,7 +86,8 @@ It decides once per matmul, in `bound_matmul`, on the inputs, bias and attribute
    with a bfp8_b
    or bfp4_b output and neither packer L1 nor fp32 accumulation, partial sums are re-quantized to the output format at
    every K block, so only candidates with no more K blocks than the default's config are kept. The default's K
-   blocking depends on live L1, so a cached pick is checked against it again when that changes.
+   blocking depends on live L1 when its fixed-budget blocking does not fit the free L1 and is shrunk, so a cached pick
+   is checked against it again when live L1 changes.
 4. **Pick.** The default selection's own config is scored with the candidates when it is one of the modeled layouts
    (2D without transpose_mcast, 1D without gather_in0, Reuse). If the model predicts it fastest, or predicts no
    candidate at least 2% faster than it, the default runs; picks predicted within 2% of the default are within the
@@ -96,8 +98,9 @@ It decides once per matmul, in `bound_matmul`, on the inputs, bias and attribute
 5. **Cache.** Picks are cached process-wide for the loaded model, keyed on the call's full signature. On every hit the cached pick is re-checked against the current L1 budget (and the precision bound), and
    a pick that found no candidate for lack of L1 is made again once more L1 is free.
 
-The pick can depend on live L1, like the default selection's. With trace capture, warm up each matmul shape once, in
-the same allocation state as the capture, before capturing: the first call of a shape also does the selection's host
+The pick can depend on live L1: the model's L1 budget is the free L1, not the fixed budget the default selection sizes
+its blocking against (#48275 changed the default selection only). With trace capture, warm up each matmul shape once,
+in the same allocation state as the capture, before capturing: the first call of a shape also does the selection's host
 work (model load, candidate enumeration, validation). Have the blob in place before warming up too: a model that loads
 mid-run (its file appeared at `matmul_model_path`) changes the picks from then on.
 
