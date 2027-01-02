@@ -60,7 +60,7 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     // every page_table lookup so a bounded sliding-window cache can be indexed by
     // absolute positions.
     const uint32_t cache_position_modulo = operation_attributes.cache_position_modulo.value_or(0);
-    const uint32_t capacity_t = cache_position_modulo / TILE_HEIGHT;
+    uint32_t capacity_t = cache_position_modulo / TILE_HEIGHT;
     const bool share_cache = operation_attributes.share_cache.value_or(false);
     // Speculative multi-position mode: Tg candidates per batch row (PNHt == Tg), each
     // row-tile carrying its own causal bound from cur_pos[cur_batch*Tg + j]. 0 = off. See
@@ -140,6 +140,10 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
         // kv_seq_len = max_num_blocks_per_seq * effective block_size.
         S = page_table_tensor.value().padded_shape()[-1] * block_size;
         has_block_padding = original_block_size < TILE_HEIGHT;
+        if (has_block_padding) {
+            // A sub-tile block takes a tile row of its own, so the ring spans one tile row per block.
+            capacity_t = cache_position_modulo / original_block_size;
+        }
     }
     TT_FATAL(B > 0, "SDPA decode batch size must be > 0");
 

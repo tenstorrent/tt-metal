@@ -280,6 +280,13 @@ void SdpaDecodeDeviceOperation::validate_on_program_cache_miss(
             "cache_position_modulo ({}) must be a multiple of effective block_size ({})",
             modulo,
             effective_block_size);
+        // Sub-tile blocks are padded to a tile each, so the wrap must also fall on one of their boundaries.
+        const uint32_t cache_block_size = tensor_args.k.logical_shape()[2];
+        TT_FATAL(
+            paged_geo.active() || cache_block_size >= tt::constants::TILE_HEIGHT || modulo % cache_block_size == 0,
+            "cache_position_modulo ({}) must be a multiple of the cache block size ({})",
+            modulo,
+            cache_block_size);
         if (operation_attributes.sliding_window_size.has_value() &&
             operation_attributes.sliding_window_size.value() > 0) {
             TT_FATAL(

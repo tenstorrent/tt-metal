@@ -58,7 +58,7 @@ void kernel_main() {
     constexpr uint32_t Bmask = get_compile_time_arg_val(33);
     // 0 = unbounded cache (legacy); nonzero = wrap virtual tile index mod this value
     // before page_table lookup. Value is in TILE rows (= cache_position_modulo /
-    // TILE_HEIGHT). Validated to be a multiple of block_size_t at op level.
+    // TILE_HEIGHT, or one per block for sub-tile blocks). Validated to be a multiple of block_size_t at op level.
     constexpr uint32_t capacity_t = get_compile_time_arg_val(34);
     // Speculative multi-position mode: Tg candidates share one batch row (PNHt == Tg) and the
     // scan range is driven by the LAST (largest) entry of this batch row's GROUP of Tg bounds,
@@ -176,12 +176,13 @@ void kernel_main() {
         }
     }
 
-    // When block_size < TILE_HEIGHT, each tile has zero-padded rows. Convert cur_pos from
+    // When block_size < TILE_HEIGHT, each tile has zero-padded rows. Convert cur_pos and the sliding window from
     // the original sequence space to the padded tile space so get_runtime_args computes the
     // correct number of tiles to process. Only needed for causal mode where cur_pos comes
     // from user input; non-causal uses cur_pos_base which is already in the padded space.
+    uint32_t window_size = sliding_window_size;
     if constexpr (has_block_padding && is_causal) {
-        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
+        to_block_padded_space(cur_pos, window_size, original_block_size);
     }
 
     auto Sk_chunk_t_dynamic = get_dynamic_Sk_chunk_t<Sk_chunk_t, max_dynamic_chunk_size>(cur_pos);
@@ -194,7 +195,7 @@ void kernel_main() {
             core_num_in_reduce,
             num_cores_per_head,
             k_chunk_size_dynamic,
-            sliding_window_size > 0 ? std::optional<uint32_t>(sliding_window_size) : std::nullopt);
+            window_size > 0 ? std::optional<uint32_t>(window_size) : std::nullopt);
 
     if (k_chunk_start == k_chunk_end) {
         return;  // early exit because no computes needs to be done
