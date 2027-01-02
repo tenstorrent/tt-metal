@@ -10,6 +10,7 @@
 
 #include "ckernel_common_ops.h"
 #include "ckernel_fence.h"
+#include "ckernel_gpr_map.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
 #include "internal/risc_attribs.h"
@@ -611,12 +612,19 @@ inline void record_kernel_runtime(std::uint64_t kernel_runtime)
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // The seed store and the SFPNOPs are different memory regions. TRISC_CFG (STALLWAIT C13)
-    // holds those NOPs until the store is processed. Settle length: tt-metal#71513.
+    // A lane takes its seed only while the Vector Unit clock runs, and lane 31 takes it almost at once.
+    // A RISC store held the SFPNOPs back until it landed, so the top lanes could miss it. WRCFG writes the
+    // seed in order between SFPNOPs, so the clock is already running (tt-metal#71513). Uses MATH's TMP0 GPR.
+    constexpr std::uint32_t PRNG_SEED_PRE_SFPNOPS    = 8;
     constexpr std::uint32_t PRNG_SEED_SETTLE_SFPNOPS = 600;
-    volatile std::uint32_t tt_reg_ptr *cfg           = get_cfg_pointer();
-    cfg[PRNG_SEED_Seed_Val_ADDR32]                   = seed;
-    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::TRISC_CFG);
+    TT_SETDMAREG(0 /*Payload_SigSelSize*/, seed & 0xFFFF, 0 /*SetSignalsMode*/, 2 * p_gpr_math::TMP0);
+    TT_SETDMAREG(0 /*Payload_SigSelSize*/, seed >> 16, 0 /*SetSignalsMode*/, 2 * p_gpr_math::TMP0 + 1);
+#pragma GCC unroll 8
+    for (std::uint32_t i = 0; i < PRNG_SEED_PRE_SFPNOPS; i++)
+    {
+        TTI_SFPNOP;
+    }
+    TTI_WRCFG(p_gpr_math::TMP0, p_cfg::WRCFG_32b, PRNG_SEED_Seed_Val_ADDR32);
     for (std::uint32_t i = 0; i < PRNG_SEED_SETTLE_SFPNOPS; i++)
     {
         TTI_SFPNOP;
