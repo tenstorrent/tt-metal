@@ -43,7 +43,8 @@ def run_erisc_write_worker_latency(
 
     ARCH_NAME = os.getenv("ARCH_NAME")
 
-    cmd = f"TT_METAL_DEVICE_PROFILER=1 \
+    # The benchmark kernels run on active ethernet cores, which only slow dispatch can launch.
+    cmd = f"TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_DEVICE_PROFILER=1 \
             {os.environ['TT_METAL_HOME']}/build/test/tt_metal/perf_microbenchmark/ethernet/test_all_ethernet_links \
                 {benchmark_type} \
                 {num_packets} \
