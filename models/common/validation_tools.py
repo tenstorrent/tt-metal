@@ -221,9 +221,6 @@ class ValidationRegistry:
 
     def get_summary(self) -> Dict[str, Any]:
         """Get summary statistics of all validations"""
-        if not self.results:
-            return {"total": 0, "passed": 0, "failed": 0}
-
         passed = sum(1 for r in self.results if r.passed)
         failed = len(self.results) - passed
 
