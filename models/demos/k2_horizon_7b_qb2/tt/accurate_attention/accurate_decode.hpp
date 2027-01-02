@@ -214,7 +214,7 @@ void k2d_correction_block(
         k2d_copy(cb_prev_sum, i, 3);
         k2d_copy(cb_worker_sum, i, worker_sum_dst);
         exp_tile_init<EXP_APPROX_MODE>();
-        MATH((fused_max_sub_exp_add_tile<vector_mode>(0, scale_bf16)));
+        MATH((fused_max_sub_exp_add_tile<vector_mode, DST_ACCUM_MODE, scale_fp32>(0, scale_bf16)));
         tile_regs_commit();
         tile_regs_wait();
         pack_reconfig_data_format(cb_exp_max_diff);

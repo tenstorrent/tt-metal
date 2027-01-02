@@ -19,7 +19,7 @@ void kernel_main() {
     constexpr std::uint32_t chunk_tiles = get_compile_time_arg_val(6);
     constexpr std::uint32_t qk_tiles = 2;
     constexpr std::uint32_t v_tiles = 2;
-    constexpr std::uint32_t scale = 0x3f000000;  // 0.5f
+    constexpr std::uint32_t scale = get_compile_time_arg_val(7);
     constexpr auto cb_q = tt::CBIndex::c_0;
     constexpr auto cb_k = tt::CBIndex::c_1;
     constexpr auto cb_v = tt::CBIndex::c_2;
