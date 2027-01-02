@@ -2414,14 +2414,29 @@ _OUT_OF_PLACE_OPS = [
     MathOperation.ReluMin,
 ]
 
+_OUT_OF_PLACE_INT_OPS = [MathOperation.ReluMax, MathOperation.ReluMin]
+
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
 
 
 @skip_for_quasar
 @parametrize(
-    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32], same=True),
-    mathop=_OUT_OF_PLACE_OPS,
+    formats=input_output_formats(
+        [
+            DataFormat.Float16_b,
+            DataFormat.Float32,
+            DataFormat.Int32,
+            DataFormat.UInt32,
+            DataFormat.UInt16,
+        ],
+        same=True,
+    ),
+    mathop=lambda formats: (
+        _OUT_OF_PLACE_INT_OPS
+        if formats.input_format.is_integer()
+        else _OUT_OF_PLACE_OPS
+    ),
     # The tiles after and before the output. Before it, the row offset is negative and has to wrap around Dest.
     input_offset=[1, -1],
     vector_mode=[VectorMode.RC, VectorMode.R, VectorMode.C, VectorMode.None_],
@@ -2447,8 +2462,12 @@ def test_eltwise_unary_sfpu_out_of_place(
         iterations=iterations,
         vector_mode=vector_mode,
         input_offset=input_offset,
+        twos_complement=formats.input_format.is_integer(),
         return_golden=True,
     )
+    if formats.output_format.is_integer():
+        assert torch.equal(golden, result)
+        return
     # The runner gates on the op's wider tolerance. Here every lane, written or not, is held to
     # 1 ULP: the Float16_b Dest store truncates where the golden rounds to nearest.
     assert passed_test(golden, result, formats.output_format, max_ulp=1)
