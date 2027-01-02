@@ -314,11 +314,11 @@ constexpr inline DataFormat get_dataformat(const std::int32_t operand) {
  *
  * CB total size must be an even multiple of this call.
  *
- * Return value: None
+ * Return value: L1 address of the reserved block, in bytes (uint32_t)
  *
  * | Argument  | Description                           | Type     | Valid Range | Required |
  * |-----------|---------------------------------------|----------|-------------|----------|
- * | operand   | The index of the circular buffer (CB) | uint32_t | 0 to 31     | True     |
+ * | operand   | The index of the circular buffer (CB) | uint32_t | 0 to 31 on Wormhole, 0 to 63 on Blackhole | True     |
  */
 // clang-format on
 FORCE_INLINE
