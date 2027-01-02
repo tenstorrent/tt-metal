@@ -583,6 +583,16 @@ def test_sampling_rows_admission_and_staging():
     assert a._first_token(1, 42, logits, 7, sp3) == 42, "no sampler: the argmax"
 
 
+def test_prefill_first_token_with_zero_top_p():
+    adapter, model = _adapter(warm=False)
+    model.sampler = _FakeSampler(2, 4)
+    logits = torch.linspace(-1.0, 0.0, VOCAB)
+    first = int(logits.argmax())
+    sampling_params = SimpleNamespace(temperature=[0.7], top_k=[20], top_p=[0.0], seed=[123])
+
+    assert adapter._first_token(0, first, logits, 7, sampling_params) == first
+
+
 # ------------------------------------------------------------------------------------- fake model
 def _next_token(tok: int, pos: int) -> int:
     return (tok * 7 + pos) % VOCAB
