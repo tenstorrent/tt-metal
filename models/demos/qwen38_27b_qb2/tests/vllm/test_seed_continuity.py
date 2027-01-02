@@ -83,6 +83,19 @@ class SamplingModeTests(unittest.TestCase):
                 self.assertFalse(Adapter.supports_device_sampling(None, is_decode=decode))
             self.assertFalse(adapter._sampling(None))
 
+    def test_plugin_sampling_capabilities_follow_host_compatibility(self):
+        for mode, device_sampling in (("all", False), ("1", True), (None, True)):
+            with self.subTest(mode=mode), patch.dict(os.environ):
+                if mode is None:
+                    os.environ.pop("QWEN_VLLM_HOST_COMPATIBILITY", None)
+                else:
+                    os.environ["QWEN_VLLM_HOST_COMPATIBILITY"] = mode
+                adapter = Adapter(FakeGenerator(), 2, 262144)
+                self.assertIs(adapter.model_capabilities["supports_sample_on_device"], device_sampling)
+                self.assertIs(adapter.model_capabilities["supports_device_grammar"], device_sampling)
+        self.assertTrue(Adapter.model_capabilities["supports_sample_on_device"])
+        self.assertTrue(Adapter.model_capabilities["supports_device_grammar"])
+
     def test_native_and_fallback_modes_keep_supported_requests_on_device(self):
         policy = SimpleNamespace(
             temperature=torch.tensor([0.0, 0.7]),

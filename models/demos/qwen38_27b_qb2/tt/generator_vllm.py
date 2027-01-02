@@ -68,7 +68,15 @@ class Qwen38ForCausalLM:
     def __init__(self, generator, batch_size, context, *, vllm_config=None):
         self.generator: Qwen38Generator = generator
         self.batch_size, self.context = batch_size, context
-        self.host_compatibility = os.environ.get("QWEN_VLLM_HOST_COMPATIBILITY") in ("1", "all")
+        compatibility = os.environ.get("QWEN_VLLM_HOST_COMPATIBILITY")
+        self.host_compatibility = compatibility in ("1", "all")
+        if compatibility == "all":
+            # The plugin uses the loaded model's capabilities to route each request.
+            self.model_capabilities = {
+                **self.model_capabilities,
+                "supports_sample_on_device": False,
+                "supports_device_grammar": False,
+            }
         self.cache = None
         self._sampling_key = None
         self._decode_bound = False
