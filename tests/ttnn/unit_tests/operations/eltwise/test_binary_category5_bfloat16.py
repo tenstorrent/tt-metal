@@ -605,9 +605,8 @@ def test_floor_div(device):
 
 @pytest.mark.parametrize("scalar", _DIV_SCALAR_VALUES)
 def test_floor_div_scalar(device, scalar):
-    """Tensor-scalar ttnn.floor_div. This overload computes
-    floor(a * (1 / scalar)) via a separate multiply-then-floor, so it's not
-    bit-exact either.
+    """Tensor-scalar ttnn.floor_div. Like the tensor form, it floors the
+    float32 quotient, so it's checked exact.
     """
     include_spl_values = scalar == 0.0
     input_a = generate_bfloat16_binary_grid(include_spl_values=include_spl_values).reshape(64, 32)
@@ -640,14 +639,24 @@ def test_floor_div_scalar(device, scalar):
         )
         return
 
-    raw_quotient = flush_subnormal_values_to_zero((input_a.float() / scalar).clone())
-    golden = torch.floor(raw_quotient.to(torch.bfloat16).float())
-    assert_with_ulp(
-        expected_result=golden.to(torch.bfloat16),
-        actual_result=result.to(torch.bfloat16),
-        ulp_threshold=4,
-        allow_nonfinite=True,
-    )
+    # The scalar is packed in the input's dtype, so the device divides by bfloat16(scalar).
+    golden = _rounded_quotient(input_a, torch.full_like(input_a, scalar), "floor")
+    tiny = _tiny_operand(input_a)
+    assert_equal(golden[~tiny], result[~tiny])
+
+
+def test_floor_div_scalar_floors_float32_quotient(device):
+    """floor_div(a, s) floors a / s, not a * (1 / s): a bfloat16 product rounds
+    386 / 3 up to 129, and float32 1 / 41 rounds down, so 41 * (1 / 41) < 1.
+    """
+    input_a = torch.tensor([[386.0, 7.0, 14.0, 21.0]], dtype=torch.bfloat16)
+    tt_a = ttnn.from_torch(input_a, layout=ttnn.TILE_LAYOUT, device=device)
+    assert ttnn.to_torch(ttnn.floor_div(tt_a, 3.0)).float()[0, :1].tolist() == [128.0]
+    assert ttnn.to_torch(ttnn.floor_div(tt_a, 7.0)).float()[0, 1:].tolist() == [1.0, 2.0, 3.0]
+
+    input_f32 = torch.tensor([[41.0, 82.0, 164.0]], dtype=torch.float32)
+    tt_f32 = ttnn.from_torch(input_f32, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    assert ttnn.to_torch(ttnn.floor_div(tt_f32, 41.0))[0].tolist() == [1.0, 2.0, 4.0]
 
 
 _POW_INT_EXPONENTS = [-3, -2, -1, 0, 1, 2, 3]

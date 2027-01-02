@@ -62,11 +62,11 @@ Integer division by zero raises in torch. On the device the float32 divide
 gives ±inf and NaN as for float32 operands (pinned below); the rounding
 modes, remainder and fmod have no defined result and are not swept at b = 0.
 
-ttnn.floor_div is left out: for int32 tensors it returns the int32 quotient
-words in a tensor marked float32, and its tensor-scalar form multiplies by
-the float32 reciprocal of the scalar, so exact multiples of the scalar can
-floor one low. ttnn.divide with rounding_mode="floor" is the int32 floor
-division and is swept here. ttnn.pow rejects a Tensor exponent and a
+ttnn.floor_div's tensor-scalar form runs ttnn.divide with rounding_mode="floor"
+and is swept with the scalar divisors. Its tensor-tensor form is left out: for
+int32 tensors it returns the int32 quotient words in a tensor marked float32.
+ttnn.divide with rounding_mode="floor" is the int32 floor division and is swept
+here. ttnn.pow rejects a Tensor exponent and a
 negative exponent for int32 input.
 
 Accuracy criteria
@@ -83,6 +83,7 @@ Accuracy criteria
 |                       | INT32_MIN / 0                 |                       |
 | divide trunc / floor, | b ≠ 0                         | exact                 |
 | remainder, fmod       |                               |                       |
+| floor_div (scalar)    | full grid, DIVISOR_SCALARS    | exact                 |
 | div_no_nan            | no INT32_MIN                  | ULP ≤ 1 vs torch.div, |
 |                       |                               | 0 where b = 0         |
 |                       | an INT32_MIN tensor operand   | strict xfail          |
@@ -267,7 +268,7 @@ def test_int32_integer_division_ops(device, ttnn_op, mode):
 
 
 @pytest.mark.parametrize("scalar", DIVISOR_SCALARS)
-@pytest.mark.parametrize("ttnn_op, mode", INT_DIVISION_CASES)
+@pytest.mark.parametrize("ttnn_op, mode", INT_DIVISION_CASES + [pytest.param(ttnn.floor_div, "floor", id="floor_div")])
 def test_int32_integer_division_ops_scalar(device, ttnn_op, mode, scalar):
     """The grid against an int scalar divisor.
 
