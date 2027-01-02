@@ -11,9 +11,15 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/rtoptions.hpp"
 #include "llrt/tt_target_device.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <mutex>
+#include <thread>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -425,6 +431,23 @@ public:
     // Call after link retraining to allow continued operation without restarting the process.
     void rediscover_ethernet_links();
 
+    // Cancels a pending release and undoes a completed one.
+    void claim_device_power();
+    bool is_device_power_released() const { return device_power_released_; }
+    // After `delay_ms` (0: before returning), runs `hook` and, unless it returns false, drops this process's power
+    // votes. A claim or another schedule cancels it. The hook must not call back into these functions.
+    void schedule_device_power_release(uint32_t delay_ms, const void* owner, std::function<bool()> hook);
+    // Cancels a pending release and waits for it.
+    void cancel_device_power_release();
+    // For fork(): suspend pauses a pending release and holds the release locks through the fork. In the parent, resume
+    // restarts it; in the child, drop forgets it. Both release the locks.
+    void suspend_device_power_release();
+    void resume_device_power_release();
+    void drop_device_power_release_in_fork_child();
+    // Clears `owner`'s hook, and runs `while_held` with no release in progress. If it returns false, cancels a pending
+    // release.
+    void clear_power_release_hook(const void* owner, const std::function<bool()>& while_held);
+
     const std::unordered_map<tt::tt_metal::CoreCoord, EthRouterMode>& get_eth_routing_info(ChipId chip_id) const {
         return this->device_eth_routing_info_.at(chip_id);
     }
@@ -441,6 +464,21 @@ private:
 
     // Apply the TT_METAL_TDP_LIMIT_WATTS override to every local ASIC. No-op when it is unset.
     void apply_tdp_limit_override();
+    // Drops this process's power votes and lowers AICLK. Reset the Tensix cores first.
+    void release_device_power();
+    void start_power_release_thread_locked(std::chrono::steady_clock::time_point deadline);
+    // Returns the deadline of the release it cancelled, if one was pending.
+    std::optional<std::chrono::steady_clock::time_point> cancel_device_power_release_locked();
+    // On the cluster, which outlives contexts.
+    std::atomic<bool> device_power_released_ = false;
+    // power_release_thread_mutex_ (taken first) guards the thread; power_release_mutex_ the rest and the release.
+    std::mutex power_release_thread_mutex_;
+    std::mutex power_release_mutex_;
+    std::condition_variable power_release_cv_;
+    std::thread power_release_thread_;
+    std::optional<std::chrono::steady_clock::time_point> power_release_deadline_;
+    const void* power_release_hook_owner_ = nullptr;
+    std::function<bool()> power_release_hook_;
 
     void get_metal_desc_from_tt_desc();
     void generate_virtual_to_umd_coord_mapping();

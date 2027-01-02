@@ -53,6 +53,9 @@
 #include <ttnn/tensor/types.hpp>
 #include <ttnn/types.hpp>
 
+#include <functional>
+#include <thread>
+#include <chrono>
 #include <optional>
 #include <string>
 
@@ -460,6 +463,50 @@ void RunCoexistingSiliconAndMockDevice(bool expect_profiler) {
     RunNoOpProgram(*mesh_device, "silicon_mesh_device");
 }
 
+std::optional<std::string> ReleasePowerSkipReason(const tt::Cluster& cluster, const llrt::RunTimeOptions& rtoptions) {
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
+        cluster.is_ubb_galaxy()) {
+        return "The power release is implemented for non-Galaxy Blackhole silicon only.";
+    }
+    if (rtoptions.get_watcher_enabled() || rtoptions.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
+        rtoptions.get_profiler_enabled() || rtoptions.get_experimental_noc_debug_dump_enabled()) {
+        return "The power release is skipped while debug or profiling tools are on.";
+    }
+    return std::nullopt;
+}
+
+// Overrides the release delay for one test.
+class ReleasePowerOnCloseScope {
+public:
+    explicit ReleasePowerOnCloseScope(llrt::RunTimeOptions& rtoptions, uint32_t delay_ms = 0) :
+        rtoptions_(rtoptions), previous_(rtoptions.get_release_power_after_close_ms()) {
+        rtoptions_.set_release_power_after_close_ms(delay_ms);
+    }
+    ~ReleasePowerOnCloseScope() { rtoptions_.set_release_power_after_close_ms(previous_); }
+    ReleasePowerOnCloseScope(const ReleasePowerOnCloseScope&) = delete;
+    ReleasePowerOnCloseScope& operator=(const ReleasePowerOnCloseScope&) = delete;
+
+private:
+    llrt::RunTimeOptions& rtoptions_;
+    std::optional<uint32_t> previous_;
+};
+
+// Each close must release power and each open claim it back.
+void RunReleasePowerCycles(
+    const tt::Cluster& cluster,
+    const std::function<std::shared_ptr<distributed::MeshDevice>()>& open_mesh_device,
+    bool context_survives_close) {
+    for (uint32_t cycle = 0; cycle < 2; cycle++) {
+        auto mesh_device = open_mesh_device();
+        const ContextId context_id = mesh_device->impl().get_context_id();
+        EXPECT_FALSE(cluster.is_device_power_released()) << "cycle " << cycle;
+        PerformDeviceWork(mesh_device, 1000 * (cycle + 1), "release_power", "cycle " + std::to_string(cycle));
+        mesh_device->close();
+        EXPECT_TRUE(cluster.is_device_power_released()) << "cycle " << cycle;
+        EXPECT_EQ(MetalContext::instance_exists(context_id), context_survives_close) << "cycle " << cycle;
+    }
+}
+
 }  // namespace
 
 TEST(MetalContextIntegrationTest, Legacy) {
@@ -515,6 +562,84 @@ TEST(MetalContextIntegrationTest, HelloWorldQueryThenCreate) {
         MetalEnv env;
         ASSERT_NO_THROW(env.get_num_pcie_devices());
     }
+}
+
+// The context outlives each close.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseEnvHoldsContext) {
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
+    }
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
+    const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
+    RunReleasePowerCycles(
+        env_impl.get_cluster(),
+        [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); },
+        /*context_survives_close=*/true);
+}
+
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseAfterDelay) {
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
+    }
+    const tt::Cluster& cluster = env_impl.get_cluster();
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions(), /*delay_ms=*/2000);
+    const distributed::MeshDeviceConfig mesh_device_config(env.get_system_mesh().shape());
+    auto open = [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); };
+
+    auto mesh_device = open();
+    PerformDeviceWork(mesh_device, 1000, "release_power_delay", "first open");
+    mesh_device->close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));
+    EXPECT_FALSE(cluster.is_device_power_released()) << "released before the delay";
+
+    mesh_device = open();  // cancels the pending release
+    PerformDeviceWork(mesh_device, 2000, "release_power_delay", "reopen within the delay");
+    mesh_device->close();
+    std::this_thread::sleep_for(std::chrono::milliseconds(4000));
+    EXPECT_TRUE(cluster.is_device_power_released()) << "not released after the delay";
+
+    mesh_device = open();
+    EXPECT_FALSE(cluster.is_device_power_released());
+    PerformDeviceWork(mesh_device, 3000, "release_power_delay", "reopen after a release");
+    mesh_device->close();
+}
+
+// Each open creates a context and each close destroys it.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseContextPerOpen) {
+    MetalEnv env;
+    auto& env_impl = MetalEnvAccessor(env).impl();
+    if (auto reason = ReleasePowerSkipReason(env_impl.get_cluster(), env_impl.get_rtoptions())) {
+        GTEST_SKIP() << *reason;
+    }
+    ReleasePowerOnCloseScope release_power(env_impl.get_rtoptions());
+    const distributed::MeshDeviceConfig mesh_device_config(distributed::MeshShape(1, 1));
+    RunReleasePowerCycles(
+        env_impl.get_cluster(),
+        [&] { return distributed::MeshDevice::open_mesh_device(env, mesh_device_config); },
+        /*context_survives_close=*/false);
+}
+
+// The legacy default context outlives each close.
+TEST(MetalContextIntegrationTest, ReleasePowerOnCloseLegacyContext) {
+    {
+        auto& context = MetalContext::instance();
+        if (auto reason = ReleasePowerSkipReason(context.get_cluster(), context.rtoptions())) {
+            tt::tt_metal::detail::ReleaseOwnership();
+            GTEST_SKIP() << *reason;
+        }
+        ReleasePowerOnCloseScope release_power(context.rtoptions());
+        const distributed::MeshDeviceConfig mesh_device_config(distributed::SystemMesh::instance().shape());
+        RunReleasePowerCycles(
+            context.get_cluster(),
+            [&] { return distributed::MeshDevice::create(mesh_device_config); },
+            /*context_survives_close=*/true);
+    }
+    // Let the remaining tests open their own context.
+    tt::tt_metal::detail::ReleaseOwnership();
 }
 
 TEST(MetalContextIntegrationTest, MockDeviceOnly) {

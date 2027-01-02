@@ -128,6 +128,7 @@ enum class EnvVarID {
     TT_METAL_FABRIC_INTER_DOMAIN,                       // Inter-domain routers on unused links leaving the domain
     TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES,           // Test: treat these perimeter planes' links as down
     TT_METAL_FORCE_REINIT,                              // Force context reinitialization
+    TT_METAL_RELEASE_POWER_ON_CLOSE,                    // Release chip power once the last device closes
     TT_METAL_DISABLE_FABRIC_TWO_ERISC,                  // Disable fabric 2-ERISC mode
     TT_METAL_LOG_KERNELS_COMPILE_COMMANDS,              // Log kernel compilation commands
     TT_METAL_SLOW_DISPATCH_MODE,                        // Use slow dispatch mode
@@ -286,10 +287,10 @@ enum class EnvVarID {
     // ========================================
     // FABRIC CONFIGURATION
     // ========================================
-    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS, // Multi-host pre-router-sync barrier timeout in milliseconds
-    TT_METAL_FABRIC_OPT_LEVEL,                          // Override fabric kernel compiler optimization level
-    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,               // Carry inter-mesh traffic on VC0, with no VC1
-    TT_TOPOLOGY_SOLVER_ENGINE,                          // sat|dfs: topology mapping backend (fabric)
+    TT_METAL_FABRIC_PRE_ROUTER_SYNC_BARRIER_TIMEOUT_MS,  // Multi-host pre-router-sync barrier timeout in milliseconds
+    TT_METAL_FABRIC_OPT_LEVEL,                           // Override fabric kernel compiler optimization level
+    TT_METAL_FABRIC_DISABLE_INTERMESH_VC,                // Carry inter-mesh traffic on VC0, with no VC1
+    TT_TOPOLOGY_SOLVER_ENGINE,                           // sat|dfs: topology mapping backend (fabric)
 
     // ========================================
     // JIT BUILD CONFIGURATION
@@ -1150,6 +1151,38 @@ void RunTimeOptions::HandleEnvVar(EnvVarID id, const char* value) {
         // Default: false (normal initialization)
         // Usage: export TT_METAL_FORCE_REINIT=1
         case EnvVarID::TT_METAL_FORCE_REINIT: this->force_context_reinit = true; break;
+
+        // TT_METAL_RELEASE_POWER_ON_CLOSE
+        // Seconds after the last device close before releasing device power; 0 or off disables it.
+        // Default: 4
+        // Usage: export TT_METAL_RELEASE_POWER_ON_CLOSE=30, or =off
+        case EnvVarID::TT_METAL_RELEASE_POWER_ON_CLOSE: {
+            std::string delay = trim_copy(value);
+            std::transform(delay.begin(), delay.end(), delay.begin(), [](unsigned char c) { return std::tolower(c); });
+            if (delay.empty()) {
+                break;
+            }
+            if (delay == "off" || delay == "false" || delay == "no") {
+                this->release_power_after_close_ms = std::nullopt;
+                break;
+            }
+            size_t parse_pos = 0;
+            double seconds = -1;
+            try {
+                seconds = std::stod(delay, &parse_pos);
+            } catch (const std::exception&) {
+            }
+            if (parse_pos != delay.size() || !(seconds >= 0 && seconds <= 3600)) {
+                TT_THROW("TT_METAL_RELEASE_POWER_ON_CLOSE must be a number of seconds (up to 3600) or off: {}", value);
+            }
+            if (seconds == 0) {
+                this->release_power_after_close_ms = std::nullopt;
+            } else {
+                // 0 ms (release at once) is for tests.
+                this->release_power_after_close_ms = std::max<uint32_t>(static_cast<uint32_t>(seconds * 1000), 1);
+            }
+            break;
+        }
 
         // TT_METAL_LOG_KERNELS_COMPILE_COMMANDS
         // Log kernel compilation commands for debugging.

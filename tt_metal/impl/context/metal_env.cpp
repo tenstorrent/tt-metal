@@ -49,11 +49,35 @@ std::mutex MetalEnvImpl::s_registry_mutex_;
 std::set<MetalEnvImpl*> MetalEnvImpl::s_registry_;
 std::once_flag MetalEnvImpl::s_atfork_registered_;
 
+// The registry lock and each cluster's release locks stay held from prefork_check_all() through fork(), so the child
+// inherits them unlocked and consistent. The postfork handlers release them.
 void MetalEnvImpl::prefork_check_all() {
-    std::lock_guard<std::mutex> lock(s_registry_mutex_);
+    s_registry_mutex_.lock();
     for (auto* impl : s_registry_) {
         impl->check_use_count_zero();
+        // The release thread doesn't survive fork().
+        if (impl->cluster_) {
+            impl->cluster_->suspend_device_power_release();
+        }
     }
+}
+
+void MetalEnvImpl::postfork_parent_all() {
+    for (auto* impl : s_registry_) {
+        if (impl->cluster_) {
+            impl->cluster_->resume_device_power_release();
+        }
+    }
+    s_registry_mutex_.unlock();
+}
+
+void MetalEnvImpl::postfork_child_all() {
+    for (auto* impl : s_registry_) {
+        if (impl->cluster_) {
+            impl->cluster_->drop_device_power_release_in_fork_child();
+        }
+    }
+    s_registry_mutex_.unlock();
 }
 
 MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::move(descriptor)) {
@@ -74,7 +98,8 @@ MetalEnvImpl::MetalEnvImpl(MetalEnvDescriptor descriptor) : descriptor_(std::mov
     // Initialize distributed context
     distributed_context_ = distributed::multihost::DistributedContext::get_current_world();
 
-    std::call_once(s_atfork_registered_, []() { pthread_atfork(prefork_check_all, nullptr, nullptr); });
+    std::call_once(
+        s_atfork_registered_, []() { pthread_atfork(prefork_check_all, postfork_parent_all, postfork_child_all); });
 
     std::lock_guard<std::mutex> lock(s_registry_mutex_);
     s_registry_.insert(this);
@@ -84,6 +109,9 @@ MetalEnvImpl::~MetalEnvImpl() {
     {
         std::lock_guard<std::mutex> lock(s_registry_mutex_);
         s_registry_.erase(this);
+    }
+    if (cluster_) {
+        cluster_->cancel_device_power_release();
     }
     // NOTE: the env-owned context (see ensure_context_registered) is intentionally torn down earlier, in
     // MetalEnv::~MetalEnv(), before the MetalEnv::impl_ unique_ptr is reset. MetalContext::teardown()

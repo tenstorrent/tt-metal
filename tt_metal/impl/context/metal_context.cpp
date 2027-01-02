@@ -149,6 +149,9 @@ void MetalContext::initialize(
     bool minimal) {
     ZoneScoped;
 
+    // Undo a pending or completed power release.
+    get_cluster().claim_device_power();
+
     // Workaround for galaxy, need to always re-init
     if (rtoptions().get_force_context_reinit() or get_cluster().is_galaxy_cluster()) {
         force_reinit_ = true;
@@ -193,7 +196,6 @@ void MetalContext::initialize(
         } else {
             // Re-init request with the same parameters, do nothing unless force re-init requested.
             if (force_reinit_) {
-                force_reinit_ = false;
                 log_debug(
                     tt::LogAlways,
                     "Closing and re-initializing MetalContext with same parameters due to force_reinit flag.");
@@ -207,6 +209,7 @@ void MetalContext::initialize(
     clear_device_error();
 
     initialized_ = true;
+    force_reinit_ = false;
 
     // Store the resolved config
     dispatch_core_config_ = resolved_config;
@@ -276,7 +279,10 @@ void MetalContext::initialize(
         profiler_state_manager_ = std::make_unique<ProfilerStateManager>(*this);
     }
 
-    data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
+    // Survives a power release.
+    if (!data_collector_) {
+        data_collector_ = std::make_unique<DataCollector>(MetalEnvAccessor(*this->env_).impl());
+    }
 
     // Minimal setup, don't initialize FW/Dispatch/etc.
     if (minimal) {
@@ -345,22 +351,26 @@ void MetalContext::set_fast_dispatch_mode(bool enable) {
     reinitialize_dispatch_managers();
 }
 
-void MetalContext::teardown() {
+bool MetalContext::teardown() {
     ZoneScoped;
 
-    if (!initialized_) {
-        return;
-    }
-    initialized_ = false;
-
+    // Host state can outlive initialized_ after a power release.
     if (data_collector_) {
         data_collector_->DumpData();
         data_collector_.reset();
+        if (host_transfer_stats_->enabled()) {
+            host_transfer_stats_->log_summary();
+            host_transfer_stats_->reset();
+        }
     }
-    if (host_transfer_stats_->enabled()) {
-        host_transfer_stats_->log_summary();
-        host_transfer_stats_->reset();
+    return teardown_device_state();
+}
+
+bool MetalContext::teardown_device_state() {
+    if (!initialized_) {
+        return true;
     }
+    initialized_ = false;
 
     if (dprint_server_) {
         if (get_cluster().get_target_device_type() != tt::TargetDevice::Mock) {
@@ -374,8 +384,10 @@ void MetalContext::teardown() {
     }
     watcher_server_.reset();
 
+    bool clean = true;
     if (risc_firmware_initializer_) {
         risc_firmware_initializer_->teardown(risc_fw_init_done_);
+        clean = risc_firmware_initializer_->last_teardown_was_clean();
         risc_firmware_initializer_.reset();
     }
     risc_fw_context_descriptor_.reset();
@@ -392,6 +404,56 @@ void MetalContext::teardown() {
     inspector_data_.reset();
 
     noc_debug_state_.reset();
+    return clean;
+}
+
+void MetalContext::release_device_power_after_close() {
+    const auto& options = rtoptions();
+    const std::optional<uint32_t> delay_ms = options.get_release_power_after_close_ms();
+    // Leave the chips as they are after a device error.
+    if (!delay_ms.has_value() || !initialized_ || device_error_detected()) {
+        return;
+    }
+    auto& cluster = get_cluster();
+    // Only Blackhole has power votes; Galaxy keeps DRAM powered regardless.
+    if (cluster.get_target_device_type() != tt::TargetDevice::Silicon || cluster.arch() != tt::ARCH::BLACKHOLE ||
+        cluster.is_ubb_galaxy()) {
+        return;
+    }
+    if (any_device_open(env_)) {
+        return;
+    }
+    // Debug tools read device state after a close.
+    if (options.get_watcher_enabled() || options.get_feature_enabled(tt::llrt::RunTimeDebugFeatureDprint) ||
+        options.get_profiler_enabled() || options.get_experimental_noc_debug_dump_enabled()) {
+        return;
+    }
+    cluster.schedule_device_power_release(*delay_ms, this, [this] { return prepare_power_release(); });
+}
+
+bool MetalContext::prepare_power_release() {
+    // No scan for open devices: other contexts may be mid-destruction, and opening one cancels the release first.
+    if (device_error_detected()) {
+        return false;
+    }
+    // Reset the cores before gating: a read of a gated tile hangs the NoC.
+    if (!teardown_device_state()) {
+        log_warning(tt::LogMetal, "Not releasing device power: resetting the cores failed during close");
+        return false;
+    }
+    return true;
+}
+
+bool MetalContext::any_device_open(const MetalEnv* env) {
+    for (const auto& slot : g_instances) {
+        MetalContext* context = slot.load(std::memory_order_acquire);
+        if (context != nullptr && context->env_ == env && context->device_manager_ &&
+            context->device_manager_->is_initialized() &&
+            !context->device_manager_->get_all_active_device_ids().empty()) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool MetalContext::instance_exists(ContextId context_id) {
@@ -540,7 +602,8 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
 }
 
 MetalContext::~MetalContext() {
-    teardown();
+    // Under the release lock, so a pending release can't gate the chips mid-teardown.
+    get_cluster().clear_power_release_hook(this, [this] { return teardown(); });
     device_manager_.reset();
     if (env_owned_) {
         delete env_;

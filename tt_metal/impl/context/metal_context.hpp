@@ -180,7 +180,12 @@ public:
         const BankMapping& l1_bank_remap,
         size_t worker_l1_size,
         bool minimal = false);
-    void teardown();
+    // Returns false if a chip's cores failed to reset.
+    bool teardown();
+
+    // Schedules a device power release if no device is open; opening one cancels it. After a close, only opening a
+    // device may touch this context's device state.
+    void release_device_power_after_close();
 
     // Set fast dispatch mode and automatically reinitialize dispatch managers
     // This ensures dispatch/compute core allocations stay in sync with the mode
@@ -258,6 +263,12 @@ private:
     // This updates cached dispatch/compute core allocations to match current dispatch mode
     void reinitialize_dispatch_managers();
     void teardown_dispatch_state();
+    // Device part of teardown(). Returns false if a reset failed.
+    bool teardown_device_state();
+    // Release hook. Returns false to skip the release.
+    bool prepare_power_release();
+    // Whether any context on `env` has a device open.
+    static bool any_device_open(const MetalEnv* env);
 
     void init_context_descriptor(int num_hw_cqs, size_t l1_small_size, size_t trace_region_size, size_t worker_l1_size);
     void init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker_l1_size);

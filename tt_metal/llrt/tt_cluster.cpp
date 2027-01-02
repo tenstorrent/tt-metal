@@ -13,6 +13,7 @@
 #include "llrt/metal_soc_descriptor.hpp"
 #include "llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -39,6 +40,7 @@
 #include <tt-umd/firmware/firmware_info_provider.hpp>
 #include <tt-umd-workload/simulation/simulation_chip.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/types/power_state.hpp>
 #include <tt-umd/simulation/simulation_server_protocol.hpp>
 #include <tt-umd/system_memory/system_memory_allocator.hpp>
 #include <tt-umd/tt_device/protocol/pcie_interface.hpp>
@@ -389,6 +391,147 @@ void Cluster::initialize_device_drivers() {
     }
 }
 
+void Cluster::release_device_power() {
+    if (this->target_type_ != TargetDevice::Silicon || device_power_released_) {
+        return;
+    }
+    // Set first, so a partial release is still claimed back.
+    device_power_released_ = true;
+    for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+        umd::TTDevice* tt_device = this->driver_->get_chip(mmio_device_id)->get_tt_device();
+        // Clock first: never at maximum clock with the domains off.
+        tt_device->set_clock_state(umd::ClockState::IDLE);
+        tt_device->set_power_state(umd::PowerState::LOW);
+    }
+}
+
+void Cluster::schedule_device_power_release(uint32_t delay_ms, const void* owner, std::function<bool()> hook) {
+    if (this->target_type_ != TargetDevice::Silicon) {
+        return;
+    }
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    cancel_device_power_release_locked();
+    {
+        std::lock_guard lock(power_release_mutex_);
+        power_release_hook_owner_ = owner;
+        power_release_hook_ = std::move(hook);
+    }
+    start_power_release_thread_locked(std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms));
+    if (delay_ms == 0) {
+        power_release_thread_.join();
+    }
+}
+
+void Cluster::start_power_release_thread_locked(std::chrono::steady_clock::time_point deadline) {
+    {
+        std::lock_guard lock(power_release_mutex_);
+        power_release_deadline_ = deadline;
+    }
+    power_release_thread_ = std::thread([this, deadline] {
+        std::unique_lock lock(power_release_mutex_);
+        // A cancel or suspend clears the deadline.
+        if (power_release_cv_.wait_until(lock, deadline, [&] { return power_release_deadline_ != deadline; })) {
+            return;
+        }
+        power_release_deadline_.reset();
+        try {
+            if (!power_release_hook_ || power_release_hook_()) {
+                release_device_power();
+                log_info(
+                    tt::LogDevice,
+                    "Released device power after the last device closed (TT_METAL_RELEASE_POWER_ON_CLOSE)");
+            }
+        } catch (const std::exception& e) {
+            log_warning(tt::LogDevice, "Releasing device power after close failed: {}", e.what());
+        }
+    });
+}
+
+void Cluster::cancel_device_power_release() {
+    std::lock_guard thread_lock(power_release_thread_mutex_);
+    cancel_device_power_release_locked();
+}
+
+std::optional<std::chrono::steady_clock::time_point> Cluster::cancel_device_power_release_locked() {
+    std::optional<std::chrono::steady_clock::time_point> deadline;
+    {
+        std::lock_guard lock(power_release_mutex_);
+        deadline = std::exchange(power_release_deadline_, std::nullopt);
+    }
+    power_release_cv_.notify_all();
+    if (power_release_thread_.joinable()) {
+        power_release_thread_.join();
+    }
+    return deadline;
+}
+
+void Cluster::suspend_device_power_release() {
+    power_release_thread_mutex_.lock();
+    const auto deadline = cancel_device_power_release_locked();
+    power_release_mutex_.lock();
+    power_release_deadline_ = deadline;
+}
+
+void Cluster::drop_device_power_release_in_fork_child() {
+    power_release_deadline_.reset();
+    power_release_hook_owner_ = nullptr;
+    power_release_hook_ = nullptr;
+    power_release_mutex_.unlock();
+    power_release_thread_mutex_.unlock();
+}
+
+void Cluster::resume_device_power_release() {
+    const auto deadline = power_release_deadline_;
+    power_release_mutex_.unlock();
+    if (deadline.has_value()) {
+        start_power_release_thread_locked(*deadline);
+    }
+    power_release_thread_mutex_.unlock();
+}
+
+void Cluster::clear_power_release_hook(const void* owner, const std::function<bool()>& while_held) {
+    {
+        std::lock_guard lock(power_release_mutex_);
+        if (power_release_hook_owner_ == owner) {
+            power_release_hook_owner_ = nullptr;
+            power_release_hook_ = nullptr;
+        }
+        if (while_held()) {
+            return;
+        }
+        log_warning(tt::LogDevice, "Not releasing device power: resetting the cores failed during teardown");
+        power_release_deadline_.reset();
+    }
+    power_release_cv_.notify_all();
+}
+
+void Cluster::claim_device_power() {
+    cancel_device_power_release();
+    if (!device_power_released_) {
+        return;
+    }
+    for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+        umd::Chip* chip = this->driver_->get_chip(mmio_device_id);
+        umd::TTDevice* tt_device = chip->get_tt_device();
+        tt_device->set_power_state(umd::PowerState::HIGH);
+        // Wait for DRAM to retrain. Use physical channel ids: get_dram_cores() skips harvested ones.
+        const size_t dram_harvesting_mask = chip->get_soc_descriptor().get_harvesting_masks().dram_harvesting_mask;
+        const size_t num_dram_channels = tt_device->get_architecture_implementation()->get_dram_banks_number();
+        for (size_t dram_channel = 0; dram_channel < num_dram_channels; dram_channel++) {
+            if (dram_harvesting_mask & (size_t{1} << dram_channel)) {
+                continue;
+            }
+            TT_FATAL(
+                tt_device->wait_dram_channel_training(static_cast<uint32_t>(dram_channel)),
+                "DRAM channel {} of chip {} did not train after its power was claimed back",
+                dram_channel,
+                mmio_device_id);
+        }
+        tt_device->set_clock_state(umd::ClockState::BUSY);
+    }
+    device_power_released_ = false;
+}
+
 void Cluster::apply_tdp_limit_override() {
     const std::optional<uint32_t> tdp_limit_watts = this->rtoptions_.get_tdp_limit_watts();
     if (!tdp_limit_watts.has_value() || this->target_type_ != TargetDevice::Silicon) {
@@ -631,6 +774,18 @@ void Cluster::start_driver(umd::DeviceParams& device_params) const {
 
 Cluster::~Cluster() {
     log_info(tt::LogDevice, "Closing user mode device drivers");
+    cancel_device_power_release();
+    if (device_power_released_) {
+        // UMD's close may write to Tensix cores, and a write to a gated tile hangs the chip.
+        for (const ChipId mmio_device_id : this->driver_->get_target_mmio_device_ids()) {
+            try {
+                this->driver_->get_chip(mmio_device_id)->get_tt_device()->set_power_state(umd::PowerState::HIGH);
+            } catch (const std::exception& e) {
+                log_warning(
+                    tt::LogDevice, "Could not power chip {} back up before closing it: {}", mmio_device_id, e.what());
+            }
+        }
+    }
     this->driver_->close_device();
 
     this->sdesc_per_chip_.clear();
