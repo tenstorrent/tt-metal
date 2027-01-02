@@ -141,6 +141,55 @@ ShardSpec generate_shard_spec_specless(
 }
 }  // namespace utils
 
+// A sharded operand keeps every shard on its own shard-grid core, and when the native L1 path is taken the
+// factory splits the per-core work over the input's shard grid while the kernels go on the worker grid.
+// A worker grid that misses any shard core leaves that shard without a kernel, so its output is never
+// written (silently wrong values), and a worker grid with fewer cores than shards deadlocks the program.
+// The composite eltwise path rejects exactly this configuration, so the native path must too. The output's
+// shard volume is recorded only when the program factory takes that path, so an op that reads its operands
+// through the TensorAccessor path is unaffected no matter what grid it is given.
+void validate_sub_core_grids_contain_shard_cores(
+    const BinaryNgDeviceOperation::operation_attributes_t& attributes,
+    const BinaryNgDeviceOperation::tensor_args_t& tensor_args) {
+    if (not attributes.sub_core_grids.has_value()) {
+        return;
+    }
+    const auto& input_tensor_a = tensor_args.input_tensor_a;
+    const auto& input_tensor_b = tensor_args.input_tensor_b;
+
+    if (!attributes.c_shard_volume.has_value()) {
+        return;
+    }
+
+    const auto& worker_grid = attributes.sub_core_grids.value();
+
+    auto check = [&worker_grid](const MemoryConfig& memory_config, const char* name) {
+        if (!memory_config.is_sharded()) {
+            return;
+        }
+        const auto& shard_spec = memory_config.shard_spec();
+        TT_FATAL(shard_spec.has_value(), "Native L1 sharding requires a 2-D shard spec for {}", name);
+        const auto& shard_grid = shard_spec->grid;
+        TT_FATAL(
+            worker_grid.contains(shard_grid),
+            "sub_core_grids {} must contain all shard cores of {} ({}); a grid that misses a shard core leaves "
+            "that shard without a kernel, so its output is never written",
+            worker_grid.str(),
+            name,
+            shard_grid.str());
+    };
+
+    check(input_tensor_a.memory_config(), "the LHS operand");
+    if (input_tensor_b.has_value()) {
+        check(input_tensor_b->memory_config(), "the RHS operand");
+    }
+    if (tensor_args.output_tensor.has_value()) {
+        check(tensor_args.output_tensor->memory_config(), "the output tensor");
+    } else {
+        check(attributes.memory_config, "the output memory config");
+    }
+}
+
 CoreRangeSet get_worker_grid(
     const Tensor& input_tensor_a,
     const Tensor* input_tensor_b,
@@ -553,6 +602,8 @@ void BinaryNgDeviceOperation::validate_on_program_cache_miss(
 
 void BinaryNgDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& attributes, const tensor_args_t& tensor_args) {
+    validate_sub_core_grids_contain_shard_cores(attributes, tensor_args);
+
     const auto& input_tensor_a = tensor_args.input_tensor_a;
     const auto& input_tensor_b = tensor_args.input_tensor_b;
     const auto& output_tensor = tensor_args.output_tensor;
