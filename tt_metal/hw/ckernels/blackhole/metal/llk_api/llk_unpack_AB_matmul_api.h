@@ -14,16 +14,20 @@
 
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is
 // FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
-// so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The LLK maps
-// in0 -> SrcB and in1 -> SrcA.
+// so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The init also takes the L1
+// formats, only to pick the faster address-step sequence without reading them back from the unpacker config. The LLK
+// maps in0 -> SrcB and in1 -> SrcA.
 inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
     const ckernel::TensorShape in0_tensor_shape,
-    const ckernel::TensorShape in1_tensor_shape) {
-    _llk_unpack_AB_matmul_init_(transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
+    const ckernel::TensorShape in1_tensor_shape,
+    const std::uint32_t in0_src_format,
+    const std::uint32_t in1_src_format) {
+    _llk_unpack_AB_matmul_init_<0, 0, DST_SYNC_MODE>(
+        transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, in0_src_format, in1_src_format);
 }
 
 inline void llk_unpack_AB_matmul_impl(
@@ -39,7 +43,7 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim) {
     WAYPOINT("UPMW");
-    _llk_unpack_AB_matmul_(
+    _llk_unpack_AB_matmul_<0, 0, DST_SYNC_MODE>(
         base_address_a,
         base_address_b,
         tile_index_a,
@@ -67,7 +71,9 @@ inline void llk_unpack_AB_matmul_init_impl(
     const std::uint32_t unpA_num_faces,
     const std::uint32_t unpB_num_faces,
     const bool partial_face_a,
-    const bool partial_face_b) {
+    const bool partial_face_b,
+    const std::uint32_t in0_src_format,
+    const std::uint32_t in1_src_format) {
     // make_tensor_shape_from_legacy maps 2 faces to 1x2 only; the non-partial 2x1 case is built explicitly.
     const auto shape_from_legacy =
         [](const std::uint32_t face_r_dim, const std::uint32_t num_faces, const bool partial_face) {
@@ -82,7 +88,8 @@ inline void llk_unpack_AB_matmul_init_impl(
         (in1_tensor_shape.total_row_dim() < TILE_R_DIM) == partial_face_a &&
             (in0_tensor_shape.total_row_dim() < TILE_R_DIM) == partial_face_b,
         "matmul partial_face does not match face_r_dim / num_faces");
-    llk_unpack_AB_matmul_init_impl(transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape);
+    llk_unpack_AB_matmul_init_impl(
+        transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, in0_src_format, in1_src_format);
 }
 
 // Kept for the experimental/2_0 callers; remove when they move to TensorShape.
@@ -123,7 +130,7 @@ inline void llk_unpack_AB_matmul_set_in1_column_stride(
     const std::uint32_t in1_cb_id, const std::uint32_t stride_tiles) {
     const std::uint32_t operand_id = get_operand_id(in1_cb_id);
     const std::uint32_t tile_size = get_local_cb_interface(operand_id).fifo_page_size;
-    _llk_unpack_AB_matmul_set_in1_column_stride_(tile_size, stride_tiles);
+    _llk_unpack_AB_matmul_set_in1_column_stride_<DST_SYNC_MODE>(tile_size, stride_tiles);
 }
 
 __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
@@ -178,8 +185,10 @@ __attribute__((always_inline)) inline void llk_unpack_AB_matmul_init(
         ct_dim,
         rt_dim,
         kt_dim,
-        get_operand_tensor_shape(operandB_id),   // in0 -> SrcB
-        get_operand_tensor_shape(operandA_id));  // in1 -> SrcA
+        get_operand_tensor_shape(operandB_id),  // in0 -> SrcB
+        get_operand_tensor_shape(operandA_id),  // in1 -> SrcA
+        unpack_src_format[operandB_id],
+        unpack_src_format[operandA_id]);
 }
 
 inline void llk_unpack_AB_matmul(

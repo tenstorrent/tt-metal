@@ -209,18 +209,22 @@ inline void _llk_unpack_AB_matmul_mop_config_(
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
  * @param in0_tensor_shape: Tile shape of in0 (loaded to SrcB). A tile shorter than 32 rows is unpacked face by face.
  * @param in1_tensor_shape: Tile shape of in1 (loaded to SrcA). A tile shorter than 32 rows is unpacked face by face.
+ * @param in0_src_format: Unused on Wormhole; kept for a common signature with Blackhole.
+ * @param in1_src_format: Unused on Wormhole; kept for a common signature with Blackhole.
  * @note Call @ref _llk_unpack_AB_matmul_uninit_ after this function to restore the modified datum-count state.
  * @ref _llk_unpack_AB_matmul_ is the matching execute call.
  * @ref _llk_math_matmul_init_ is the matching init on the math thread (consumes SrcA/SrcB).
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
 __attribute__((always_inline)) inline void _llk_unpack_AB_matmul_init_(
-    const std::uint32_t transpose               = 0,
-    const std::uint32_t ct_dim                  = 1,
-    const std::uint32_t rt_dim                  = 1,
-    const std::uint32_t kt_dim                  = 1,
-    const ckernel::TensorShape in0_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE,
-    const ckernel::TensorShape in1_tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
+    const std::uint32_t transpose                       = 0,
+    const std::uint32_t ct_dim                          = 1,
+    const std::uint32_t rt_dim                          = 1,
+    const std::uint32_t kt_dim                          = 1,
+    const ckernel::TensorShape in0_tensor_shape         = ckernel::DEFAULT_TENSOR_SHAPE,
+    const ckernel::TensorShape in1_tensor_shape         = ckernel::DEFAULT_TENSOR_SHAPE,
+    [[maybe_unused]] const std::uint32_t in0_src_format = to_underlying(DataFormat::Float32),
+    [[maybe_unused]] const std::uint32_t in1_src_format = to_underlying(DataFormat::Float32))
 {
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in0_tensor_shape);
     LLK_VALIDATE_TENSOR_SHAPE_UNPACK("_llk_unpack_AB_matmul_init_", in1_tensor_shape);
@@ -312,7 +316,7 @@ inline void _llk_unpack_AB_matmul_uninit_()
  *       @ref _llk_unpack_AB_matmul_uninit_ after it to restore modified state.
  * @ref _llk_math_matmul_ on the math thread consumes the SrcA/SrcB tiles unpacked here.
  */
-template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0>
+template <std::uint32_t kernel_broadcast_a = 0, std::uint32_t kernel_broadcast_b = 0, DstSync Dst = DstSync::SyncHalf>
 inline void _llk_unpack_AB_matmul_(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,

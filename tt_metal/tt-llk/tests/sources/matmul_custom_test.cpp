@@ -127,9 +127,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t CT_DIM      = params.CT_DIM;
-    const std::uint32_t RT_DIM      = params.RT_DIM;
-    const std::uint32_t KT_DIM      = params.KT_DIM;
+    const std::uint32_t CT_DIM = params.CT_DIM;
+    const std::uint32_t RT_DIM = params.RT_DIM;
+    const std::uint32_t KT_DIM = params.KT_DIM;
 #endif
 
     {
