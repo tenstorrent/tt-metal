@@ -92,6 +92,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+constexpr ckernel::TensorShape math_tile_shape = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#ifdef SPEED_OF_LIGHT
+static_assert(
+    math_tile_shape == ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+    "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+#endif
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -101,7 +110,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TILE_CNT    = params.TILE_CNT;
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
 #endif
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+#ifndef SPEED_OF_LIGHT
+    LLK_ASSERT(math_tile_shape == TENSOR_SHAPE_FROM_PARAMS(params), "the math tile shape must equal the tile shape the unpack and pack threads read");
+#endif
+    const ckernel::TensorShape tensor_shape_A = math_tile_shape;
+#else
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
     constexpr std::uint32_t max_tiles_dest    = is_fp32_dest_acc_en ? 4 : 8;
     // Reduce-to-one folds every tile into DEST index 0 inside one section, the production REDUCE_ROW shape.
     const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
@@ -191,7 +207,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool IS_REDUCE_TO_ONE     = params.IS_REDUCE_TO_ONE;
     const Operand& buffer_Res       = params.buffer_Res;
 #endif
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+    constexpr ckernel::TensorShape tensor_shape_A = ckernel::tensor_shape_from_tile_dims(in0_tile_r_dim, in0_tile_c_dim);
+#else
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
+#endif
     const ckernel::TensorShape tensor_shape_dense =
         REDUCE_DIM == ckernel::ReduceDim::REDUCE_COL
             ? (tensor_shape_A.num_faces_c_dim == 2 ? ckernel::TensorShape {1, FACE_C_DIM, 1, 2} : ckernel::TensorShape {FACE_R_DIM, FACE_C_DIM, 1, 1})
