@@ -13,6 +13,7 @@ own last ``loop_swa_window`` positions, in one softmax.
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -118,12 +119,16 @@ class GLM54Config:
         """The nearest layer at or before ``layer`` that computes a top-k."""
         return next(i for i in range(layer, -1, -1) if self.has_indexer(i))
 
-    def layer_passes(self) -> list[LayerPass]:
-        """The main model's passes in execution order (the MTP layer is not one of them)."""
-        loop = self.loop_range
-        order = [(i, None) for i in range(loop.start)]
+    def layer_passes(self, layers: Collection[int] | None = None) -> list[LayerPass]:
+        """The main model's passes in execution order (the MTP layer is not one of them). ``layers``: a part of the layers,
+        for tests; it must have a loop layer, and the layer whose top-k another one shares."""
+        kept = [i for i in range(self.num_hidden_layers) if layers is None or i in layers]
+        loop = [i for i in kept if i in self.loop_range]
+        if not loop or any(self.topk_layer(i) not in kept for i in kept):
+            raise ValueError(f"{kept} has no loop layer, or not every layer whose top-k is shared")
+        order = [(i, None) for i in kept if i < loop[0]]
         order += [(i, c) for c in range(self.loop_cycles) for i in loop]
-        order += [(i, None) for i in range(loop.stop, self.num_hidden_layers)]
+        order += [(i, None) for i in kept if i > loop[-1]]
         return [
             LayerPass(
                 index=n,
@@ -131,7 +136,7 @@ class GLM54Config:
                 cycle=c,
                 runs_indexer=self.has_indexer(i) and c in (None, 0),
                 topk_from=self.topk_layer(i),
-                gate_after=c if c is not None and i == loop.stop - 1 else None,
+                gate_after=c if c is not None and i == loop[-1] else None,
             )
             for n, (i, c) in enumerate(order)
         ]

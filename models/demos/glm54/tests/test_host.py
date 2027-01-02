@@ -42,6 +42,10 @@ def test_layer_passes(cfg):
     assert [p.topk_from for p in cycle[1]] == [p.topk_from for p in cycle[0]]
     assert not any(p.runs_indexer for p in cycle[1])
     assert all(26 <= p.topk_from <= p.layer for p in cycle[0])
+    # a part of the layers keeps the loop and its gates
+    part = cfg.layer_passes([0, 1, 2, 3, 26, 27])
+    assert [(p.layer, p.cycle) for p in part[4:]] == [(26, 0), (27, 0), (26, 1), (27, 1)]
+    assert [p.gate_after for p in part] == [None] * 5 + [0, None, 1]
 
 
 def test_checkpoint_layout(cfg):

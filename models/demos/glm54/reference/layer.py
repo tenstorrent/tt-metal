@@ -7,12 +7,8 @@ from __future__ import annotations
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32 import SparseMLAReference
-from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import glm_decoder_layer_reference
-from models.demos.deepseek_v3_d_p.reference.glm_5_4.loop import (
-    LoopPass2MLAReference,
-    glm54_pass2_layer_reference,
-    mla_weights_with_indexer,
-)
+from models.demos.deepseek_v3_d_p.reference.glm_5_3.block import glm_ffn_half_reference, rms_norm
+from models.demos.deepseek_v3_d_p.reference.glm_5_4.loop import LoopPass2MLAReference, mla_weights_with_indexer
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.ops import pass1_indices
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
 from models.demos.glm54.tt.config import GLM54Config
@@ -24,9 +20,9 @@ class ReferenceLayer:
     """Keeps the caches of both cycles between calls. ``weights`` as ``Checkpoint.layer`` returns them."""
 
     def __init__(self, cfg: GLM54Config, layer: int, weights: dict[str, torch.Tensor], max_seq: int):
-        if max_seq > cfg.index_topk:
-            raise ValueError("above index_topk tokens a shared layer needs another layer's top-k")
+        self.shares_topk = max_seq > cfg.index_topk and not cfg.has_indexer(layer)
         self.config = glm_5_4_hf_config(max_seq)
+        self.experts_per_token = cfg.num_experts_per_tok
         self.norms = weights["input_layernorm.weight"], weights["post_attention_layernorm.weight"]
         attention = {k.removeprefix("self_attn."): v for k, v in weights.items() if k.startswith("self_attn.")}
         if "indexer.k_norm.bias" in attention:
@@ -44,34 +40,37 @@ class ReferenceLayer:
             self.ffn = {"ffn_weights": mlp("mlp.")}
         self.mla = SparseMLAReference(self.config, mla_weights_with_indexer(self.config, attention), seq_len=max_seq)
         self.cycle1 = LoopPass2MLAReference(self.mla, window=cfg.loop_swa_window, latent_dim=cfg.kv_lora_rank)
-        self.topk, self.carry = None, None
+        # of cycle 0, for cycle 1 and (the top-k) for the layers that share it
+        self.topk, self.kvpe = None, None
+        self.carry = None
+        # per token of the last call: how far the last chosen expert is above the best one that was not chosen. At a margin
+        # near 0, a small numeric difference swaps the two. None in a dense layer.
+        self.expert_margin = None
 
-    def forward(self, x: torch.Tensor, start: int, cycle: int = 0) -> torch.Tensor:
-        """x [1, S, hidden] at positions ``start``... -> [1, S, hidden]. Cycle 1 of a chunk comes after its cycle 0."""
+    def forward(self, x: torch.Tensor, start: int, cycle: int = 0, topk: torch.Tensor | None = None) -> torch.Tensor:
+        """x [1, S, hidden] at positions ``start``... -> [1, S, hidden]. Cycle 1 of a chunk comes after its cycle 0.
+        ``topk``: the ``topk`` of the layer whose selection this one shares (above ``index_topk`` tokens)."""
+        normed = rms_norm(x, self.norms[0], self.config.rms_norm_eps)
         if cycle == 0:
-            out, _, topk = glm_decoder_layer_reference(
-                self.config,
-                None,
-                *self.norms,
-                x,
-                x.shape[1],
-                mla_ref=self.mla,
+            if self.shares_topk and topk is None:
+                raise ValueError("this layer shares another layer's top-k")
+            attention = self.mla.forward(normed, actual_start=start, indexer_topk=topk if self.shares_topk else None)
+            self.topk, self.kvpe = self.mla.indexer_topk, self.mla.kvpe_cache
+        else:
+            attention, self.carry, _ = self.cycle1.forward(
+                normed,
+                kvpe_a=self.kvpe,
+                indices_a=pass1_indices(self.topk, start, self.config.index_topk),
                 actual_start=start,
-                return_indexer_topk=True,
-                **self.ffn,
+                window_carry=self.carry,
             )
-            self.topk = pass1_indices(topk, start, self.config.index_topk)
-            return out
-        result = glm54_pass2_layer_reference(
-            self.config,
-            self.cycle1,
-            *self.norms,
-            x,
-            kvpe_a=self.mla.kvpe_cache,
-            indices_a=self.topk,
-            actual_start=start,
-            window_carry=self.carry,
-            **self.ffn,
-        )
-        self.carry = result.window_carry
-        return result.output
+        h = x + attention
+        if "moe_weights" in self.ffn:
+            self.expert_margin = self._expert_margin(rms_norm(h, self.norms[1], self.config.rms_norm_eps))
+        return glm_ffn_half_reference(self.config, h, self.norms[1], **self.ffn)
+
+    def _expert_margin(self, normed: torch.Tensor) -> torch.Tensor:
+        gate = self.ffn["moe_weights"]["gate_weights"]
+        scores = torch.sigmoid(normed[0].float() @ gate["weight"].float().t()) + gate["e_score_correction_bias"]
+        best = scores.topk(self.experts_per_token + 1, dim=-1).values
+        return best[:, -2] - best[:, -1]

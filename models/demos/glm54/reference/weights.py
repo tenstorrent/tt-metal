@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
+from collections.abc import Iterator, Mapping
 from functools import cached_property
 from pathlib import Path
 
@@ -57,8 +58,29 @@ class Checkpoint:
         prefix = f"{PREFIX}layers.{layer}."
         return {n.removeprefix(prefix): t for n, t in self.read(self.layer_names(layer)).items()}
 
+    def lazy_layer(self, layer: int) -> "LazyLayer":
+        """As ``layer``, but each tensor is read when it is asked for."""
+        return LazyLayer(self, layer)
+
     def gate(self, cycle: int) -> tuple[torch.Tensor, torch.Tensor]:
         """(weight [1, hidden], bias [1]) of the damp gate that closes ``cycle``."""
         names = [f"loop_region_gate_1_{cycle}.{part}" for part in ("weight", "bias")]
         tensors = self.read(names)
         return tensors[names[0]], tensors[names[1]]
+
+
+class LazyLayer(Mapping):
+    """The tensors of one layer by short name, read from the files on access."""
+
+    def __init__(self, checkpoint: Checkpoint, layer: int):
+        self.checkpoint, self.prefix = checkpoint, f"{PREFIX}layers.{layer}."
+        self.names = [name.removeprefix(self.prefix) for name in checkpoint.layer_names(layer)]
+
+    def __getitem__(self, name: str) -> torch.Tensor:
+        return self.checkpoint.read([self.prefix + name])[self.prefix + name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.names)
+
+    def __len__(self) -> int:
+        return len(self.names)

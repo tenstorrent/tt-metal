@@ -1,15 +1,15 @@
 # SPDX-FileCopyrightText: © 2027 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""One GLM-5.4 layer of each type on one chip against the CPU reference, with the published weights.
+"""One GLM-5.4 layer of each type against the CPU reference, with the published weights, on one chip and on the 8x4 mesh.
 
-    GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_functional_decoder.py
+    GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_functional_decoder.py [-k 1x1 | -k 8x4]
 
-The input is real text after the reference layers 0-2 (layer 0: the embeddings). Each step gets the reference's input, so an
-error cannot hide in the next step: a prefill longer than the window of cycle 1, then decode steps.
+The input is book text after the reference layers 0-2 (layer 0: the embeddings). Each step gets the reference's input, so an
+error cannot hide in the next step. The short test has one prefill longer than the window of cycle 1, then decode steps. The
+long one has a chunked prefill above ``index_topk`` tokens: layer 26 computes a top-k and layer 27 shares it.
 """
 
 import os
-from pathlib import Path
 
 import pytest
 import torch
@@ -17,22 +17,32 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import comp_pcc
+from models.demos.glm53_flash.tt.mesh import mesh_device_params
 from models.demos.glm54.reference.checkpoint_layout import PREFIX
 from models.demos.glm54.reference.layer import ReferenceLayer
+from models.demos.glm54.reference.stack import book_ids
 from models.demos.glm54.reference.weights import Checkpoint
 from models.demos.glm54.tt.functional_decoder import DampGate, FunctionalLayer, StepInputs
 
 MODEL = os.environ.get("GLM54_HF_MODEL")
-PREFILL, DECODE, MAX_SEQ = 160, 4, 192
+DECODE = 4
+SHORT = [(0, 160)]
+LONG = [(start, 512) for start in range(0, 3072, 512)]
 # A cycle 1 without its 128-token window gives 0.9996 (output) and 0.998 (added, decode) on layer 26, other mistakes less.
 PCC, PCC_ADDED = 0.9999, 0.9995
-TEXT = (
-    "The Blackhole Galaxy has 32 chips. Each chip holds its own DRAM, and an Ethernet fabric connects the chips. "
-    "A mixture-of-experts layer sends every token to a small number of experts. In 1969, the first message on ARPANET was "
-    "'LO', because the system stopped after two letters. def add(a, b): return a + b. La maison est bleue. "
-)
+# One token whose 8th and 9th expert are this close can get the other one on the chip: a swap gives an output PCC of 0.9997.
+TIE, PCC_TIE, PCC_TIE_ADDED = 1e-4, 0.999, 0.995
+# the top-k on the chip ranks bf16 scores, the reference fp32 ones: picks near the limit can differ
+TOPK_OVERLAP = 0.98
 
-pytestmark = pytest.mark.skipif(MODEL is None, reason="GLM54_HF_MODEL is not set")
+pytestmark = [
+    pytest.mark.skipif(MODEL is None, reason="GLM54_HF_MODEL is not set"),
+    pytest.mark.parametrize(
+        "mesh_device, device_params",
+        [pytest.param(shape, mesh_device_params(*shape), id="x".join(map(str, shape))) for shape in ((1, 1), (8, 4))],
+        indirect=True,
+    ),
+]
 
 
 @pytest.fixture(scope="module")
@@ -40,72 +50,133 @@ def checkpoint():
     return Checkpoint(MODEL)
 
 
-@pytest.fixture(scope="module")
-def layer_inputs(checkpoint):
-    """{first layer that reads it: hidden states [1, S, hidden]}: the embeddings and the output of the dense layers."""
-    from tokenizers import Tokenizer
+def with_decode(chunks: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The prefill chunks (start, length) and ``DECODE`` steps of one token."""
+    end = sum(chunks[-1])
+    return chunks + [(end + i, 1) for i in range(DECODE)]
 
-    ids = Tokenizer.from_file(str(Path(MODEL) / "tokenizer.json")).encode(TEXT * 4).ids[: PREFILL + DECODE]
-    assert len(ids) == PREFILL + DECODE
+
+def cache_length(steps: list[tuple[int, int]]) -> int:
+    return ttnn.core.roundup(sum(steps[-1]), ttnn.TILE_SIZE)
+
+
+@pytest.fixture(scope="module")
+def hidden_states(checkpoint):
+    """steps -> (embeddings, output of the dense layers), each [1, S, hidden]"""
+    cfg, done = checkpoint.cfg, {}
     name = PREFIX + "embed_tokens.weight"
-    x = checkpoint.read([name])[name][torch.tensor(ids)][None]
-    states = {0: x}
-    for layer in range(checkpoint.cfg.first_k_dense_replace):
-        x = ReferenceLayer(checkpoint.cfg, layer, checkpoint.layer(layer), MAX_SEQ).forward(x, 0)
-    states[checkpoint.cfg.first_k_dense_replace] = x
-    return states
+
+    def compute(steps):
+        length = sum(steps[-1])
+        if length not in done:
+            ids = book_ids(MODEL, length)
+            x = embeddings = checkpoint.read([name])[name][ids][None]
+            for layer in range(cfg.first_k_dense_replace):
+                reference = ReferenceLayer(cfg, layer, checkpoint.layer(layer), cache_length(steps))
+                x = torch.cat([reference.forward(x[:, a : a + n], a) for a, n in steps], dim=1)
+            done[length] = embeddings, x
+        return done[length]
+
+    return compute
 
 
 def to_device(x: torch.Tensor, device) -> ttnn.Tensor:
-    return ttnn.from_torch(x[None].float(), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    return ttnn.from_torch(
+        x[None].float(),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(device),
+    )
+
+
+def to_host(t: ttnn.Tensor) -> torch.Tensor:
+    """The tensor of the first chip. Every chip must hold the same one."""
+    first, *others = [ttnn.to_torch(chip).float() for chip in ttnn.get_device_tensors(t)]
+    assert all(torch.equal(first, other) for other in others), "the chips hold different values"
+    return first
 
 
 def check(name: str, expected: torch.Tensor, got: ttnn.Tensor, threshold: float = PCC) -> None:
-    got = ttnn.to_torch(got).float().reshape(expected.shape)
-    ok, pcc = comp_pcc(expected.float(), got, threshold)
+    ok, pcc = comp_pcc(expected.float(), to_host(got).reshape(expected.shape), threshold)
     logger.info(f"GLM54_LAYER {name}: PCC {pcc}")
     assert ok, f"{name}: PCC {pcc} < {threshold}"
 
 
-@pytest.mark.parametrize("layer", [0, 3, 26], ids=["dense", "sparse", "loop"])
-def test_layer(device, checkpoint, layer_inputs, layer):
-    cfg = checkpoint.cfg
+def load(checkpoint, layer: int) -> dict[str, torch.Tensor]:
     missing = checkpoint.missing_files(checkpoint.layer_names(layer))
     if missing:
         pytest.skip(f"layer {layer} needs {sorted(missing)}")
-    weights = checkpoint.layer(layer)
-    reference = ReferenceLayer(cfg, layer, weights, MAX_SEQ)
-    model = FunctionalLayer(device, cfg, layer, weights, max_seq=MAX_SEQ)
-    x = layer_inputs[0 if layer == 0 else cfg.first_k_dense_replace]
-    steps = [(0, PREFILL)] + [(PREFILL + i, 1) for i in range(DECODE)]
-    for start, length in steps:
-        step = StepInputs.build(device, cfg, start, length, MAX_SEQ)
+    return checkpoint.layer(layer)
+
+
+def check_topk(name: str, reference: ReferenceLayer, model: FunctionalLayer, start: int) -> None:
+    """The share of the reference's picks that the chip also picks, over the rows that must choose."""
+    picks = reference.topk[0]  # [S, k], k = index_topk once a chunk ends above it
+    rows = [i for i in range(picks.shape[0]) if start + i >= model.cfg.index_topk]
+    if not rows:
+        return
+    kept = to_host(model.topk_mask)[0, 0] == 0
+    shared = [kept[i][picks[i]].float().mean().item() for i in rows]
+    assert all(int(kept[i].sum()) == model.cfg.index_topk for i in rows)
+    logger.info(f"GLM54_TOPK {name}: overlap mean {sum(shared) / len(shared):.5f} min {min(shared):.5f}")
+    assert sum(shared) / len(shared) >= TOPK_OVERLAP
+
+
+def run_layer(device, checkpoint, layer: int, x: torch.Tensor, steps, shared=None):
+    """Every step and cycle of ``layer`` on both sides. ``shared``: the top-k of each step from the layer that computes it,
+    (reference, chip). Returns the same for this layer, and the reference's cycle-0 output."""
+    cfg, max_seq = checkpoint.cfg, cache_length(steps)
+    weights = load(checkpoint, layer)
+    reference = ReferenceLayer(cfg, layer, weights, max_seq)
+    model = FunctionalLayer(device, cfg, layer, weights, max_seq=max_seq)
+    topk, outputs = [], []
+    for n, (start, length) in enumerate(steps):
+        step = StepInputs.build(device, cfg, start, length, max_seq)
+        picks, mask = shared[n] if shared else (None, None)
         x_in = x[:, start : start + length]
         for cycle in range(cfg.loop_cycles if model.in_loop else 1):
-            expected = reference.forward(x_in, start, cycle)
-            got = model.forward(to_device(x_in, device), step, cycle)
+            expected = reference.forward(x_in, start, cycle, picks)
+            got = model.forward(to_device(x_in, device), step, cycle, mask)
+            name = f"{layer} cycle {cycle} positions {start}+{length}"
+            tie = length == 1 and reference.expert_margin is not None and reference.expert_margin.item() < TIE
+            if tie:
+                logger.info(f"GLM54_TIE {name}: expert margin {reference.expert_margin.item():.1e}")
             # the input is most of the output: compare what the layer adds as well
-            check(f"{layer} cycle {cycle} positions {start}+{length}", expected, got)
+            check(name, expected, got, PCC_TIE if tie else PCC)
             added = ttnn.subtract(got, to_device(x_in, device), dtype=ttnn.float32)
-            check(
-                f"{layer} cycle {cycle} positions {start}+{length} added",
-                expected.float() - x_in.float(),
-                added,
-                PCC_ADDED,
-            )
+            check(name + " added", expected.float() - x_in.float(), added, PCC_TIE_ADDED if tie else PCC_ADDED)
+            if cycle == 0:
+                outputs.append(expected)
+                check_topk(name, reference, model, start)
             x_in = expected
+        topk.append((reference.topk, model.topk_mask))
+    return topk, torch.cat(outputs, dim=1)
 
 
-def test_damp_gate(device, checkpoint, layer_inputs):
-    x_in = layer_inputs[checkpoint.cfg.first_k_dense_replace]
+@pytest.mark.parametrize("layer", [0, 3, 26], ids=["dense", "sparse", "loop"])
+def test_layer(mesh_device, checkpoint, hidden_states, layer):
+    steps = with_decode(SHORT)
+    run_layer(mesh_device, checkpoint, layer, hidden_states(steps)[layer > 0], steps)
+
+
+def test_layers_above_index_topk(mesh_device, checkpoint, hidden_states):
+    steps = with_decode(LONG)
+    assert sum(LONG[-1]) > checkpoint.cfg.index_topk
+    topk, x = run_layer(mesh_device, checkpoint, 26, hidden_states(steps)[1], steps)
+    run_layer(mesh_device, checkpoint, 27, x, steps, shared=topk)
+
+
+def test_damp_gate(mesh_device, checkpoint, hidden_states):
+    x_in = hidden_states(with_decode(SHORT))[1]
     x_out = x_in + 0.5 * x_in.roll(1, dims=1)
     for cycle in range(checkpoint.cfg.loop_cycles):
         weight, bias = checkpoint.gate(cycle)
         normed = torch.nn.functional.rms_norm(x_in.float(), (x_in.shape[-1],))
         beta = torch.sigmoid(torch.nn.functional.linear(normed, weight.float(), bias.float()))
-        gate = DampGate(device, weight, bias)
-        a, b = to_device(x_in, device), to_device(x_out, device)
-        got = ttnn.to_torch(gate.beta(a)).float().reshape(beta.shape)
+        gate = DampGate(mesh_device, weight, bias)
+        a, b = to_device(x_in, mesh_device), to_device(x_out, mesh_device)
+        got = to_host(gate.beta(a)).reshape(beta.shape)
         logger.info(
             f"GLM54_GATE {cycle}: beta {beta.min():.4f}..{beta.max():.4f}, worst error {(got - beta).abs().max():.5f}"
         )

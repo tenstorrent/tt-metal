@@ -2,8 +2,8 @@
 
 [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4), prefill and decode in one process on one 8x4 Galaxy, for vLLM.
 
-**Status: bring-up.** One layer of each type runs on one chip and agrees with the CPU reference. The full model does not run
-yet. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
+**Status: bring-up.** One layer of each type runs on one chip and on the 8x4 mesh and agrees with the CPU reference.
+The model code runs six of the 78 layers from the embedding to the logits. The full model has not run yet. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
 
 ## Model
 
@@ -41,9 +41,10 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 |---|---|---|
 | 1 | Config, loop schedule, checkpoint layout, DRAM plan | Done |
 | 2 | One layer of each type on one chip against the CPU reference, real weights: dense, sparse, both loop cycles, gates. Prefill and decode, up to 2048 tokens | Done |
-| 2b | The indexer: contexts above 2048 tokens | Next |
-| 3 | 78 layers on the 8x4 mesh, short prompts, logits against the reference | |
-| 4 | Chunked prefill and traced decode up to 1M tokens | |
+| 2b | The indexer and chunked prefill: contexts above 2048 tokens | Done |
+| 3a | The layers on the 8x4 mesh, one copy of each large weight | Done |
+| 3b | All 78 layers on the 8x4 mesh against the full CPU reference | Next |
+| 4 | Traced decode, and caches split over the chips for contexts up to 1M tokens | |
 | 5 | MTP speculative decode | |
 | 6 | vLLM adapter, evaluations | |
 | 7 | Image input | |
@@ -51,25 +52,48 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 Code to reuse: the gate, the two-bank attention and their CPU references from `models/demos/deepseek_v3_d_p` (`tt/glm54`,
 `reference/glm_5_4`), and the expert, sparse-attention and vLLM adapter code from `models/demos/glm53_flash`.
 
-## One layer on one chip
+## The layers
 
-`tt/functional_decoder.py` uses plain ttnn ops and is the correctness path, not the fast one. Input: real text after the
-reference layers 0-2 (layer 0: the embeddings). A prefill of 160 tokens, then 4 decode steps. The table shows the lowest PCC
-of these steps, for the layer output and for the part that the layer adds to its input.
+`tt/functional_decoder.py` uses plain ttnn ops and is the correctness path, not the fast one. On the mesh, each chip has 2 of
+the 64 heads, 8 of the 256 experts and 1/32 of the MLP weights. A layer pass has three collectives: a gather of the latent
+vectors, a sum after the attention, and a sum after the MLP and the experts. The caches are copied to every chip.
 
-| Layer | Prefill, output | Prefill, added | Decode, output | Decode, added |
-|---|---|---|---|---|
-| 0 (dense) | 0.99999 | 0.99998 | 0.99999 | 0.99998 |
-| 3 (sparse) | 0.99999 | 0.99987 | 0.99999 | 0.99982 |
-| 26, cycle 0 | 0.99997 | 0.99997 | 0.99999 | 0.99999 |
-| 26, cycle 1 | 0.99994 | 0.99996 | 0.99996 | 0.99998 |
+Lowest PCC against the CPU reference, published weights, book text after the reference layers 0-2. "Added" is what the layer
+adds to its input. Context: prefill tokens + decode steps. Above 2048 tokens the chip and the reference pick 99.8 % the same
+tokens on average.
 
-The damp gates: `beta` agrees to 0.0003 or better.
+| Layer | Context | 1 chip, output | 1 chip, added | 32 chips, output | 32 chips, added |
+|---|---|---|---|---|---|
+| 0 (dense) | 160 + 4 | 0.99998 | 0.99998 | 0.99998 | 0.99997 |
+| 3 (sparse) | 160 + 4 | 0.99999 | 0.99984 | 0.99999 | 0.99984 |
+| 26, cycle 0 | 160 + 4 | 0.99993 | 0.99993 | 0.99995 | 0.99995 |
+| 26, cycle 1 | 160 + 4 | 0.99996 | 0.99997 | 0.99997 | 0.99998 |
+| 26, cycle 0 | 3072 + 4 | 0.99991 | 0.99992 | 0.99991 | 0.99992 |
+| 26, cycle 1 | 3072 + 4 | 0.99969 | 0.99844 | 0.99969 | 0.99843 |
+| 27, cycle 0 (shared top-k) | 3072 + 4 | 0.99997 | 0.99998 | 0.99997 | 0.99998 |
+| 27, cycle 1 | 3072 + 4 | 0.99999 | 0.99996 | 0.99999 | 0.99996 |
+
+If the 8th and the 9th expert of a token have almost the same score, the chip can pick the other one. The tests then use a
+lower limit for that decode token (the lowest row, layer 26 cycle 1, is one such token). The damp gates agree to 0.0003 or better.
+
+## The model
+
+`tt/model.py` runs the 106 passes, the gates, the embedding and the head. `tests/test_model.py::test_part` runs the layers 0-3,
+26 and 27 on the 8x4 mesh, 160 tokens of the book, against the CPU reference of the same layers:
+
+| | PCC |
+|---|---|
+| Hidden states after each of the 8 passes | 0.9997 or better |
+| Logits of the prefill | 0.99993 |
+| Logits of 16 decode steps | 0.99994 |
+
+`reference/stack.py` computes the reference of the full model on the CPU, one layer in memory at a time.
 
 ## Tests
 
 ```bash
 pytest --noconftest models/demos/glm54/tests/test_host.py                                      # no device, no weights
 GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest --noconftest models/demos/glm54/tests/test_host.py  # also the published files
-GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_functional_decoder.py  # one Blackhole chip
+GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_functional_decoder.py  # one chip and the 8x4 mesh
+GLM54_HF_MODEL=<GLM-5.4-BF16 folder> pytest models/demos/glm54/tests/test_model.py               # the 8x4 mesh
 ```
