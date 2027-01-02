@@ -165,7 +165,6 @@ int main(int argc, char** argv) {
         YamlTestConfigSerializer::dump(allocation_policies, output_stream);
     }
 
-    bool device_opened = false;
     uint32_t tests_ran = 0;
     const bool host_rdma_from_environment =
         tt::tt_metal::MetalContext::instance().rtoptions().get_enable_fabric_host_rdma();
@@ -176,6 +175,11 @@ int main(int argc, char** argv) {
     uint32_t groups_skipped_mesh_passthrough = 0;
     uint32_t groups_skipped_unsupported = 0;
     uint32_t groups_skipped_topology = 0;
+    // Groups that built no traffic (no senders after pattern expansion and filtering, e.g. no pairs
+    // match their patterns on this system). Skipped by default; with --require-traffic they fail the run.
+    uint32_t groups_skipped_no_traffic = 0;
+    std::vector<std::string> groups_failed_no_traffic;
+    const bool require_traffic = cmdline_parser.require_traffic();
     uint32_t tests_executed = 0;
     // Per-group outcome (name, status) for the end-of-run report, in execution order.
     std::vector<std::pair<std::string, std::string>> group_results;
@@ -279,7 +283,6 @@ int main(int argc, char** argv) {
             continue;
         }
         tests_ran++;
-        device_opened = true;
         group_results.emplace_back(test_config.name, "RAN");
 
         for (uint32_t iter = 0; iter < test_config.num_top_level_iterations; ++iter) {
@@ -293,6 +296,32 @@ int main(int argc, char** argv) {
             }
             if (perf_bd::enabled()) {
                 perf_bd::Collector::get().add_phase("build_tests", perf_bd::ms_since(build_t0));
+            }
+
+            // A group that builds no traffic would otherwise run nothing and pass. Senders are built from
+            // the global pair lists, so every rank reaches the same decision.
+            if (iter == 0 && std::none_of(built_tests.begin(), built_tests.end(), [](const auto& built_test) {
+                    return !built_test.senders.empty();
+                })) {
+                tests_ran--;
+                if (require_traffic) {
+                    log_error(
+                        tt::LogTest,
+                        "Test Group: {} built no traffic (no pairs match its patterns on this system) and "
+                        "--require-traffic is set",
+                        test_config.name);
+                    groups_failed_no_traffic.push_back(test_config.name);
+                    group_results.back().second = "FAIL:no_traffic";
+                } else {
+                    log_warning(
+                        tt::LogTest,
+                        "Skipping Test Group: {} because it built no traffic (no pairs match its patterns on this "
+                        "system)",
+                        test_config.name);
+                    groups_skipped_no_traffic++;
+                    group_results.back().second = "SKIP:no_traffic";
+                }
+                break;
             }
 
             // Enable telemetry for both benchmark and latency modes to ensure buffer clearing
@@ -459,20 +488,23 @@ int main(int argc, char** argv) {
     const auto total_groups = raw_test_configs.size();
     const auto groups_skipped_total = groups_skipped_filter + groups_skipped_platform +
                                       groups_skipped_mesh_passthrough + groups_skipped_unsupported +
-                                      groups_skipped_topology;
+                                      groups_skipped_topology + groups_skipped_no_traffic;
     const auto& failed_tests = test_context.get_all_failed_tests();
+    const bool has_no_traffic_failures = !groups_failed_no_traffic.empty();
 
     log_info(tt::LogTest, "=========== TEST RUN SUMMARY ===========");
     log_info(tt::LogTest, "Test groups: {} total, {} ran, {} skipped", total_groups, tests_ran, groups_skipped_total);
     if (groups_skipped_total > 0) {
         log_info(
             tt::LogTest,
-            "  skipped breakdown: filter={}, platform={}, mesh_passthrough={}, unsupported_config={}, topology={}",
+            "  skipped breakdown: filter={}, platform={}, mesh_passthrough={}, unsupported_config={}, topology={}, "
+            "no_traffic={}",
             groups_skipped_filter,
             groups_skipped_platform,
             groups_skipped_mesh_passthrough,
             groups_skipped_unsupported,
-            groups_skipped_topology);
+            groups_skipped_topology,
+            groups_skipped_no_traffic);
     }
     log_info(tt::LogTest, "Per-group results:");
     for (const auto& [group_name, group_status] : group_results) {
@@ -485,9 +517,18 @@ int main(int argc, char** argv) {
             log_error(tt::LogTest, "  - {}", failed_test);
         }
     }
+    if (has_no_traffic_failures) {
+        log_error(tt::LogTest, "Groups that built no traffic (--require-traffic):");
+        for (const auto& group_name : groups_failed_no_traffic) {
+            log_error(tt::LogTest, "  - {}", group_name);
+        }
+    }
     if (test_context.has_test_failures()) {
         log_error(tt::LogTest, "Result: FAILED - some tests failed golden comparison validation");
-    } else if (device_opened) {
+    } else if (has_no_traffic_failures) {
+        // Keep the success marker out of the log: run_fabric_tests.sh counts it as a pass.
+        log_error(tt::LogTest, "Result: FAILED - test group(s) built no traffic and --require-traffic is set");
+    } else if (tests_ran > 0) {
         // NOTE: keep this exact phrase. External harnesses (tools/scaleout/exabox/
         // run_fabric_tests.sh and analyze_fabric_results.py) count occurrences of
         // "All tests completed successfully" as the per-rank success marker.
@@ -504,12 +545,20 @@ int main(int argc, char** argv) {
                 "Check that the filter matches at least one test name.",
                 total_groups);
         }
+        if (require_traffic) {
+            TT_THROW("No tests ran and --require-traffic is set: no selected test group sent traffic.");
+        }
     }
     log_info(tt::LogTest, "========================================");
 
     // Fail the run (non-zero exit) if any tests failed validation.
     if (test_context.has_test_failures()) {
         TT_THROW("Some tests failed golden comparison validation. See summary above.");
+    }
+    if (has_no_traffic_failures) {
+        TT_THROW(
+            "{} test group(s) built no traffic and --require-traffic is set. See summary above.",
+            groups_failed_no_traffic.size());
     }
     return 0;
 }

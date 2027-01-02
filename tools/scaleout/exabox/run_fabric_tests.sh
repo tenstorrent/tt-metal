@@ -70,6 +70,10 @@ Optional:
                                         (4x8z/2x4x4z/4x32z/8x4x4z default: test_fabric_multi_mesh_sanity_common.yaml, whose
                                          neighbor_exchange/all_to_all patterns route across mesh boundaries / Z links)
     --filter <pattern>                  Filter pattern passed to test_tt_fabric --filter
+    --require-traffic                   Fail any selected test group that builds no traffic (test_tt_fabric
+                                        --require-traffic), e.g. inter-mesh groups when no inter-mesh links
+                                        are up. Default: on for <N>x32x4 / <N>x4x32express, off otherwise.
+    --no-require-traffic                Turn --require-traffic off (such groups are skipped instead).
     --num-packets <N>                   Number of packets each sender sends (test_tt_fabric --num-packets).
                                         This is the knob to shorten a run: the heavy all_to_all tests
                                         (the bulk of the runtime) scale ~linearly with it, and every
@@ -149,6 +153,8 @@ TEST_CONFIG_Z="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_
 TEST_CONFIG_4x8wh="tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_sanity_neighbor_exchange.yaml"
 FILTER=""
 NUM_PACKETS=""
+# Empty = per-config default (on for the Nx32x4 / Nx4x32express families), see below.
+REQUIRE_TRAFFIC=""
 MPI_IF=""
 MPI_IF_EXPLICIT=false
 MPI_EXTRA_ARGS=()
@@ -231,6 +237,14 @@ while [[ $# -gt 0 ]]; do
             fi
             FILTER="$2"
             shift 2
+            ;;
+        --require-traffic)
+            REQUIRE_TRAFFIC=true
+            shift
+            ;;
+        --no-require-traffic)
+            REQUIRE_TRAFFIC=false
+            shift
             ;;
         --num-packets)
             if [[ -z "$2" ]] || [[ "$2" == --* ]]; then
@@ -373,6 +387,17 @@ if [[ "$CONFIG" =~ ^([2-9])x32x4$ ]]; then
 elif [[ "$CONFIG" =~ ^([2-9])x4x32express$ ]]; then
     NX32X4_NUM_MESHES="${BASH_REMATCH[1]}"
     NX32X4_EXPRESS=true
+fi
+
+# The Nx32x4 families are one mesh per quad, so their inter-mesh test groups are the only traffic
+# over the cables between quads. Require traffic by default there, so a run in which no inter-mesh
+# links came up fails instead of skipping those groups.
+if [[ -z "$REQUIRE_TRAFFIC" ]]; then
+    if [[ -n "$NX32X4_NUM_MESHES" ]]; then
+        REQUIRE_TRAFFIC=true
+    else
+        REQUIRE_TRAFFIC=false
+    fi
 fi
 
 # Set mesh graph descriptor path based on config if not explicitly provided
@@ -624,6 +649,7 @@ echo "Output directory: $OUTPUT_DIR"
 echo "Mesh graph descriptor: $MESH_GRAPH_DESC_PATH"
 echo "Test binary: $TEST_BINARY"
 echo "Test config: $TEST_CONFIG"
+echo "Require traffic: $REQUIRE_TRAFFIC"
 if [[ -n "$FILTER" ]]; then
     echo "Filter: $FILTER"
 fi
@@ -665,6 +691,9 @@ if [[ -n "$FILTER" ]]; then
 fi
 if [[ -n "$NUM_PACKETS" ]]; then
     EXTRA_BINARY_ARGS+=(--num-packets "$NUM_PACKETS")
+fi
+if [[ "$REQUIRE_TRAFFIC" == true && "$TEST_BINARY" == *test_tt_fabric ]]; then
+    EXTRA_BINARY_ARGS+=(--require-traffic)
 fi
 
 # Non-Z multi-host configs are a single mesh (TT_MESH_ID=0) that spans several
