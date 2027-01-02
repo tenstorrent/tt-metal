@@ -304,7 +304,8 @@ std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
     // can query their per-bank ranges and avoid regions occupied on any device.
     auto* mesh_allocator = mesh_device.allocator_impl().get();
     bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
-    // Open for the whole span the allocator's hybrid state is live: set, gather, place.
+    // Open for the whole span the allocator's hybrid state is live: set, gather, place. Also open through the vote
+    // below, so that no other thread of this rank gathers on the mesh's communicator beside it.
     std::optional<HybridAllocationScope> hybrid_scope;
     if (is_hybrid) {
         std::vector<AllocatorImpl*> device_allocators;
@@ -349,7 +350,6 @@ std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
     } catch (...) {
         error = std::current_exception();
     }
-    hybrid_scope.reset();
     require_every_coowner_placed(
         *coowners,
         fmt::format("{} at {:#x}", enchantum::to_string(config.buffer_type), *requested_address),
@@ -398,6 +398,8 @@ std::vector<std::pair<MeshCoordinate, std::shared_ptr<Buffer>>> allocate_per_cor
         create();
     } catch (...) {
         error = std::current_exception();
+        // Free what this rank did place before it waits for the others.
+        buffers.clear();
     }
     require_every_coowner_placed(
         *coowners,

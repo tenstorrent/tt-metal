@@ -245,8 +245,9 @@ constexpr std::array<int, 3> kOneEachRound{0, kConcurrentRounds, 0};
 
 // Sets the fast dispatch flag for one scope, which a mesh needs to load or clear a sub-device manager.
 struct FastDispatchFlag {
+    const bool previous = MetalContext::instance().rtoptions().get_fast_dispatch();
     FastDispatchFlag() { MetalContext::instance().rtoptions().set_fast_dispatch(true); }
-    ~FastDispatchFlag() { MetalContext::instance().rtoptions().set_fast_dispatch(false); }
+    ~FastDispatchFlag() { MetalContext::instance().rtoptions().set_fast_dispatch(previous); }
     FastDispatchFlag(const FastDispatchFlag&) = delete;
     FastDispatchFlag& operator=(const FastDispatchFlag&) = delete;
 };

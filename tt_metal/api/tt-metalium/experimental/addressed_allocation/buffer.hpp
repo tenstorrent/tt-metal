@@ -36,10 +36,11 @@
 // one created at an address over memory it does not own.
 //
 // On a mesh several ranks co-own, each driving some of its devices, every co-owner makes the same MeshBuffer
-// allocations in the same order, each with the same addresses or each with none. A MeshBuffer at given addresses is
-// kept only if every co-owner asked for the same ones and placed it there; otherwise each of them throws. What one rank
-// allocates on a single device (a device's Buffer, per_core_allocation::create_on_single_device, each shard of a
-// KernelConfigBuffer) involves no other rank: only the rank that drives the device throws.
+// allocations in the same order, each with the same addresses or each with none. No co-owner may create MeshBuffers on
+// that mesh from several threads at once. A MeshBuffer at given addresses is kept only if every co-owner asked for the
+// same ones and placed it there; otherwise each of them throws. What one rank allocates on a single device (a device's
+// Buffer, per_core_allocation::create_on_single_device, each shard of a KernelConfigBuffer) involves no other rank:
+// only the rank that drives the device throws.
 namespace tt::tt_metal::experimental::addressed_allocation {
 
 // A lockstep L1 buffer or a DRAM buffer: one address on every bank the buffer spans, and on every device of a
