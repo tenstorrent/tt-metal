@@ -631,16 +631,24 @@ TernaryCorePartition compute_core_partition(
     return p;
 }
 
+bool is_32bit_dtype(DataType dtype) {
+    return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
+}
+
+bool uses_32bit_dest_for_dtype(TernaryOpType op_type, DataType dtype) {
+    return is_32bit_dtype(dtype) ||
+           (op_type == TernaryOpType::WHERE && (dtype == DataType::UINT8 || dtype == DataType::INT8));
+}
+
 bool uses_fp32_dest(
+    TernaryOpType op_type,
     const TernaryDeviceOperation::tensor_args_t& tensor_args,
     const TernaryDeviceOperation::tensor_return_value_t& output) {
     const auto& [predicate_tensor, value_true_tensor, value_false_tensor, optional_output_tensor] = tensor_args;
-    const auto is_32bit = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
-    };
-    return is_32bit(output.dtype()) || is_32bit(predicate_tensor.dtype()) ||
-           (value_true_tensor.has_value() && is_32bit(value_true_tensor->dtype())) ||
-           (value_false_tensor.has_value() && is_32bit(value_false_tensor->dtype()));
+    const auto needs_32bit_dest = [op_type](DataType dtype) { return uses_32bit_dest_for_dtype(op_type, dtype); };
+    return needs_32bit_dest(output.dtype()) || needs_32bit_dest(predicate_tensor.dtype()) ||
+           (value_true_tensor.has_value() && needs_32bit_dest(value_true_tensor->dtype())) ||
+           (value_false_tensor.has_value() && needs_32bit_dest(value_false_tensor->dtype()));
 }
 
 // Single source of truth for packing the (hash-excluded, dynamic) compute-kernel scalar arg.
@@ -719,7 +727,7 @@ TernaryPerCoreArgs build_per_core_runtime_args(
     TernaryVariant variant = operation_attributes.ternary_variant;
 
     TernaryPerCoreArgs result;
-    const bool fp32_dest_acc_en = uses_fp32_dest(tensor_args, output);
+    const bool fp32_dest_acc_en = uses_fp32_dest(operation_attributes.ternary_op_type, tensor_args, output);
 
     auto partition = compute_core_partition(operation_attributes, tensor_args, output);
     const auto& cores = partition.cores;
@@ -1508,47 +1516,44 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
     };
 
     // ---- Compute Kernel ----
-    // Any 32-bit operand needs a 32-bit Dest: a 32-bit input DFB is unpacked with UnpackToDest below,
-    // and that lands corrupted in a Dest configured for 16-bit datums.
+    // WHERE uses 32-bit Dest for 8-bit integers so the SFPU can select whole words.
     auto is_32bit_format = [](tt::DataFormat format) {
         return format == tt::DataFormat::UInt32 || format == tt::DataFormat::Int32 || format == tt::DataFormat::Float32;
     };
-    bool fp32_dest_acc_en = CMAKE_UNIQUE_NAMESPACE::uses_fp32_dest(tensor_args, output);
+    const auto op_type = operation_attributes.ternary_op_type;
+    bool fp32_dest_acc_en = uses_fp32_dest(op_type, tensor_args, output);
 
-    // A 32-bit DFB (Float32, Int32 or UInt32) unpacks straight to Dest (UnpackToDest).  Every other DFB
-    // has no entry and takes the default path through SrcA / SrcB.
-    auto is_32bit_dtype = [](DataType dtype) {
-        return dtype == DataType::FLOAT32 || dtype == DataType::INT32 || dtype == DataType::UINT32;
-    };
+    // The SrcA path loads INT8 as sign-magnitude, which has no -128, so WHERE unpacks 8-bit integers to Dest.
+    const auto unpacks_to_dest = [op_type](DataType dtype) { return uses_32bit_dest_for_dtype(op_type, dtype); };
     ComputeHardwareConfig::ComputeUnpackModes unpack_modes;
 
     // in_a is always predicate
-    if (is_32bit_dtype(predicate_tensor.dtype())) {
+    if (unpacks_to_dest(predicate_tensor.dtype())) {
         unpack_modes.emplace(IN_A_DFB, UnpackMode::UnpackToDest);
     }
 
     // in_b assignment depends on variant
     if (variant == TernaryVariant::TTS) {
         // TTS: in_b = value_true tensor
-        if (is_32bit_dtype(value_true_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_true_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
     } else if (variant == TernaryVariant::TST) {
         // TST: in_b = value_false tensor
-        if (is_32bit_dtype(value_false_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_false_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
     } else {
         // TTT: in_b = value_true tensor, in_c = value_false tensor (including column broadcast)
-        if (is_32bit_dtype(value_true_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_true_tensor.value().dtype())) {
             unpack_modes.emplace(IN_B_DFB, UnpackMode::UnpackToDest);
         }
-        if (is_32bit_dtype(value_false_tensor.value().dtype())) {
+        if (unpacks_to_dest(value_false_tensor.value().dtype())) {
             unpack_modes.emplace(IN_C_DFB, UnpackMode::UnpackToDest);
         }
     }
 
-    // Output DFB
+    // Only 32-bit output formats get an unpack mode.
     if (is_32bit_dtype(output.dtype())) {
         unpack_modes.emplace(OUT_DFB, UnpackMode::UnpackToDest);
     }
@@ -1593,9 +1598,8 @@ ttnn::device_operation::ProgramArtifacts TernaryDeviceOperation::TernaryProgramF
             kernel_defines["BCAST_C"] = (broadcast_type == TernaryBroadcastType::SCALAR_B_BCAST) ? "1" : "0";
         }
     }
-    // The SFPU variant must match the Dest layout: Float16_b variants access only the low 16 bits of each Dest word,
-    // so once another operand has put Dest in 32-bit mode a 16-bit predicate selects the Float32 variant. That holds
-    // for every floating-point predicate, and for where with any 16-bit predicate.
+    // Float16_b variants access only the low 16 bits of each Dest word. Where uses the Float32 variant
+    // to move full 32-bit words when the predicate has no dedicated 32-bit variant, including INT8 and UINT8.
     auto sfpu_dtype = predicate_tensor.dtype();
     if (fp32_dest_acc_en && !is_32bit_format(predicate_data_format) &&
         (is_floating_point(predicate_tensor.dtype()) || operation_attributes.ternary_op_type == TernaryOpType::WHERE)) {
