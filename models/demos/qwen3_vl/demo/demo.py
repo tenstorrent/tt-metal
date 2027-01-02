@@ -30,7 +30,15 @@ from models.demos.utils.llm_demo_utils import create_benchmark_data, verify_perf
 from models.demos.utils.model_targets import resolve_perf_targets
 from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM
 from models.perf.benchmarking_utils import BenchmarkProfiler
-from models.tt_transformers.tt.model_config import DecodersPrecision, ModelArgs, parse_decoder_json
+from models.tt_transformers.tt.model_config import (
+    DecodersPrecision,
+    ModelArgs,
+    determine_device_name,
+    parse_decoder_json,
+)
+
+# With the weights loaded, N150 DRAM holds about 100K tokens of KV cache. The cases below ask for up to 128K.
+N150_KV_CACHE_TOKENS = 65536
 
 
 def create_tt_page_table(paged_attention_config, tt_model_args):
@@ -318,6 +326,19 @@ def test_demo(
         optimizations = parse_decoder_json(json_config_file)
     else:
         optimizations = request.config.getoption("--optimizations") or optimizations
+
+    if determine_device_name(mesh_device) == "N150":
+        max_seq_len = min(max_seq_len, N150_KV_CACHE_TOKENS)
+        max_batch_size = max(size for size in (1, 2, 4, 8, 16, 32) if size * max_seq_len <= N150_KV_CACHE_TOKENS)
+        if batch_size > max_batch_size:
+            logger.warning(f"N150 fits {max_batch_size} users of {max_seq_len} tokens, not {batch_size}")
+            batch_size = max_batch_size
+        if paged_attention:
+            max_num_blocks = N150_KV_CACHE_TOKENS // page_params["page_block_size"]
+            page_params = {
+                **page_params,
+                "page_max_num_blocks": min(page_params["page_max_num_blocks"], max_num_blocks),
+            }
 
     if paged_attention:
         page_cache_max_seq_len = page_params["page_block_size"] * page_params["page_max_num_blocks"] / batch_size
