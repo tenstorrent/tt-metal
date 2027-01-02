@@ -493,6 +493,23 @@ class RunChecks:
         return cast("list[PerCoreCheckResult] | None", self.run_per_block_check(per_block_cores_check, block_filter))
 
 
+def _ungate_trisc_clocks(devices: list[Device], context: Context) -> None:
+    """
+    Turns the Tensix clock gaters off on the checked Blackhole devices, so the debug interface can reach TRISCs parked
+    on their PC buffers: it can't reach a core whose clock is stopped (tt-isa-documentation Blackhole
+    DebugInterface.md, "Clock gating"). Writes 0 without reading first; the gaters stay off until the chip is reset.
+    Simulators are skipped: they don't gate clocks, and ttsim stops on a register write it doesn't model.
+    """
+    for device in devices:
+        if not device.is_blackhole() or context.umd_api.get_device(device.id).is_simulation:
+            continue
+        for location in device.get_block_locations("functional_workers"):
+            register_store = device.get_block(location).get_register_store()
+            address = register_store.get_register_noc_address("RISCV_DEBUG_REG_CG_CTRL_EN")
+            assert address is not None, "RISCV_DEBUG_REG_CG_CTRL_EN has no NOC address"
+            location.noc_write32(address, 0)
+
+
 @triage_singleton
 def run(args, context: Context):
     devices_to_check = args["--dev"]
@@ -504,6 +521,7 @@ def run(args, context: Context):
         inspector_data = None
         metal_device_id_mapping = None
     devices = get_devices(devices_to_check, inspector_data, metal_device_id_mapping, context)
+    _ungate_trisc_clocks(devices, context)
     block_locations = get_block_locations(devices, locs_to_check, inspector_data, metal_device_id_mapping)
     return RunChecks(devices, block_locations, metal_device_id_mapping)
 

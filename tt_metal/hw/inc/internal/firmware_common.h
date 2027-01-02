@@ -30,6 +30,14 @@
 
 constexpr size_t round_up_to_mult_of_4(size_t value) { return ((value + 3) / 4) * 4; }
 
+// Whether TRISC0 parks on its PC buffer once idle (tt-1xx brisc.cc and trisc.cc). Blackhole only: there a parked
+// TRISC's clock gater stops its clock; on Wormhole parking saves nothing and the wake costs launch latency.
+#if defined(ARCH_BLACKHOLE)
+constexpr bool TRISC0_PARKS_WHEN_IDLE = true;
+#else
+constexpr bool TRISC0_PARKS_WHEN_IDLE = false;
+#endif
+
 // Use uint32_t entries when uint16_t array sizes would be unaligned (not a multiple of 4 bytes),
 // which would cause l1_to_local_mem_copy to read from misaligned L1 addresses.
 // With NUM_NOCS=1 for Quasar, odd bank counts produce non-4-byte-aligned table sizes.
