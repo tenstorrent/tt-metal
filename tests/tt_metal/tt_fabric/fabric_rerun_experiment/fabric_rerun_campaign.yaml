@@ -1,0 +1,70 @@
+# The two-host campaign: the clean close under the S stresses, then the endings that expect to fail.
+# Every cell: census, the workload under the cell's ending, census, the same workload clean with no reset, census.
+# Cluster validation (recover-hosts: reset + validation) runs before each group, never inside one.
+mesh: tests/tt_metal/tt_fabric/custom_mesh_descriptors/dual_bh_galaxy_experimental_mesh_graph_descriptor.textproto
+mock_binding: tt_metal/third_party/tt-cluster-descriptors/blackhole/dual_bh_galaxy_experimental/dual_bh_galaxy_experimental_cluster_desc_mapping.yaml
+env:
+  TT_METAL_LOGGER_LEVEL: Info
+
+workloads:
+  W1:  # the CI's dual-galaxy row: control plane, fabric 2D on both meshes, a traffic sanity, clean close
+    command: [./build/test/tt_metal/tt_fabric/fabric_unit_tests, --gtest_filter=MultiHost.BHDualGalaxyFabric2DSanity]
+    rank_success: "[       OK ] MultiHost.BHDualGalaxyFabric2DSanity"
+    pattern: fabric_unit_tests
+  W2:  # sustained cross-host traffic
+    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, tests/tt_metal/tt_fabric/test_infra/test_yamls/test_fabric_multi_mesh_stability_short_running.yaml]
+    rank_success: "All tests completed successfully"
+    require_traffic_count: true
+    pattern: test_tt_fabric
+  W2soak:  # the same traffic for longer (S6); test_tt_fabric resolves a relative --test_config under test_infra/test_yamls, hence {root}
+    command: [./build/test/tt_metal/tt_fabric/test_infra/test_tt_fabric, --test_config, "{root}/tests/tt_metal/tt_fabric/fabric_rerun_experiment/soak_multi_mesh.yaml"]
+    rank_success: "All tests completed successfully"
+    require_traffic_count: true
+    pattern: test_tt_fabric
+  W3:  # the ttnn path: each rank opens its 4x8 mesh, checked all-gathers for {work_seconds}, close; probe events per rank
+    command: [python3, tests/tt_metal/tt_fabric/fabric_rerun_experiment/dual_host_probe.py, --work-seconds, "{work_seconds}"]
+    rank_success: "] exit t="
+    pattern: dual_host_probe.py
+  W4:  # the close under load: senders nobody stops, then the mesh's close (test_fabric_close_stress.cpp; TT_FABRIC_CLOSE_STRESS_* knobs)
+    command: [./build/test/tt_metal/tt_fabric/fabric_unit_tests, --gtest_filter=FabricCloseStress.CloseUnderLoad]
+    rank_success: "[       OK ] FabricCloseStress.CloseUnderLoad"
+    pattern: fabric_unit_tests
+
+cells:
+  # S0: the plain clean close, the baseline
+  - {id: S0-W1, group: S0, workload: W1}
+  - {id: S0-W2, group: S0, workload: W2}
+  - {id: S0-W3, group: S0, workload: W3, repeat: 3}
+  # S1 to S4: the close under load, each a group of its own (the next group validates). Untracked launch (slow
+  # dispatch, which the forced launch needs): the close reaches the fabric teardown with the senders running. Tracked: the close waits for the cores, bounded
+  # by the 30 s operation timeout (S8 meets S1).
+  - {id: S1-flood-all, group: S1, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S1-flood-all-tracked, group: S1b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_all, TT_FABRIC_CLOSE_STRESS_LAUNCH: tracked, TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}, job_timeout: 1500, wall_s: 1800}
+  - {id: S2-flood-remote, group: S2, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S2-flood-remote-oneway, group: S2b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: flood_remote_oneway, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S4-connect-no-close, group: S4, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: connect_no_close, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  - {id: S4-close-after-term, group: S4b, workload: W4, env: {TT_FABRIC_CLOSE_STRESS_CASE: close_after_term, TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  # S3 (a backpressured receiver) has no separate cell: a fabric unicast write is sunk by the router's own NOC write,
+  # so the only backpressure a sender can see is a saturated link, which S1 and S2 already apply.
+  # S5: open/close with no traffic, repeated
+  - {id: S5-idle, group: S5, workload: W3, env: {TT_PROBE_CASE: idle}, repeat: 10}
+  # S7: single-ERISC mode
+  - {id: S7-single-erisc, group: S7, workload: W3, env: {TT_METAL_DISABLE_MULTI_AERISC: "1"}}
+  # S8: bounded dispatch waits; slow dispatch
+  - {id: S8-optimeout, group: S8, workload: W1, env: {TT_METAL_OPERATION_TIMEOUT_SECONDS: "30"}}
+  - {id: S8-slow-dispatch, group: S8, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1"}}
+  # slow dispatch brings the devices up one at a time over minutes, so the two hosts reach a cross-host router
+  # pair far apart; the 10 s sync window then times out (H4). The same cell with the window at 120 s.
+  - {id: S8-slow-dispatch-sync120, group: S8b, workload: W3, env: {TT_METAL_SLOW_DISPATCH_MODE: "1", TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS: "120000"}}
+  # S9 has no two-host cell on main: 1D is single-mesh only (mesh_graph.cpp) and the Tensix mux is refused on a
+  # multi-mesh fabric with an inter-mesh VC (fabric_builder_context.cpp). The single-host run covers both.
+  # S6: the soak, then close
+  - {id: S6-soak, group: S6, workload: W2soak, wall_s: 3000, job_timeout: 2400}  # ~25 min cold; the rerun gets the same clock
+  # The endings: expected to fail on main (routers left running); run with --include-failures, after the clean cells.
+  # the first open of a job takes ~5 min on a cold kernel cache: the timeouts leave room for it
+  - {id: E4-job-timeout, group: E4, workload: W2, ending: job_timeout, job_timeout: 480, wall_s: 900, expect: fail}
+  - {id: E1-ctrl-c, group: E1, workload: W3, ending: ctrl_c, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E3-kill-rank, group: E3, workload: W3, ending: kill_rank, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E5-kill-daemon, group: E5, workload: W3, ending: kill_daemon, host: 1, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E6-kill-all, group: E6, workload: W3, ending: kill_all, work_seconds: 60, settle_s: 5, expect: fail}
+  - {id: E2-raise, group: E2, workload: W3, env: {TT_PROBE_FAULT: raise, TT_PROBE_VICTIM: "1"}, work_seconds: 10, job_timeout: 600, wall_s: 900, expect: fail}

@@ -1,0 +1,305 @@
+<title>Teardown: what is left</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+:root{--bg:#f6f5f2;--fg:#1d1f22;--mut:#5c6068;--line:#d8d5cc;--acc:#b8541c;--acc2:#2d5f8b;--ok:#dff2e3;--okfg:#1f6b3a;--bad:#f8dcd8;--badfg:#8d2419;--warn:#fbeccb;--warnfg:#7a5205;--code:#ecebe6;--ext:#e4e9f5;--extfg:#2f3f6b;
+ --sans:"IBM Plex Sans",system-ui,sans-serif;--mono:"IBM Plex Mono",ui-monospace,Menlo,monospace}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){--bg:#17191c;--fg:#e6e4df;--mut:#a3a7ae;--line:#34373c;--acc:#e4874d;--acc2:#7fb1dc;--ok:#1f3a28;--okfg:#9fdcb0;--bad:#45201c;--badfg:#f1a79e;--warn:#3f3315;--warnfg:#f0d07a;--code:#24272b;--ext:#242c42;--extfg:#b9c6ea;color-scheme:dark}}
+:root[data-theme="dark"]{--bg:#17191c;--fg:#e6e4df;--mut:#a3a7ae;--line:#34373c;--acc:#e4874d;--acc2:#7fb1dc;--ok:#1f3a28;--okfg:#9fdcb0;--bad:#45201c;--badfg:#f1a79e;--warn:#3f3315;--warnfg:#f0d07a;--code:#24272b;--ext:#242c42;--extfg:#b9c6ea;color-scheme:dark}
+body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.5;margin:0;padding-block:24px;padding-inline:clamp(16px,4vw,48px)}
+main{max-width:1180px;margin:0 auto;display:grid;gap:36px}main>*{min-width:0}html,body{overflow-x:hidden}
+h1{font-size:clamp(26px,4vw,36px);margin:0 0 6px;text-wrap:balance;letter-spacing:-.01em}
+h2{font-size:21px;margin:0 0 10px;padding-left:12px;border-left:4px solid var(--acc);text-wrap:balance}
+h2 small{font-weight:400;color:var(--mut);font-size:14px;margin-left:8px}
+h3{font-size:16px;margin:18px 0 6px;color:var(--acc2)}
+p,li{max-width:80ch}.lead{color:var(--mut);max-width:86ch;margin:0}
+nav.pages{font-size:14px;color:var(--mut);margin:0 0 10px}nav.pages strong{color:var(--fg)}
+code{font-family:var(--mono);font-size:12.5px;background:var(--code);padding:1px 5px;border-radius:3px;overflow-wrap:anywhere}
+.tbl{overflow-x:auto;max-width:100%;border:1px solid var(--line);border-radius:6px}
+table{border-collapse:collapse;width:100%;font-size:12.5px}
+th,td{padding:6px 9px;border-bottom:1px solid var(--line);vertical-align:top;text-align:left;line-height:1.35}td{overflow-wrap:anywhere}
+th{font-weight:600;background:var(--code);position:sticky;top:0;font-size:12.5px;white-space:nowrap;padding:9px 10px}
+td.ok,.chip.ok{background:var(--ok);color:var(--okfg)}td.bad,.chip.bad{background:var(--bad);color:var(--badfg)}td.warn,.chip.warn{background:var(--warn);color:var(--warnfg)}td.ext,.chip.ext{background:var(--ext);color:var(--extfg)}
+.chip{display:inline-block;white-space:nowrap;font-family:var(--mono);font-size:11px;letter-spacing:.02em;padding:1px 8px;border:1px solid transparent;border-radius:999px;background:var(--code);margin:1px 3px 1px 0}
+.num{font-family:var(--mono);font-variant-numeric:tabular-nums;white-space:nowrap}
+section.grp{border:1px solid var(--line);border-radius:8px;padding:10px 16px 14px;background:var(--code)}
+section.grp>h2{margin:6px 0 8px}
+section.grp .tbl{background:var(--bg)}
+.callout{border-left:3px solid var(--acc2);padding:6px 14px;background:var(--bg);border-radius:0 6px 6px 0;margin:8px 0}
+.grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px}
+.card{border:1px solid var(--line);border-radius:6px;padding:8px 12px;background:var(--bg)}
+.card h4{margin:0 0 4px;font-size:14px}.card p{margin:0;font-size:13px;color:var(--mut)}
+figure{margin:0}figcaption{color:var(--mut);font-size:13px;margin-top:6px;max-width:86ch}
+.diagram{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;overflow-x:auto}.diagram svg{max-width:100%;height:auto;display:block}
+ul.tight{margin:4px 0 8px;padding-left:20px}ul.tight li{margin:2px 0}
+footer{color:var(--mut);font-size:13px;border-top:1px solid var(--line);padding-top:12px}
+a{color:var(--acc2)}
+</style>
+<main>
+<nav class="pages"><a href="https://claude.ai/artifact/98LajdqcwH2xjtM96JdQq2">Overview</a> · <a href="https://claude.ai/artifact/Byb7SYdBaPM4i87Vz9uRPR">MPI and CPU only</a> · <a href="https://claude.ai/artifact/VaRk1N42DHksnCHHz8RUgn">ttnn and the distributed API</a> · <a href="https://claude.ai/artifact/SS5gWpLEpWnUK3X3WJ6R3U">tt-metal and fabric</a> · <a href="https://claude.ai/artifact/8zzd5C2f5CEqMjjSt1Fgqh">blaze</a> · <a href="https://claude.ai/artifact/4U3ZLkmFUtXZCrifW9H9Bj">topology mapper</a> · <a href="https://claude.ai/artifact/9kEtgvmSkuu99Fmuto91Mc">PR2 design</a> · <strong>what is left</strong></nav>
+<header>
+<h1>Teardown: what is left, by area</h1>
+<p class="lead">The remaining work to get from "one rank fails, the job ends with that rank's code" (PR1 merged, PR2 in review) to "the job ends, every device is back at base, the next open needs no <code>tt-smi</code> reset and no retrain, and a link that goes down ends the job instead of hanging it". Six groups, each with today's state read from the code on 2026-12-04, the items, where each goes, the tests it needs, and an estimate. Estimates are engineer-days for code, tests and the PR round trip, one engineer, with the hardware named; items owned by another team are marked <span class="chip ext">external</span> and are not in our totals.</p>
+</header>
+
+.gantt{background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:10px;overflow-x:auto}.gantt svg{min-width:900px;max-width:100%;height:auto;display:block}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px}
+.steps .card h4{display:flex;justify-content:space-between;gap:8px}.steps .card h4 span{color:var(--mut);font-weight:400;font-family:var(--mono);font-size:12px;white-space:nowrap}
+.steps .card p{margin:4px 0 6px;font-size:13px;color:var(--mut);max-width:none}.steps .card ul{margin:4px 0 0;padding-left:18px;font-size:13.5px}.steps .card li{margin:3px 0;max-width:none}
+</style>
+<main>
+<nav class="pages"><a href="https://claude.ai/artifact/RJPNFXSp26MjyJN61HyyGn">the rerun experiment (what main does today)</a> · <a href="https://claude.ai/artifact/SS5gWpLEpWnUK3X3WJ6R3U">tt-metal and fabric</a></nav>
+<header>
+<h1>Teardown: what is done, what is left</h1>
+<p class="lead">Goal: a multi-host job ends any way at all, every device is back at base, the next open needs no <code>tt-smi</code> reset and no retrain, and a link that goes down ends the job instead of hanging it. Measured on two cabled galaxies on 2026-12-07: <strong>a clean exit already comes back</strong>; <strong>any other ending leaves the fabric routers running, and the next open then hangs on Ethernet cores that never return to base firmware</strong> ("Try resetting the board"); the teardown never touches the links, so link faults are their own track.</p>
+</header>
+
+<section>
+<h2>Progress<small>what exists, how much is done, what is left</small></h2>
+<figure><div class="diagram"><svg viewBox="0 0 1000 460" role="img" aria-label="Six areas, each with how much is done and what is left, in the order they are worked">
+<g font-family="IBM Plex Sans, system-ui, sans-serif" font-size="13" fill="currentColor">
+<text x="20" y="18" font-size="11" fill-opacity=".7">area · what exists today</text><text x="250" y="18" font-size="11" fill-opacity=".7">how much is done</text><text x="720" y="18" font-size="11" fill-opacity=".7">what is left · when</text>
+<rect x="8" y="30" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="50" font-weight="600">Rank-side teardown PR</text><text x="20" y="68" font-size="11" fill-opacity=".7">the launcher half is merged, the rank half is in review</text>
+<rect x="250" y="46" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="46" width="374" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="618" y="61" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">85 %</text>
+<text x="720" y="50" font-size="11.5">merge the review; a survivor's close must on</text><text x="720" y="64" font-size="11.5">not block a failed peer</text><text x="720" y="79" font-size="11" fill-opacity=".7">wk 0–0.5</text>
+<rect x="8" y="90" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="110" font-weight="600">Device close (fabric teardown)</text><text x="20" y="128" font-size="11" fill-opacity=".7">the clean close works; a stopped, raising or timed-out rank skip</text>
+<text x="20" y="140" font-size="11" fill-opacity=".7">s it</text>
+<rect x="250" y="106" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="106" width="132" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="376" y="121" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">30 %</text>
+<text x="720" y="110" font-size="11.5">run the close on every ending; stop running</text><text x="720" y="124" font-size="11.5">kernels; confirm routers terminated; verify Ethernet cores at base</text><text x="720" y="139" font-size="11" fill-opacity=".7">wk 0.5–2</text>
+<rect x="8" y="150" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="170" font-weight="600">Device open (fabric recovery)</text><text x="20" y="188" font-size="11" fill-opacity=".7">the open recovers most of a dirty device; a few blocked routers </text>
+<text x="20" y="200" font-size="11" fill-opacity=".7">never return</text>
+<rect x="250" y="166" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="166" width="176" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="420" y="181" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">40 %</text>
+<text x="720" y="170" font-size="11.5">terminate leftover routers on both hosts to</text><text x="720" y="184" font-size="11.5">together; force stuck cores back base; retry and name them</text><text x="720" y="199" font-size="11" fill-opacity=".7">wk 0.5–2</text>
+<rect x="8" y="210" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="230" font-weight="600">Ethernet links (retrain)</text><text x="20" y="248" font-size="11" fill-opacity=".7">retrain exists only in the validation tool; firmware retrains by</text>
+<text x="20" y="260" font-size="11" fill-opacity=".7"> itself after a drop</text>
+<rect x="250" y="226" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="226" width="88" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="332" y="241" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">20 %</text>
+<text x="720" y="230" font-size="11.5">land retrain at start (Piotr); retry at a is</text><text x="720" y="244" font-size="11.5">launch; dead link ends the job and named</text><text x="720" y="259" font-size="11" fill-opacity=".7">wk 0–3</text>
+<rect x="8" y="270" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="290" font-weight="600">Model pipeline (blaze)</text><text x="20" y="308" font-size="11" fill-opacity=".7">its own terminate exists; it does not use the rank-side teardown</text>
+<text x="20" y="320" font-size="11" fill-opacity=".7"> yet</text>
+<rect x="250" y="286" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="286" width="44" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="288" y="301" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">10 %</text>
+<text x="720" y="290" font-size="11.5">use the rank-side hooks; bounded terminate;</text><text x="720" y="304" font-size="11.5">interruptible socket waits; mesh closed on error</text><text x="720" y="319" font-size="11" fill-opacity=".7">wk 1.5–3.5</text>
+<rect x="8" y="330" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/>
+<text x="20" y="350" font-weight="600">Topology mapper</text><text x="20" y="368" font-size="11" fill-opacity=".7">a failed solve under the launcher already ends the job</text>
+<rect x="250" y="346" width="440" height="22" rx="4" style="fill:var(--warn)"/>
+<rect x="250" y="346" width="132" height="22" rx="4" style="fill:var(--ok)"/>
+<text x="376" y="361" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">30 %</text>
+<text x="720" y="350" font-size="11.5">an unsolvable or slow solve ends the job in</text><text x="720" y="364" font-size="11.5">every mode; mismatches named; a safe cache</text><text x="720" y="379" font-size="11" fill-opacity=".7">wk 0.5–1.5</text>
+<rect x="8" y="390" width="984" height="54" rx="6" fill="none" stroke="currentColor" stroke-opacity=".25"/><text x="20" y="410" font-weight="600">Verification on two galaxies</text><text x="20" y="428" font-size="11" fill-opacity=".7">the clean case is measured; the bad endings are being measured now</text><rect x="250" y="406" width="440" height="22" rx="4" style="fill:var(--warn)"/><rect x="250" y="406" width="242" height="22" rx="4" style="fill:var(--ok)"/><text x="486" y="421" text-anchor="end" font-size="12" font-weight="600" style="fill:var(--okfg)">55 %</text><text x="720" y="410" font-size="11.5">verify all test cases after the close and the open land,</text><text x="720" y="424" font-size="11.5">then again at the end with link faults; a nightly CI run</text><text x="720" y="439" font-size="11" fill-opacity=".7">wk 2–2.5 and 3–4</text>
+</g></svg></div><figcaption>Green is done, orange is left; the percentage weighs the engineer-weeks done against the weeks left. Overall about 48 %: 20 engineer-weeks done, 22 left, planned as four calendar weeks for one engineer orchestrating agents.</figcaption></figure>
+<div class="callout"><strong>What "cleaning up" means here.</strong> When a job ends, each chip should be left as it was before the job: no kernel still running on any Tensix core, every fabric router told to stop and confirmed stopped, every Ethernet core back in its base firmware with its heartbeat running, the links untouched, and no process, device handle or lock left on the host. Today only a clean exit does all of this. A rank that is stopped, crashes or is killed skips it, so routers keep running and the next job has to clean up for it, which works except for a few routers stuck waiting on a peer; those need a board reset. The two device rows above are exactly those two halves: do the cleanup on every ending, and make the next open finish whatever was left.</div>
+</section>
+
+<section>
+<h2>Breakdown per section<small>what has to be done or fixed, and the days</small></h2>
+<div class="tbl"><table>
+<tr><th>section</th><th>item</th><th>what to do or fix</th><th class="num">days</th></tr>
+<tr><td rowspan=5><strong>Launcher and rank side</strong><br><span class=num>2 wk</span></td><td>land PR2 (#64546)</td><td>review cycle, the SC4 and CPU lanes green</td><td class="num">4</td></tr>
+<tr><td>no collective in close after a failure</td><td>skip the barrier and the profiler read in close_impl when terminating or a peer exited</td><td class="num">2</td></tr>
+<tr><td>a stop is not a failure</td><td>close_mesh_device after SIGTERM writes no failure record</td><td class="num">1</td></tr>
+<tr><td>operation-timeout default</td><td>tt-run exports TT_METAL_OPERATION_TIMEOUT_SECONDS per rank; no wait is unbounded</td><td class="num">2</td></tr>
+<tr><td>cross-host leftover sweep (#66310)</td><td>when the launcher is gone, end the stamped processes on each host, bounded</td><td class="num">2</td></tr>
+<tr><td rowspan=7><strong>Fabric teardown: a complete close, on every ending</strong><br><span class=num>4 wk</span></td><td>confirm TERMINATED</td><td>after the termination word, poll each router's and mux's status word; name the ones that miss it</td><td class="num">3</td></tr>
+<tr><td>barrier after TERMINATED, before any RISC reset</td><td>so no host resets Ethernet cores a peer still sends into</td><td class="num">1</td></tr>
+<tr><td>kernels stopped at close</td><td>bounded wait for launched cores, then a forced stop (reset) of the ones still running; today they block the close before the routers</td><td class="num">4</td></tr>
+<tr><td>Ethernet cores verified at base</td><td>read back the firmware-stage word per core after the flag is cleared; log the ones not at base</td><td class="num">2</td></tr>
+<tr><td>close from teardown() on every ending</td><td>a stopped, raising or timed-out rank runs the device close (steps above) instead of _exit</td><td class="num">5</td></tr>
+<tr><td>cold exits</td><td>a rank that died without running anything: its wrapper does the return-to-base</td><td class="num">3</td></tr>
+<tr><td>router drains its Ethernet side</td><td>TXQ waited, RXQ drained before TERMINATED (fabric team; not needed for R5)</td><td class="num">2</td></tr>
+<tr><td rowspan=4><strong>Fabric recovery: a dirty device at the next open</strong><br><span class=num>2.5 wk</span></td><td>termination word and a cross-host order at open</td><td>write it to every router before the exit flag; both hosts finish their return-to-base before either launches</td><td class="num">4</td></tr>
+<tr><td>forced return to base for a stuck core</td><td>reuse the validation tool's mailbox path (return_links_to_base_firmware) for the cores whose heartbeat never resumes</td><td class="num">4</td></tr>
+<tr><td>name and retry</td><td>list every stuck core, retry once after the forced return, then fail</td><td class="num">2</td></tr>
+<tr><td>re-zero before the handshake</td><td>counters and stream registers cleared so a late frame from the old session cannot land</td><td class="num">2</td></tr>
+<tr><td rowspan=6><strong>Dynamic Ethernet link retrain</strong><br><span class=num>4 wk + external</span></td><td>retrain at control-plane start</td><td>land #67080 #67092 #67098: a cable that trained down is retrained before routes are built</td><td class="num">5</td></tr>
+<tr><td>launch-time retry</td><td>on a router-sync timeout, retrain the links behind the routers stuck at STARTED, retry once</td><td class="num">5</td></tr>
+<tr><td>a dead link ends the job, named</td><td>telemetry in the timeout reason; the job ends within the operation timeout</td><td class="num">4</td></tr>
+<tr><td>host-side link poller (optional)</td><td>a thread reading the eth mailboxes; marks the rank failed as soon as RX_LINK_UP drops</td><td class="num">3</td></tr>
+<tr><td>the dead-link close cell (S11)</td><td>mailbox port-down under a close, with the census</td><td class="num">3</td></tr>
+<tr><td>active-time recovery</td><td>router-level link check, ERISC 2.0 firmware: fabric and firmware teams</td><td class="num">ext.</td></tr>
+<tr><td rowspan=7><strong>Blaze</strong><br><span class=num>4.5 wk</span></td><td>pin bump to PR2 and its hooks</td><td>replace the mpi4py path with fail_rank / teardown</td><td class="num">3</td></tr>
+<tr><td>symmetric, bounded terminate</td><td>try/finally so every rank runs the same barrier count; set the flags on every path</td><td class="num">4</td></tr>
+<tr><td>termination-aware socket waits</td><td>a termination check inside every socket wait in the kernels</td><td class="num">8</td></tr>
+<tr><td>the CLI closes the mesh on error</td><td>extend the try over the open; bounded synchronize; close</td><td class="num">2</td></tr>
+<tr><td>SIGTERM in the scripted run</td><td>a stop enters the collective teardown with tt-run's grace</td><td class="num">2</td></tr>
+<tr><td>hang watcher stops locally</td><td>fail_rank and a non-zero exit instead of SIGKILL</td><td class="num">2</td></tr>
+<tr><td>exit codes, pytest plugin</td><td>return the rank's code; the plugin's grace re-measured</td><td class="num">1</td></tr>
+<tr><td rowspan=7><strong>Topology mapper</strong><br><span class=num>2.5 wk · mock only</span></td><td>UNSAT ends the job without the wrapper</td><td>a status broadcast after the solve, or abort on the return-1 paths</td><td class="num">2</td></tr>
+<tr><td>phase 1 under the launch timeout</td><td>pass launch_timeout and expected_ranks as phase 2 does</td><td class="num">1</td></tr>
+<tr><td>remove the detached thread</td><td>the all-gather is polled; the operation timeout bounds it</td><td class="num">1</td></tr>
+<tr><td>MGD hash and duplicate host rank</td><td>fatal on a mismatch, naming the rank</td><td class="num">2</td></tr>
+<tr><td>one clock for a slow solve</td><td>rank 0's receive loop does not expire while rank 0 solves</td><td class="num">2</td></tr>
+<tr><td>three solver verdicts</td><td>UNSAT, budget-exhausted and wall-clock reported as different failures, with a knob</td><td class="num">2</td></tr>
+<tr><td>phase-1 cache</td><td>PGD bytes and the binary in the key; a lock; the dir cleaned before a rerun</td><td class="num">2</td></tr>
+<tr><td rowspan=5><strong>Verification</strong><br><span class=num>3 wk of galaxy time</span></td><td>the cells again after step 1</td><td>S and E cells with the census: every close leaves TERMINATED, kernels stopped, eth at base</td><td class="num">4</td></tr>
+<tr><td>the cells again after step 2</td><td>E1 E2 E3 E5 E6: the rerun opens with no reset</td><td class="num">3</td></tr>
+<tr><td>the link rows</td><td>port down before open, at launch, mid-run; S11</td><td class="num">3</td></tr>
+<tr><td>a nightly galaxy row</td><td>one teardown cell per night, graded by the verdict script</td><td class="num">3</td></tr>
+<tr><td>the quad</td><td>the two-host rows on four galaxies</td><td class="num">2</td></tr>
+</table></div>
+<p class="lead">Days are one engineer's. Per section: launcher 11, fabric teardown 20, fabric recovery 12, link retrain 20 (+ external), blaze 22, mapper 12, verification 15 on the galaxies. One engineer orchestrating agents on the independent items inside each section: four calendar weeks.</p>
+</section>
+
+<section>
+<h2>The flow<small>four calendar weeks from today, one engineer with agents in parallel</small></h2>
+<figure>
+<div class="gantt">
+<svg viewBox="0 0 1000 528" role="img" aria-label="Four calendar weeks from 8 December 2026 for one engineer driving agents in parallel">
+<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker></defs>
+<g font-family="IBM Plex Mono, ui-monospace, monospace" font-size="11" fill="currentColor"><g stroke="currentColor">
+<line x1="236" y1="28" x2="236" y2="464" stroke-opacity=".18"/>
+<line x1="327" y1="28" x2="327" y2="464" stroke-opacity=".08"/>
+<line x1="418" y1="28" x2="418" y2="464" stroke-opacity=".18"/>
+<line x1="509" y1="28" x2="509" y2="464" stroke-opacity=".08"/>
+<line x1="600" y1="28" x2="600" y2="464" stroke-opacity=".18"/>
+<line x1="691" y1="28" x2="691" y2="464" stroke-opacity=".08"/>
+<line x1="782" y1="28" x2="782" y2="464" stroke-opacity=".18"/>
+<line x1="873" y1="28" x2="873" y2="464" stroke-opacity=".08"/>
+<line x1="964" y1="28" x2="964" y2="464" stroke-opacity=".18"/>
+</g><g text-anchor="middle" fill-opacity=".75">
+<text x="236" y="20">now (8 Dec)</text>
+<text x="418" y="20">week 1</text>
+<text x="600" y="20">week 2</text>
+<text x="782" y="20">week 3</text>
+<text x="964" y="20">week 4</text>
+</g></g><g font-family="IBM Plex Sans, system-ui, sans-serif" font-size="12.5" fill="currentColor">
+<text x="8" y="54" font-weight="600">Rank-side teardown PR</text>
+<rect x="236" y="38" width="91" height="36" rx="4" style="fill:var(--acc)"/>
+<text x="242" y="50" font-size="10.5" style="fill:#fff">merge it</text>
+<text x="8" y="102" font-weight="600">Device close (fabric teardown)</text>
+<rect x="236" y="86" width="73" height="36" rx="4" style="fill:var(--ok)"/>
+<text x="242" y="98" font-size="10.5" style="fill:var(--okfg)">measuring</text>
+<rect x="327" y="86" width="273" height="36" rx="4" style="fill:var(--acc)"/>
+<text x="333" y="98" font-size="10.5" style="fill:#fff">close runs on every ending: kernels</text>
+<text x="333" y="109" font-size="10.5" style="fill:#fff">stopped, routers terminated, Ethernet cores</text>
+<text x="333" y="120" font-size="10.5" style="fill:#fff">at base, killed ranks cleaned</text>
+<text x="8" y="150" font-weight="600">Device open (fabric recovery)</text>
+<rect x="236" y="134" width="73" height="36" rx="4" style="fill:var(--ok)"/>
+<text x="242" y="146" font-size="10.5" style="fill:var(--okfg)">measuring</text>
+<rect x="327" y="134" width="273" height="36" rx="4" style="fill:var(--acc)"/>
+<text x="333" y="146" font-size="10.5" style="fill:#fff">a dirty device recovers: leftover routers</text>
+<text x="333" y="157" font-size="10.5" style="fill:#fff">terminated, stuck cores forced to base, one</text>
+<text x="333" y="168" font-size="10.5" style="fill:#fff">retry</text>
+<text x="8" y="198" font-weight="600">Verify close + open</text>
+<rect x="600" y="182" width="91" height="36" rx="4" style="fill:var(--warn)"/>
+<text x="606" y="194" font-size="10.5" style="fill:var(--warnfg)">all test</text>
+<text x="606" y="205" font-size="10.5" style="fill:var(--warnfg)">cases on two</text>
+<text x="606" y="216" font-size="10.5" style="fill:var(--warnfg)">galaxies, no</text>
+<text x="8" y="246" font-weight="600">Final verification</text>
+<rect x="782" y="230" width="182" height="36" rx="4" style="fill:var(--warn)"/>
+<text x="788" y="242" font-size="10.5" style="fill:var(--warnfg)">all test cases again, with</text>
+<text x="788" y="253" font-size="10.5" style="fill:var(--warnfg)">link faults; nightly CI</text>
+<text x="8" y="294" font-weight="600">Model pipeline (blaze)</text>
+<rect x="509" y="278" width="364" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="515" y="290" font-size="10.5" style="fill:#fff">stops cleanly on any ending: rank-side hooks, bounded</text>
+<text x="515" y="301" font-size="10.5" style="fill:#fff">terminate, interruptible sockets, exit codes</text>
+<text x="8" y="342" font-weight="600">Model pipeline verification</text>
+<rect x="873" y="326" width="91" height="36" rx="4" style="fill:var(--warn)"/>
+<text x="879" y="338" font-size="10.5" style="fill:var(--warnfg)">a real model</text>
+<text x="879" y="349" font-size="10.5" style="fill:var(--warnfg)">on Exabox:</text>
+<text x="879" y="360" font-size="10.5" style="fill:var(--warnfg)">kill it,</text>
+<text x="8" y="390" font-weight="600">Ethernet links (retrain)</text>
+<rect x="236" y="374" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="242" y="386" font-size="10.5" style="fill:#fff">settle the state of retrain</text>
+<text x="242" y="397" font-size="10.5" style="fill:#fff">in tt-metal and its tests,</text>
+<text x="242" y="408" font-size="10.5" style="fill:#fff">with Piotr</text>
+<rect x="418" y="374" width="364" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="424" y="386" font-size="10.5" style="fill:#fff">retry at launch; a dead link ends the job, named; link down</text>
+<text x="424" y="397" font-size="10.5" style="fill:#fff">during a close</text>
+<text x="8" y="438" font-weight="600">Topology mapper</text>
+<rect x="327" y="422" width="182" height="36" rx="4" style="fill:var(--acc2)"/>
+<text x="333" y="434" font-size="10.5" style="fill:#fff">a failed or slow solve ends</text>
+<text x="333" y="445" font-size="10.5" style="fill:#fff">the job; mismatches named</text>
+<g stroke="currentColor" stroke-width="1.2" fill="none" marker-end="url(#arr)" stroke-opacity=".9"><path d="M315 74 V104 H324"/><path d="M315 104 V152 H324"/><path d="M315 152 V296 H506"/><path d="M600 104 H606 V179"/><path d="M600 152 H618 V179"/><path d="M691 200 H790 V227"/><path d="M873 296 H881 V323"/><path d="M782 392 H972 V248 H967"/></g>
+<text x="311" y="86" font-size="10" text-anchor="end" fill-opacity=".8">needs the PR merged</text>
+<text x="624" y="174" font-size="10" fill-opacity=".8">needs the close and the open</text>
+<text x="778" y="222" font-size="10" text-anchor="end" fill-opacity=".8">needs the verified pair and the link work</text>
+<text x="8" y="480" font-size="11.5" fill-opacity=".85">Orange and blue: work left. Green: running now. Each bar is several agents on its items at once, one engineer reviewing and integrating. An arrow: the bar it points to cannot start before the bar it leaves is done.</text>
+<text x="8" y="498" font-size="11.5" fill-opacity=".85">Four weeks holds only if PR reviews turn around within days and a galaxy pair is held for weeks 2 to 2.5 and 3 to 4.</text>
+</g></svg></div>
+<figcaption>Milestones: week 0.5 the rank-side PR is merged; week 1 main is fully measured and the state of retrain is settled; week 1.5 the mapper is done; week 2 the close and the open are in review; week 2.5 a Ctrl-C, crash or kill needs no reset, measured on two galaxies; week 3 a dead link ends the job, named, with a retry at launch; week 3.5 the model pipeline stops cleanly; week 4 a real model restarts on Exabox without recovery, all test cases green, nightly CI.</figcaption>
+</figure>
+</section>
+
+<section>
+<h2>The steps<small>what each is, the cases it covers, how it is proved</small></h2>
+<div class="steps">
+<div class="card"><h4>1 · Fabric teardown: a complete close, on every ending <span>4 wk</span></h4>
+<p><strong>Cases:</strong> S0 clean, S5 idle loop, S6 soak, S7 single-ERISC, S8 timeouts and slow dispatch (all pass); S1 S2 S4 close under load (built, queued); S10 skew (measured); S11 link down under the close (not built).<br><strong>Proof:</strong> each cell with the census after the run and after the no-reset rerun: routers TERMINATED, kernels stopped, all 320 channels per host at base firmware, nothing left on the host.</p>
+<ul>
+<li><strong>Fabric unloaded:</strong> today the host writes the termination word and moves on; wait for every router and mux to read TERMINATED and name the ones that do not; a barrier after that, before any RISC reset, so no peer still sends into a reset core.</li>
+<li><strong>Workloads unloaded:</strong> every launched kernel stopped and its cores idle at close, bounded; today a running kernel blocks the close before the routers are ever terminated.</li>
+<li><strong>Ethernet cores at base:</strong> verify each active core is back at base firmware with its heartbeat up, not just that the run flag was cleared.</li>
+<li><strong>Run the close on every ending.</strong> Today a rank that is stopped, raises or times out skips the device close (<code>teardown()</code> prints and <code>_exit</code>s): that, not a failed close, is why E1 E2 E4 leave the routers running. Once the close runs there, those endings should look like a clean exit. A rank killed outright (SIGKILL) ran nothing: its wrapper does the return-to-base.</li>
+</ul></div>
+<div class="card"><h4>2 · Fabric recovery: a dirty device at the next open <span>2.5 wk</span></h4>
+<p><strong>Cases:</strong> the endings that ran no close: E3 kill a rank, E5 kill the daemon, E6 kill everything (SIGKILL), and whatever step 1 leaves behind. Measured so far with no close at all: E4 during init comes back; E1 with routers running does not ("Try resetting the board").<br><strong>Proof:</strong> the same cells: the ending, the census, the rerun with no reset opens (R5) and its own close leaves the device clean.</p>
+<ul>
+<li><strong>Already there:</strong> the open writes an exit flag to every active Ethernet core, clears the NOC, returns every core to base with a heartbeat wait, holds everything in reset, reloads firmware and rebuilds the fabric. That recovered 316 of 320 cores per host after E1, E5 and E6, and everything after E4.</li>
+<li><strong>Gap 1:</strong> a router stuck in a blocking wait never reaches the loop that sees the flag. The same four cores every time: most likely one host's open resets cores the other host's routers are still sending into. Needed: the termination word at open and an order between the two hosts' recoveries.</li>
+<li><strong>Gap 2:</strong> no forced return to base for a core that does not come back (tt-metal never resets ERISC0); the validation tool's mailbox path that does this for retraining is there to reuse.</li>
+<li><strong>Gap 3:</strong> the open throws on the first stuck core; name them all and retry once after the forced return.</li>
+</ul></div>
+<div class="card"><h4>3 · The link layer: dynamic Ethernet retrain <span>4 wk + external</span></h4>
+<p><strong>Cases:</strong> S11 a link down under the close; a cable down before open; a router-sync timeout at launch; a link dying mid-run.<br><strong>Proof:</strong> the mailbox port-down injection with the census (Retrain Count, link state), the launch-retry row, the mid-run row under a two-rank pipeline; the job ends with the link named.</p>
+<ul>
+<li><strong>Today:</strong> base firmware retrains on loss of signal by itself; the only software retrain (port down, barrier, MAC/PCS reinit, 120 s) lives in cluster validation and tt-fabric-manager, nothing at runtime; Blackhole needs Ethernet FW 1.9+.</li>
+<li><strong>At start:</strong> land the retrain in the first control plane (#67080 #67092 #67098) so a cable that trained down is retrained before routes are built.</li>
+<li><strong>At launch:</strong> on a router-sync timeout, retrain the links behind the routers stuck at STARTED and retry once.</li>
+<li><strong>During the run:</strong> a dead link ends the job within the timeout with the link named. Surviving it (router-level recovery, ERISC 2.0 FW) is the fabric and firmware teams' work.</li>
+<li><strong>Where it meets teardown:</strong> a link down under a close leaves that chip's routers running; step 2 reclaims them, this step retrains the link first.</li>
+</ul></div>
+<div class="card"><h4>4 · The blaze pipeline on top <span>4.5 wk</span></h4>
+<p><strong>Cases:</strong> H3 park a stage, H4 SIGTERM the ring, H5 kill a rank, a raise after open.<br><strong>Proof:</strong> emule for the logic, the galaxy arrays for the timing, one nightly CI row graded by the verdict script.</p>
+<ul><li>Pin bump to PR2 and its hooks; a symmetric, bounded <code>terminate</code>; termination-aware socket waits in the kernels; the CLI closes the mesh on error; the hang watcher stops the rank instead of SIGKILL; real exit codes.</li></ul></div>
+<div class="card"><h4>5 · The mapper, before any device opens <span>2.5 wk · mock only</span></h4>
+<p><strong>Cases:</strong> UNSAT, a slow solve, an MGD mismatch, a duplicate host rank, the phase-1 cache.<br><strong>Proof:</strong> the 17 mapper cases on the mock with log-line injection; no hardware.</p>
+<ul><li>UNSAT ends the job without the wrapper; one clock for a slow solve; MGD hash and duplicate host rank named; three solver verdicts; a safe phase-1 cache.</li></ul></div>
+<div class="card"><h4>Verification <span>3 wk of galaxy time</span></h4>
+<ul><li>The census after every cell; the campaign cells rerun on two cabled galaxies after steps 1, 2 and 3 so each claim is measured; the link rows; one teardown cell in a nightly galaxy row.</li></ul></div>
+</div>
+</section>
+
+<section>
+<h2>Who is on what<small>owners, what is done, how we fit in · 2026-12-08</small></h2>
+<div class="tbl"><table>
+<tr><th>step</th><th>who</th><th>done already</th><th>in flight</th><th>our part</th></tr>
+<tr><td>PR2 · rank side</td><td>Ridvan; reviewers Neil Sexton, Rose Li, John Bauman, Joseph Chu, Piotr</td><td>PR1 merged (#65121)</td><td>#64546 in review</td><td>land it</td></tr>
+<tr><td>1 · Device close</td><td><strong>nobody</strong>; router: fabric team (Sean Nijjar, Allan Liu)</td><td>the clean close works and is measured (54 of 54 clean reruns)</td><td>issues #66343, #66367; router DRAIN in Sean's Fabric 2.0 design (not started)</td><td>host side: close on every ending, kernels stopped, TERMINATED confirmed, eth verified. Router DRAIN stays with the fabric team.</td></tr>
+<tr><td>2 · Device open</td><td><strong>nobody</strong></td><td>the open already exits running routers, returns cores to base, resets and reloads: 316 of 320 cores recover; E4-during-init recovers fully</td><td>#66343 (reset-if-dirty); Fabric 2.0 handshake retry with link retrain (design)</td><td>unblock the stuck cores (termination word, host order), forced return-to-base from the validation tool, retry. Keep the order consistent with Sean's handshake design.</td></tr>
+<tr><td>3 · Links</td><td><strong>Piotr Stankiewicz</strong> (control plane, fabric manager); <strong>Umar Cheema</strong> + Bing Li (router link check); <strong>syseng</strong> ERISC 2.0 (Bing Li, Vysakh Pillai, Talha Ahmad, Frank Liu)</td><td>validation-tool retrain; fabric-manager batch retrain; firmware auto-retrain on loss of signal</td><td>#67080 #67092 #67098 start-time retrain (drafts); #45345 #45872 router-side retrain; SYSIP-378 ERISC 2.0 recovery</td><td>review and land Piotr's PRs; build launch-time retry and "dead link named" on his LinkRetrainer; S11 cell. Active-time recovery is theirs.</td></tr>
+<tr><td>4 · Blaze</td><td><strong>Philip Wiese</strong> (pipeline, sockets, reload)</td><td>Pipeline.terminate and the termination page; pytest plugin grace (#7013)</td><td>#6676 persistent teardown race</td><td>not started: pin bump and hooks after PR2; socket waits and terminate symmetry with Philip</td></tr>
+<tr><td>5 · Mapper</td><td>Ridvan; Piotr (mapper utils)</td><td>phase-1 abort under the wrapper, polled waits (PR2)</td><td>—</td><td>not started: agents on the mock, no coordination needed</td></tr>
+<tr><td>Verification</td><td>Ridvan; Exabox infra (Kenny Luong, Jacob Panasiuk); metal infra (SC4 lane)</td><td>census, drivers, gtest; single-host and two-host campaigns</td><td>the chain on c10u02/c10u08</td><td>a pair for weeks 2–2.5 and 3–4; a nightly row with the galaxy-workflow owners</td></tr>
+</table></div>
+</section>
+
+<section>
+<h2>Milestones</h2>
+<div class="tbl"><table>
+<tr><th>when</th><th>what is true</th></tr>
+<tr><td class="num">wk 0.5</td><td>PR2 merged: every rank reaches teardown() on every ending; a survivor's close runs no collective after a failure; the operation timeout has a default.</td></tr>
+<tr><td class="num">wk 1</td><td>Fabric exploration done: every ending and clean stress measured on the pair, the stuck cores named with a cause. Piotr's start-time retrain reviewed and landed.</td></tr>
+<tr><td class="num">wk 2</td><td>The close runs from teardown() on every ending and leaves routers TERMINATED, kernels stopped, Ethernet cores at base; the open reclaims a dirty device. Both in review. Mapper done on the mock.</td></tr>
+<tr><td class="num">wk 2.5 · M2</td><td>Measured on the pair: a Ctrl-C, crash or kill needs no reset; every ending and every stress green with the census.</td></tr>
+<tr><td class="num">wk 3 · M3</td><td>A router-sync timeout retries after a retrain; a dead link ends the job within the timeout, named; a link down under the close measured.</td></tr>
+<tr><td class="num">wk 3.5</td><td>The model pipeline stops cleanly after a dead or hung stage, a raise or a SIGTERM, with the rank's code.</td></tr>
+<tr><td class="num">wk 4</td><td>A real model on Exabox is killed mid-run and restarted with no recovery step; measured.</td></tr>
+<tr><td class="num">wk 4</td><td>Full campaign on two galaxies, link rows, a nightly galaxy row. The job surviving a link down stays with the fabric and firmware teams.</td></tr>
+</table></div>
+</section>
+
+<footer>Percentages weigh engineer-weeks done against weeks left per group, from the code read on 2026-12-04 and the measurements of 2026-12-07 (tt-metal PR #68524). The per-item plan this page replaces is in that PR's README.</footer>
+</main>
