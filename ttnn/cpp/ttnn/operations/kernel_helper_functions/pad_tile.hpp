@@ -191,6 +191,31 @@ inline void zero_blockfloat_mantissa(uint8_t* face_row_ptr, uint32_t col) {
 }
 
 /**
+ * @brief Zeroes a block-float face row from column `first_col` to its end, using word stores where a whole word is
+ * padding. The row must start on a word boundary.
+ *
+ * @tparam bits_per_element Mantissa width: 8 (Bfp8), 4 (Bfp4) or 2 (Bfp2)
+ * @tparam first_col First padded column within the face
+ * @param face_row_ptr Pointer to the first mantissa byte of the face row
+ */
+template <uint32_t bits_per_element, uint32_t first_col>
+inline void zero_blockfloat_row_tail(uint8_t* face_row_ptr) {
+    using namespace tt::constants;
+
+    constexpr uint32_t elements_per_word = sizeof(uint32_t) * BITS_PER_BYTE / bits_per_element;
+    constexpr uint32_t first_word = (first_col + elements_per_word - 1) / elements_per_word;
+#pragma GCC unroll 32
+    for (uint32_t col = first_col; col < first_word * elements_per_word; ++col) {
+        zero_blockfloat_mantissa<bits_per_element>(face_row_ptr, col);
+    }
+    auto row_words = reinterpret_cast<uint32_t*>(face_row_ptr);
+#pragma GCC unroll 32
+    for (uint32_t word = first_word; word < FACE_WIDTH / elements_per_word; ++word) {
+        row_words[word] = 0;
+    }
+}
+
+/**
  * @brief Zeroes the padded region of one face of a block-float tile's mantissa section.
  *
  * Mirrors fill_pad_face's padding math exactly, but indexes into a mantissa stream whose
@@ -232,15 +257,11 @@ void fill_pad_face_blockfloat(uint8_t* mantissa_ptr) {
 
     if constexpr (face_pad_w > 0) {
         for (uint32_t row = 0; row < FACE_HEIGHT; ++row) {
-            auto row_ptr = face_ptr + row * face_row_bytes;
-#pragma GCC unroll 32
-            for (uint32_t col = FACE_WIDTH - face_pad_w; col < FACE_WIDTH; ++col) {
-                zero_blockfloat_mantissa<bits_per_element>(row_ptr, col);
-            }
+            zero_blockfloat_row_tail<bits_per_element, FACE_WIDTH - face_pad_w>(face_ptr + row * face_row_bytes);
         }
     }
 
-    // Bottom padding (height padding) - the entire row is padded, so clear its bytes directly
+    // Bottom padding (height padding) - the entire row is padded, so clear it with word stores
     constexpr uint32_t face_h_offset = face_h * FACE_HEIGHT;
     constexpr uint32_t face_pad_h = (num_elements_unpadded_h <= face_h_offset) ? FACE_HEIGHT
                                     : (num_elements_unpadded_h >= face_h_offset + FACE_HEIGHT)
@@ -249,11 +270,7 @@ void fill_pad_face_blockfloat(uint8_t* mantissa_ptr) {
 
     if constexpr (face_pad_h > 0) {
         for (uint32_t row = FACE_HEIGHT - face_pad_h; row < FACE_HEIGHT; ++row) {
-            auto row_ptr = face_ptr + row * face_row_bytes;
-#pragma GCC unroll 32
-            for (uint32_t byte_index = 0; byte_index < face_row_bytes; ++byte_index) {
-                row_ptr[byte_index] = 0;
-            }
+            zero_blockfloat_row_tail<bits_per_element, 0>(face_ptr + row * face_row_bytes);
         }
     }
 }
