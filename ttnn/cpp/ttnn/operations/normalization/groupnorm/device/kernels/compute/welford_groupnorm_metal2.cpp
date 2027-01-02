@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+// Used only by experimental/ccl/dit_fused_distributed_groupnorm, not by ttnn::group_norm.
+
 #include <cstdint>
 
 #define BCAST_LLKOP EltwiseBinaryType::ELWMUL

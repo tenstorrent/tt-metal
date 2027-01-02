@@ -5,7 +5,7 @@
 
 #include <optional>
 
-#include "device/groupnorm_v2_device_operation_types.hpp"
+#include "device/groupnorm_device_operation_types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"

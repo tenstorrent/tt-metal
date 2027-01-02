@@ -1000,12 +1000,7 @@ TEST_F(NormalizationSmoke, GroupNormRejectsGroupsNotDividingC) {
     auto& device = *device_;
     const auto input = detail::make_device_tensor<float>(
         device, ttnn::Shape({1, 1, 32, 64}), std::vector<float>(32 * 64, 1.0f), DataType::BFLOAT16, Layout::TILE);
-    if (device.arch() == tt::ARCH::QUASAR) {
-        // Quasar runs the native op, whose check is a TT_FATAL.
-        EXPECT_THROW(ttnn::group_norm(input, 3), std::runtime_error);
-    } else {
-        EXPECT_THROW(ttnn::group_norm(input, 3), std::invalid_argument);
-    }
+    EXPECT_THROW(ttnn::group_norm(input, 3), std::invalid_argument);
 }
 
 // ---------------------------------------------------------------------------
