@@ -127,7 +127,20 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(
         tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
         tmp.program();
     } else {
-        ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(0, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0), math_op);
+        // Copy the whole face, then drain the FPU before the eltwise op. Without the stall, a copy that follows an fp32
+        // DEST op can leave some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op. The stall
+        // is an empirical fix, the root cause is unknown.
+        load_replay_buf(
+            ckernel::math::replay_buf_offset,  // replay buffer offset
+            3,
+            [] {
+                TTI_MOVA2D(0, 0, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 0);
+                TTI_MOVA2D(0, 8, ADDR_MOD_1, p_mova2d::MOV_8_ROWS, 8);
+                TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH);
+            });
+        std::uint32_t replay_instr = TT_OP_REPLAY(math::replay_buf_offset, 3, 0, 0);
+        ckernel_template tmp(outerloop, innerloop, math_op);
+        tmp.set_start_op(replay_instr);
         tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, p_setrwc::CR_AB, 0, 0, 0, p_setrwc::SET_AB));
         tmp.program();
     }

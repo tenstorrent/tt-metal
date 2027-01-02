@@ -33,9 +33,16 @@ namespace deepseek_moe_gate
 // Replay range of the DEST -> SrcA face reload: one stall and four four-row MOVD2A.
 inline constexpr hal::replay::BufferRange REPLAY_RELOAD {ckernel::math::replay_buf_offset, 5};
 
-// Eight SrcA rows into Dest, the MOP's copy op.
-inline constexpr std::uint32_t SRCA_8_ROWS_TO_DEST = hal::fpu::MatrixUnit.operation().transfer(hal::move::Transfer<hal::move::SrcA, hal::move::Dst> {
-    .from_row = 0, .to_row = 0, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1});
+// Replay range of the face copy: two MOVA2D and one stall. Without the stall, a copy that follows an fp32 DEST op can leave
+// some FPU lanes accumulating too high in 16-bit DEST until the next fp32 DEST op. The stall is an empirical fix, the root
+// cause is unknown.
+inline constexpr hal::replay::BufferRange REPLAY_COPY {ckernel::math::replay_buf_offset, 3};
+
+// The two halves of a SrcA face into Dest.
+inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_ROWS_0_7_TO_DEST {
+    .from_row = 0, .to_row = 0, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1};
+inline constexpr hal::move::Transfer<hal::move::SrcA, hal::move::Dst> SRCA_ROWS_8_15_TO_DEST {
+    .from_row = 8, .to_row = 8, .number_of_rows = hal::move::rows::Eight, .address_modifier = hal::AddressModifier::AddrMod1};
 
 inline constexpr std::uint32_t SETRWC_CLR_AB_CR_AB =
     hal::counters::rwc::MathCounter {
@@ -130,6 +137,7 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
     namespace mop               = hal::mop;
     namespace fpu               = hal::fpu;
     namespace replay            = hal::replay;
+    namespace sync              = hal::sync;
     namespace deepseek_moe_gate = hal_lib::deepseek_moe_gate;
 
     LLK_ASSERT(num_faces == 1 || num_faces == 2 || num_faces == 4, "num_faces must be 1, 2, or 4");
@@ -156,7 +164,7 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
     // acc_to_dest is the one-bit ELW dest-accumulate field (asserted above); ELWMUL always overwrites Dest.
     const fpu::DestWriteMode dest_write =
         (eltwise_binary_type == EltwiseBinaryType::ELWMUL) ? fpu::DestWriteMode::Overwrite : static_cast<fpu::DestWriteMode>(acc_to_dest);
-    const std::uint32_t math_op = fpu::MatrixUnit.operation().eltwise(fpu::Eltwise {
+    const hal::Operation math_op = fpu::MatrixUnit.operation().eltwise(fpu::Eltwise {
         .operation        = operation,
         .broadcast        = fpu::SrcBBroadcast::None,
         .dest_write       = dest_write,
@@ -173,7 +181,15 @@ inline void deepseek_moe_gate_eltwise_binary_configure_mop(const std::uint32_t a
     }
     else
     {
-        mop::program(mop::loop(outerloop, mop::loop(innerloop, deepseek_moe_gate::SRCA_8_ROWS_TO_DEST, math_op), deepseek_moe_gate::SETRWC_CLR_AB_CR_AB));
+        replay::record<deepseek_moe_gate::REPLAY_COPY>(
+            []
+            {
+                fpu::MatrixUnit.transfer<deepseek_moe_gate::SRCA_ROWS_0_7_TO_DEST>();
+                fpu::MatrixUnit.transfer<deepseek_moe_gate::SRCA_ROWS_8_15_TO_DEST>();
+                sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle>();
+            });
+        constexpr std::uint32_t replay_instr = replay::get_operation(deepseek_moe_gate::REPLAY_COPY);
+        mop::program(mop::loop(outerloop, replay_instr, mop::loop(innerloop, math_op), deepseek_moe_gate::SETRWC_CLR_AB_CR_AB));
     }
 }
 

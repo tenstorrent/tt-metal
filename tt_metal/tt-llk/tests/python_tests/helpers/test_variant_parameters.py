@@ -1969,6 +1969,16 @@ class DEEPSEEK_MOE_GATE(TemplateParameter):
 
 
 @dataclass
+class MOE_GATE_LLK(TemplateParameter):
+    """Select the eltwise LLK header: DEEPSEEK, GENERALIZED, or the ttnn op's own copy, TTNN_DEEPSEEK."""
+
+    header: str = "DEEPSEEK"
+
+    def convert_to_cpp(self) -> str:
+        return f"#define MOE_GATE_LLK_{self.header}"
+
+
+@dataclass
 class HADAMARD(TemplateParameter):
     """Compile-time configuration for the H128 Hadamard test."""
 
