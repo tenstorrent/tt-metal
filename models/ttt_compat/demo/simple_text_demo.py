@@ -1287,18 +1287,22 @@ def test_demo_text(
 
         # Keep track of generated outputs to print out every iteration
         all_outputs = [encoded_prompts[b][: prefill_lens[b]] for b in range(global_batch_size)]
+        # Token accuracy scores the prefill token in the decode loop.
+        stop_on_prefill = mode == "full" and stop_at_eos and not token_accuracy
+        user_done = [False] * global_batch_size
         for user in range(global_batch_size):
             user_tok = int(prefilled_token[user].item())
-            all_outputs[user].append(user_tok)
-
-        user_done = [False] * global_batch_size  # Keeps track when a user reaches EoD token
+            if stop_on_prefill and user_tok in tokenizer.stop_tokens:
+                user_done[user] = True
+            else:
+                all_outputs[user].append(user_tok)
 
         # Initial positions
         current_pos = torch.tensor([decoding_pos[b] if mode == "full" else 0 for b in range(global_batch_size)])
 
         # Start decoding
         iteration = 0
-        users_decoding = True
+        users_decoding = not all(user_done)
 
         out_tok = prefilled_token
 
@@ -1307,14 +1311,14 @@ def test_demo_text(
         # Log total inference (accounting for compile_decode as well)
         profiler.start(f"inference_decode", iteration=batch_idx)
 
-        if mode == "prefill":
+        if mode == "prefill" or not users_decoding:
             # CI expects profiler to have these measurement keys so
             # they must be inserted regardless of whether we run decode or not
             profiler.start(f"compile_decode", iteration=batch_idx)
             profiler.end(f"compile_decode", iteration=batch_idx)
             profiler.start(f"inference_decode_time_{1}", iteration=batch_idx)
             profiler.end(f"inference_decode_time_{1}", iteration=batch_idx)
-            logger.info(f"Skipping decode forward pass when prefill mode is enabled")
+            logger.info("Skipping decode forward pass")
 
         while users_decoding and mode != "prefill":
             if iteration == 0:  # First iteration also accounts for compile time
@@ -1491,17 +1495,18 @@ def test_demo_text(
     avg_time_to_first_token = total_inference_prefill_time / global_batch_size
 
     # Average decode time per batch iteration
+    has_decode_timings = num_tokens_generated_decode[0] > 1  # These metrics describe the first repeat batch
     avg_decode_iteration_time = (
-        total_inference_decode_time / (num_tokens_generated_decode[0] - 1) if iteration > 1 else 0
+        total_inference_decode_time / (num_tokens_generated_decode[0] - 1) if has_decode_timings else 0
     )
 
     prefill_tok_s = prefill_lens[0] / total_inference_prefill_time * global_batch_size if mode != "decode" else 0
     decode_tok_s_user = (
-        (num_tokens_generated_decode[0] - 1) / total_inference_decode_time if mode != "prefill" and iteration > 1 else 0
+        (num_tokens_generated_decode[0] - 1) / total_inference_decode_time if has_decode_timings else 0
     )  # Remove the compile time
     decode_tok_s = (
         ((num_tokens_generated_decode[0] - 1) / total_inference_decode_time * global_batch_size)
-        if mode != "prefill" and iteration > 1
+        if has_decode_timings
         else 0
     )  # Remove the compile time
 
