@@ -331,8 +331,8 @@ inline void _llk_unpack_AB_matmul_uninit_()
  * @param tile_size_b: Size of one operand B tile, used to compute per-tile offsets.
  * @param in0_tensor_shape: Tile shape of in0 (operand A, loaded to SrcB); must match the init call.
  * @param in1_tensor_shape: Tile shape of in1 (operand B, loaded to SrcA); must match the init call.
- * @param ct_dim: Number of column tiles in the output block.
- * @param rt_dim: Number of row tiles in the output block.
+ * @param ct_dim: Number of column tiles in the output block; max(ct_dim, rt_dim) must be <= 16.
+ * @param rt_dim: Number of row tiles in the output block; max(ct_dim, rt_dim) must be <= 16.
  * @param kt_dim: Number of tiles along the contraction (K) dimension.
  * @note Call @ref _llk_unpack_AB_matmul_init_ with matching template args before this function, and
  *       @ref _llk_unpack_AB_matmul_uninit_ after it to restore modified state.
@@ -359,9 +359,14 @@ inline void _llk_unpack_AB_matmul_(
 
     namespace sync = hal::sync;
 
-    const hal::cfg::StateBank bank = hal::cfg::state_bank();
-    const bool reuse_a             = ct_dim >= rt_dim;
-    const std::uint32_t t_dim      = reuse_a ? rt_dim : ct_dim;
+    const hal::cfg::StateBank bank                   = hal::cfg::state_bank();
+    const bool reuse_a                               = ct_dim >= rt_dim;
+    const std::uint32_t t_dim                        = reuse_a ? rt_dim : ct_dim;
+    const std::uint32_t mop_count                    = reuse_a ? ct_dim : rt_dim;
+    constexpr std::uint32_t MAX_MOP_ZMASK_ITERATIONS = 16; // TT_MOP carries only zmask[15:0]; MOP_CFG hi16 is not programmed here
+    LLK_ASSERT(mop_count <= MAX_MOP_ZMASK_ITERATIONS, "max(ct_dim, rt_dim) exceeds 16: TT_MOP carries only zmask[15:0] and MOP_CFG hi16 is not programmed");
+    // zmask bit i set -> iteration i runs skipA (context-1 replay).
+    constexpr std::uint32_t ALL_ITERATIONS_CONTEXT1_ZMASK = (1u << MAX_MOP_ZMASK_ITERATIONS) - 1;
     // Only one operand is unpacked here (in0 when reusing A, else in1). One flag instead of two keeps the TRISC
     // loop free of extra live registers.
     const bool partial_face = ckernel::matmul_unpack_face_by_face(reuse_a ? in0_tensor_shape : in1_tensor_shape);
@@ -425,7 +430,8 @@ inline void _llk_unpack_AB_matmul_(
         }
 
         // Run the MOP.
-        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>((reuse_a ? ct_dim : rt_dim), unp_cfg_context == 0 ? 0 : 0xff);
+        hal::mop::Runner<hal::mop::MopTemplate::Template0>::run<hal::mop::MaskHigh::Preset>(
+            mop_count, unp_cfg_context == 0 ? 0 : ALL_ITERATIONS_CONTEXT1_ZMASK);
 
         // T6::SEMGET for context release
         sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
