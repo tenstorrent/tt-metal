@@ -401,17 +401,12 @@ ttnn::Tensor flash_decode(
     if (seen.size() + (cores_per_head > 1 ? 0 : 1) != fp32.size()) {
         throw std::runtime_error("SDPA decode intermediate CB schema changed");
     }
-    // Stock sizes c_19 for cores_per_head - 1 child blocks, but children write at
-    // their send round, and a core receives at most one child per round.
+    // Stock sizes c_19 by tree-reduction round: children write at their send round, and a
+    // core receives at most one child per round.
     if (cores_per_head > 1) {
         const uint32_t block = tiles.at(16) + 2 * tiles.at(17);
-        if (tiles.at(17) != tiles.at(18) || tiles.at(19) != block * (cores_per_head - 1)) {
+        if (tiles.at(17) != tiles.at(18) || tiles.at(19) != block * rounds) {
             throw std::runtime_error("SDPA decode tree-exchange CB schema changed");
-        }
-        for (auto& cb : desc.cbs) {
-            if (cb.format_descriptors.size() == 1 && cb.format_descriptors[0].buffer_index == 19) {
-                cb.total_size = rounds * block * cb.format_descriptors[0].page_size;
-            }
         }
     }
     auto& config = std::get<ComputeConfigDescriptor>(compute->config);

@@ -500,12 +500,10 @@ ProgramDescriptor SdpaDecodeDeviceOperation::create_descriptor(
     const uint32_t statistics_tiles = PNHt;
     // c_19 staging for the tree reduction is indexed by ROUND (block_offset =
     // round * (out_chunk_tiles + 2*PNHt)), so only num_tree_reduction_rounds blocks are
-    // ever addressed; the (num_cores_per_head - 1) sizing is legacy over-provisioning from
-    // the pre-tree-reduction flat gather. Legacy sizing is kept verbatim off the spec path;
-    // in spec mode each block is T times larger and the over-provisioning alone would blow
-    // L1 (110 tiles/block * 63 blocks = 14 MB at T=11, 64 cores/head).
-    const uint32_t intermed_output_blocks =
-        spec_multi_pos ? std::min(num_cores_per_head - 1, num_tree_reduction_rounds) : (num_cores_per_head - 1);
+    // ever addressed. One block per peer core (num_cores_per_head - 1) is 63 blocks instead of 6
+    // at 64 cores per head: without a program_config that exceeds L1 on n150 for head_dim 256, one KV
+    // head and bfloat16 K/V (#61842), and in spec mode (blocks T times larger) it is 14 MB at T=11.
+    const uint32_t intermed_output_blocks = std::min(num_cores_per_head - 1, num_tree_reduction_rounds);
     const uint32_t intermed_output_tiles = (out_tiles + 2 * PNHt) * intermed_output_blocks;
 
     // ========== Data Formats ==========
