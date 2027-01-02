@@ -5,14 +5,17 @@
 
 import torch
 from loguru import logger
+from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
-from models.common.utility_functions import divup, is_wormhole_b0
+from models.common.utility_functions import divup
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
-    SegformerForSemanticSegmentationReference,
+from models.demos.vision.segmentation.segformer.common import (
+    hf_model_name,
+    load_torch_model,
+    sample_image,
+    semantic_pcc_threshold,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_head import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_decode_head,
@@ -20,6 +23,7 @@ from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_model,
 )
+from models.demos.vision.segmentation.segformer.tt.common import input_memory_config, uses_dram_plan
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_semantic_segmentation import (
     TtSegformerForSemanticSegmentation,
 )
@@ -32,7 +36,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
-        if isinstance(model, SegformerForSemanticSegmentationReference):
+        if isinstance(model, SegformerForSemanticSegmentation):
             parameters["segformer"] = {}
             segformer_preprocess = create_custom_preprocessor_model(mesh_mapper)
             parameters["segformer"] = segformer_preprocess(model.segformer, None, None, None)
@@ -64,11 +68,8 @@ def move_to_device(object, device):
 
 def load_segformer_torch_model(device, model_location_generator=None):
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerForSemanticSegmentationReference(config)
-    reference_model = load_torch_model(
-        reference_model, f"", module="semantic_sub", model_location_generator=model_location_generator
-    )
+    reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    config = reference_model.config
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,
         custom_preprocessor=create_custom_mesh_preprocessor(weights_mesh_mapper),
@@ -88,13 +89,11 @@ def load_segformer_torch_model(device, model_location_generator=None):
 
 
 class SegformerTestInfra:
-    def __init__(self, device, model_location_generator=None, device_batch_size=1, channels=3, resolution=(512, 512)):
+    def __init__(self, device, model_location_generator=None, device_batch_size=1):
         super().__init__()
         torch.manual_seed(0)
         self.device = device
-        self.resolution = resolution
         self.num_devices = self.device.get_num_devices()
-        self.channels = channels
         self.batch_size_per_device = device_batch_size
         self.batch_size = device_batch_size * self.num_devices
         self.input_mesh_mapper, self.weights_mesh_mapper, self.output_mesh_composer = get_mesh_mappers(self.device)
@@ -102,9 +101,16 @@ class SegformerTestInfra:
         self.pcc_message = "Did you forget to call validate()?"
         self.model_location_generator = model_location_generator
         self.reference_model, config, self.parameters = load_segformer_torch_model(device, model_location_generator)
-        self.ttnn_segformer_model = TtSegformerForSemanticSegmentation(config, self.parameters)
+        self.pcc_threshold = semantic_pcc_threshold(config, model_location_generator)
+        self.ttnn_segformer_model = TtSegformerForSemanticSegmentation(
+            config, self.parameters, dram_plan=uses_dram_plan(device, config)
+        )
 
-        self.torch_input = torch.randn((self.batch_size, self.channels, self.resolution[0], self.resolution[1]))
+        # The model is checked on an image: on random input its logits are flat across the classes, and the
+        # bfloat8_b rounding moves their PCC by more than the model's accuracy does.
+        processor = SegformerImageProcessor.from_pretrained(hf_model_name())
+        pixel_values = processor(images=sample_image(), return_tensors="pt").pixel_values
+        self.torch_input = pixel_values.repeat(self.batch_size, 1, 1, 1)
         self.torch_output_tensor = self.reference_model(self.torch_input)
         input_pixels_permuted = torch.permute(self.torch_input, (0, 2, 3, 1))
 
@@ -119,11 +125,6 @@ class SegformerTestInfra:
         )
 
     def setup_l1_sharded_input(self, device, torch_input_tensor=None, min_channels=8):
-        if is_wormhole_b0():
-            core_grid = ttnn.CoreGrid(y=8, x=8)
-        else:
-            exit("Unsupported device")
-        num_devices = device.get_num_devices()
         # torch tensor
         torch_input_tensor = self.torch_input if torch_input_tensor is None else torch_input_tensor
         n, c, h, w = torch_input_tensor.shape
@@ -134,11 +135,7 @@ class SegformerTestInfra:
 
         assert n % self.num_devices == 0, f"n isn't evenly divided by the available number of devices"
         n = n // self.num_devices if n // self.num_devices != 0 else n
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         # torch_input_tensor = torch_input_tensor.permute(0, 2, 3, 1)
         # torch_input_tensor = F.pad(torch_input_tensor, (0, 13))
         input_tensor = [torch_input_tensor[i].unsqueeze(0) for i in range(torch_input_tensor.shape[0])]
@@ -149,6 +146,9 @@ class SegformerTestInfra:
 
     def setup_dram_sharded_input(self, device, torch_input_tensor=None):
         tt_inputs_host, input_mem_config = self.setup_l1_sharded_input(device)
+        if not input_mem_config.is_sharded():
+            # An input the model reads from DRAM waits there interleaved.
+            return tt_inputs_host, ttnn.DRAM_MEMORY_CONFIG, input_mem_config
         dram_grid_size = device.dram_grid_size()
         dram_shard_spec = ttnn.ShardSpec(
             ttnn.CoreRangeSet(
@@ -171,9 +171,8 @@ class SegformerTestInfra:
         output_tensor = torch.permute(output_tensor, (0, 3, 1, 2))
         output_tensor = output_tensor.reshape((self.torch_output_tensor.logits).shape)
 
-        valid_pcc = 0.967
         self.pcc_passed, self.pcc_message = assert_with_pcc(
-            self.torch_output_tensor.logits, output_tensor, pcc=valid_pcc
+            self.torch_output_tensor.logits, output_tensor, pcc=self.pcc_threshold
         )
         logger.info(f"Segformer, PCC={self.pcc_message}")
 

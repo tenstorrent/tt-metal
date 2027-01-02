@@ -4,14 +4,19 @@
 
 import pytest
 import torch
+from transformers.models.segformer.modeling_segformer import SegformerModel
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_model import SegformerModelReference
+from models.demos.vision.segmentation.segformer.common import input_size, load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_encoder import (
     create_custom_mesh_preprocessor as create_customer_preprocessor_encoder,
+)
+from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
+    input_memory_config,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_model import TtSegformerModel
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
@@ -24,9 +29,9 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
         parameters["encoder"] = {}
-        if isinstance(model, SegformerModelReference):
+        if isinstance(model, SegformerModel):
             encoder_prepocessor = create_customer_preprocessor_encoder(mesh_mapper)
-            parameters["encoder"] = encoder_prepocessor(model.encoder, None, None, None)
+            parameters["encoder"] = encoder_prepocessor(model, None, None, None)
 
         return parameters
 
@@ -53,19 +58,17 @@ def move_to_device(object, device):
 @pytest.mark.parametrize(
     "batch_size, num_channels, height, width",
     [
-        (1, 3, 512, 512),
+        (1, 3, input_size(), input_size()),
     ],
 )
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_segformer_model(batch_size, num_channels, height, width, device, model_location_generator):
     torch_input_tensor = torch.randn(batch_size, num_channels, height, width)
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerModelReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    torch_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    reference_model = torch_model.segformer
+    config = reference_model.config
+    dram_plan = uses_dram_plan(device, config)
 
     torch_output = reference_model(torch_input_tensor)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -76,14 +79,14 @@ def test_segformer_model(batch_size, num_channels, height, width, device, model_
     )
     parameters = move_to_device(parameters, device)
 
-    ttnn_model = TtSegformerModel(config, parameters)
+    ttnn_model = TtSegformerModel(config, parameters, dram_plan=dram_plan)
 
     min_channels = 8
     sharded_input_enabled = 1
 
     if not sharded_input_enabled:
         ttnn_input_tensor = ttnn.from_torch(
-            torch_input_tensor, dtype=ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG, device=device
+            torch_input_tensor, dtype=ttnn.bfloat16, memory_config=activation_memory_config(dram_plan), device=device
         )
     else:
         n, c, h, w = torch_input_tensor.shape
@@ -91,11 +94,7 @@ def test_segformer_model(batch_size, num_channels, height, width, device, model_
             c = min_channels
         elif c % min_channels != 0:
             c = ((c // min_channels) + 1) * min_channels
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         ttnn_input_tensor = ttnn.from_torch(
             torch_input_tensor,
             dtype=ttnn.bfloat16,

@@ -3,21 +3,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import ttnn
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_attention import TtSegformerAttention
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_mix_ffn import TtSegformerMixFFN
 
 
 class TtSegformerLayer:
-    def __init__(self, hidden_size, num_attention_heads, sequence_reduction_ratio, parameters, mlp_ratio):
+    def __init__(self, hidden_size, num_attention_heads, sequence_reduction_ratio, parameters, mlp_ratio, *, dram_plan):
         super().__init__()
+        self.dram_plan = dram_plan
         self.attention = TtSegformerAttention(
             hidden_size=hidden_size,
             num_attention_heads=num_attention_heads,
             parameters=parameters["attention"],
             sequence_reduction_ratio=sequence_reduction_ratio,
+            dram_plan=dram_plan,
         )
         mlp_hidden_size = int(hidden_size * mlp_ratio)
-        self.mlp = TtSegformerMixFFN(parameters["mlp"], mlp_hidden_size)
+        self.mlp = TtSegformerMixFFN(parameters["mlp"], mlp_hidden_size, dram_plan=dram_plan)
 
     def __call__(
         self, device, hidden_states: ttnn.Tensor, height: int, width: int, parameters, output_attentions=False
@@ -28,7 +31,7 @@ class TtSegformerLayer:
                 hidden_states,
                 weight=parameters.layer_norm_1.weight,
                 bias=parameters.layer_norm_1.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=activation_memory_config(self.dram_plan),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),
@@ -52,7 +55,7 @@ class TtSegformerLayer:
                 hidden_states,
                 weight=parameters.layer_norm_2.weight,
                 bias=parameters.layer_norm_2.bias,
-                memory_config=ttnn.L1_MEMORY_CONFIG,
+                memory_config=activation_memory_config(self.dram_plan),
                 compute_kernel_config=ttnn.WormholeComputeKernelConfig(
                     math_fidelity=ttnn.MathFidelity.LoFi,
                 ),

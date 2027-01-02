@@ -5,23 +5,28 @@
 import math
 
 import pytest
-import requests
 import torch
-from PIL import Image
-from transformers import SegformerImageProcessor
+from transformers import SegformerForSemanticSegmentation, SegformerImageProcessor
 from ttnn.model_preprocessing import ParameterDict, ParameterList, preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_mesh_mappers
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
-    SegformerForSemanticSegmentationReference,
+from models.demos.vision.segmentation.segformer.common import (
+    hf_model_name,
+    load_torch_model,
+    sample_image,
+    semantic_pcc_threshold,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_decode_head import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_deocde_head,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import (
     create_custom_mesh_preprocessor as create_custom_preprocessor_model,
+)
+from models.demos.vision.segmentation.segformer.tt.common import (
+    activation_memory_config,
+    input_memory_config,
+    uses_dram_plan,
 )
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_semantic_segmentation import (
     TtSegformerForSemanticSegmentation,
@@ -35,7 +40,7 @@ def create_custom_mesh_preprocessor(mesh_mapper=None):
 
     def custom_preprocessor(model, name, mesh_mapper=None):
         parameters = {}
-        if isinstance(model, SegformerForSemanticSegmentationReference):
+        if isinstance(model, SegformerForSemanticSegmentation):
             parameters["segformer"] = {}
             segformer_preprocess = create_custom_preprocessor_model(mesh_mapper)
             parameters["segformer"] = segformer_preprocess(model.segformer, None, None, None)
@@ -68,17 +73,12 @@ def move_to_device(object, device):
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_segformer_for_semantic_segmentation(device, model_location_generator):
     min_channels = 8
-    processor = SegformerImageProcessor.from_pretrained("nvidia/segformer-b0-finetuned-ade-512-512")
-    url = "http://images.cocodataset.org/val2017/000000039769.jpg"
-    image = Image.open(requests.get(url, stream=True).raw)
-    inputs = processor(images=image, return_tensors="pt")
+    processor = SegformerImageProcessor.from_pretrained(hf_model_name())
+    inputs = processor(images=sample_image(), return_tensors="pt")
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerForSemanticSegmentationReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
+    reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
+    config = reference_model.config
+    dram_plan = uses_dram_plan(device, config)
 
     torch_output = reference_model(inputs.pixel_values)
     _, weights_mesh_mapper, _ = get_mesh_mappers(device)
@@ -97,13 +97,13 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
             parameters["decode_head"]["linear_c"][i]["proj"]["bias"], device=device
         )
 
-    ttnn_model = TtSegformerForSemanticSegmentation(config, parameters)
+    ttnn_model = TtSegformerForSemanticSegmentation(config, parameters, dram_plan=dram_plan)
 
     sharded_input_enabled = 1
 
     if not sharded_input_enabled:
         ttnn_input_tensor = ttnn.from_torch(
-            inputs.pixel_values, dtype=ttnn.bfloat16, memory_config=ttnn.L1_MEMORY_CONFIG, device=device
+            inputs.pixel_values, dtype=ttnn.bfloat16, memory_config=activation_memory_config(dram_plan), device=device
         )
     else:
         n, c, h, w = inputs.pixel_values.shape
@@ -111,11 +111,7 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
             c = min_channels
         elif c % min_channels != 0:
             c = ((c // min_channels) + 1) * min_channels
-        input_mem_config = ttnn.create_sharded_memory_config(
-            [n, c, h, w],
-            ttnn.CoreGrid(x=8, y=8),
-            ttnn.ShardStrategy.HEIGHT,
-        )
+        input_mem_config = input_memory_config(device, [n, c, h, w])
         ttnn_input_tensor = ttnn.from_torch(
             inputs.pixel_values,
             dtype=ttnn.bfloat16,
@@ -138,4 +134,6 @@ def test_segformer_for_semantic_segmentation(device, model_location_generator):
     h = w = int(math.sqrt(ttnn_output.shape[-1]))
     ttnn_final_output = torch.reshape(ttnn_output, (ttnn_output.shape[0], ttnn_output.shape[1], h, w))
 
-    assert_with_pcc(torch_output.logits, ttnn_final_output, pcc=0.979)
+    assert_with_pcc(
+        torch_output.logits, ttnn_final_output, pcc=semantic_pcc_threshold(config, model_location_generator)
+    )

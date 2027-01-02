@@ -27,12 +27,12 @@ class TtBaseModelOutput:
 
 
 class TtSegformerModel:
-    def __init__(self, config, parameters):
+    def __init__(self, config, parameters, *, dram_plan):
         super().__init__()
         self.config = config
 
         # hierarchical Transformer encoder
-        self.encoder = TtSegformerEncoder(config, parameters.encoder)
+        self.encoder = TtSegformerEncoder(config, parameters.encoder, dram_plan=dram_plan)
 
     def __call__(
         self,

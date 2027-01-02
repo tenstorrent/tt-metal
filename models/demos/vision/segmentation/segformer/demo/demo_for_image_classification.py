@@ -10,14 +10,12 @@ from ttnn.model_preprocessing import preprocess_model_parameters
 
 import ttnn
 from models.demos.utils.common_demo_utils import get_batch, get_data_loader, get_mesh_mappers, load_imagenet_dataset
-from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-from models.demos.vision.segmentation.segformer.reference.segformer_for_image_classification import (
-    SegformerForImageClassificationReference,
-)
+from models.demos.vision.segmentation.segformer.common import hf_model_name, load_torch_model
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_for_image_classification import (
     create_custom_mesh_preprocessor,
 )
 from models.demos.vision.segmentation.segformer.tests.pcc.test_segformer_model import move_to_device
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config, uses_dram_plan
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_classification import (
     TtSegformerForImageClassification,
 )
@@ -26,7 +24,7 @@ from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_for_image_clas
 def run_segformer_classification_demo(
     device, imagenet_label_dict, iterations, device_batch_size, model_location_generator, resolution=512
 ):
-    image_processor = AutoImageProcessor.from_pretrained("nvidia/mit-b0")
+    image_processor = AutoImageProcessor.from_pretrained(hf_model_name("image_classification"))
     logger.info("ImageNet-1k validation Dataset")
     input_loc = load_imagenet_dataset(model_location_generator)
     correct = 0
@@ -37,25 +35,23 @@ def run_segformer_classification_demo(
     data_loader = get_data_loader(input_loc, batch_size, iterations)
     inputs_mapper, wts_mapper, output_composer = get_mesh_mappers(device)
 
-    config = load_config("configs/segformer_img_classification_config.json")
-    reference_model = SegformerForImageClassificationReference(config)
-    reference_model = load_torch_model(
-        reference_model, f"", module="image_classification", model_location_generator=model_location_generator
-    )
+    reference_model = load_torch_model(module="image_classification", model_location_generator=model_location_generator)
+    config = reference_model.config
+    dram_plan = uses_dram_plan(device, config)
     parameters = preprocess_model_parameters(
         initialize_model=lambda: reference_model,
         custom_preprocessor=create_custom_mesh_preprocessor(wts_mapper),
         device=None,
     )
     parameters = move_to_device(parameters, device)
-    ttnn_model = TtSegformerForImageClassification(config, parameters)
+    ttnn_model = TtSegformerForImageClassification(config, parameters, dram_plan=dram_plan)
 
     for iter in range(iterations):
         torch_input_tensor, labels = get_batch(data_loader, resolution)
         ttnn_input_tensor = ttnn.from_torch(
             torch_input_tensor,
             dtype=ttnn.bfloat16,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
+            memory_config=activation_memory_config(dram_plan),
             device=device,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             mesh_mapper=inputs_mapper,

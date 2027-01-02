@@ -202,13 +202,14 @@ def evaluation(
         from torch.utils.data import DataLoader
         from transformers import AutoImageProcessor
 
+        from models.demos.vision.segmentation.segformer.common import hf_model_name
         from models.demos.vision.segmentation.segformer.demo.demo_for_semantic_segmentation import (
             SemanticSegmentationDataset,
             custom_collate_fn,
             shift_gt_indices,
         )
 
-        image_processor = AutoImageProcessor.from_pretrained("nvidia/segformer-b0-finetuned-ade-512-512")
+        image_processor = AutoImageProcessor.from_pretrained(hf_model_name())
 
         image_folder = "models/demos/vision/segmentation/segformer/demo/validation_data_ade20k/images"
         mask_folder = "models/demos/vision/segmentation/segformer/demo/validation_data_ade20k/annotations"
@@ -378,19 +379,10 @@ def test_vgg_unet(device, model_type, use_pretrained_weight, res, model_location
 
 
 def run_segformer_eval(device, model_location_generator, model_type, res, device_batch_size):
-    from models.demos.vision.segmentation.segformer.common import load_config, load_torch_model
-    from models.demos.vision.segmentation.segformer.reference.segformer_for_semantic_segmentation import (
-        SegformerForSemanticSegmentationReference,
-    )
+    from models.demos.vision.segmentation.segformer.common import load_torch_model
     from models.demos.vision.segmentation.segformer.runner.performant_runner import SegformerTrace2CQ
 
-    config = load_config("configs/segformer_semantic_config.json")
-    reference_model = SegformerForSemanticSegmentationReference(config)
-    target_prefix = f""
-    reference_model = load_torch_model(
-        reference_model, target_prefix, module="semantic_sub", model_location_generator=model_location_generator
-    )
-    reference_model.eval()
+    reference_model = load_torch_model(module="semantic_sub", model_location_generator=model_location_generator)
     batch_size = device_batch_size * device.get_num_devices()
     segformer_trace_2cq = SegformerTrace2CQ()
     segformer_trace_2cq.initialize_segformer_trace_2cqs_inference(
@@ -418,8 +410,9 @@ def run_segformer_eval(device, model_location_generator, model_type, res, device
     )
 
 
+# The trace region is segformer.common.TRACE_REGION_SIZE.
 @pytest.mark.parametrize(
-    "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
+    "device_params", [{"l1_small_size": 79104, "trace_region_size": 29360128, "num_command_queues": 2}], indirect=True
 )
 @pytest.mark.parametrize(
     "model_type",
@@ -437,8 +430,9 @@ def test_segformer_eval(device, model_location_generator, model_type, res, batch
     return run_segformer_eval(device, model_location_generator, model_type, res, batch_size)
 
 
+# The trace region is segformer.common.TRACE_REGION_SIZE.
 @pytest.mark.parametrize(
-    "device_params", [{"l1_small_size": 79104, "trace_region_size": 6434816, "num_command_queues": 2}], indirect=True
+    "device_params", [{"l1_small_size": 79104, "trace_region_size": 29360128, "num_command_queues": 2}], indirect=True
 )
 @pytest.mark.parametrize(
     "model_type",

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from typing import Optional, Tuple, Union
 
 import ttnn
+from models.demos.vision.segmentation.segformer.tt.common import activation_memory_config, plan_core_grid
 from models.demos.vision.segmentation.segformer.tt.ttnn_segformer_model import TtSegformerModel
 
 
@@ -18,10 +19,11 @@ class TtSegFormerImageClassifierOutput:
 
 
 class TtSegformerForImageClassification:
-    def __init__(self, config, parameters):
+    def __init__(self, config, parameters, *, dram_plan):
         self.config = config
         self.num_labels = config.num_labels
-        self.segformer = TtSegformerModel(config, parameters=parameters.segformer)
+        self.dram_plan = dram_plan
+        self.segformer = TtSegformerModel(config, parameters=parameters.segformer, dram_plan=dram_plan)
 
     def __call__(
         self,
@@ -52,8 +54,8 @@ class TtSegformerForImageClassification:
             sequence_output,
             parameters.classifier.weight,
             bias=parameters.classifier.bias,
-            memory_config=ttnn.L1_MEMORY_CONFIG,
-            core_grid=ttnn.CoreGrid(y=8, x=12),
+            memory_config=activation_memory_config(self.dram_plan),
+            core_grid=plan_core_grid(device),
             dtype=ttnn.bfloat8_b,
         )
         loss = None
