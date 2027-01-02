@@ -135,19 +135,20 @@ inline void calculate_sfpu_binary(
         } else if constexpr (BINOP == BinaryOp::POW) {
             result = calculate_sfpu_binary_power(in0, in1);
         } else if constexpr (BINOP == BinaryOp::XLOGY) {
-            // ln(in1) is computed on the register instead of through Dest (a store of in1, the
-            // in-place log body's load and store, and a reload: four accesses per row).
+            // ln(in1) on the register, not through Dest (store in1, log body load/store, reload: 4 accesses).
             sfpi::vFloat log_in1 = _calculate_log_body_on_reg_(in1, log_c, log_d);
             if constexpr (!is_fp32_dest_acc_en) {
-                // The Dest round trip used to narrow the log to the 16-bit Dest, whose SFPSTORE
-                // keeps the high half; clear the low half so the product is bit-identical. A
-                // shift pair rather than `& 0xFFFF0000U`, which would need a materialized mask.
+                // Clear the low 16 bits so the bf16 product matches the old Dest round trip's truncation.
                 constexpr std::uint32_t kBf16DroppedBits = 16;
                 log_in1 =
                     sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vUInt>(log_in1) >> kBf16DroppedBits) << kBf16DroppedBits);
             }
             result = log_in1 * in0;
-            v_if((in1 < 0.0f) || (in1 == nan)) { result = nan; }
+            // y=NaN (any x) is NaN; x=±0/subnormal gives xlogy(0,y)=0 (incl y=inf, per torch);
+            // else a true-negative y (sign set, not -0) makes x*log(y) NaN. One chain keeps it cheap.
+            v_if(sfpi::is_nan(in1)) { result = nan; }
+            v_elseif(sfpi::exexp(in0, sfpi::ExponentMode::Biased) == 0) { result = 0.0f; }
+            v_elseif((in1 < 0.0f) && (sfpi::abs(in1) != 0.0f)) { result = nan; }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
             // Step in0 one representable value toward in1. Consecutive floats of one sign are

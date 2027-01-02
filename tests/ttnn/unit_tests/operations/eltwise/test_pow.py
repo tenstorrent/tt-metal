@@ -369,10 +369,8 @@ def test_pow_rpow_zero_base_special_cases(device, dtype):
     rpow_pos_zero_exp = ttnn.to_torch(ttnn.rpow(tt_zeros, 0.0))
     rpow_neg_zero_exp = ttnn.to_torch(ttnn.rpow(tt_neg_zero, 0.0))
     assert torch.equal(rpow_pos_zero_exp, torch.ones_like(rpow_pos_zero_exp)), "pow(+0.0, +0.0) should be 1"
-    if dtype == "float32":
-        assert torch.equal(rpow_neg_zero_exp, torch.ones_like(rpow_neg_zero_exp)), "pow(+0.0, -0.0) should be 1"
-    else:
-        assert (~torch.isfinite(rpow_neg_zero_exp)).all(), "pow(+0.0, -0.0) is NaN on bf16"
+    # A -0.0 exponent returns the base's 1 on both bf16 and float32, not NaN.
+    assert torch.equal(rpow_neg_zero_exp, torch.ones_like(rpow_neg_zero_exp)), "pow(+0.0, -0.0) should be 1"
 
 
 def _bits(v):

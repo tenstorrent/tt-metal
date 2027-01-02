@@ -114,10 +114,10 @@ sfpi_inline sfpi::vFloat _calculate_log_series_(const sfpi::vFloat in, const sfp
 /**
  * @brief One row of ln(x) in place in Dest.
  *
- * The zero test is bitwise, so -0.0 is not mapped to -inf: XLOGY turns -0.0 into NaN before
- * calling, _calculate_log_ returns a finite value for it. On a 32-bit Dest, a caller that
- * holds a sign-clear operand in a register can use @ref _calculate_log_body_on_reg_ instead;
- * see its @note for where the two differ.
+ * The zero test is bitwise, so -0.0 is not mapped to -inf; it returns a finite value. XLOGY
+ * stores abs(in1) before calling it, so -0.0 reaches the body as +0.0.
+ * On a 32-bit Dest, a caller that holds a sign-clear operand in a register can use
+ * @ref _calculate_log_body_on_reg_ instead; see its @note for where the two differ.
  *
  * @param c: LogPoly::C, bound outside the caller's row loop.
  * @param d: LogPoly::D, bound outside the caller's row loop.
@@ -163,8 +163,7 @@ sfpi_inline void _calculate_log_body_(const sfpi::vFloat c, const sfpi::vFloat d
  *       Dest and for sign-clear inputs. On a 16-bit Dest the store also truncates the log
  *       before the reload. For -0.0 and a negative denormal (flushed to -0.0) the in-place
  *       body's bitwise zero test misses, so the round trip returns a finite value where this
- *       body returns -inf. XLOGY stays bit-identical only because its `in1 < 0.0f` guard
- *       overwrites those lanes with NaN.
+ *       body returns -inf. XLOGY's bf16 path stores abs(in1) before that body to match.
  */
 sfpi_inline sfpi::vFloat _calculate_log_body_on_reg_(
     const sfpi::vFloat in, const sfpi::vFloat c, const sfpi::vFloat d) {
