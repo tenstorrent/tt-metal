@@ -17,9 +17,11 @@ void bind_example_multiple_return_operation(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): The input tensor.
+            return_output1 (bool, optional): whether the first slot contains its output tensor. Otherwise it contains `None`. Defaults to `True`.
+            return_output2 (bool, optional): whether the second slot contains its output tensor. Otherwise it contains `None`. Defaults to `True`. At least one of return_output1/return_output2 must be `True`.
 
         Returns:
-            List[ttnn.Tensor]: List of output tensors.
+            List[ttnn.Tensor | None]: Two slots, one for each requested output.
         )doc",
         &ttnn::composite_example_multiple_return,
         nb::arg("input_tensor"),
