@@ -55,6 +55,7 @@ ALWI void copy_init(
     std::uint32_t transpose = 0,
     std::uint32_t transpose_within_16x16_face = false,
     std::uint32_t call_line = __builtin_LINE()) {
+    PACK_MATH_CONTEXT(false /*matmul*/);
     LLK_SAN_FUNCTION();
     state_configure(cbid, call_line);
 #ifdef ARCH_QUASAR
