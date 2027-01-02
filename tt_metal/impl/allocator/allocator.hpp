@@ -153,10 +153,9 @@ public:
     // Overrides the current state with the given state, deallocating all of existing buffers.
     void override_state(const AllocatorState& state);
 
-    // Get allocated ranges from this allocator's L1 per-bank sub-allocator.
-    // Used at mesh-level allocation time to query device per-bank state.
-    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(
-        BankManager::AllocatorDependencies::AllocatorID allocator_id) const;
+    // Get allocated ranges from this allocator's L1 node allocator for the given bank, or from its
+    // lockstep allocator for std::nullopt. Used at mesh-level allocation time to query device per-bank state.
+    std::vector<std::pair<DeviceAddr, DeviceAddr>> get_l1_allocated_ranges(std::optional<uint32_t> node) const;
 
     // Mirror a lockstep allocation (from the mesh-level allocator) into this allocator's lockstep sub-allocator.
     // This marks the region as occupied so per-bank allocators avoid it.

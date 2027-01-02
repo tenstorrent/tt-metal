@@ -166,7 +166,6 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             config_->allocator_mode == AllocatorMode::HYBRID,
             "Per-core allocation requires AllocatorMode::HYBRID when opening the device");
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
-        using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
         const std::vector<CoreCoord> cores = allocator::per_node_allocation_nodes(buffer->impl().shard_spec_);
         DeviceAddr alloc_size = buffer->aligned_size_per_bank();
 
@@ -185,7 +184,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
                 bottom_up,
                 config_->compute_grid,
                 /*num_shards=*/1,
-                AllocatorID{bank_id + 1},
+                /*node=*/bank_id,
                 persistent_l1_.occupied_ranges(core));
         }
         buffer->impl().set_per_core_addresses(std::move(addrs));
@@ -218,9 +217,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
             // cannot attribute to a core, so there is no smaller set to narrow them to.
             std::vector<std::pair<DeviceAddr, DeviceAddr>> additional_ranges = persistent_l1_.occupied_ranges();
             if (!hybrid_device_allocators_.empty()) {
-                using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
                 auto gather_from = [&](const AllocatorImpl* dev_alloc, uint32_t bank_id) {
-                    auto ranges = dev_alloc->get_l1_allocated_ranges(AllocatorID{bank_id + 1});
+                    auto ranges = dev_alloc->get_l1_allocated_ranges(/*node=*/bank_id);
                     additional_ranges.insert(additional_ranges.end(), ranges.begin(), ranges.end());
                 };
 
@@ -251,16 +249,16 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
                 }
             }
             // The scan above only covers device allocators reachable from a mesh allocator. This
-            // allocator's own per-core allocators are subtracted separately, through the dependency
-            // graph, and that path is the only one a direct Buffer::create takes. Narrow it the same
+            // allocator's own node allocators are subtracted separately, inside its BankManager,
+            // and that path is the only one a direct Buffer::create takes. Narrow it the same
             // way, or the same request would be range lockstep through a mesh and full lockstep
             // through a device.
-            std::optional<std::unordered_set<uint32_t>> scoped_dependent_allocators;
+            std::optional<std::unordered_set<uint32_t>> scoped_nodes;
             if (scope_to_own_cores) {
-                scoped_dependent_allocators.emplace();
+                scoped_nodes.emplace();
                 for (const auto& core : cores_to_scan) {
                     if (const auto* bank_ids = this->find_bank_ids(BufferType::L1, core)) {
-                        scoped_dependent_allocators->insert(bank_ids->front() + 1);
+                        scoped_nodes->insert(bank_ids->front());
                     }
                 }
             }
@@ -276,9 +274,9 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer) {
                 bottom_up,
                 config_->compute_grid,
                 num_cores,
-                BankManager::AllocatorDependencies::AllocatorID{0},
+                /*node=*/std::nullopt,
                 additional_ranges,
-                scoped_dependent_allocators);
+                scoped_nodes);
             break;
         }
         default: {
@@ -301,12 +299,11 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     // Per-core deallocation path
     if (buffer->impl().per_core_allocation_) {
         TT_FATAL(buffer_type == BufferType::L1, "per_core_allocation is only supported for L1 buffers");
-        using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
         for (const auto& [core, addr] : buffer->impl().per_core_addresses_) {
             const auto* bank_ids = region(BufferType::L1).layout.bank_ids(core);
             TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
             auto bank_id = bank_ids->at(0);
-            region(BufferType::L1).manager->deallocate_buffer(addr, AllocatorID{bank_id + 1});
+            region(BufferType::L1).manager->deallocate_buffer(addr, /*node=*/bank_id);
         }
         allocated_buffers_.erase(buffer);
         if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
@@ -370,21 +367,19 @@ void AllocatorImpl::end_hybrid_allocation() {
 }
 
 std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_l1_allocated_ranges(
-    BankManager::AllocatorDependencies::AllocatorID allocator_id) const {
+    std::optional<uint32_t> node) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return allocator::coalesce(region(BufferType::L1).manager->get_allocated_ranges(allocator_id));
+    return allocator::coalesce(region(BufferType::L1).manager->get_allocated_ranges(node));
 }
 
 void AllocatorImpl::mirror_lockstep_allocation(DeviceAddr address, DeviceAddr size) {
     std::lock_guard<std::mutex> lock(mutex_);
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    region(BufferType::L1).manager->mark_allocated(AllocatorID{0}, address, size);
+    region(BufferType::L1).manager->mark_allocated(address, size);
 }
 
 void AllocatorImpl::unmirror_lockstep_allocation(DeviceAddr address) {
     std::lock_guard<std::mutex> lock(mutex_);
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    region(BufferType::L1).manager->mark_deallocated(AllocatorID{0}, address);
+    region(BufferType::L1).manager->mark_deallocated(address);
 }
 
 std::unordered_set<Buffer*> AllocatorImpl::get_allocated_buffers() const {
@@ -525,12 +520,11 @@ void AllocatorImpl::dump_memory_blocks(const BufferType& buffer_type, std::ostre
 std::optional<DeviceAddr> AllocatorImpl::get_lowest_occupied_l1_address(uint32_t bank_id) const {
     std::lock_guard<std::mutex> lock(mutex_);
     // l1_manager always sits below l1_small_manager in the address space, so there is no need to check l1_small_manager
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-    auto lowest = region(BufferType::L1).manager->lowest_occupied_address(bank_id, AllocatorID{0});
-    // In HYBRID mode, also check this bank's per-core allocator (AllocatorID{bank_id + 1}), since it may
-    // have occupied a lower address range in this bank.
+    auto lowest = region(BufferType::L1).manager->lowest_occupied_address(bank_id);
+    // In HYBRID mode, also check this bank's node allocator, since it may have occupied a lower
+    // address range in this bank.
     if (config_->allocator_mode == AllocatorMode::HYBRID) {
-        auto per_core = region(BufferType::L1).manager->lowest_occupied_address(bank_id, AllocatorID{bank_id + 1});
+        auto per_core = region(BufferType::L1).manager->lowest_occupied_address(bank_id, /*node=*/bank_id);
         if (per_core.has_value()) {
             lowest = lowest.has_value() ? std::make_optional(std::min(*lowest, *per_core)) : per_core;
         }
@@ -619,8 +613,7 @@ AllocatorState AllocatorImpl::extract_state() const {
     for (size_t index = 0; index < regions_.size(); index++) {
         const BankedRegion& banked_region = regions_[index];
         if (banked_region.manager) {
-            states_per_buffer_type[static_cast<BufferType>(index)] =
-                banked_region.manager->extract_state(BankManager::AllocatorDependencies::AllocatorID{0});
+            states_per_buffer_type[static_cast<BufferType>(index)] = banked_region.manager->extract_state();
         }
     }
 
@@ -649,7 +642,7 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
         if (buffer_type == BufferType::SYSTEM_MEMORY) {
             TT_THROW("Unsupported buffer type: {}", enchantum::to_string(buffer_type));
         }
-        region(buffer_type).manager->override_state(type_state, BankManager::AllocatorDependencies::AllocatorID{0});
+        region(buffer_type).manager->override_state(type_state);
     }
 }
 

@@ -189,7 +189,7 @@ TEST_F(HybridAllocatorTest, PlacesRangeLockstepSRAMArenaBesideAPerCoreHog) {
 
 // The mesh path and the direct path learn about per-core allocations through different
 // mechanisms: a mesh allocator gathers them from the device allocators it was handed, while a
-// device allocator has them in its own dependency graph. Narrowing only the first would make the
+// device allocator has them in its own node allocators. Narrowing only the first would make the
 // same BufferShardingArgs behave as range lockstep through a mesh and as default lockstep through
 // a device, so the dependency subtraction is scoped too. This exercises that second path.
 TEST_F(HybridAllocatorTest, ScopesDependenciesOnADirectBufferCreate) {

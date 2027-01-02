@@ -2,45 +2,30 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Tests for per-core allocation using BankManager's AllocatorDependencies.
+// Tests for per-core allocation using BankManager's node allocators.
 //
 // The per-core allocation model uses N+1 allocators inside one BankManager:
-//   Allocator 0       = lockstep  (same address on all banks/cores)
-//   Allocator 1..N    = per-bank  (independent address per bank/core)
+//   the lockstep allocator  (same address on all banks/cores)
+//   N node allocators       (independent address per bank/core)
 //
-// Dependency graph:
-//   Allocator 0 depends on {1, 2, ..., N}  — lockstep must avoid all per-bank regions
-//   Allocator k depends on {0}              — per-bank must avoid lockstep regions
-//   Per-bank allocators are independent of each other (separate physical L1s)
+// The lockstep allocator avoids every node allocator's regions, and each node allocator avoids the
+// lockstep regions. Node allocators are independent of each other (separate physical L1s).
 
 #include <gtest/gtest.h>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
+#include <tt-metalium/experimental/per_core_allocation/allocator_mode.hpp>
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include "tt_metal/impl/allocator/bank_manager.hpp"
 
 namespace per_core_bank_manager_tests {
 
 using namespace tt::tt_metal;
-using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-
-// Helper: build the per-core dependency graph for N banks.
-BankManager::AllocatorDependencies make_per_core_dependencies(uint32_t num_banks) {
-    std::unordered_map<AllocatorID, ttsl::SmallVector<AllocatorID>> deps_map;
-    ttsl::SmallVector<AllocatorID> lockstep_deps;
-    for (uint32_t i = 1; i <= num_banks; i++) {
-        lockstep_deps.push_back(AllocatorID{i});
-        deps_map[AllocatorID{i}] = {AllocatorID{0}};
-    }
-    deps_map[AllocatorID{0}] = lockstep_deps;
-    return BankManager::AllocatorDependencies{deps_map};
-}
-
-// Helper: create a BankManager with per-core dependencies.
+// Helper: create a BankManager with one node allocator per bank.
 BankManager make_per_core_bank_manager(uint64_t bank_size, uint32_t alignment, uint32_t num_banks) {
     std::vector<int64_t> bank_offsets(num_banks, 0);
-    auto deps = make_per_core_dependencies(num_banks);
     return BankManager(
         BufferType::DRAM,
         bank_offsets,
@@ -49,18 +34,19 @@ BankManager make_per_core_bank_manager(uint64_t bank_size, uint32_t alignment, u
         /*dram_alignment_bytes=*/alignment,
         /*alloc_offset=*/0,
         /*disable_interleaved=*/false,
-        deps);
+        AllocatorMode::HYBRID);
 }
 
-DeviceAddr alloc(BankManager& bm, uint32_t size, AllocatorID id, bool bottom_up = true) {
-    return bm.allocate_buffer(size, size, bottom_up, CoreRangeSet(std::vector<CoreRange>{}), std::nullopt, id);
+// node selects a node allocator; std::nullopt selects the lockstep allocator
+DeviceAddr alloc(BankManager& bm, uint32_t size, std::optional<uint32_t> node, bool bottom_up = true) {
+    return bm.allocate_buffer(size, size, bottom_up, CoreRangeSet(std::vector<CoreRange>{}), std::nullopt, node);
 }
 
-void dealloc(BankManager& bm, DeviceAddr addr, AllocatorID id) { bm.deallocate_buffer(addr, id); }
+void dealloc(BankManager& bm, DeviceAddr addr, std::optional<uint32_t> node) { bm.deallocate_buffer(addr, node); }
 
-constexpr AllocatorID LOCKSTEP{0};
-constexpr AllocatorID BANK0{1};
-constexpr AllocatorID BANK1{2};
+constexpr std::optional<uint32_t> LOCKSTEP = std::nullopt;
+constexpr std::optional<uint32_t> BANK0 = 0;
+constexpr std::optional<uint32_t> BANK1 = 1;
 
 }  // namespace per_core_bank_manager_tests
 
@@ -123,22 +109,18 @@ TEST(PerCoreAllocation, CPU_DeallocatePerBankFreesForLockstep) {
 // Scale test: 110 banks (realistic Blackhole core count).
 TEST(PerCoreAllocation, CPU_HundredTenBanksScaling) {
     constexpr uint32_t NUM_BANKS = 110;
-    auto deps = make_per_core_dependencies(NUM_BANKS);
-    EXPECT_EQ(deps.num_allocators(), NUM_BANKS + 1);
-
-    std::vector<int64_t> bank_offsets(NUM_BANKS, 0);
-    BankManager bm(BufferType::DRAM, bank_offsets, 1024 * 1024, 1024, 1024, 0, false, deps);
+    auto bm = make_per_core_bank_manager(1024 * 1024, 1024, NUM_BANKS);
     CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(NUM_BANKS - 1, 0)));
 
     // Allocate different sizes on each bank
     for (uint32_t i = 0; i < NUM_BANKS; i++) {
         uint32_t size = (i + 1) * 1024;
-        auto addr = bm.allocate_buffer(size, size, true, grid, 1, AllocatorID{i + 1});
+        auto addr = bm.allocate_buffer(size, size, true, grid, 1, /*node=*/i);
         EXPECT_EQ(addr, 0u);  // All start at 0 (independent)
     }
 
     // Lockstep must start after the largest per-bank allocation (110KB)
-    auto ls = bm.allocate_buffer(1024, 1024, true, grid, std::nullopt, AllocatorID{0});
+    auto ls = bm.allocate_buffer(1024, 1024, true, grid, std::nullopt, /*node=*/std::nullopt);
     EXPECT_EQ(ls, 110u * 1024);
 }
 
@@ -158,7 +140,7 @@ TEST(PerCoreAllocation, CPU_LockstepPlacementFitsReservedSize) {
         MIN_ALLOCATION_SIZE,
         /*alloc_offset=*/0,
         /*disable_interleaved=*/false,
-        make_per_core_dependencies(NUM_BANKS));
+        AllocatorMode::HYBRID);
 
     // BANK0 takes the top of the bank, [960, 1024), so the lockstep buffer must end at or below 960.
     EXPECT_EQ(alloc(bm, MIN_ALLOCATION_SIZE, BANK0, /*bottom_up=*/false), 960u);

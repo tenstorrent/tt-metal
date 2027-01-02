@@ -124,19 +124,6 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
     uint64_t allocatable_l1_size =
         static_cast<uint64_t>(config_->worker_l1_size) - config_->l1_unreserved_base - config_->l1_small_size;
     // Assuming top down allocation for L1 buffers so the allocatable memory space is the top l1_bank_size bytes of L1
-    BankManager::AllocatorDependencies l1_deps;
-    if (config_->allocator_mode == AllocatorMode::HYBRID) {
-        // Build per-core dependency graph (N+1 allocators: lockstep + per-bank)
-        using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
-        std::unordered_map<AllocatorID, ttsl::SmallVector<AllocatorID>> deps_map;
-        ttsl::SmallVector<AllocatorID> lockstep_deps;
-        for (uint32_t i = 1; i <= num_l1_banks; i++) {
-            lockstep_deps.push_back(AllocatorID{i});
-            deps_map[AllocatorID{i}] = {AllocatorID{0}};
-        }
-        deps_map[AllocatorID{0}] = lockstep_deps;
-        l1_deps = BankManager::AllocatorDependencies{deps_map};
-    }
     set_region(
         BufferType::L1,
         BankedRegion{
@@ -149,7 +136,7 @@ void AllocatorImpl::init_compute_and_storage_l1_bank_manager() {
                 config_->dram_alignment,
                 config_->l1_unreserved_base,
                 config_->disable_interleaved,
-                l1_deps),
+                config_->allocator_mode),
             .layout = std::move(l1_layout),
         });
     log_debug(

@@ -48,7 +48,6 @@ std::vector<const AllocatorImpl*> hybrid_allocators(
 }
 
 AddressRanges occupied_ranges(const std::vector<const AllocatorImpl*>& allocators, const CoreCoord& core) {
-    using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     TT_FATAL(
         allocators.front()->find_bank_ids(BufferType::L1, core) != nullptr,
         "get_l1_occupied_ranges: core {} has no L1 bank",
@@ -62,9 +61,9 @@ AddressRanges occupied_ranges(const std::vector<const AllocatorImpl*>& allocator
         if (bank_ids == nullptr) {
             continue;
         }
-        append(allocator->get_l1_allocated_ranges(AllocatorID{0}));
+        append(allocator->get_l1_allocated_ranges(/*node=*/std::nullopt));
         // Same bank the per-core allocation path uses for this core.
-        append(allocator->get_l1_allocated_ranges(AllocatorID{bank_ids->front() + 1}));
+        append(allocator->get_l1_allocated_ranges(/*node=*/bank_ids->front()));
     }
     std::sort(ranges.begin(), ranges.end());
 
