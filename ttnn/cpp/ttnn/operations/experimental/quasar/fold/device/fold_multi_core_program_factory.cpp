@@ -110,12 +110,10 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     // see METAL2_PORT_REPORT.md — neither kernel performs real FIFO operations.)
 
     // Writer-role kernel: shares the same source as the reader (a single kernel file
-    // selects its role from the is_reader compile-time arg). Build optimization level Os
-    // was faster than O2 when this kernel was originally tuned.
+    // selects its role from the is_reader compile-time arg).
     KernelSpec writer{
         .unique_id = WRITER,
         .source = kernel_source,
-        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
         .dfb_bindings =
             {
                 DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src0", .endpoint_type = DFBEndpointType::CONSUMER},
@@ -130,7 +128,6 @@ ttnn::device_operation::ProgramArtifacts Fold::MultiCore::create_program_artifac
     KernelSpec reader{
         .unique_id = READER,
         .source = kernel_source,
-        .compiler_options = {.opt_level = KernelBuildOptLevel::Os},
         .dfb_bindings =
             {
                 DFBBinding{.dfb_spec_name = SRC0, .accessor_name = "src0", .endpoint_type = DFBEndpointType::PRODUCER},

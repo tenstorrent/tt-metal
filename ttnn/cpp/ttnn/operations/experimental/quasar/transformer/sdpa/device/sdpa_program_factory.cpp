@@ -1717,7 +1717,9 @@ ttnn::device_operation::ProgramArtifacts SDPAOperation::SDPAProgramFactory::crea
         .source = "ttnn/cpp/ttnn/operations/experimental/quasar/transformer/sdpa/device/kernels/compute/sdpa.cpp",
         .compiler_options =
             {.defines = compute_defines,
-             // Quasar stays on Os: at O3 sdpa.cpp overflows trisc0's ~24KB code region on the emulator.
+             // Quasar stays on Os: sdpa.cpp overflows trisc0's 24 KB code region at O3 with the watcher on
+             // (0x6338 and up), and at O2 with LLK asserts on and the watcher off (up to 0x77bc). Both levels
+             // fit with neither on (#70843).
              .opt_level = (device->arch() == tt::ARCH::QUASAR) ? KernelBuildOptLevel::Os : KernelBuildOptLevel::O3},
         .dfb_bindings = compute_dfbs,
         .compile_time_args = compute_cta,

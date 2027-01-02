@@ -1161,8 +1161,9 @@ ttnn::device_operation::ProgramArtifacts SdpaDecodeDeviceOperation::SdpaDecodePr
     KernelSpec compute{
         .unique_id = COMPUTE,
         .source = std::filesystem::path(kernel_path + "compute/sdpa_flash_decode.cpp"),
-        // Quasar's trisc code region is smaller; O3 overflows it (trisc0 ~0x6924 > 0x6000). Optimize
-        // for size on Quasar to fit; keep O3 on WH/BH.
+        // Quasar's trisc code region is smaller (0x6000 B). O3 and O2 both fit it with the watcher and asserts
+        // off, but trisc0 overflows with either on (O2: up to 0x6860 with the watcher, 0x7008 with asserts;
+        // #70843). Optimize for size on Quasar to fit; keep O3 on WH/BH.
         .compiler_options =
             {.defines = std::move(compute_defines),
              .opt_level = (device->arch() == tt::ARCH::QUASAR) ? KernelBuildOptLevel::Os : KernelBuildOptLevel::O3},

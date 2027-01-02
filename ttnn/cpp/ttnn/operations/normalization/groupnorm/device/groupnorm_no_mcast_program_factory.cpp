@@ -975,7 +975,9 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
              ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/welford_groupnorm_metal2.cpp"
              : "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/groupnorm.cpp");
 
-    const KernelBuildOptLevel compute_opt_level = groupnorm_compute_opt_level(device->arch());
+    // O3 on every architecture. On Quasar groupnorm.cpp's TRISC0 code peaks at 17.1 KB of the 24 KB region
+    // (20.5 KB with the watcher) since #71119; it overflowed before that (#70589).
+    const KernelBuildOptLevel compute_opt_level = KernelBuildOptLevel::O3;
 
     auto make_compute_spec = [&](uint32_t g) {
         return KernelSpec{
