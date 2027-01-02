@@ -24,10 +24,10 @@ from sync_gradients_placements_common import (
     NATIVE,
     NORMS,
     TP_SHARDED_SUFFIXES,
+    Model,
     _assert_mean_over_axis,
     _assert_per_axis_labels,
     _backward,
-    _build_fsdp_model,
     _device,
     _input,
     _placements,
@@ -362,12 +362,18 @@ class TestHSDP:
         """train.py's HSDP batch mapper: a whole-mesh Shard(0), read as Shard on both data axes."""
         return ttml.core.distributed.shard_tensor_to_mesh_mapper(_device(), 0, None)
 
-    def test_managed_params_are_reduced_on_dp_only(self, hsdp_mesh):
+    @pytest.mark.parametrize(
+        "fused_linear, reduce_dtype",
+        [(False, None), (True, None), (True, ttnn.DataType.FLOAT32)],
+        ids=["unfused", "fused", "fused-fp32"],
+    )
+    def test_managed_params_are_reduced_on_dp_only(self, hsdp_mesh, fused_linear, reduce_dtype):
         """One sample per device under the whole-mesh batch mapper. FSDP-managed parameters are Shard on "fsdp", so
         they are reduced on "dp" only and keep their "fsdp" Shard; the unmanaged head is averaged on both axes."""
         dp, fsdp = hsdp_mesh.axis_index("dp"), hsdp_mesh.axis_index("fsdp")
         D, F = hsdp_mesh.axis_size("dp"), hsdp_mesh.axis_size("fsdp")
-        model = _build_fsdp_model("eager")
+        model = Model()
+        ttml.fsdp.fully_shard(model.block, fused_linear=fused_linear, reduce_dtype=reduce_dtype)
         params = model.parameters()
         x = _input((D * F, 1, DIM, DIM), self._batch_mapper(hsdp_mesh))
         batch = x.get_value(NATIVE)

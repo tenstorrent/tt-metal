@@ -40,6 +40,9 @@ class Qwen3RMSNorm(AbstractModuleBase):
 class Qwen3MLP(AbstractModuleBase):
     """SwiGLU MLP: gate_proj + up_proj -> silu(gate) * up -> down_proj."""
 
+    # Reads its linear layers' weights directly via ``.weight.tensor`` for fused SwiGLU.
+    _fsdp_direct_weight_reads = True
+
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
         super().__init__()
         self.gate_proj = LinearLayer(

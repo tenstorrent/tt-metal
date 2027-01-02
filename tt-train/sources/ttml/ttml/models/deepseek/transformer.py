@@ -26,6 +26,9 @@ class RMSNormLayer(AbstractModuleBase):
 class DeepSeekMLP(AbstractModuleBase):
     """SwiGLU feed-forward network: w2(silu(w1(x)) * w3(x))."""
 
+    # Reads its linear layers' weights directly via ``.weight.tensor`` for fused SwiGLU.
+    _fsdp_direct_weight_reads = True
+
     def __init__(self, dim: int, inter_dim: int, *, tp_axis_name: str | None = None) -> None:
         super().__init__()
         self._tp_axis = None

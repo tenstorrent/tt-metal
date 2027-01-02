@@ -50,6 +50,9 @@ NATIVE = ttml.autograd.PreferredPrecision.NATIVE
 class Expert(AbstractModuleBase):
     """Single SwiGLU expert with its own weight parameters."""
 
+    # Reads its linear layers' weights directly via ``.weight.tensor`` for fused SwiGLU.
+    _fsdp_direct_weight_reads = True
+
     def __init__(self, dim: int, hidden_dim: int) -> None:
         super().__init__()
         self.w1 = LinearLayer(dim, hidden_dim, has_bias=False)

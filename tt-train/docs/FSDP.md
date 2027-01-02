@@ -96,6 +96,7 @@ def fully_shard(
     replicate: Sequence[str] = (),
     *,
     reduce_dtype: Optional[ttnn.DataType] = None,
+    fused_linear: bool = False,
 ) -> AbstractModuleBase
 ```
 
@@ -119,6 +120,82 @@ Wraps `module` in place and returns it. After the call:
 | `reshard_after_forward` | `True` | If `True`, weights are resharded between forward and backward to keep peak memory low; the backward-pre callback re-gathers just in time. If `False`, weights stay gathered between forward and backward — cheaper in CCL but uses more memory. |
 | `replicate` | `()` | Regex patterns of parameters to keep replicated instead of sharding, searched for (`re.search`) in each parameter's dotted name relative to `module`. See [Keeping parameters replicated](#keeping-parameters-replicated). |
 | `reduce_dtype` | `None` | The dtype the backward hook reduce-scatters gradients in: `ttnn.DataType.FLOAT32` sums and averages in fp32 and keeps the mean shard in fp32, so the next micro-batch adds to it in fp32. `None` takes `training_config.precision.reduce_dtype`, which `create_optimizer` stores, when the hook runs, as `ttml.sync_gradients` does. See [Gradient reduction in fp32](MIXED_PRECISION.md#gradient-reduction-in-fp32). |
+| `fused_linear` | `False` | If `True`, `LinearLayer`, `RowParallelLinear` and `ColumnParallelLinear` weights stay sharded in the forward and are gathered over fabric while the layer's matmul runs. See [Gathering linear weights inside the matmul](#gathering-linear-weights-inside-the-matmul-fused_linear). |
+
+### Gathering linear weights inside the matmul (`fused_linear`)
+
+By default every managed weight is all-gathered before the module's forward
+runs. With `fused_linear=True` the weights of `LinearLayer`,
+`RowParallelLinear` and `ColumnParallelLinear` modules stay sharded in the
+forward, and the layer calls `ttml.ops.linear.sharded_weight_linear`, which
+gathers the weight over fabric while the matmul runs, so the gather is hidden
+behind compute instead of preceding it:
+
+```python
+for block in model.blocks:
+    ttml.fsdp.fully_shard(block, fused_linear=True)
+ttml.fsdp.fully_shard(model, fused_linear=True)
+```
+
+or, for the training example and the GRPO trainer:
+
+```yaml
+device_config:
+  enable_fsdp: true
+  fsdp_fused_linear: true
+```
+
+A weight takes this path when all of these hold; any other weight is
+gathered before the forward as usual:
+
+- it is the `weight` of a `LinearLayer`, a `RowParallelLinear` or a
+  `ColumnParallelLinear` (not a LoRA linear),
+- FSDP sharded it along its output features (dim `rank-2`, what `"auto"`
+  picks when that dim is free) or its input features (dim `rank-1`) into
+  whole tiles,
+- it is not tied to another parameter,
+- every device on the FSDP axis lives on this host,
+- it does not live under a module marked `_fsdp_direct_weight_reads = True`
+  (modules such as `Qwen3MLP`, `DeepSeekMLP`, and `Expert` that read
+  `layer.weight.tensor` directly for SwiGLU instead of calling the layer).
+
+`ttml.fsdp.fused_linear_parameters(model)` lists the weights that take it.
+
+In the forward (`input @ weight^T`), the dim FSDP sharded decides which op runs
+the matmul:
+
+- output features: `all_gather_minimal_matmul_outer_dim_async`,
+- input features: `ttnn.experimental.all_gather_minimal_matmul_async` with
+  `gather_in1=True` and `transpose_b=True`.
+
+On a mesh with a TP axis next to the FSDP axis, FSDP shards the dim TP left
+free, and every device gathers its own TP shard along the FSDP axis:
+
+- `RowParallelLinear`: TP shards the input features, so FSDP shards the
+  output features.
+- `ColumnParallelLinear`: TP shards the output features, so FSDP shards the
+  input features.
+
+In the backward, the input gradient (`grad @ weight`) swaps the two ops:
+
+- output features: `ttnn.experimental.all_gather_minimal_matmul_async` with
+  `gather_in1=True`,
+- input features: `all_gather_minimal_matmul_outer_dim_async` with
+  `transpose_b=False`.
+
+The weight gradient (`grad^T @ input`) is computed and reduce-scattered in one
+op (`minimal_matmul_row_reduce_scatter_async`) when the FSDP axis is a 2-device
+axis or single-host ring and the product splits into whole tiles per device
+(for input-feature sharding, the op computes the transposed gradient and the
+local shard is transposed back). Otherwise — on a line of >2 devices, a
+non-tile-aligned product, or with `reduce_dtype=FLOAT32` (the fused op sums in
+bf16) — it falls back to a plain matmul followed by `reduce_scatter`, while the
+forward and input gradient stay fused.
+
+**Cost.** A call needs workspace of the whole weight's size on every device:
+for the gather, or for the running sum of a weight gradient that is
+reduce-scattered inside its matmul. It is allocated for the call and freed
+after it.
 
 ### Recommended usage pattern (FSDP2-style root)
 
@@ -336,14 +413,18 @@ aside.
 With `runner_type: memory_efficient`, each block's forward runs twice:
 once without gradients, keeping only the block's input, and again inside
 the backward, to rebuild the activations the block's backward needs.
-Both forwards all-gather the block's weights. The block's backward follows
-the second forward at once, so the wrapped forward keeps the weights it
-gathered for it, and `backward_pre` finds them gathered. Each weight is
-all-gathered twice per micro-batch, as without checkpointing, instead of
-three times. The backward would gather the weights anyway, so with one FSDP
-unit per checkpointed block, as `train.py` and the GRPO trainer wrap
-models, this costs no memory. Units nested inside one checkpointed block
-stay gathered together from the recompute until each one's backward.
+Both forwards all-gather the block's weights. Because the block's backward
+follows the recompute immediately, the wrapped forward keeps those weights
+gathered for `backward_pre`, so each weight is all-gathered twice per
+micro-batch instead of three times. The backward would gather the weights
+anyway, so with one FSDP unit per checkpointed block, as `train.py` and the
+GRPO trainer wrap models, this costs no memory. Units nested inside one
+checkpointed block stay gathered together from the recompute until each one's
+backward.
+
+With `fused_linear=True`, fused linear weights stay sharded across the
+recompute and are gathered inside each matmul instead (forward, recompute, and
+input gradient).
 
 The wrapped forward tells the second run by
 `AutoContext.is_backward_in_progress()`, which is true while
