@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // SFPU topk_xl test: bitonic sort / merge / rebuild top-K for K = 512, 1024, 2048.
-// Blackhole-only.
+// Wormhole has no topk_xl copy LLKs, so there a stock 32-bit unpack to Dest stands in for the copy
+// (STOCK_DEST_FILL below) and the copy-only mode is Blackhole-only.
 //
 // This test covers every LLK referenced by the Metal topk_xl headers
 // (llk_api/experimental/llk_{unpack_A,math}_topk_xl_copy_api.h and
@@ -88,7 +89,6 @@ std::uint32_t math_sync_tile_dst_index = 0;
 
 constexpr std::uint32_t ELEMENTS_PER_TILE = ckernel::TILE_R_DIM * ckernel::TILE_C_DIM;
 constexpr std::uint32_t TILES_PER_SEQ     = (TOPK_XL_K + ELEMENTS_PER_TILE - 1) / ELEMENTS_PER_TILE;
-constexpr std::uint32_t SLOT0             = 0;
 
 constexpr bool INDEX_OP_ROW_MAJOR  = (TOPK_XL_INDEX_OP == 0);
 constexpr bool INDEX_OP_SEPARATE   = (TOPK_XL_INDEX_OP == 1);
@@ -118,6 +118,19 @@ static_assert(
     "the copy-only mode runs no sort, merge or index step");
 // Only the copy-only mode fits a 16-bit Dest: every other step works on 32-bit fused words.
 static_assert(COPY_ONLY || is_fp32_dest_acc_en, "the sort, merge and index steps need a 32-bit Dest");
+
+#ifdef ARCH_BLACKHOLE
+constexpr bool STOCK_DEST_FILL = false;
+#else
+// The stock copy reads every lane from L1, so the stimulus carries the -inf padding the topk_xl copy writes.
+constexpr bool STOCK_DEST_FILL = true;
+#endif
+static_assert(!STOCK_DEST_FILL || (unpack_to_dest && !COPY_ONLY), "the stock Dest fill is a 32-bit unpack to Dest of a sort input");
+
+// remove_msb is the one entry that does not reach Dest through _llk_math_eltwise_unary_sfpu_params_, so on Wormhole
+// its sequence sits past tile 0 to check that dst_index is a tile index. Blackhole stays at tile 0: its Metal wrapper
+// adds dst_index as a row offset.
+constexpr std::uint32_t SLOT0 = (STOCK_DEST_FILL && INDEX_OP_REMOVE_MSB) ? TILES_PER_SEQ : 0;
 
 // The early-exit column sort is the one sort the compute API does not pair with a
 // dummy SrcB valid: it returns before anything consumes the operand.
@@ -195,15 +208,31 @@ inline constexpr std::uint32_t input_tile_index(std::uint32_t r, std::uint32_t c
 
 #ifdef LLK_TRISC_UNPACK
 
-#include "ckernel_template.h" // ckernel_template used by the topk_xl copy MOP below
+#ifdef ARCH_BLACKHOLE
 #include "experimental/llk_unpack_A_topk_xl_copy.h"
+#else
+#include "llk_unpack_A.h"
+#endif
 #include "llk_assert.h"
 #include "llk_unpack_common.h"
 
+inline void unpack_copy_init(std::uint32_t src_format, std::uint32_t dst_format)
+{
+#ifdef ARCH_BLACKHOLE
+    ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
+#else
+    _llk_unpack_A_init_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
+        0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, src_format, dst_format);
+#endif
+}
+
 // Replicates llk_unpack_topk_xl_copy_one_tile_unpack() from the metal API wrapper:
 // program the partial-tile element count then run the TopK-XL copy MOP for one tile.
-inline void unpack_copy_one_tile(std::uint32_t l1_tile_address, std::uint32_t src_format, std::uint32_t dst_format, std::uint32_t elements_this_tile)
+// The stock fill unpacks the whole tile, padding included.
+inline void unpack_copy_one_tile(
+    std::uint32_t l1_tile_address, std::uint32_t src_format, std::uint32_t dst_format, [[maybe_unused]] std::uint32_t elements_this_tile)
 {
+#ifdef ARCH_BLACKHOLE
     const std::uint32_t adc_count = (elements_this_tile == 0) ? (ELEMENTS_PER_TILE - 1) : (elements_this_tile - 1);
     TT_SETADCXX(p_setadc::UNP_A, adc_count, 0x0);
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
@@ -226,6 +255,9 @@ inline void unpack_copy_one_tile(std::uint32_t l1_tile_address, std::uint32_t sr
         ckernel::semaphore_get(COPY_RETURNED_SEM);
     }
 #endif
+#else
+    _llk_unpack_A_<BroadcastType::NONE, false /* acc_to_dest */, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(l1_tile_address, src_format, dst_format);
+#endif
 }
 
 // Replicates topk_xl_copy_tile<K>() unpack half: 1 tile for K<=1024, 2 tiles for K=2048.
@@ -238,9 +270,12 @@ __attribute__((noinline)) void unpack_copy_tile(const Operand& buffer_A, std::ui
     {
         unpack_copy_one_tile(L1_ADDRESS(buffer_A[input_tile_index(r, c, t)]), src_format, dst_format, tile_active_elements(active, t));
     }
-    // Restore the unpacker element count to a full face row (mirrors the trailing
-    // TTI_SETADCXX in topk_xl_copy_tile()).
-    TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+    if constexpr (!STOCK_DEST_FILL)
+    {
+        // Restore the unpacker element count to a full face row (mirrors the trailing
+        // TTI_SETADCXX in topk_xl_copy_tile()).
+        TTI_SETADCXX(p_setadc::UNP_A, FACE_R_DIM * FACE_C_DIM - 1, 0x0);
+    }
 }
 
 inline void topk_xl_perf_unpack_mock(std::uint32_t elements)
@@ -280,7 +315,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
             src_format, src_format, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE);
-        ckernel::_llk_unpack_topk_xl_copy_init_(src_format, dst_format);
+        unpack_copy_init(src_format, dst_format);
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
         // Wait until math has reset COPY_RETURNED_SEM, so the check can't read a count an earlier kernel left behind.
         [[maybe_unused]] const std::uint32_t reset_done = ckernel::mailbox_read(ckernel::ThreadId::MathThreadId);
@@ -357,7 +392,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 // TRISC1 code region overflows by well over 4K under the default -O3.
 #pragma GCC optimize("O2")
 
+#ifdef ARCH_BLACKHOLE
 #include "experimental/llk_math_eltwise_unary_datacopy_topk_xl_copy.h"
+#endif
 #include "llk_lib_math_wrappers.h"
 #include "llk_math_eltwise_unary_sfpu.h"
 #include "llk_math_eltwise_unary_sfpu_params.h"
@@ -366,6 +403,26 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "topk_xl_scrub_dest.h"
 
 using namespace ckernel;
+
+inline void math_copy_init(std::uint32_t dst_format)
+{
+#ifdef ARCH_BLACKHOLE
+    ckernel::_llk_math_topk_xl_copy_init_(dst_format);
+#else
+    _llk_math_eltwise_unary_datacopy_init_wrapper_<DataCopyType::A2D, is_fp32_dest_acc_en, BroadcastType::NONE, false /* is_int_fpu_en */, PackMode::Default>(
+        ckernel::DEFAULT_TENSOR_SHAPE, dst_format);
+#endif
+}
+
+inline void math_copy_tile(std::uint32_t dst_index, std::uint32_t dst_format, [[maybe_unused]] std::uint32_t elements_this_tile)
+{
+#ifdef ARCH_BLACKHOLE
+    ckernel::_llk_math_topk_xl_copy_(dst_index, dst_format, elements_this_tile);
+#else
+    _llk_math_eltwise_unary_datacopy_<DataCopyType::A2D, dest_sync, is_fp32_dest_acc_en, BroadcastType::NONE, unpack_to_dest>(
+        dst_index, dst_format, dst_format, ckernel::DEFAULT_TENSOR_SHAPE);
+#endif
+}
 
 template <std::uint32_t K, bool fused>
 inline void topk_xl_init()
@@ -492,10 +549,10 @@ inline void topk_xl_separate_indices(std::uint32_t dst_index)
 template <std::uint32_t K>
 __attribute__((noinline)) void copy_sort(std::uint32_t slot, std::uint32_t active_elements, bool ascending, std::uint32_t dst_format)
 {
-    ckernel::_llk_math_topk_xl_copy_init_(dst_format);
+    math_copy_init(dst_format);
     for (std::uint32_t t = 0; t < TILES_PER_SEQ; t++)
     {
-        ckernel::_llk_math_topk_xl_copy_(slot + t, dst_format, tile_active_elements(active_elements, t));
+        math_copy_tile(slot + t, dst_format, tile_active_elements(active_elements, t));
     }
 
     topk_xl_add_lsb_indices_init();
@@ -521,10 +578,10 @@ __attribute__((noinline)) void copy_sort(std::uint32_t slot, std::uint32_t activ
 template <std::uint32_t K>
 __attribute__((noinline)) void copy_sort_rt(std::uint32_t slot, std::uint32_t active_elements, bool ascending, std::uint32_t chunk_id, std::uint32_t dst_format)
 {
-    ckernel::_llk_math_topk_xl_copy_init_(dst_format);
+    math_copy_init(dst_format);
     for (std::uint32_t t = 0; t < TILES_PER_SEQ; t++)
     {
-        ckernel::_llk_math_topk_xl_copy_(slot + t, dst_format, tile_active_elements(active_elements, t));
+        math_copy_tile(slot + t, dst_format, tile_active_elements(active_elements, t));
     }
 
     topk_xl_add_lsb_indices_init();
@@ -576,7 +633,7 @@ inline void topk_xl_reinit_after_copy(std::uint32_t dst_format)
     {
         topk_xl_init<K, false /* fused */>();
     }
-    ckernel::_llk_math_topk_xl_copy_init_(dst_format);
+    math_copy_init(dst_format);
     if constexpr (fused)
     {
         topk_xl_reinit_mop_after_copy<fused>();
@@ -703,7 +760,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // Nothing else reprograms the copy MOP, so the init runs once, as the
             // unpack side's does. The copy writes every lane (inactive ones as -inf),
             // so it needs no Dest scrub here; the exit scrub still runs.
-            ckernel::_llk_math_topk_xl_copy_init_(math_format);
+            math_copy_init(math_format);
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
             // Math does the reset because it also posts: a reset on unpack could erase an early post.
             ckernel::t6_semaphore_init(COPY_RETURNED_SEM, 0 /*min_value*/, ckernel::semaphore::SEMAPHORE_MAX_VALUE /*max_value*/);
@@ -743,7 +800,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         const std::uint32_t active = chunk_active_elements(c);
                         for (std::uint32_t t = 0; t < TILES_PER_SEQ; t++)
                         {
-                            ckernel::_llk_math_topk_xl_copy_(SLOT0 + t, math_format, tile_active_elements(active, t));
+                            math_copy_tile(SLOT0 + t, math_format, tile_active_elements(active, t));
 #ifdef TOPK_XL_CHECK_COPY_HANDOFF
                             if (copy_pads_before_unpack_to_dest(tile_active_elements(active, t)))
                             {

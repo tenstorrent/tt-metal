@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
-"""Correctness gates for the UNFUSED topk_xl SFPLOADMACRO port (Blackhole).
+"""Correctness gates for the UNFUSED topk_xl SFPLOADMACRO port (Blackhole and Wormhole).
 
 ``ckernel_sfpu_topk_xl.h`` now macro-schedules the unfused merge body and the
 unfused rebuild's single-level stride-64/32/16 bodies BY DEFAULT (opt-out:
@@ -38,7 +38,8 @@ from dataclasses import dataclass
 
 import pytest
 import torch
-from conftest import skip_for_quasar, skip_for_wormhole
+from conftest import skip_for_quasar
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -63,12 +64,13 @@ from test_topk_xl import (
     ELEMENTS_PER_TILE,
     FORMATS,
     GROUP_SHIFT,
+    STOCK_DEST_FILL,
     _build_input,
     _check,
     _tiles_per_sequence,
 )
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = skip_for_quasar
 
 # Under the SFPLOADMACRO opt-out the header compiles the macros out, so the default
 # build is the opt-out build: the differential compares a build with itself and the
@@ -121,13 +123,19 @@ def _variant(
     Mirrors test_topk_xl._variant with the macro knobs added."""
     tail_elements = K
     tiles_per_seq = _tiles_per_sequence(K)
-    src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[FORMATS.input_format])
+    # The Wormhole stock Dest fill is a 32-bit unpack to Dest, so its input is Float32.
+    formats = (
+        InputOutputFormat(DataFormat.Float32, FORMATS.output_format)
+        if STOCK_DEST_FILL
+        else FORMATS
+    )
+    src_B = torch.zeros(ELEMENTS_PER_TILE, dtype=format_dict[formats.input_format])
     src_A, rows = _build_input(
-        K, num_chunks, tail_elements, num_rows, "positive", as_float32=False
+        K, num_chunks, tail_elements, num_rows, "positive", as_float32=STOCK_DEST_FILL
     )
     config = TestConfig(
         test_name="sources/topk_xl_test.cpp",
-        formats=FORMATS,
+        formats=formats,
         templates=[
             LOOP_FACTOR(1),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
@@ -155,16 +163,16 @@ def _variant(
         ],
         variant_stimuli=StimuliConfig(
             src_A,
-            FORMATS.input_format,
+            formats.input_format,
             src_B,
-            FORMATS.input_format,
-            FORMATS.output_format,
+            formats.input_format,
+            formats.output_format,
             tile_count_A=num_rows * num_chunks * tiles_per_seq,
             tile_count_B=1,
             tile_count_res=num_rows * 2 * tiles_per_seq,
         ),
         dest_acc=DestAccumulation.Yes,
-        unpack_to_dest=False,
+        unpack_to_dest=STOCK_DEST_FILL,
     )
     return config, rows
 

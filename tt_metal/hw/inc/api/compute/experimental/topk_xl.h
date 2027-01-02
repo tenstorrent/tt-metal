@@ -28,12 +28,16 @@
 #include "experimental/llk_math_topk_xl_copy_api.h"
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
+#ifdef ARCH_WORMHOLE
+// Only the sort: the topk_xl copy LLKs below are Blackhole-only.
+#include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
+#endif
 #ifdef ARCH_QUASAR
 #include "llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
 #ifdef TRISC_PACK
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 #include "experimental/llk_sfpu/llk_math_eltwise_unary_sfpu_topk_xl.h"
 #endif
 #endif
@@ -211,6 +215,10 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
  * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
  * relies on its own SFPLOADMACRO setup must run its init again after them.
+ *
+ * On Wormhole the ADDR_MOD field is 2 bits, so topk_xl programs only the physical
+ * slots ADDR_MOD_4..6 and reaches them as codes 0..2 under ADDR_MOD_SET_Base = 1.
+ * Slots 0..3 stay the FPU's and slot 7 keeps its +0 invariant.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -361,7 +369,7 @@ ALWI void topk_xl_add_lsb_indices(std::uint32_t idst) {
     MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices<K, core_id, row_major>(idst)));
 }
 
-#ifdef ARCH_BLACKHOLE
+#if defined(ARCH_BLACKHOLE) || defined(ARCH_WORMHOLE)
 // clang-format off
 /**
  * Initialize supplied-index packing after copying the score and index operands.
@@ -411,7 +419,7 @@ ALWI void topk_xl_pack_supplied_indices(
     static_assert(is_fp32_dest_acc_en, "supplied-index packing requires FP32 DEST accumulation");
     MATH((llk_math_topk_xl_pack_supplied_indices<K, is_fp32_dest_acc_en, Dst>(scores, indices, output, score_half)));
 }
-#endif  // ARCH_BLACKHOLE
+#endif  // ARCH_BLACKHOLE || ARCH_WORMHOLE
 
 /**
  * Reprogram only the MOP Expander after topk_xl_copy_tile_init, instead of a

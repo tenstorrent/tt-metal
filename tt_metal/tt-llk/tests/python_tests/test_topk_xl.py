@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """
-SFPU topk_xl test (Blackhole).
+SFPU topk_xl test (Blackhole and Wormhole; the copy tests are Blackhole-only).
 
 Input:  flat bf16 elements (elt a is at L1[2*a]).
 Output: per row, slot0's value tiles, then slot0's index tiles, as uint32.
@@ -17,6 +17,7 @@ import os
 import pytest
 import torch
 from conftest import skip_for_quasar, skip_for_wormhole
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TopKXLGolden, get_golden_generator
 from helpers.llk_params import (
@@ -42,13 +43,16 @@ from helpers.test_variant_parameters import (
 )
 from helpers.utils import passed_test
 
-pytestmark = [skip_for_wormhole, skip_for_quasar]
+pytestmark = skip_for_quasar
 
 ELEMENTS_PER_TILE = 1024
 FACE_DIM = 16  # a tile is a 2x2 grid of 16x16 faces
 ELEMENTS_PER_FACE = FACE_DIM * FACE_DIM
 BF16_NEG_INF_HI16 = 0xFF80  # high 16 bits of bf16 -inf, padding
 FORMATS = InputOutputFormat(DataFormat.Float16_b, DataFormat.UInt32)
+# Wormhole has no topk_xl copy LLKs. The kernel fills Dest with a stock 32-bit unpack to
+# Dest instead, so every variant there takes Float32 input with the -inf padding already in L1.
+STOCK_DEST_FILL = get_chip_architecture() == ChipArchitecture.WORMHOLE
 
 # Generic separate_indices params. 0x2A9 is hard to alias with itself, so a
 # wrong shift or mask width alters it.
@@ -202,7 +206,8 @@ def _build_input(K, num_chunks, tail_elements, num_rows, mode, as_float32):
     search_len = (num_chunks - 1) * K + tail_elements
     total_input_tiles = num_rows * num_chunks * tiles_per_seq
 
-    src = torch.zeros(total_input_tiles * ELEMENTS_PER_TILE, dtype=torch.float32)
+    padding = float("-inf") if STOCK_DEST_FILL else 0.0
+    src = torch.full((total_input_tiles * ELEMENTS_PER_TILE,), padding)
     rows = torch.empty((num_rows, search_len), dtype=torch.float32)
 
     for r in range(num_rows):
@@ -211,8 +216,8 @@ def _build_input(K, num_chunks, tail_elements, num_rows, mode, as_float32):
             active = K if c < num_chunks - 1 else tail_elements
             unit_start = ((r * num_chunks + c) * tiles_per_seq) * ELEMENTS_PER_TILE
             src[unit_start : unit_start + active] = rows[r, c * K : c * K + active]
-            # Remaining slots stay 0; the copy path clears inactive lanes to -inf
-            # regardless, so their L1 contents are never read.
+            # The topk_xl copy writes -inf to inactive lanes without reading them;
+            # only the stock fill copies the padding from L1.
 
     return (src if as_float32 else src.to(torch.bfloat16)), rows
 
@@ -253,6 +258,9 @@ def _variant_kwargs(
     """
     tail_elements = K if tail_elements is None else tail_elements
     tiles_per_seq = _tiles_per_sequence(K)
+    if STOCK_DEST_FILL:
+        assert not copy_only, "the copy-only mode measures the topk_xl copy LLKs"
+        formats = InputOutputFormat(DataFormat.Float32, formats.output_format)
     fused_region_only = (
         index_op == TopKXLIndexOp.RemoveMsb or sort_mode == TopKXLSortMode.Columns
     )
@@ -919,6 +927,8 @@ def test_topk_xl_fused_e2e_single_chunk(K):
     _run_test_topk(K, num_chunks=1, fused_e2e=True)
 
 
+# Wormhole takes Float32 input everywhere, so the other tests already cover it there.
+@skip_for_wormhole
 @parametrize(K=[512, 1024, 2048], partial_tail=[False, True])
 def test_topk_xl_input_float32(K, partial_tail):
     """
@@ -1113,7 +1123,12 @@ def test_topk_xl_reinit_after_copy(K, num_chunks, fused):
     )
 
 
-@parametrize(K=[512, 1024, 2048], fused_e2e=[False, True], input_fp32=[False, True])
+@parametrize(
+    K=[512, 1024, 2048],
+    fused_e2e=[False, True],
+    # A bf16 input becomes Float32 under the stock fill, the same variant as True.
+    input_fp32=[True] if STOCK_DEST_FILL else [False, True],
+)
 def test_topk_xl_blaze_compat(K, fused_e2e, input_fp32):
     """Chained merges, copy reinit, and a partial/empty tail on two independent rows."""
     _run_test_topk(
@@ -1237,11 +1252,13 @@ def _run_test_topk_copy(
     )
 
 
+@skip_for_wormhole
 @parametrize(**TOPK_XL_COPY_SWEEP)
 def test_topk_xl_copy(K, tail_elements, dest_acc):
     _run_test_topk_copy(K, tail_elements, dest_acc)
 
 
+@skip_for_wormhole
 @parametrize(
     K=[512, 1024, 2048],
     tail_elements=lambda K: [K // 2 + 7] + ([K // 4 + 7] if K == 2048 else []),
