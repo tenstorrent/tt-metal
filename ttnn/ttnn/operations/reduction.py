@@ -5,6 +5,7 @@
 from typing import Callable, NamedTuple, Tuple, Union, Optional
 
 import ttnn
+from ttnn.operations import integer_golden
 from ttnn.operations.golden_common import golden_compute_gradients, golden_prepare_grad_inputs
 
 
@@ -192,15 +193,19 @@ def _create_accumulation_golden_function(torch_function_name):
         import torch
 
         torch_function = getattr(torch, torch_function_name)
+        torch_dtype = ttnn.ttnn_dtype_to_torch_dtype(dtype) if dtype is not None else input_tensor.dtype
+        input_tensor = input_tensor.to(torch_dtype)
+        unsigned = integer_golden.is_unsigned_dtype(torch_dtype)
+        if unsigned:
+            # Torch cannot accumulate or flip these unsigned dtypes on CPU.
+            input_tensor = input_tensor.to(torch.int64)
         if reverse_order:
             # Reverse accumulation: flip along dim, accumulate, then flip back.
-            output = torch_function(torch.flip(input_tensor, dims=[dim]), dim=dim)
+            output = torch_function(torch.flip(input_tensor, dims=[dim]), dim=dim, dtype=input_tensor.dtype)
             output = torch.flip(output, dims=[dim])
         else:
-            output = torch_function(input_tensor, dim=dim)
-        if dtype is not None:
-            output = output.to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
-        return output
+            output = torch_function(input_tensor, dim=dim, dtype=input_tensor.dtype)
+        return integer_golden.restore_unsigned(output, torch_dtype) if unsigned else output
 
     return golden_function
 
