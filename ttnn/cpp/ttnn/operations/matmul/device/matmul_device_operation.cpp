@@ -236,6 +236,17 @@ void validate_matmul_optional_tensors(
     const auto output_tensor_spec = MatmulDeviceOperation::compute_output_specs(attributes, args).at(0);
     if (is_optional_output_tensor) {
         const auto& optional_output_tensor_c = optional_output_tensors.at(0);
+        TT_FATAL(
+            optional_output_tensor_c->buffer() != args.input_tensors.at(0).buffer(),
+            "matmul: optional_output_tensor must not alias input tensor a's buffer");
+        TT_FATAL(
+            optional_output_tensor_c->buffer() != args.input_tensors.at(1).buffer(),
+            "matmul: optional_output_tensor must not alias input tensor b's buffer");
+        if (optional_input_tensors.at(0).has_value()) {
+            TT_FATAL(
+                optional_output_tensor_c->buffer() != optional_input_tensors.at(0)->buffer(),
+                "matmul: optional_output_tensor must not alias the bias buffer");
+        }
         const auto& optional_output_tensor_shape = optional_output_tensor_c->logical_shape();
         const auto computed_shape = operations::matmul::utilities::compute_matmul_output_shape(
             args.input_tensors.at(0), args.input_tensors.at(1), attributes.transpose_a, attributes.transpose_b);
@@ -293,6 +304,21 @@ void validate_matmul_optional_tensors(
             "Mismatch between computed {} and provided {} mem config buffer type",
             output_tensor_spec.memory_config().buffer_type(),
             attributes.output_mem_config.buffer_type());
+
+        // The output shard orientation is chosen by the program config, not by the requested memory
+        // config, so a request for the other orientation would be silently ignored (metadata says one
+        // orientation, the shards are laid out in the other). Reject it instead.
+        if (attributes.output_mem_config.shard_spec().has_value() &&
+            output_tensor_spec.memory_config().shard_spec().has_value()) {
+            const auto& requested = attributes.output_mem_config.shard_spec().value();
+            const auto& computed = output_tensor_spec.memory_config().shard_spec().value();
+            TT_FATAL(
+                requested.orientation == computed.orientation,
+                "matmul: the requested output shard orientation ({}) is not produced by the selected program "
+                "config ({}), so the request would be ignored",
+                requested.orientation == ShardOrientation::ROW_MAJOR ? "ROW_MAJOR" : "COL_MAJOR",
+                computed.orientation == ShardOrientation::ROW_MAJOR ? "ROW_MAJOR" : "COL_MAJOR");
+        }
 
         // A real 1D conversion (exactly one direction, not a single 1x1 core) is expected -
         // don't warn about it. Any other mismatch still warns.
@@ -448,6 +474,8 @@ void validate_matmul_bias_shape(
         return;
     }
     const auto& bias = optional_bias.value();
+    // The bias is added in the float pipeline; an integer bias would be reinterpreted bit for bit.
+    TT_FATAL(is_floating_point(bias.dtype()), "Unsupported data format for bias: {}", bias.dtype());
     auto bias_tile_shape = bias.tensor_spec().tile().get_tile_shape();
     TT_FATAL(
         (bias_tile_shape[0] == in0_tile.get_height() && bias_tile_shape[1] == in1_tile.get_width()),
