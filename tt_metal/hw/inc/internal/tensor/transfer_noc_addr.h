@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <type_traits>
 
+#include "internal/dataflow/bank_address.h"
 #include "internal/tensor/binding_id.h"
 
 template <typename DSpecT>
@@ -41,7 +42,7 @@ struct TransferAccess {
     // For library code and for kernels that still address another core's or a DRAM bank's
     // region by raw address; a kernel accessing its own local shard should hold a LocalTensorAccessor, which is noted.
     template <typename Accessor>
-    static constexpr uint32_t bank_base(const Accessor& accessor) {
+    static constexpr bank_address_t bank_base(const Accessor& accessor) {
         return accessor.bank_base_address;
     }
 };

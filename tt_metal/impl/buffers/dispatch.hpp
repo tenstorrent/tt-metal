@@ -67,7 +67,7 @@ struct BufferReadDispatchParams {
     uint32_t src_page_index = 0;
     uint32_t unpadded_dst_offset = 0;
     uint32_t pages_per_txn = 0;
-    uint32_t address = 0;
+    DeviceAddr address = 0;
     uint32_t total_pages_to_read = 0;
     uint32_t total_pages_read = 0;
     uint32_t num_banks = 0;
@@ -79,7 +79,7 @@ struct BufferReadDispatchParams {
 
     virtual void update_params_to_be_within_bounds(const Buffer& /*buffer*/) {
         const uint32_t num_pages_per_bank = this->src_page_index / this->num_banks;
-        this->address += num_pages_per_bank * this->padded_page_size;
+        this->address += static_cast<DeviceAddr>(num_pages_per_bank) * this->padded_page_size;
         this->src_page_index = this->src_page_index % this->num_banks;
     }
 

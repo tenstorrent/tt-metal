@@ -24,6 +24,7 @@
 #include <optional>
 
 #include "api/debug/assert.h"
+#include "internal/dataflow/bank_address.h"
 #include "internal/tt-2xx/quasar/noc/att/att_config.h"
 
 namespace noc_address_backend_att {
@@ -53,7 +54,7 @@ FORCE_INLINE noc_att::ResolvedTile current_tile(uint8_t noc) {
     return cached[noc];
 }
 
-FORCE_INLINE uint64_t worker_address(uint32_t x, uint32_t y, uint32_t local_address, uint8_t noc) {
+FORCE_INLINE uint64_t worker_address(uint32_t x, uint32_t y, bank_address_t local_address, uint8_t noc) {
     return resolved_or_trap(noc_att::Address::worker(x, y, local_address).encode<ACTIVE_ATT_MAP>());
 }
 
@@ -63,7 +64,7 @@ FORCE_INLINE uint64_t self_address(uint32_t local_address, uint8_t noc) {
     return NOC_ATT_LOCAL_WINDOW_BASE | local_address;
 }
 
-FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, uint32_t local_address) {
+FORCE_INLINE uint64_t packed_worker_address(uint32_t packed_xy, bank_address_t local_address) {
     // The packed word is a host coordinate ((y << NOC_ADDR_NODE_ID_BITS) | x, as
     // in the L1 bank table, go messages and CQ state). resolve_host_coordinate
     // adds the map's frame offset before looking it up in the endpoint tables.
@@ -96,7 +97,7 @@ FORCE_INLINE uint64_t multicast_descriptor(
 }
 
 template <bool DRAM>
-FORCE_INLINE uint64_t bank_address(uint32_t bank_index, uint32_t local_address, uint8_t noc) {
+FORCE_INLINE uint64_t bank_address(uint32_t bank_index, bank_address_t local_address, uint8_t noc) {
     if constexpr (DRAM) {
         // Typed: logical bank -> the map's DRAM selector. The host's
         // dram_bank_to_noc_xy words are never consulted under ATT.

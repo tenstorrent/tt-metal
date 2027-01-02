@@ -8,6 +8,7 @@
 #include "api/tensor/tensor_accessor.h"
 #include "internal/tensor/generated_noc_addr.h"
 #include "noc_address_backend.h"
+#include "internal/dataflow/bank_address.h"
 
 // R/W inference: these endpoints read/write their accessor's tensor (api/dataflow/buf_rw_note.h).
 namespace tt_buf_rw {
@@ -202,7 +203,7 @@ struct noc_traits_t<TensorAccessor<DSpecT>> : tensor_accessor::detail::PushIssue
             args.noc_y_start,
             args.noc_x_end,
             args.noc_y_end,
-            tensor_accessor::detail::TransferAccess::bank_base(dst) + args.offset_bytes,
+            static_cast<uint32_t>(tensor_accessor::detail::TransferAccess::bank_base(dst) + args.offset_bytes),
             noc.get_noc_id());
     }
     // The tensor's nodes, which Noc::async_write_multicast checks the rectangle against with Watcher.
@@ -321,12 +322,23 @@ struct noc_traits_t<tensor_accessor::detail::ShardEndpoint<Accessor>> {
     }
 
 private:
-    // An offset inside the shard never carries out of the low 32 bits of its NoC address (they hold the local
-    // address, below the coordinate bits), so only the low word is added and the coordinates pass through.
+    // An offset inside the shard stays inside its bank, so the bits above the bank address pass through. Where a bank
+    // address fits in 32 bits only the low word is added. Where it does not, a carry out of the low word is part of
+    // the address, so the whole address is added.
     static uint64_t add_offset(uint64_t noc_addr, uint32_t offset_bytes) {
-        const uint32_t low = static_cast<uint32_t>(noc_addr) + offset_bytes;
-        ASSERT(low >= static_cast<uint32_t>(noc_addr));
-        return (noc_addr & ~uint64_t{0xFFFF'FFFF}) | low;
+        if constexpr (sizeof(bank_address_t) > sizeof(uint32_t)) {
+            const uint64_t result = noc_addr + offset_bytes;
+#if defined(NOC_ATT_ENABLED)
+            ASSERT(((result ^ noc_addr) & noc_v3_state_route_mask_of(noc_addr)) == 0);
+#else
+            ASSERT((result >> NOC_ADDR_COORD_SHIFT) == (noc_addr >> NOC_ADDR_COORD_SHIFT));
+#endif
+            return result;
+        } else {
+            const uint32_t low = static_cast<uint32_t>(noc_addr) + offset_bytes;
+            ASSERT(low >= static_cast<uint32_t>(noc_addr));
+            return (noc_addr & ~uint64_t{0xFFFF'FFFF}) | low;
+        }
     }
 };
 
