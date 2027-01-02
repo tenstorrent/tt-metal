@@ -1486,7 +1486,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 vector_mode,
                 [&](auto shape) __attribute__((always_inline))
                 {
-                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Max, DST_SYNC_MODE, decltype(shape)::value>(
+                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Max, DataFormat::Float32, DST_SYNC_MODE, decltype(shape)::value>(
                         dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MAX_THRESHOLD_BITS);
                 });
         }
@@ -1553,7 +1553,7 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
                 vector_mode,
                 [&](auto shape) __attribute__((always_inline))
                 {
-                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Min, DST_SYNC_MODE, decltype(shape)::value>(
+                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Min, DataFormat::Float32, DST_SYNC_MODE, decltype(shape)::value>(
                         dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MIN_THRESHOLD_BITS);
                 });
         }
