@@ -472,6 +472,8 @@ class TtSDXLPipeline(LightweightModule):
             logger.info("Encoding prompts on device...")
             profiler.start("encode_prompts")
 
+            if isinstance(prompts, str):
+                prompts = [prompts]
             all_embeds = []
             for i in range(0, len(prompts), self.batch_size):
                 batch_prompts = prompts[i : i + self.batch_size]
