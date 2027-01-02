@@ -52,8 +52,8 @@ Related skills, in the order work usually needs them:
 4. Tile sizes, dimensions or other sweep axes change: **Python**, then
    `perf-coverage`.
 5. A phase microbenchmark exists: first add or repair normal paired coverage.
-   If the phase benchmark remains, give its module, callable, source, and
-   schema explicit `_phases` names and validate it separately.
+   If the phase benchmark remains, follow "Phase microbenchmarks" in section 6
+   and validate it separately.
 
 Finish every workflow with **Validate**.
 
@@ -178,16 +178,13 @@ Rules:
   builds by the number of run types.
 - Functional-only regression tests, such as a forced block shape, may stay
   unmatched. Name them in the PR.
-- An explicitly named phase microbenchmark may keep standalone `PerfConfig`
-  and a dedicated source, but it does not satisfy paired coverage. Name every
-  artifact `*_phases`, keep normal paired perf beside it, and list the
-  microbenchmark as intentionally unmatched.
+- Only a phase microbenchmark may keep a standalone `PerfConfig` and a
+  dedicated source ("Phase microbenchmarks" in section 6).
 
 ## 3. Kernel: same INIT, same buffers, isolates as slices
 
 For paired perf, merge `[op]_perf.cpp` into `[op]_test.cpp` and delete it.
-An explicitly named phase microbenchmark is the only exception and remains a
-separate published family, not the operation's perf coverage. Include
+A phase microbenchmark is the only exception. Include
 `counters.h`, `perf.h` and `profiler.h`. Open the setup scope with
 `START_PERF_MEASURE("INIT")` and the repeated work with
 `START_PERF_MEASURE("TILE_LOOP")`. The macro opens the profiler zone and, in
@@ -206,6 +203,7 @@ Branch with `if constexpr (PERF_RUN_TYPE == ...)`.
   and stays outside the zones.
 - Open each zone on every thread in every run type, with the same name on
   every thread. `L1_TO_L1` pairs unpack's zone start with pack's zone end.
+  `UNINIT` is the exception: a thread with nothing to uninit need not open it.
 - Never leave a zone empty on every thread. Its `L1_TO_L1` then times only
   skew, and it can come out negative, which the runner rejects. If a template
   moves the uninit into `TILE_LOOP`, leave the last iteration's uninit in
@@ -247,23 +245,26 @@ block and production calls it once, separately from the tile call, move it to
 | `L1_TO_L1` | real loop | wait for Dest → block helper → section done | wait for math → block helper → section done |
 | `UNPACK_ISOLATE` | real loop | stand-in: clear the source dvalids unpack posts | empty |
 | `MATH_ISOLATE` | stand-in: post the source dvalids math consumes | block helper, no Dest sync | empty |
-| `PACK_ISOLATE` | empty | empty | block helper, no math wait, no section done |
+| `PACK_ISOLATE` | empty | empty | block helper, no math wait; section done on Wormhole only |
 
 Adapt the table to the real pipeline: an unpack-to-dest kernel may bypass
 math, and a 4-TRISC Quasar kernel adds an SFPU column.
 
 On Wormhole and Blackhole, `_llk_pack_dest_section_done_` is more than the
 math semaphore: it also stalls on pack, clears the packed Dest half
-(`ZEROACC`) and flips the packer's Dest bank. Without it, `PACK_ISOLATE`
-skips the Dest clear and always packs bank 0, so part of the gap to
-`L1_TO_L1` is that bookkeeping, not handshake cost.
+(`ZEROACC`) and flips the packer's Dest bank. On Wormhole `PACK_ISOLATE` still
+calls it at every section boundary of the `L1_TO_L1` loop, under
+`if constexpr (PERF_PACK_SECTION_RELEASE)` (`perf.h`): without that drain the
+four packers can stay in a slow pattern for the whole loop. On Blackhole
+`PACK_ISOLATE` omits it, so it skips the Dest clear and always packs bank 0,
+and part of the gap to `L1_TO_L1` is that bookkeeping, not handshake cost.
 
 - Idle branches are empty and fall through to `PROFILER_SYNC()`; no early
   `return` inside the zone. Keep the same `if constexpr` chain shape in every
   thread.
 - Uninit calls (`_llk_unpack_tilize_uninit_...`) go in an `UNINIT` zone after
   `TILE_LOOP` (`ZONE_SCOPED("UNINIT")` ... `PROFILER_SYNC()`), on every
-  thread, for every run type. See the zone rules above. The exception is a
+  thread that has one, for every run type. See the zone rules above. The exception is a
   template axis that measures the unpack side of production's per-block
   init/uninit cadence (`REINIT_PER_BLOCK` in `unpack_tilize_test.cpp`): it
   brackets each block with the unpack init/uninit inside `TILE_LOOP` and skips
@@ -303,11 +304,10 @@ Signal completion only to an active consumer:
 
 - `L1_TO_L1`: keep the real producer-to-pack setup and section-done calls.
 - `UNPACK_ISOLATE` and `MATH_ISOLATE`: do not signal the idle pack.
-- `PACK_ISOLATE`: pack without waiting for math and without Dest section
-  done, which also drops its Dest clear and bank flip (see the run-type
-  table).
+- `PACK_ISOLATE`: pack without waiting for math; Dest section done only under
+  `PERF_PACK_SECTION_RELEASE` (see the run-type table).
 
-Architecture-specific state (Quasar wait masks, `set_up_dest_dvalid_per_thread`)
+Architecture-specific state (Quasar wait masks and semaphore Dest hand-over)
 is in the references.
 
 ## 4. Parameters that compile in every build
@@ -545,14 +545,6 @@ Derive the description from the final diff, not the issue title. State:
 
 ## Do not
 
-- keep a second kernel source for perf;
-- add perf-only sweep values, rejections, stimuli or init steps;
-- use module globals or exceptions to hide the functional/perf control flow;
-- give an isolate a different loop structure, address set or dst index than
-  `L1_TO_L1`;
-- add redundant setup, clears or per-block inits inside `TILE_LOOP`;
-- choose parameter values, or their source, on `LLK_PROFILER`;
-- keep a feature branch that no sweep exercises;
 - weaken functional assertions;
 - narrow the permanent sweep to make a run finish;
 - declare success from pytest alone without the plausibility checks.

@@ -77,18 +77,17 @@ fixed inside a `PerfConfig` call: read the code for those (`perf-test`,
   defect, not a comparer exception. Split or rename the functional module so
   directory discovery pairs it. Importing a shared runner or helper from
   another module is fine when the same-stem functional module exists.
-- An explicitly named `perf_<op>_phases.py` phase microbenchmark is outside
-  functional/perf comparison. List it as intentionally perf-only; do not add
-  a fake functional file or patch discovery to hide it.
-- `perf_block_max8.py` is the concrete paired module;
-  `perf_block_max8_phases.py` is its intentionally unmatched phase benchmark.
+- A `perf_<op>_phases.py` phase microbenchmark is outside functional/perf
+  comparison (`perf-test`, "Phase microbenchmarks"). List it as intentionally
+  perf-only; do not patch discovery to hide it.
 
 **Axes**
 
 - Verdicts are per axis value set, not per combination. Yes+No on both sides
   is `identical` even if one side uses Yes for one op only.
 - Flattening does not rename axes. A dataclass on axis `formats` becomes
-  `formats.input`; the same fields packed as `formats_dest_acc` become
+  `formats.input`; the same fields packed into a bundled axis such as
+  `formats_dest_acc` become
   `formats_dest_acc.formats.input` and never meet. Tuples flatten to type
   names (`str`, `MathOperation`), which collide across ops. Unbundle the test
   axes; do not special-case a dataclass in the comparer.
@@ -213,6 +212,5 @@ only when columns change ([perf-facts](../perf-test/references/perf-facts.md),
 - patch `compare_test_and_perf.py` to hide a packaging difference;
 - take the Cartesian product of format, `dest_acc` or `approx_mode` values
   the kernel cannot run together;
-- override a shared sweep with a keyword after `**SWEEP` (`TypeError`);
 - shrink both sides to their intersection just to print `identical`;
 - declare success from a green report after dropping real ops.

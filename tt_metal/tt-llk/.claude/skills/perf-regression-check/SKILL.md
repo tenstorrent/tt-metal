@@ -35,9 +35,9 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
 - **arch** (required): `wormhole` or `blackhole`. Infer from the machine (`tt-smi`) if possible.
 - **baseline / current**: any refs. Default: baseline = `git merge-base origin/main HEAD`,
   current = `HEAD`. If the user names commits ("compare abc123 and def456"), pass both.
-- **threshold**: `--threshold`, default `0.02` (2%). CI gate thresholds differ by
-  architecture and gate; [perf-facts](../perf-test/references/perf-facts.md), "CI",
-  says where they are defined.
+- **threshold**: `--threshold`, default `0.02` (2%). The CI gates are stricter (1% at
+  the time of writing), so pass `--threshold 0.01` to predict a gate result;
+  [perf-facts](../perf-test/references/perf-facts.md), "CI", says where they are defined.
 - **min cycles**: `--min-cycles`, default `30`. A point is a regression only when it is
   **both** more than `--threshold` slower **and** more than `--min-cycles` slower. The
   percentage clause alone fires on small markers such as `INIT`; the cycle clause alone
@@ -50,6 +50,14 @@ already cached) without running a sweep — cheap, use it to confirm the refs fi
   With asserts off, the script refuses a commit whose `test_config.py`
   predates the asserts toggle, because that side would still compile with
   asserts; choose a newer baseline or compare both sides with asserts.
+
+Environment knobs: `PERF_COMPARE_HOME` (cache and reports, default
+`~/.cache/tt-llk-perf-compare`), `WORK_ROOT` (worktrees and build trees, default
+`/tmp/tt-llk-perf-compare`), `PRODUCER_JOBS`, `CONSUMER_JOBS`,
+`RESET_BETWEEN_RUNS=1`, `SPARSE_PATHS`, `ALLOW_CROSS_HOST=1`. All options: `--help`.
+
+Cost: a full sweep per side per iteration plus a build per commit; for a test like
+`perf_matmul` expect about 15 minutes the first time.
 
 ## What the script guarantees (so you do not have to)
 - **Your checkout is never touched.** Each commit is a separate sparse git worktree with
@@ -118,15 +126,14 @@ change, typically to the idle threads' code, moves it between levels. Signs:
 - `loop_factor` 128 and 512 agree with each other, while 8 differs (startup dominates);
 - the sum over configs barely moves (about ±1%) while single configs move ±8%;
 - normal mode moves more than `--speed-of-light`, because its runtime-parameter struct and
-  loads change layout too. The PR and merge perf gates measure the normal build; only the
-  nightly **LLK perf** run uses speed of light.
+  loads change layout too.
 
 Before calling such a delta a regression, prove whether the measured code changed. Work
 from `tests/python_tests` with `tests/.venv`; the commands below are building blocks, not
 a script.
 
 1. **Snapshot both builds** right after each `--compile-producer`: later runs may replace
-   them. ELFs are in `/tmp/tt-llk-build/sources/<kernel>.cpp/<variant-hash>/elf/{unpack,math,pack}.elf`,
+   them. ELFs are in `/tmp/tt-llk-build-<uid>/sources/<kernel>.cpp/<variant-hash>/elf/{unpack,math,pack}.elf`,
    next to the generated `build.h`. Pair variants by the constants in `build.h`
    (`LOOP_FACTOR`, `NUM_BLOCKS`, `L1_ACC`, …), not by hash.
 2. **Diff `build.h`.** Identical means same configuration.

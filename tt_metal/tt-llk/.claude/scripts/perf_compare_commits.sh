@@ -68,8 +68,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LLK_PRIMARY="$(cd "$SCRIPT_DIR/../.." && pwd)"
-# The canonical compare module, shared with the PR gate, so the skill and the
-# gate can never disagree about what counts as a regression.
+# The canonical compare module, shared with the CI gates, so the skill and the
+# gates apply the same rule. The gates' thresholds are in perf/gate_policy.json.
 COMPARE_PY="$LLK_PRIMARY/perf/regression_compare.py"
 REPO_ROOT="$(git -C "$LLK_PRIMARY" rev-parse --show-toplevel)"
 # tt-llk relative to the repo root -- the same path inside every worktree.
@@ -125,9 +125,8 @@ shift 2
 BASELINE_REF=""
 CURRENT_REF="HEAD"
 ITERATIONS=3
-# Measured on a 5-run baseline of unchanged code, not guessed. See
-# docs/perf_evaluation/results/blackhole-nonsol/README.md and the constants in
-# perf/regression_compare.py.
+# Measured on a 5-run baseline of unchanged code, not guessed. See the constants
+# in perf/regression_compare.py (#53752).
 THRESHOLD=0.02
 MIN_CYCLES=30
 SPEED_OF_LIGHT=0
@@ -312,7 +311,7 @@ cat <<BANNER
                 as INIT, where a few cycles of jitter is a large percentage; the
                 cycle count alone fires on large markers, where a real 2% is
                 thousands of cycles. Defaults are measured, not guessed --
-                docs/perf_evaluation/results/blackhole-nonsol/README.md.
+                see the constants in perf/regression_compare.py.
 
   compared per  (marker, run type, sweep config) -- every row, matched
   measured on   $(hostname)

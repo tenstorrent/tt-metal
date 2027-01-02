@@ -402,7 +402,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_binary_sfpu": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "approx_mode",
             "block_ct_dim",
@@ -434,13 +434,17 @@ PERF_TEST_SCHEMAS = {
             "output_num_blocks",
             "output_num_tiles_in_block",
             "sfpu_bcast_dim",
+            "sfpu_bcast_normalize",
             "sign_magnitude",
             "tile_cnt",
             "unpack_to_dest",
+            "vector_mode",
             "zero_point_bits",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_eltwise_binary_sfpu": "perf_eltwise_binary_sfpu"},
+        # A baseline without vector_mode ran VectorMode.RC, so the perf gate matches it there.
+        "column_defaults": {"vector_mode": "VectorMode.RC"},
     },
     "perf_eltwise_mul_scalar_block": {
         "version": 1,
@@ -583,7 +587,7 @@ PERF_TEST_SCHEMAS = {
         },
     },
     "perf_eltwise_unary_sfpu": {
-        "version": 6,
+        "version": 7,
         "columns": [
             "approx_mode",
             "clamp_negative",
@@ -599,6 +603,7 @@ PERF_TEST_SCHEMAS = {
             "formats.sfpu_src",
             "formats.sfpu_dst",
             "fused_sort",
+            "inp_float32_arm",
             "iterations",
             "loop_factor",
             "marker",
@@ -622,6 +627,8 @@ PERF_TEST_SCHEMAS = {
         },
         "column_defaults": {
             "cumsum_compensated": False,
+            # Before the column, Float32 rows were built without INP_FLOAT32.
+            "inp_float32_arm": False,
             "scan_chain": False,
             "vector_mode": "VectorMode.None_",
         },
@@ -2284,6 +2291,50 @@ PERF_TEST_SCHEMAS = {
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
         "test_name_aliases": {"perf_unpack_tilize": "perf_unpack_tilize"},
     },
+    "perf_unpack_A": {
+        "version": 1,
+        "columns": [
+            "acc_to_dest",
+            "block_ct_dim",
+            "block_rt_dim",
+            "broadcast_type",
+            "dest_acc",
+            "face_c_dim",
+            "face_r_dim",
+            "formats.input_A",
+            "formats.input_B",
+            "formats.output",
+            "formats.register_A",
+            "formats.register_B",
+            "formats.sfpu_dst",
+            "formats.sfpu_src",
+            "full_ct_dim",
+            "full_rt_dim",
+            "input_num_blocks",
+            "input_num_tiles_in_block",
+            "loop_factor",
+            "marker",
+            "num_blocks",
+            "num_faces",
+            "num_faces_A",
+            "num_faces_B",
+            "num_faces_c_dim_A",
+            "num_faces_c_dim_B",
+            "num_faces_r_dim_A",
+            "num_faces_r_dim_B",
+            "num_tiles_in_block",
+            "output_num_blocks",
+            "output_num_tiles_in_block",
+            "reuse_dest_type",
+            "stochastic_rounding",
+            "tile_cnt",
+            "unpack_to_dest",
+            "unpack_transpose_faces",
+            "unpack_transpose_within_face",
+        ],
+        "aliases": {},
+        "test_name_aliases": {"perf_unpack_A": "perf_unpack_A"},
+    },
     "perf_unpack_transpose": {
         "version": 5,
         "columns": [
@@ -3147,7 +3198,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_matmul_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "c_dimm",
             "dest_acc",
@@ -3169,6 +3220,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "loop_factor",
             "marker",
             "math_fidelity",
+            "matmul_tile_mode",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3186,9 +3238,11 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpack_transpose_faces",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
-        # Reports before the dest handoff cases ran every row once.
+        # Reports before the dest handoff cases ran every row once, and before the
+        # tile-mode cases ran every row as one matmul block per K step.
         "column_defaults": {
             "input_num_blocks": 1,
+            "matmul_tile_mode": False,
             "num_blocks": 1,
             "output_num_blocks": 1,
         },
@@ -3280,7 +3334,7 @@ PERF_TEST_SCHEMAS_QSR = {
         "test_name_aliases": {"perf_pack_quasar": "perf_pack_quasar"},
     },
     "perf_pack_untilize_quasar": {
-        "version": 5,
+        "version": 6,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
@@ -3299,6 +3353,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "full_rt_dim",
             "loop_factor",
             "marker",
+            "narrow_row",
             "num_faces",
             "num_faces_A",
             "num_faces_B",
@@ -3311,13 +3366,15 @@ PERF_TEST_SCHEMAS_QSR = {
             "unpacker_engine_sel",
         ],
         "aliases": {"formats.sfpu_math": "formats.sfpu_src"},
+        "column_defaults": {"narrow_row": False},
         "test_name_aliases": {"perf_pack_untilize_quasar": "perf_pack_untilize_quasar"},
     },
     "perf_reduce_quasar": {
-        "version": 7,
+        "version": 8,
         "columns": [
             "block_ct_dim",
             "block_rt_dim",
+            "dense_tiles",
             "dest_acc",
             "dest_sync",
             "face_c_dim",

@@ -9,9 +9,11 @@
 #include <cstdint>
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_polyval.h"
 #include "ckernel_sfpu_sigmoid.h"
+#include "sfpu/ckernel_sfpu_converter.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "ckernel_sfpu_recip.h"
 #include "ckernel_sfpu_expm1.h"
@@ -19,6 +21,15 @@
 #include "cmath_common.h"
 
 namespace ckernel::sfpu {
+
+// expm1 polynomial coefficients of the fp32 tanh, highest degree first, shared by the sfpi and TTI forms below. The
+// next one down is vConstFloatPrgm2. C5 and C4 are exact in fp16, so the TTI form loads each with one SFPLOADI.
+constexpr float TANH_FP32_C6 = 1.974105835e-04f;  // exact in bfloat16
+constexpr float TANH_FP32_C5 = 1.393318176e-3f;
+constexpr float TANH_FP32_C4 = 8.331298828e-3f;
+constexpr float TANH_FP32_C3 = 4.166680202e-2f;
+constexpr std::uint16_t TANH_FP32_C5_FP16A = 0x15B5;
+constexpr std::uint16_t TANH_FP32_C4_FP16A = 0x2044;
 
 // tanh(x): t = 0.5*expm1(abs(2*x)); sgn(x) * t / (t + 1)
 sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
@@ -40,10 +51,10 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
     f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
     // expm1(f)
-    r = 1.974105835e-04f;
-    r = r * f + 1.393318176e-3f;
-    r = r * f + 8.331298828e-3f;
-    r = r * f + 4.166680202e-2f;
+    r = TANH_FP32_C6;
+    r = r * f + TANH_FP32_C5;
+    r = r * f + TANH_FP32_C4;
+    r = r * f + TANH_FP32_C3;
     s = f * f;  // hide SFPMAD latency
     r = r * f + sfpi::vConstFloatPrgm2;
     w = 0.5f;
@@ -90,6 +101,8 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
 // val * (0.999004364013671875 + val * (3.0897438526153564453125e-2 + val * (-0.4890659749507904052734375 + val *
 // (0.281917631626129150390625 + val * (-6.6649019718170166015625e-2 + val *
 // (5.876733921468257904052734375e-3))))));
+// _situ_glu_softcap_x2_ (ckernel_sfpu_situ_glu.h) evaluates this polynomial in a hand-written copy of the chain:
+// keep it in step with the two evaluations below and with the constants tanh_init programs.
 constexpr float TANH_POLY_C1 = 0.999004364013671875f;
 constexpr float TANH_POLY_C2 = 3.0897438526153564453125e-2f;
 constexpr float TANH_POLY_C3 = -0.4890659749507904052734375f;
@@ -148,6 +161,137 @@ sfpi_inline void _sfpu_tanh_polynomial_x2_(
     y1 = sfpi::copysgn(sfpi::min(r1, 1.0f), x1);
 }
 
+// _sfpu_tanh_fp32_accurate_ on two rows in lockstep, times cap_fp16b (bfloat16 bits) when APPLY_CAP.
+// Requires tanh_init<false, true>(), which programs vConstFloatPrgm0..2 (LREG12..14) for the fp32 form.
+template <bool APPLY_CAP>
+sfpi_inline void _sfpu_tanh_fp32_accurate_x2_tti_(std::uint16_t cap_fp16b = 0) {
+    // Stage 1 (14 insns):
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+    TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG12, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+
+    TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_NEAREST,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG2,
+        p_sfpu::LREG5,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_NEAREST,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG3,
+        p_sfpu::LREG6,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_UINT8);
+
+    TTI_SFPCAST(p_sfpu::LREG5, p_sfpu::LREG2, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+    TTI_SFPCAST(p_sfpu::LREG6, p_sfpu::LREG3, sfpi::SFPCAST_MOD1_SM32_TO_FP32_RNE);
+
+    TTI_SFPSETSGN(0, p_sfpu::LREG0, p_sfpu::LREG0, 1);
+    TTI_SFPSETSGN(0, p_sfpu::LREG1, p_sfpu::LREG1, 1);
+
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG0, p_sfpu::LREG0, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG13, p_sfpu::LREG1, p_sfpu::LREG1, 0);
+
+    // Stage 2 (20 insns):
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, Converter::hi16(TANH_FP32_C6));
+    TTI_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATA, TANH_FP32_C5_FP16A);
+
+    TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG3, 0);
+    TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LREG2, 0);
+
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATA, TANH_FP32_C4_FP16A);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG3, 0);
+
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_LOWER, Converter::lo16(TANH_FP32_C3));
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_UPPER, Converter::hi16(TANH_FP32_C3));
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG3, 0);
+
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG14, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG3, 0);
+
+    TTI_SFPLOADI(p_sfpu::LREG4, sfpi::SFPLOADI_MOD0_FLOATB, 0x3F00);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG3, 0);
+
+    TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG2, 0);
+    TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);
+
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LREG3, 0);
+
+    // Stage 3 (11 insns):
+    TTI_SFPSETSGN(1, p_sfpu::LREG4, p_sfpu::LREG4, 1);
+    TTI_SFPIADD(0x07E, p_sfpu::LREG5, p_sfpu::LREG0, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPIADD(0x07E, p_sfpu::LREG6, p_sfpu::LREG1, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPSETEXP(0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+    TTI_SFPSETEXP(0, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
+    TTI_SFPADD(p_sfpu::LREG0, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG5, 0);
+    TTI_SFPADD(p_sfpu::LREG1, p_sfpu::LCONST_1, p_sfpu::LREG4, p_sfpu::LREG6, 0);
+    TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG0, p_sfpu::LREG5, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG6, p_sfpu::LREG3, 0);
+    TTI_SFPADD(p_sfpu::LREG2, p_sfpu::LCONST_1, p_sfpu::LCONST_1, p_sfpu::LREG0, 0);
+    TTI_SFPADD(p_sfpu::LREG3, p_sfpu::LCONST_1, p_sfpu::LCONST_1, p_sfpu::LREG1, 0);
+
+    // Stage 4 (12 insns):
+    TTI_SFPARECIP(0, p_sfpu::LREG0, p_sfpu::LREG4, sfpi::SFPARECIP_MOD1_RECIP);
+    TTI_SFPARECIP(0, p_sfpu::LREG1, p_sfpu::LREG5, sfpi::SFPARECIP_MOD1_RECIP);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LCONST_1, p_sfpu::LREG6, 1);
+    TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LCONST_1, p_sfpu::LREG7, 1);
+    TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG6, p_sfpu::LREG4, p_sfpu::LREG4, 0);
+    TTI_SFPMAD(p_sfpu::LREG5, p_sfpu::LREG7, p_sfpu::LREG5, p_sfpu::LREG5, 0);
+    TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG4, p_sfpu::LCONST_0, p_sfpu::LREG6, 0);
+    TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG5, p_sfpu::LCONST_0, p_sfpu::LREG7, 0);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG6, p_sfpu::LREG2, p_sfpu::LREG0, 1);
+    TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG7, p_sfpu::LREG3, p_sfpu::LREG1, 1);
+    TTI_SFPMAD(p_sfpu::LREG0, p_sfpu::LREG4, p_sfpu::LREG6, p_sfpu::LREG2, 0);
+    TTI_SFPMAD(p_sfpu::LREG1, p_sfpu::LREG5, p_sfpu::LREG7, p_sfpu::LREG3, 0);
+
+    // Stage 5 (22 insns Tanh / 24 insns logit_softcap):
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 0);
+    TTI_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2);
+    TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG4, sfpi::SFPEXEXP_MOD1_NODEBIAS);
+    TTI_SFPEXEXP(0, p_sfpu::LREG1, p_sfpu::LREG5, sfpi::SFPEXEXP_MOD1_NODEBIAS);
+    TTI_SFPIADD(0xFFF, p_sfpu::LREG0, p_sfpu::LREG6, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPIADD(0xFFF, p_sfpu::LREG1, p_sfpu::LREG7, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_NONE);
+    TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LCONST_0, p_sfpu::LCONST_1, p_sfpu::LREG6, 0);
+    TTI_SFPMAD(p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LCONST_1, p_sfpu::LREG7, 0);
+
+    // Row 0 CC:
+    TTI_SFPIADD(0xF7D, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+    TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG6, 0);
+    TTI_SFPIADD(0x010, p_sfpu::LREG4, p_sfpu::LREG4, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+    TTI_SFPMOV(0, p_sfpu::LREG2, p_sfpu::LREG6, 0);
+    TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+    TTI_SFPSETSGN(0, p_sfpu::LREG6, p_sfpu::LREG0, 0);
+    if constexpr (APPLY_CAP) {
+        TT_SFPMULI(cap_fp16b, p_sfpu::LREG0, 0);
+    }
+
+    // Row 1 CC:
+    TTI_SFPIADD(0xF7D, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_LT0);
+    TTI_SFPMOV(0, p_sfpu::LREG1, p_sfpu::LREG7, 0);
+    TTI_SFPIADD(0x010, p_sfpu::LREG5, p_sfpu::LREG5, sfpi::SFPIADD_MOD1_ARG_IMM | sfpi::SFPIADD_MOD1_CC_GTE0);
+    TTI_SFPMOV(0, p_sfpu::LREG3, p_sfpu::LREG7, 0);
+    TTI_SFPENCC(sfpi::SFPENCC_IMM12_BOTH, 0, 0, sfpi::SFPENCC_MOD1_EI_RI);
+    TTI_SFPSETSGN(0, p_sfpu::LREG7, p_sfpu::LREG1, 0);
+    if constexpr (APPLY_CAP) {
+        TT_SFPMULI(cap_fp16b, p_sfpu::LREG1, 0);
+    }
+
+    // Stores:
+    TTI_SFPSTORE(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+    TTI_SFPSTORE(p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, 0);
+}
+
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_tanh() {
     if constexpr (APPROXIMATION_MODE) {
@@ -176,11 +320,16 @@ inline void calculate_tanh() {
         l_reg[sfpi::LRegs::LReg5] = i23;
         l_reg[sfpi::LRegs::LReg6] = i45;
     } else if constexpr (is_fp32_dest_acc_en) {  // APPROXIMATION_MODE is false
-        for (int d = 0; d < ITERATIONS; d++) {
+        if constexpr (ITERATIONS >= 2) {
+#pragma GCC unroll 4
+            for (int d = 0; d < ITERATIONS / 2; d++) {
+                _sfpu_tanh_fp32_accurate_x2_tti_<false>();
+            }
+        }
+        if constexpr (ITERATIONS % 2 != 0) {
             sfpi::vFloat val = sfpi::dst_reg[0];
             sfpi::vFloat result = _sfpu_tanh_fp32_accurate_(val);
-            sfpi::dst_reg[0] = result;
-            sfpi::dst_reg++;
+            sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
         }
     } else {
         sfpi::vFloat c1 = TANH_POLY_C1;  // inline it and every datum pays an SFPLOADI pair

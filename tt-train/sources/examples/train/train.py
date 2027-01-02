@@ -35,13 +35,20 @@ import ttnn
 from ttnn.device import is_blackhole, is_wormhole_b0
 import ttml
 import ttml.common.muon_optimizer
-from ttml.common.config import DeviceConfig, SpeedrunSchedulerConfig, TrainingConfig as BaseTrainingConfig, load_config
+from ttml.common.config import DeviceConfig, TrainingConfig as BaseTrainingConfig, load_config
 from ttml.common.data import CharTokenizer
 from ttml.common.performance import (
     get_available_device_memory_in_bytes,
     get_device_peak_tflops_bf16,
 )
-from ttml.common.schedulers import SpeedrunScheduler
+from ttml.common.schedulers import (
+    DEFAULT_MIN_LR_RATIO as _WARMUP_LINEAR_MIN_LR_FRACTION,
+    DEFAULT_WARMUP_RATIO as _WARMUP_LINEAR_WARMUP_FRACTION,
+    build_lr_lambda as _build_lr_lambda,
+    resolve_effective_max_steps as _resolve_effective_max_steps,
+    resolve_warmup_steps as _resolve_warmup_steps,
+)
+from ttml.common.utils import UINT32_MAX as _MAX_RANDOM_SEED
 from ttml.common.utils import (
     build_mesh,
     create_optimizer,
@@ -71,10 +78,9 @@ from callbacks import (
 )
 from checkpointing import (
     build_checkpoint_io,
-    find_latest_checkpoint,
     load_for_inference,
-    peek_checkpoint,
     prefixed,
+    resolve_resume,
 )
 from cli import parse_args
 
@@ -86,10 +92,6 @@ MemoryUsageTracker = ttml.core.utils.MemoryUsageTracker
 
 
 # ── Training config ───────────────────────────────────────────────────────────
-
-# Defaults for the warmup_linear schedule; overridable via training_config.
-_WARMUP_LINEAR_WARMUP_FRACTION = 0.1
-_WARMUP_LINEAR_MIN_LR_FRACTION = 0.01
 
 
 class TrainingConfig(BaseTrainingConfig):
@@ -128,15 +130,7 @@ class TrainingConfig(BaseTrainingConfig):
 
 def resolve_effective_max_steps(training_cfg: TrainingConfig, steps_per_epoch: float) -> int:
     """Run length: whichever of the `max_steps`/`num_epochs` caps comes first (0 disables a cap)."""
-    caps = []
-    if training_cfg.max_steps > 0:
-        caps.append(training_cfg.max_steps)
-    if training_cfg.num_epochs > 0:
-        # Round up, or the last fractional step of the requested epochs is dropped.
-        caps.append(max(1, math.ceil(training_cfg.num_epochs * steps_per_epoch)))
-    if not caps:
-        raise ValueError("No stop condition: set max_steps > 0 or num_epochs > 0 in training_config.")
-    return min(caps)
+    return _resolve_effective_max_steps(training_cfg.max_steps, training_cfg.num_epochs, steps_per_epoch)
 
 
 # ── Mesh / device ─────────────────────────────────────────────────────────────
@@ -265,12 +259,9 @@ def build_collate(
 
 def resolve_warmup_steps(training_cfg: TrainingConfig, total_steps: int) -> int:
     """Absolute warmup length: explicit `warmup_steps` wins (0 = none), else `warmup_ratio`."""
-    warmup = (
-        round(total_steps * training_cfg.warmup_ratio)
-        if training_cfg.warmup_steps is None
-        else training_cfg.warmup_steps
+    return _resolve_warmup_steps(
+        total_steps, warmup_steps=training_cfg.warmup_steps, warmup_ratio=training_cfg.warmup_ratio
     )
-    return max(0, min(warmup, total_steps))
 
 
 def build_lr_lambda(training_cfg: TrainingConfig, total_steps: int) -> Callable[[int], float]:
@@ -279,24 +270,16 @@ def build_lr_lambda(training_cfg: TrainingConfig, total_steps: int) -> Callable[
     Training scheduler type `warmup_linear` runs warmup → linear decay; anything else is a constant factor of 1.0.
     `total_steps` is the horizon the curve is shaped over — the run may stop before reaching it.
     """
-    if training_cfg.scheduler_type == "warmup_linear":
-        sched = SpeedrunScheduler(
-            SpeedrunSchedulerConfig(
-                max_lr=1.0,
-                min_lr=training_cfg.min_lr_ratio,
-                warmup_steps=resolve_warmup_steps(training_cfg, total_steps),
-                hold_steps=0,
-                total_steps=total_steps,
-            )
-        )
-        return sched.lr_at
-
-    return lambda _step: 1.0
+    return _build_lr_lambda(
+        training_cfg.scheduler_type,
+        total_steps,
+        warmup_steps=training_cfg.warmup_steps,
+        warmup_ratio=training_cfg.warmup_ratio,
+        min_lr_ratio=training_cfg.min_lr_ratio,
+    )
 
 
 # ── Inference ─────────────────────────────────────────────────────────────────
-
-_MAX_RANDOM_SEED = 2**32 - 1
 
 
 def _extract_last_step_logits(logits: ttml.autograd.Tensor) -> ttml.autograd.Tensor:
@@ -489,19 +472,11 @@ def run_training(
     # Build everything (printing phase progress for the slow steps), then emit the header block.
     data_path = _resolve_data_path(training_cfg)
 
-    resume_path = None
+    resume_path = resume_step = None
     if not args.fresh:
-        if args.resume:
-            resume_path = args.resume
-        elif args.checkpoint_dir:
-            resume_path = find_latest_checkpoint(args.checkpoint_dir, args.checkpoint_prefix)
-
-    resume_step: int | None = None
-    if resume_path:
-        try:
-            resume_step, model_cfg = peek_checkpoint(resume_path)
-        except Exception:
-            resume_path = None
+        resume_path, resume_step, resume_cfg = resolve_resume(args.resume, args.checkpoint_dir, args.checkpoint_prefix)
+        if resume_path:
+            model_cfg = resume_cfg
     if device_cfg.enable_cp:
         init_context_parallel(device_cfg, model_cfg.model_type)
 

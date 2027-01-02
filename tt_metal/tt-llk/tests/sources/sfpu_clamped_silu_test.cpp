@@ -45,7 +45,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_unpack_hw_configure_<is_fp32_dest_acc_en>(
-            formats.unpack_A_src, formats.unpack_B_src, formats.unpack_A_dst, formats.unpack_B_dst, FACE_R_DIM, FACE_R_DIM, TILE_NUM_FACES, TILE_NUM_FACES);
+            formats.unpack_A_src,
+            formats.unpack_B_src,
+            formats.unpack_A_dst,
+            formats.unpack_B_dst,
+            ckernel::DEFAULT_TENSOR_SHAPE,
+            ckernel::DEFAULT_TENSOR_SHAPE);
 
         _llk_unpack_A_init_<BroadcastType::NONE, false, EltwiseBinaryReuseDestType::NONE, unpack_to_dest>(
             0 /* transpose_of_faces */, 0 /* within_face_16x16_transpose */, ckernel::DEFAULT_TENSOR_SHAPE, formats.unpack_A_src, formats.unpack_A_dst);
@@ -191,7 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     {
         START_PERF_MEASURE("INIT")
         _llk_pack_hw_configure_wrapper_<is_fp32_dest_acc_en, PackMode::Default>(formats.pack_src, formats.pack_dst, FACE_R_DIM * FACE_C_DIM * TILE_NUM_FACES);
-        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, FACE_R_DIM, TILE_C_DIM, TILE_NUM_FACES);
+        _llk_pack_init_wrapper_<PackMode::Default, false /* zero_output */>(formats.pack_dst, ckernel::DEFAULT_TENSOR_SHAPE);
         _llk_pack_dest_init_wrapper_<DST_SYNC, is_fp32_dest_acc_en, PackMode::Default>();
 
         // Programs vConstFloatPrgm0 = 2.0f for the reciprocal inside _sfpu_sigmoid_.
@@ -207,6 +212,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         else
         {
             constexpr bool sync_with_math = PERF_RUN_TYPE == PerfRunType::L1_TO_L1;
+#ifdef CLAMPED_SILU_RUNTIME_SCALARS
+            volatile std::uint32_t scalar_bits[2]        = {CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1};
+            const std::uint32_t scalar0                  = scalar_bits[0];
+            [[maybe_unused]] const std::uint32_t scalar1 = scalar_bits[1];
+#else
+            constexpr std::uint32_t scalar0                  = CLAMPED_SILU_SCALAR0;
+            [[maybe_unused]] constexpr std::uint32_t scalar1 = CLAMPED_SILU_SCALAR1;
+#endif
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; ++loop)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; ++tile)
@@ -219,15 +232,15 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     _llk_math_eltwise_sfpu_start_(0 /* dst_index */);
 
 #if defined(CLAMPED_SILU_OP_GATE)
-                    ckernel::sfpu::calculate_clamped_silu_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_clamped_silu_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #elif defined(CLAMPED_SILU_OP_UP)
-                    ckernel::sfpu::calculate_clamped_up<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0);
+                    ckernel::sfpu::calculate_clamped_up<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0);
 #elif defined(CLAMPED_SILU_OP_CLAMP_ONLY)
-                    ckernel::sfpu::calculate_clamped<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0);
+                    ckernel::sfpu::calculate_clamped<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0);
 #elif defined(CLAMPED_SILU_OP_SITU_GATE)
-                    ckernel::sfpu::calculate_situ_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_situ_gate<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #elif defined(CLAMPED_SILU_OP_SCALED_TANH)
-                    ckernel::sfpu::calculate_scaled_tanh<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(CLAMPED_SILU_SCALAR0, CLAMPED_SILU_SCALAR1);
+                    ckernel::sfpu::calculate_scaled_tanh<is_fp32_dest_acc_en, CLAMPED_SILU_ITERATIONS>(scalar0, scalar1);
 #else
 #error "no CLAMPED_SILU_OP_* selected"
 #endif

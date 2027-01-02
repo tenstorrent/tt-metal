@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// DRISC service kernel: copies data between NOC endpoints and within its GDDR bank on host request.
+// DRISC service kernel: on its clients' request, copies data between NOC endpoints and within its GDDR bank,
+// for clients on the host or the device, and streams blocks from its bank to Tensix receivers.
 
 #include <cstddef>
 #include <cstdint>
@@ -11,13 +12,13 @@
 #include "internal/crt1.h"
 #include "kernel_utils.hpp"
 #include "l1_layout.hpp"
+#include "service_state.hpp"
+#include "stream_accept.hpp"
+#include "stream_state.hpp"
 #include "transaction.hpp"
 
-// Each in-flight transaction uses its ring index as its NIU transaction ID. Control-page publishes get the last ID, and
-// batch window pulls share the ones between, so none aliases a transaction's completion counter.
-constexpr uint32_t PUBLISH_TRID = NOC_MAX_TRANSACTION_ID;
-constexpr uint32_t PULL_TRIDS_MASK = ((1u << PUBLISH_TRID) - 1) & ~((1u << MAX_INFLIGHT_TRANSACTIONS) - 1);
-static_assert(__builtin_popcount(PULL_TRIDS_MASK) == abi::PULL_TRIDS);
+// After the stream headers: definition order sets the kernel's code layout.
+#include "mpfe.hpp"
 
 // Read by the host out of the ELF before boot (abi::BUILD_BLOCK_SECTION).
 __attribute__((section(".drisc_service_build"), used)) const abi::KernelBuildBlock build_block = {
@@ -25,153 +26,83 @@ __attribute__((section(".drisc_service_build"), used)) const abi::KernelBuildBlo
     .abi_version = abi::ABI_VERSION,
 };
 
-// The host writes this block in our L1; the kernel writes only the header and the acks.
-volatile abi::L1CommandBlock* const command_block =
-    reinterpret_cast<volatile abi::L1CommandBlock*>(abi::L1CommandBlockLayout::base_addr);
-
-// Copy one command out of L1 the host or the NOC writes (queue entry or batch
-// slot). A volatile struct doesn't bind to the implicit copy ctor, so go field
-// by field (scalar reads).
-abi::KernelCommand read_command(const volatile abi::KernelCommand& entry) {
-    abi::KernelCommand cmd;
-    cmd.src_addr = entry.src_addr;
-    cmd.dst_addr = entry.dst_addr;
-    cmd.size = entry.size;
-    cmd.src_noc_xy_addr = entry.src_noc_xy_addr;
-    cmd.dst_noc_xy_addr = entry.dst_noc_xy_addr;
-    return cmd;
+// Waits for its window pull, then drops it.
+__attribute__((noinline, optimize("Os"))) void drop_carve(CarveCursor& carve) {
+    while (!retire_pull(carve));
+    carve.state = CARVE_IDLE;
 }
 
-Transaction transactions[MAX_INFLIGHT_TRANSACTIONS];
-
-// The seat's bank, from the header the host wrote before boot.
-uint64_t bank_size;
-uint16_t bank_noc_xy_addr[abi::BANK_ENDPOINTS];
-
-// The GDDR DMA engine can read `bytes` at `src`: inside the seat's bank, in 16 B units. SeatClient::validate() mirrors
-// this.
-bool dma_readable(const abi::NocEndpoint& src, uint32_t bytes) {
-    if ((bytes & (abi::LOCAL_SIZE_ALIGN - 1)) != 0 || bytes > bank_size || src.local_addr > bank_size - bytes) {
-        return false;
-    }
-    for (const uint16_t xy : bank_noc_xy_addr) {
-        if (src.noc_xy_addr == xy) {
-            return true;
+// Loads the client's next queue command into its cursor.
+void load_command(uint32_t slot) {
+    Client& client = clients[slot];
+    CarveCursor& carve = client.carve;
+    carve.cmd =
+        read_command(command_block->slots[slot].command_queue[client.accepted & (abi::CLIENT_QUEUE_CAPACITY - 1)]);
+    carve.off = 0;
+    const abi::CommandKind kind = abi::command_kind(carve.cmd);
+    if (kind == abi::CMD_STREAM) {
+        if ((paced_mask >> slot & 1) != 0) {
+            refuse_stream(streams[slot], slot, abi::STREAM_REFUSED_PACED);
+        } else {
+            load_stream_desc(streams[slot], slot, static_cast<uint32_t>(carve.cmd.src_addr));
         }
+        carve.state = CARVE_STREAM_NEXT;
+    } else if (kind != abi::CMD_BATCH) {
+        carve.state = CARVE_SINGLE;
+    } else {
+        carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
+        carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
+        carve.batch_next = 0;
+        carve.halves_landed = 0;
+        carve.state = CARVE_BATCH_NEXT;
     }
+}
+
+// Drops discarded commands; true while the slot runs.
+__attribute__((noinline, optimize("Os"))) bool paced_carve_ready(uint32_t slot) {
+    const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
+    Client& client = clients[slot];
+    // Read first: a start seen here comes with the discard written before it.
+    const bool running = command_slot.pacing.run > 0;
+    const uint32_t doorbell = command_slot.doorbell;
+    const uint32_t discard = command_slot.pacing.discard;
+    // Compared only once it changes, as a word left alone falls 2^31 behind the counts of a long-lived client.
+    if (discard != client.discarded) {
+        const bool ahead = static_cast<int32_t>(discard - doorbell) > 0;
+        const uint32_t keep_from = ahead ? doorbell : discard;
+        if (static_cast<int32_t>(keep_from - client.accepted) > 0) {
+            // completed never counts a copy in flight.
+            if (client.inflight != 0) {
+                return false;
+            }
+            drop_carve(client.carve);
+            client.accepted = keep_from;
+            client.completed = keep_from;
+            publish_control_page(client);
+        }
+        if (ahead) {
+            // All posted is dropped; carve_ready would load a later doorbell's command.
+            return false;
+        }
+        client.discarded = discard;
+    }
+    if (running) {
+        return true;
+    }
+    // A stopped slot takes no turns.
+    active_mask &= ~(1u << slot);
     return false;
 }
 
-// The kernel's view of one client slot. ATTACHED: carve its commands and
-// publish its done_count. DETACHING: the client left; stop carving, issue none
-// of its NoC writes not yet started, and free the slot once none is in flight.
-enum SlotState : uint8_t {
-    SLOT_IDLE,
-    SLOT_ATTACHED,
-    SLOT_DETACHING,
-};
-
-// Carve cursor: the client's command being chopped into transactions — a queue command, or one entry of a CMD_BATCH's
-// list. A command occupies the cursor until its last transaction is emitted; a CMD_BATCH occupies its queue entry until
-// its list's last transaction is emitted.
-enum CarveState : uint8_t {
-    CARVE_IDLE,         // no command; the next one comes from the client's queue
-    CARVE_SINGLE,       // cmd is a queue command
-    CARVE_BATCH_ENTRY,  // cmd is an entry of the batch list
-    CARVE_BATCH_NEXT,   // between entries; the next one may still be on its way into the window
-};
-
-struct CarveCursor {
-    abi::KernelCommand cmd{};
-    uint32_t off = 0;  // bytes of cmd emitted so far
-    abi::NocEndpoint batch_list{};
-    CarveState state = CARVE_IDLE;
-    uint8_t batch_count = 0;    // entries in the list
-    uint8_t batch_next = 0;     // next entry to load into cmd
-    uint8_t halves_landed = 0;  // window halves of the list pulled into L1
-    uint8_t pull_trid = 0;      // TRID of the next half's pull in flight; 0 = none
-};
-
-struct Client {
-    abi::NocEndpoint control_page{};
-    uint32_t gen = 0;
-    uint32_t accepted = 0;   // commands fully carved
-    uint32_t completed = 0;  // commands retired
-    uint32_t inflight = 0;   // transactions not yet retired
-    SlotState state = SLOT_IDLE;
-    CarveCursor carve;
-};
-static_assert(abi::MAX_CLIENTS <= 32, "retire_transactions tracks clients in a 32-bit mask");
-static_assert(is_power_of_2(abi::MAX_CLIENTS));
-static_assert(abi::BATCH_MAX_COMMANDS <= 255, "CarveCursor counts list entries in a byte");
-Client clients[abi::MAX_CLIENTS];
-
-// Batch window pull TRIDs not in use, one bit per TRID.
-uint32_t free_pull_trids = PULL_TRIDS_MASK;
-
-// Writes issued as of the last publish; scratch may be reused once that many have left L1. Set after noc_boot:
-// the NIU's sent counter survives RISC reset, so 0 is not a safe start.
-uint32_t scratch_watermark;
-// Writes the client's done_count and the heartbeat to its control page. Relies on acked host writes being visible
-// before this one.
-void publish_control_page(const Client& client) {
-    while (!noc_nonposted_writes_sent_since(noc_index, scratch_watermark));
-    volatile uint32_t* scratch = reinterpret_cast<volatile uint32_t*>(l1::SCRATCH);
-    scratch[0] = client.completed;
-    scratch[1] = command_block->header.heartbeat;
-    // L1 and the NoC registers are separate memory regions, so the stores could land after the NIU reads them. The
-    // read-back returns once they are in L1, and the fence holds the NoC write until it has.
-    (void)scratch[1];
-    asm volatile("fence" ::: "memory");
-    while (!noc_try_write_packet_with_trid(
-        l1::SCRATCH,
-        client.control_page.at_offset(offsetof(abi::ControlPage, done_count)),
-        2 * sizeof(uint32_t),
-        PUBLISH_TRID));
-    scratch_watermark = noc_nonposted_writes_checkpoint(noc_index);
-}
-// Wall clock at the last heartbeat publish to every attached client.
-uint64_t heartbeat_published_at;
-// A bit per client slot in SLOT_ATTACHED, and the round-robin start of the next pick.
-uint32_t attached_mask;
-uint32_t next_slot;
-constexpr uint32_t ALL_SLOTS_MASK = (1u << abi::MAX_CLIENTS) - 1;
-
-// DMA requests issued and not yet retired, per stream.
-struct DmaInFlight {
-    uint32_t reads = 0;
-    uint32_t writes = 0;
-};
-
-uint32_t window_entry_addr(uint32_t slot, uint32_t entry) {
-    return l1::BATCH_WINDOWS_START + slot * l1::WINDOW_SIZE +
-           (entry & (2 * l1::WINDOW_HALF_COMMANDS - 1)) * sizeof(abi::KernelCommand);
-}
-
-// Retires the cursor's window pull once it lands, then pulls the list's next half once the window half it lands in has
-// been fully loaded. At most one pull per client is in flight.
-FORCE_INLINE void pump_window(CarveCursor& carve, uint32_t slot) {
-    if (carve.pull_trid != 0) {
-        if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid)) {
-            return;
-        }
-        free_pull_trids |= 1u << carve.pull_trid;
-        carve.pull_trid = 0;
-        ++carve.halves_landed;
+// True when an attached but inactive slot needs turns: a stopped one only to drop commands.
+FORCE_INLINE bool slot_has_work(uint32_t slot) {
+    const volatile abi::ClientSlot& command_slot = command_block->slots[slot];
+    const Client& client = clients[slot];
+    if ((paced_mask >> slot & 1) != 0 && command_slot.pacing.run <= 0 &&
+        command_slot.pacing.discard == client.discarded) {
+        return false;
     }
-    const uint32_t first = carve.halves_landed * l1::WINDOW_HALF_COMMANDS;
-    if (first >= carve.batch_count || first > carve.batch_next + l1::WINDOW_HALF_COMMANDS || free_pull_trids == 0) {
-        return;
-    }
-    const uint32_t entries =
-        carve.batch_count - first < l1::WINDOW_HALF_COMMANDS ? carve.batch_count - first : l1::WINDOW_HALF_COMMANDS;
-    carve.pull_trid = __builtin_ctz(free_pull_trids);
-    free_pull_trids &= free_pull_trids - 1;
-    noc_async_read_with_trid(
-        window_entry_addr(slot, first),
-        carve.batch_list.at_offset(first * sizeof(abi::KernelCommand)),
-        entries * sizeof(abi::KernelCommand),
-        carve.pull_trid);
+    return client.carve.state != CARVE_IDLE || command_slot.doorbell != client.accepted;
 }
 
 // True once the client's cursor holds a command with bytes left to emit. Loads the client's next queue command or
@@ -179,22 +110,17 @@ FORCE_INLINE void pump_window(CarveCursor& carve, uint32_t slot) {
 FORCE_INLINE bool carve_ready(uint32_t slot) {
     Client& client = clients[slot];
     CarveCursor& carve = client.carve;
+    if ((paced_mask >> slot & 1) != 0 && !paced_carve_ready(slot)) {
+        return false;
+    }
     if (carve.state == CARVE_IDLE) {
         if (command_block->slots[slot].doorbell == client.accepted) {
             return false;
         }
-        carve.cmd =
-            read_command(command_block->slots[slot].command_queue[client.accepted & (abi::CLIENT_QUEUE_CAPACITY - 1)]);
-        carve.off = 0;
-        if (abi::command_kind(carve.cmd) != abi::CMD_BATCH) {
-            carve.state = CARVE_SINGLE;
-            return true;
-        }
-        carve.batch_list = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr};
-        carve.batch_count = carve.cmd.size / sizeof(abi::KernelCommand);
-        carve.batch_next = 0;
-        carve.halves_landed = 0;
-        carve.state = CARVE_BATCH_NEXT;
+        load_command(slot);
+    }
+    if (carve.state == CARVE_STREAM_NEXT) {
+        return pipe_carve_ready(slot);
     }
     if (carve.state != CARVE_BATCH_NEXT) {
         return true;
@@ -213,29 +139,23 @@ FORCE_INLINE bool carve_ready(uint32_t slot) {
     return true;
 }
 
-// Round-robin over the attached clients: the first from next_slot whose cursor has bytes to emit. Turns average
+// Round-robin over the active clients: the first from next_slot whose cursor has bytes to emit. Turns average
 // CHUNK_SIZE bytes (see turn_bytes), so clients share the seat equally by bytes.
 FORCE_INLINE bool pick_client(uint32_t& slot) {
     const uint32_t start = next_slot;
-    const uint32_t mask = attached_mask;
+    const uint32_t mask = active_mask;
     uint32_t pending = (mask >> start | mask << (abi::MAX_CLIENTS - start)) & ALL_SLOTS_MASK;
     for (; pending != 0; pending &= pending - 1) {
         slot = (start + __builtin_ctz(pending)) & (abi::MAX_CLIENTS - 1);
         if (carve_ready(slot)) {
             return true;
         }
+        if (clients[slot].carve.state == CARVE_IDLE) {
+            active_mask &= ~(1u << slot);
+        }
     }
     return false;
 }
-
-// The picked client keeps the seat until it has carved CHUNK_SIZE bytes or has nothing to carve, so a run of small
-// commands is picked once per chunk, like one large command. While another client is attached, a piece is cut to what
-// is left of the turn, rounded down to DRAM_ALIGNMENT so pieces stay aligned: every turn carves CHUNK_SIZE to within
-// one alignment unit, and clients share the seat equally by bytes whatever their command sizes. A client alone takes
-// whole chunks.
-// turn_bytes = CHUNK_SIZE: no client holds the seat.
-uint32_t turn_slot;
-uint32_t turn_bytes = abi::CHUNK_SIZE;
 
 // Fill the freshly claimed transaction and start its read leg. trid == ring index.
 FORCE_INLINE void start_transaction(
@@ -246,7 +166,7 @@ FORCE_INLINE void start_transaction(
     const BounceArena::Allocation& extent,
     DmaInFlight& dma) {
     const CarveCursor& carve = clients[slot].carve;
-    t.src = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr}.at_offset(carve.off);
+    const abi::NocEndpoint src = abi::NocEndpoint{carve.cmd.src_addr, carve.cmd.src_noc_xy_addr}.at_offset(carve.off);
     t.dst = abi::NocEndpoint{carve.cmd.dst_addr, carve.cmd.dst_noc_xy_addr}.at_offset(carve.off);
     t.l1_addr = extent.addr;
     t.payload_bytes = payload_bytes;
@@ -256,26 +176,90 @@ FORCE_INLINE void start_transaction(
     t.last_of_cmd = carve.off + payload_bytes == carve.cmd.size &&
                     (carve.state == CARVE_SINGLE || carve.batch_next == carve.batch_count);
     t.client_slot = static_cast<uint8_t>(slot);
+    t.stream_recv = 0xFFu;
+    t.sent_credits = 0u;
+    t.stream_fan = 0u;
+    t.krow_rows = 0u;
     const bool local = abi::command_kind(carve.cmd) == abi::CMD_LOCAL;
-    t.dma_read_pending = local || dma_readable(t.src, payload_bytes);
+    t.dma_read_pending = local || dma_readable(src, payload_bytes);
+    t.noc_read_pending = !t.dma_read_pending;
     t.dma_write = local;
+    t.noc0_write_vc_plus_1 = clients[slot].noc0_write_vc_plus_1;
     if (t.dma_read_pending) {
-        experimental::dma_async_read(dma_read_stream, t.src.local_addr, t.l1_addr, payload_bytes);
+        if (dma.reads < dma_read_queue_depth) {
+            experimental::dma_async_read<false>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
+        } else {
+            experimental::dma_async_read<true>(dma_read_stream, src.local_addr, t.l1_addr, payload_bytes);
+        }
+        dma.read_started = true;
         ++dma.reads;
     } else {
-        noc_async_read_with_trid(t.l1_addr, t.src, payload_bytes, trid);
+        noc_async_read_with_trid(t.l1_addr, src, payload_bytes, trid);
     }
 }
 
+// Carves a client's copies, single or from a batch, into transactions for the rest of its turn.
+FORCE_INLINE AcceptOutcome accept_copy_turn(
+    uint32_t slot,
+    bool shared,
+    uint32_t& turn,
+    TransactionRing& txn_ring,
+    BounceArena& bounce_arena,
+    DmaInFlight& dma) {
+    Client& client = clients[slot];
+    CarveCursor& carve = client.carve;
+    while (carve_ready(slot)) {
+        if (carve.state == CARVE_STREAM_NEXT) {
+            return ACCEPT_STALL_PIPE;
+        }
+        const uint32_t remaining = carve.cmd.size - carve.off;
+        const uint32_t limit = shared ? (abi::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : abi::CHUNK_SIZE;
+        if (limit == 0) {
+            return ACCEPT_TURN_END;
+        }
+        const uint32_t payload_bytes = remaining > limit ? limit : remaining;
+        BounceArena::Allocation extent;
+        if (!bounce_arena.try_alloc(payload_bytes, extent)) {
+            return ACCEPT_STALL_PIPE;
+        }
+        const uint32_t trid = txn_ring.claim_trid();
+        Transaction& t = transactions[trid];
+        start_transaction(t, trid, slot, payload_bytes, extent, dma);
+        ++client.inflight;
+        turn += payload_bytes;
+        carve.off += payload_bytes;
+        if (carve.off == carve.cmd.size) {
+            if (t.last_of_cmd) {
+                carve.state = CARVE_IDLE;
+            } else {
+                carve.state = CARVE_BATCH_NEXT;
+            }
+        }
+        if (t.last_of_cmd) {
+            ++client.accepted;
+        }
+        if (shared && turn >= abi::CHUNK_SIZE) {
+            return ACCEPT_TURN_END;
+        }
+        if (txn_ring.full()) {
+            return ACCEPT_STALL_PIPE;
+        }
+    }
+    // Queue empty (CARVE_IDLE) -> end command/turn so pick_client updates active_mask; batch pull wait -> credit stall.
+    return (carve.state == CARVE_IDLE) ? ACCEPT_CMD_DONE : ACCEPT_STALL_CREDIT;
+}
+
 // Accept: carve client commands into transactions and start their read legs,
-// until the transaction ring or the arena says stop. Never waits on
-// completion — a full pipe just means the next tick retries.
-FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
+// until the transaction ring or the arena says stop. A full pipe just means
+// the next tick retries.
+// Single-point turn accounting: this function is the sole writer of `turn_bytes` during carving.
+FORCE_INLINE uint32_t accept_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
+    uint32_t done_changed = 0u;
     while (!txn_ring.full()) {
         if (turn_bytes >= abi::CHUNK_SIZE) {
             uint32_t picked;
             if (!pick_client(picked)) {
-                return;
+                return done_changed;
             }
             turn_slot = picked;
             turn_bytes = 0;
@@ -284,57 +268,80 @@ FORCE_INLINE void accept_transactions(TransactionRing& txn_ring, BounceArena& bo
         const uint32_t slot = turn_slot;
         Client& client = clients[slot];
         CarveCursor& carve = client.carve;
-        const bool shared = (attached_mask & ~(1u << slot)) != 0;
+        const bool shared = (active_mask & ~(1u << slot)) != 0;
         uint32_t turn = turn_bytes;
-        bool ready;
-        while ((ready = carve_ready(slot))) {
-            const uint32_t remaining = carve.cmd.size - carve.off;
-            const uint32_t limit = shared ? (abi::CHUNK_SIZE - turn) & ~(DRAM_ALIGNMENT - 1) : abi::CHUNK_SIZE;
-            if (limit == 0) {
-                turn = abi::CHUNK_SIZE;
-                break;
+        AcceptOutcome outcome;
+        if (carve.state == CARVE_STREAM_NEXT) {
+            StreamState& st = streams[slot];
+            if (st.krow_scatter && st.pipe.sub_state == PIPE_SUB_RUN && st.total_blocks != 0u) {
+                if (dma.reads >= st.dma_read_cap) {
+                    outcome = ACCEPT_STALL_PIPE;
+                } else {
+                    outcome = accept_pipe_krow(slot, shared, turn, txn_ring, bounce_arena, dma);
+                }
+            } else {
+                outcome = accept_pipe_stream(slot, shared, turn, txn_ring, bounce_arena, dma, done_changed);
             }
-            const uint32_t payload_bytes = remaining > limit ? limit : remaining;
-            BounceArena::Allocation extent;
-            if (!bounce_arena.try_alloc(payload_bytes, extent)) {
-                turn_bytes = turn;
-                return;
-            }
-            const uint32_t trid = txn_ring.claim_trid();
-            Transaction& t = transactions[trid];
-            start_transaction(t, trid, slot, payload_bytes, extent, dma);
-            ++client.inflight;
-            turn += payload_bytes;
-            carve.off += payload_bytes;
-            if (carve.off == carve.cmd.size) {
-                carve.state = t.last_of_cmd ? CARVE_IDLE : CARVE_BATCH_NEXT;
-            }
-            if (t.last_of_cmd) {
-                ++client.accepted;
-            }
-            if (turn >= abi::CHUNK_SIZE || txn_ring.full()) {
-                break;
-            }
+        } else {
+            outcome = accept_copy_turn(slot, shared, turn, txn_ring, bounce_arena, dma);
         }
-        // A client with nothing to carve ends its turn and owes nothing.
-        if (!ready) {
+        if (outcome == ACCEPT_CMD_DONE) {
             turn_bytes = abi::CHUNK_SIZE;
             continue;
         }
-        turn_bytes = turn;
+        if (outcome == ACCEPT_TURN_END) {
+            turn_bytes = shared ? abi::CHUNK_SIZE : 0u;
+            if (shared) {
+                continue;
+            }
+            return done_changed;
+        }
+        if (outcome == ACCEPT_STALL_CREDIT) {
+            turn_bytes = shared ? abi::CHUNK_SIZE : 0u;
+            return done_changed;
+        }
+        turn_bytes = shared ? turn : 0u;
+        return done_changed;
     }
+    return done_changed;
 }
 
 // Retires writing transactions in ring order up to the first whose writes have not acked. Returns a bit per client
 // slot whose done_count changed.
 FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena& bounce_arena, DmaInFlight& dma) {
     uint32_t done_changed = 0;
+    bool posted_read = false;
+    uint32_t hw_posted_sent = 0;
     while (txn_ring.has_writing()) {
         const uint32_t trid = txn_ring.oldest_writing_trid();
-        if (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, trid)) {
+        const Transaction& t = transactions[trid];
+        bool flushed;
+        if (t.stream_recv != 0xFFu) {
+            if constexpr (noc_index == 0) {
+                if (!posted_read) {
+                    hw_posted_sent = NOC_STATUS_READ_REG(0, NIU_MST_POSTED_WR_REQ_SENT);
+                    posted_read = true;
+                }
+                flushed = static_cast<int32_t>(hw_posted_sent - t.posted_sent_target) >= 0;
+            } else {
+                if (__builtin_expect(t.stream_noc == 0u, 1)) {
+                    if (!posted_read) {
+                        hw_posted_sent = NOC_STATUS_READ_REG(0, NIU_MST_POSTED_WR_REQ_SENT);
+                        posted_read = true;
+                    }
+                    flushed = static_cast<int32_t>(hw_posted_sent - t.posted_sent_target) >= 0;
+                } else {
+                    const uint32_t hw1 = NOC_STATUS_READ_REG(1, NIU_MST_POSTED_WR_REQ_SENT);
+                    flushed = static_cast<int32_t>(hw1 - t.posted_sent_target) >= 0;
+                }
+            }
+        } else {
+            flushed = ncrisc_noc_nonposted_write_with_transaction_id_flushed(
+                t.noc0_write_vc_plus_1 != 0 ? 0 : noc_index, trid);
+        }
+        if (!flushed) {
             break;
         }
-        const Transaction& t = transactions[trid];
         // A DMA stream completes in order, so the oldest of its requests is done
         // once fewer than all of them are outstanding.
         if (t.dma_write) {
@@ -346,7 +353,13 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
         bounce_arena.free(t.alloc_bytes);
         Client& client = clients[t.client_slot];
         --client.inflight;
+        client.retired_bytes += t.payload_bytes;
         if (t.last_of_cmd) {
+            if (t.stream_recv != 0xFFu) {
+                const uint32_t s_noc = (noc_index == 0) ? 0u : t.stream_noc;
+                // Ensure all non-posted SENT atomics (ordered behind posted writes on the same VC) have acked.
+                while (!ncrisc_noc_nonposted_atomics_flushed(s_noc));
+            }
             ++client.completed;
             done_changed |= 1u << t.client_slot;
         }
@@ -355,16 +368,55 @@ FORCE_INLINE uint32_t retire_transactions(TransactionRing& txn_ring, BounceArena
     return done_changed;
 }
 
-// Issues writes for reading transactions in ring order up to the first whose read has not landed, then publishes the
-// done_count of each client in done_changed. A done_count is published after its retired writes acked, so a visible
-// done_count implies visible data. A detaching client's NoC writes are dropped: its host memory may already be
-// unpinned.
-FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint32_t done_changed) {
+// Writes on NoC0; false while packets remain.
+bool issue_noc0_write(uint32_t trid, const Transaction& t, TransactionRing& txn_ring) {
+    while (txn_ring.write_issued_bytes() < t.payload_bytes) {
+        const uint32_t done = txn_ring.write_issued_bytes();
+        const uint32_t n = noc0_try_write_packet_with_trid(
+            t.l1_addr + done, t.dst.at_offset(done), t.payload_bytes - done, trid, t.noc0_write_vc_plus_1 - 1);
+        if (n == 0) {
+            return false;
+        }
+        txn_ring.add_write_issued_bytes(n);
+    }
+    txn_ring.mark_write_issued();
+    return true;
+}
+
+// Publishes the done_count of each client in done_changed (what a done_count guarantees: abi::ControlPage), then issues
+// writes for reading transactions in ring order up to the first whose read has not landed. A detaching client's NoC
+// writes are dropped: its host memory may already be unpinned.
+FORCE_INLINE void issue_writes(
+    TransactionRing& txn_ring, const BounceArena& bounce_arena, DmaInFlight& dma, uint32_t done_changed) {
+    // Before the data writes: after them, a publish would wait for their packets to leave write_cmd_buf.
+    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
+        const Client& client = clients[s];
+        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
+            continue;
+        }
+        publish_control_page(client);
+    }
+    uint32_t hw_dma_reads = ~0u;
+    bool krow_issued = false;
     while (txn_ring.has_reading()) {
         const uint32_t trid = txn_ring.oldest_reading_trid();
         Transaction& t = transactions[trid];
+        // A second KRowMajor chunk waits for the next tick: issuing it in this
+        // pass costs KRowMajor more control time per chunk than it saves.
+        if (krow_issued && t.krow_rows != 0u) {
+            break;
+        }
         if (t.dma_read_pending) {
-            if (experimental::dma_get_reads_outstanding(dma_read_stream) >= dma.reads) {
+            if (hw_dma_reads == ~0u) {
+                if (dma.read_started) {
+                    (void)READ_TX_STREAM_REG(dma_read_stream, TX_REG_STREAM_TRANSFER_ATTRIBUTES_REG_OFFSET);
+                    dma.read_started = false;
+                }
+                DmaTxqStatus_u st;
+                st.val = READ_TX_STREAM_REG(dma_read_stream, TX_REG_STREAM_STATUS_REG_OFFSET);
+                hw_dma_reads = st.f.num_reads_outstanding;
+            }
+            if (hw_dma_reads >= dma.reads) {
                 break;
             }
             --dma.reads;
@@ -372,8 +424,11 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
         }
         // Once its first write packet is out, the TRID counts the write, not the
         // read.
-        if (txn_ring.write_issued_bytes() == 0 && !ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
-            break;
+        if (t.noc_read_pending) {
+            if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, trid)) {
+                break;
+            }
+            t.noc_read_pending = false;
         }
         if (t.dma_write) {
             experimental::dma_async_write<false>(dma_write_stream, t.l1_addr, t.dst.local_addr, t.payload_bytes);
@@ -382,6 +437,48 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
             continue;
         }
         if (txn_ring.write_issued_bytes() == 0 && clients[t.client_slot].state == SLOT_DETACHING) {
+            t.stream_recv = 0xFFu;
+            txn_ring.mark_write_issued();
+            continue;
+        }
+        if (t.stream_recv != 0xFFu) {
+            if (t.stream_fan > 1u) {
+                const bool wait_depart = !bounce_arena.can_fit(t.payload_bytes);
+                if (!issue_krow_scatter_write(trid, t, txn_ring, wait_depart)) {
+                    break;
+                }
+                // Keep going rather than end the pass, so other clients' ready
+                // writes don't wait a tick behind KRowMajor (a lone KRowMajor
+                // client is faster if the pass ends here).
+                krow_issued = true;
+                continue;
+            }
+            if constexpr (noc_index != 0) {
+                if (__builtin_expect(t.stream_noc != 0u, 0)) {
+                    if (!issue_stream_write_noc1(t, txn_ring)) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+            if (!issue_stream_write<0>(t, txn_ring)) {
+                break;
+            }
+            continue;
+        }
+        if constexpr (noc_index != 0) {
+            if (t.noc0_write_vc_plus_1 != 0) {
+                if (!issue_noc0_write(trid, t, txn_ring)) {
+                    break;
+                }
+                continue;
+            }
+        }
+        if (txn_ring.write_issued_bytes() == 0 && t.payload_bytes <= NOC_MAX_BURST_SIZE) {
+            const uint32_t n = noc_try_write_packet_with_trid(t.l1_addr, t.dst, t.payload_bytes, trid);
+            if (n == 0) {
+                break;
+            }
             txn_ring.mark_write_issued();
             continue;
         }
@@ -399,19 +496,29 @@ FORCE_INLINE void issue_writes(TransactionRing& txn_ring, DmaInFlight& dma, uint
         }
         txn_ring.mark_write_issued();
     }
-    for (uint32_t s = 0; done_changed != 0; s++, done_changed >>= 1) {
-        const Client& client = clients[s];
-        if ((done_changed & 1) == 0 || client.state != SLOT_ATTACHED) {
+}
+
+// Acks a stopped slot's holds once none of its copies or window pulls is in flight. A stopped slot starts neither, so
+// after the ack the kernel sends nothing for it but control pages. Reads run before holds: DevicePacing's order.
+__attribute__((noinline, optimize("Os"))) void ack_holds() {
+    for (uint32_t paced = paced_mask; paced != 0; paced &= paced - 1) {
+        const uint32_t s = __builtin_ctz(paced);
+        const volatile abi::DevicePacing& pacing = command_block->slots[s].pacing;
+        Client& client = clients[s];
+        if (client.inflight != 0 || pacing.run > 0 || !retire_pull(client.carve)) {
             continue;
         }
-        publish_control_page(client);
+        const uint32_t holds = pacing.holds;
+        if (holds != client.holds_acked) {
+            client.holds_acked = holds;
+            publish_control_page(client);
+        }
     }
 }
 
 // Attach slot s if its request is an ATTACH the kernel has not answered yet, from a client that has not left.
-// The host zeroed the doorbell and filled the control page before writing the
-// request.
-bool try_attach(uint32_t s) {
+// The host zeroed the doorbell and filled the control page, mpfe_weights and pacing before the request.
+__attribute__((noinline, optimize("Os"))) bool try_attach(uint32_t s) {
     volatile abi::ClientSlot& slot = command_block->slots[s];
     const uint32_t request = slot.request;
     const uint32_t gen = abi::slot_word_gen(request);
@@ -423,17 +530,36 @@ bool try_attach(uint32_t s) {
     client.gen = gen;
     client.accepted = 0;
     client.completed = 0;
+    client.holds_acked = 0;
+    client.retired_bytes = 0;
+    client.discarded = 0;
     client.control_page.local_addr = slot.control_page.local_addr;
     client.control_page.noc_xy_addr = slot.control_page.noc_xy_addr;
+    const uint32_t packed_weights = slot.mpfe_weights;
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        const uint32_t w = abi::unpack_mpfe_weight(packed_weights, idx);
+        client.mpfe_weight[idx] = (w <= abi::MPFE_MAX_WEIGHT) ? static_cast<uint8_t>(w) : 0u;
+    }
+    client.attach_seq = ++attaches;
     client.state = SLOT_ATTACHED;
     attached_mask |= 1u << s;
+    active_mask |= 1u << s;
+    if (slot.pacing.enabled != 0) {
+        paced_mask |= 1u << s;
+    }
+    client.noc0_write_vc_plus_1 = slot.pacing.noc0_write_vc_plus_1;
+    // Apply before acking ATTACH so the client's first command runs under the requested weight.
+    recompute_mpfe_weights();
+    // A device's page may still hold its previous client's counts, so ours land before the ack.
+    publish_control_page(client);
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
     slot.ack = request;
     return true;
 }
 
 // One pass over the client slots: attach, notice exits, free drained slots.
 // False once no client is left and none is attaching: the kernel stops.
-bool scan_slots() {
+__attribute__((noinline, optimize("Os"))) bool scan_slots() {
     command_block->header.heartbeat = command_block->header.heartbeat + 1;
     command_block->header.free_pull_trid_count = __builtin_popcount(free_pull_trids);
     const uint64_t now = get_timestamp();
@@ -448,23 +574,27 @@ bool scan_slots() {
         if (client.state == SLOT_ATTACHED && slot.exit_mailbox == abi::slot_word(abi::SLOT_DETACH, client.gen)) {
             client.state = SLOT_DETACHING;
             attached_mask &= ~(1u << s);
+            active_mask &= ~(1u << s);
+            paced_mask &= ~(1u << s);
             if (s == turn_slot) {
                 turn_bytes = abi::CHUNK_SIZE;
             }
-            // Drop the rest of the command being carved for it; a window pull
-            // in flight must land before its window and TRID are reused.
-            CarveCursor& carve = client.carve;
-            if (carve.pull_trid != 0) {
-                while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, carve.pull_trid));
-                free_pull_trids |= 1u << carve.pull_trid;
-                carve.pull_trid = 0;
-            }
-            carve.state = CARVE_IDLE;
+            drop_carve(client.carve);
         }
         if (client.state == SLOT_DETACHING && client.inflight == 0) {
             // FREED lets the host unpin the client's pages, so a control-page publish still in flight lands first.
             while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
+            while (!ncrisc_noc_nonposted_atomics_flushed(noc_index));
+            if constexpr (noc_index != 0) {
+                if (niu0_stream_enabled) {
+                    while (!ncrisc_noc_nonposted_atomics_flushed(0));
+                }
+            }
             client.state = SLOT_IDLE;
+            for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+                client.mpfe_weight[idx] = 0;
+            }
+            recompute_mpfe_weights();
             slot.ack = abi::slot_word(abi::SLOT_FREED, client.gen);
         }
         if (client.state == SLOT_IDLE) {
@@ -492,38 +622,69 @@ bool scan_slots() {
     return any_client;
 }
 
-int main() {
+__attribute__((noinline, optimize("Os"))) void service_boot() {
     do_crt1(reinterpret_cast<uint32_t tt_l1_ptr*>(MEM_DRISC_INIT_LOCAL_L1_BASE_SCRATCH));
-    noc_boot(command_block->header.noc2axi_niu_mask);
+    const uint8_t noc2axi_mask = command_block->header.noc2axi_niu_mask;
+    niu0_stream_enabled = (noc2axi_mask & 1u) == 0u;
+    noc_boot(noc2axi_mask);
     scratch_watermark = noc_nonposted_writes_checkpoint(noc_index);
     dma_boot();
     bank_size = command_block->header.bank_size;
     for (uint32_t i = 0; i < abi::BANK_ENDPOINTS; i++) {
         bank_noc_xy_addr[i] = command_block->header.bank_noc_xy_addr[i];
     }
+    mpfe_boot_reset();
     command_block->header.build.magic = build_block.magic;
     command_block->header.build.abi_version = build_block.abi_version;
     command_block->header.state = abi::SERVICE_RUNNING;
+}
+
+__attribute__((noinline, optimize("Os"))) void service_shutdown() {
+    // No client is left, so every transaction retired and every carve is idle.
+    // Safety net: restore any managed MPFE port still non-zero before SERVICE_STOPPED.
+    for (uint32_t idx = 0; idx < abi::MPFE_NUM_PORTS; ++idx) {
+        if (mpfe_cur_weight[idx] != GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT) {
+            mpfe_apply_weight(idx, GDDR_MC_MPFE_CFG_ROUNDROBIN_WEIGHT_DEFAULT);
+        }
+    }
+    // The last done_count publish must land before STOPPED tells the host it may reset the core.
+    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
+    command_block->header.state = abi::SERVICE_STOPPED;
+}
+
+// Ticks between doorbell checks of the attached but idle slots while another slot is active.
+constexpr uint32_t idle_doorbell_poll_ticks = 16;
+static_assert(is_power_of_2(idle_doorbell_poll_ticks));
+
+int main() {
+    service_boot();
 
     TransactionRing txn_ring;
     BounceArena bounce_arena(l1::BOUNCE_BUFFER_START, l1::BOUNCE_BUFFER_SIZE);
     DmaInFlight dma;
 
     // main loop: retire -> accept -> issue writes, one non-blocking pass per tick. Ticks
-    // never wait on NOC completion, so slot scans keep running through
-    // sustained load. The first tick scans, attaching the launching client.
+    // never wait for a copy to land or a receiver to free space, so slot scans
+    // keep running through sustained load. The first tick scans, attaching the launching client.
     for (uint32_t spins = 0;; ++spins) {
         if ((spins & (abi::SLOT_SCAN_TICK_INTERVAL - 1)) == 0 && !scan_slots()) {
             break;
         }
-        const uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
-        accept_transactions(txn_ring, bounce_arena, dma);
-        issue_writes(txn_ring, dma, done_changed);
+        if (active_mask == 0 || (spins & (idle_doorbell_poll_ticks - 1)) == 0) {
+            uint32_t idle = attached_mask & ~active_mask;
+            for (; idle != 0; idle &= idle - 1) {
+                const uint32_t s = __builtin_ctz(idle);
+                if (slot_has_work(s)) {
+                    active_mask |= 1u << s;
+                }
+            }
+            ack_holds();
+        }
+        uint32_t done_changed = retire_transactions(txn_ring, bounce_arena, dma);
+        done_changed |= accept_transactions(txn_ring, bounce_arena, dma);
+        issue_writes(txn_ring, bounce_arena, dma, done_changed);
     }
 
-    // No client is left, so every transaction retired and every carve is idle.
-    // The last done_count publish must land before STOPPED tells the host it may reset the core.
-    while (!ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, PUBLISH_TRID));
-    command_block->header.state = abi::SERVICE_STOPPED;
+    service_shutdown();
     return 0;
 }

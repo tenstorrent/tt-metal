@@ -1,8 +1,7 @@
 # LLK PR Review Rubric
 
-This is the bot-local knowledge layered on top of the repo's own
-`tt_metal/tt-llk/.claude/` (which the bot reads from the checkout). It encodes
-how the team's senior LLK reviewers actually review — the recurring things they
+This is the review bot's own knowledge, on top of the `CLAUDE.md` and reference
+files under `tt_metal/tt-llk/.claude/`. It encodes how the team's senior LLK reviewers actually review — the recurring things they
 flag — so the bot catches them too. Focus on high-impact issues for **LLK /
 Tensix kernel** changes. Do not restate the generic C++ advice a compiler,
 `clang-tidy`, or pre-commit already gives; flag the LLK-specific version.
@@ -36,18 +35,17 @@ guarantee. TRISC instruction memory is small, so code size matters.
   sync.
 - **`unpack_to_dest` format/DEST bit-width must match** — the direct-to-DEST path
   is only valid when the format bit-width matches DEST mode: non-32-bit +
-  `dest_acc=No` (16b→16b), or 32-bit + `dest_acc=Yes` (32b→32b). A mismatch
+  `dest_acc=No` (16b→16b, Quasar only), or 32-bit + `dest_acc=Yes` (32b→32b). A mismatch
   silently produces **all-zeros** in DEST and must instead take the FPU/datacopy
   path. Flag an `unpack_to_dest=true` path that doesn't gate on this bit-width
   match.
 - **Counter / state contract** — every LLK API should *start* from a clean
   counter state, not clear it at the end. Flag an end-of-call counter clear; the
   next call is supposed to assume clean state (that's the shared API contract).
-  Note: the repo's own `common-errors.md` / `porting-guide.md` still frame this as
-  "`_uninit_` must restore every register `_init_` touched" — the team's current
-  direction is clean-state-on-entry (see `learnings.md`, the move away from
-  `unset`/`revert`/`uninit`-flag APIs), so don't push a *missing `_uninit_`
-  restore* as the fix; flag the state escape and prefer a clean re-set on entry.
+  An existing `_uninit_` still has to restore the non-transient state its `_init_`
+  changed. For new code the direction is clean-state-on-entry (see `learnings.md`,
+  the move away from `unset`/`revert`/`uninit`-flag APIs): flag the state escape
+  and prefer a clean re-set on entry over adding a new `_uninit_`.
 - **CFG register read-after-write ordering** — reading a config register that may
   have in-flight tensix/MMIO writes needs ordering: drain prior writes, read into
   a temp, place NOPs/sync correctly (reads usually belong *before* the NOPs).
@@ -91,9 +89,9 @@ not silently miscompiled. Flag a missing guard, and prefer suggesting one:
 - **Quasar diverges structurally** — QSR has unpack0/1/2 + pack0/1 (different
   engine counts) and newer/stricter naming conventions. A WH/BH idiom may be
   outright wrong on QSR.
-- **Quasar is gated on testing** — QSR files must not be modified until proper
-  regressions exist for them. Flag QSR changes that ride along without test
-  coverage.
+- **Quasar changes need test coverage** — QSR has its own regression tests
+  (`tests/python_tests/quasar/`, run on ttsim in the PR and merge gates). Flag
+  QSR changes that ride along without a test that exercises them.
 
 ## Metal integration & breaking changes
 
@@ -107,9 +105,9 @@ See `tt_metal/tt-llk/.claude/references/metal-integration.md` for the full list.
 
 - **Breaking changes are a hard gate.** A changed signature, **changed parameter
   order**, changed default-param contract, or a changed golden/PCC threshold
-  breaks tt-metal. The metal counterpart must be prepared and tested *before*
-  this merges (per the breaking-changes guide in `CONTRIBUTING.md`), and the PR
-  labelled accordingly. Flag the breaking change and the missing metal-side plan.
+  breaks tt-metal. tt-llk lives in the tt-metal tree, so the metal side must be
+  adapted and tested in the same PR, and the PR labelled accordingly. Flag the
+  breaking change and any missing metal-side adaptation.
 - **Regression gating** — changes to strides, tile/face dims, or perf-sensitive
   paths need tt-metal op sweeps and/or perf-regression runs. Ask for them.
 
@@ -119,7 +117,7 @@ These are maintainability, not behaviour — use `cleanup` (or `nit:` for the
 smallest preferences). Flag only on lines the PR touches.
 - **Hardcoded tile/face/dim literals** — `16`/`32`/`64`/`256`/`512` used as a
   dimension must be derived from the named HW constants (`FACE_R_DIM`,
-  `TILE_C_DIM`, `TILE_R_DIM`, `NUM_FACES`, …): e.g. `num_rows = num_faces *
+  `TILE_C_DIM`, `TILE_R_DIM`, `TILE_NUM_FACES`, …): e.g. `num_rows = num_faces *
   FACE_R_DIM`, not `32`. This is the single most common maintainer comment.
 - **Unused params / variables / flags** — a template or function param not used
   in the body (e.g. `narrow_tile`, `num_faces`, `tile_size`) should be removed
@@ -135,12 +133,12 @@ smallest preferences). Flag only on lines the PR touches.
 - **Magic numbers / masks** — name them (anonymous-namespace `constexpr`) and add
   a comment for HW magic (bit masks, register values, `0x2`-style constants).
 - **Address math via division** — L1/address math should use named shift
-  constants (`addr >> L1_ADDR_SHIFT_AMT`), not `/16`; prefer shifts/masks over
+  constants, not `/16`; prefer shifts/masks over
   `*`, `/`, `%` in hot loops.
 - **Redundant / duplicate programming** — an `ADDR_MOD`/config write identical to
   one already done earlier in the function; remove it.
 - **No-op / dead branches** — an `else`/branch/function that programs nothing
-  (a `dbg_halt_pack()` that does nothing, an empty config path); remove it or
+  (an empty config path); remove it or
   implement it — leaving it "only confuses people".
 - **Commented-out code & bare TODOs** — per `CLAUDE.md` §Dead Code, any
   commented-out call/instruction (lines like `// TTI_*`, `// llk_*`, `// _llk_*`,
@@ -156,7 +154,7 @@ smallest preferences). Flag only on lines the PR touches.
   Quasar don't reuse legacy names like `is_fp32_dest_acc_en` (check
   `llk_math_common.h` for current naming). Don't name a variable after the
   `#define` it reads.
-- **Reuse over duplication** — call an existing helper/kernel (`_calculate_sqrt_`)
+- **Reuse over duplication** — call an existing helper/kernel (`calculate_sqrt`)
   and include its header rather than copy-pasting the body.
 
 ## PR hygiene

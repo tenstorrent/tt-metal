@@ -31,7 +31,7 @@ Coverage is **TRISC-scoped**, not per-API:
 |-------|----------------|
 | `LLK_VALIDATE_TENSOR_SHAPE_UNPACK(fn_name, ts)` | `tensor_shape_coverage_unpack.h` |
 | `LLK_VALIDATE_TENSOR_SHAPE_MATH(fn_name, ts)` | `tensor_shape_coverage_math.h` |
-| `LLK_VALIDATE_TENSOR_SHAPE_PACK(fn_name, ts)` | `tensor_shape_coverage_pack.h` (stub: always false until pack tables exist) |
+| `LLK_VALIDATE_TENSOR_SHAPE_PACK(fn_name, ts)` | `tensor_shape_coverage_pack.h` |
 
 Shared defs: `common/tensor_shape_coverage.h`.
 
@@ -50,8 +50,7 @@ What *does* need updates when shapes/APIs change:
 | Change | Where |
 |--------|--------|
 | New **observed shape** under asserts | Regenerate TRISC table via parser; add `TENSOR_SHAPE_FR*_NF*` named constant in `tensor_shape_coverage.h` if missing |
-| New DPRINT `fn_name` that should feed harvest→emit unions | Add the string to `MATH_FUNCTIONS` / `UNPACK_FUNCTIONS` in `tests/python_tests/helpers/tensor_shape_coverage_parser.py` |
-| New pack probes | Implement `is_pack_tensor_shape_covered` (today always `false`) |
+| New DPRINT `fn_name` that should feed harvest→emit unions | Add the string to `MATH_FUNCTIONS` / `UNPACK_FUNCTIONS` / `PACK_FUNCTIONS` in `tests/python_tests/helpers/tensor_shape_coverage_parser.py` |
 
 Production builds without `ENABLE_LLK_ASSERT` / `DEBUG_PRINT_ENABLED` compile the macros to `((void)0)`.
 
@@ -63,7 +62,8 @@ From `tests/python_tests`:
 # Optional bootstrap from checked-in headers
 python3 helpers/tensor_shape_coverage_parser.py seed
 
-TT_LLK_DISABLE_ASSERTS=1 pytest --logging-level=DEBUG <tests>
+# Run the tests through the run-test skill with these two variables exported
+export TT_LLK_DISABLE_ASSERTS=1 LOGURU_LEVEL=DEBUG
 
 python3 helpers/tensor_shape_coverage_parser.py harvest <label>
 python3 helpers/tensor_shape_coverage_parser.py emit
@@ -147,5 +147,5 @@ When reviewing or implementing TensorShape work, flag:
 - [ ] Legacy helper not used for narrow 32×16
 - [ ] Metal wrapper uses `get_operand_tensor_shape` where CB metadata exists
 - [ ] WH/BH (and Quasar if in scope) stay in sync
-- [ ] Parser `MATH_FUNCTIONS` / `UNPACK_FUNCTIONS` updated if a new probe name should contribute to emit
+- [ ] Parser `MATH_FUNCTIONS` / `UNPACK_FUNCTIONS` / `PACK_FUNCTIONS` updated if a new probe name should contribute to emit
 - [ ] Doc notes do not claim uninit restores state when it is a no-op

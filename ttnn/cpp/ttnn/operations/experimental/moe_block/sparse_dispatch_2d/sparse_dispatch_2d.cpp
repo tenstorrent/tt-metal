@@ -7,6 +7,8 @@
 
 #include <memory>
 
+#include <tt-metalium/mesh/mesh_device.hpp>
+
 #include "device/sparse_dispatch_2d_device_operation.hpp"
 #include "device/sparse_dispatch_2d_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/common/l1_budget.hpp"
@@ -24,8 +26,11 @@ struct State {
 
 const State& state_of(MoEBlockResources& resources) {
     return resources.plan<State>("sparse_dispatch_2d/ports", [&] {
+        // The union of all chips' port cells runs port kernels on every chip.
+        const auto grid = resources.mesh_device().compute_with_storage_grid_size();
+        const auto allowed = tt::tt_metal::corerange_to_cores(port_candidate_grid(grid));
         auto ports = std::make_shared<const SparseDispatch2dPorts>(
-            SparseDispatch2dPorts{.plan = resources.mesh_plan(), .cores = resources.ports()});
+            SparseDispatch2dPorts{.plan = resources.mesh_plan(), .cores = resources.ports(allowed)});
         // (every chip's port cells: the words sit at one address on all of them, so a port addresses its peer's)
         const Tensor& sems = resources.persistent_words(
             "sparse_dispatch_2d/ports/sems", CoreRangeSet(port_cell_ranges(ports->cores)), SEM_WORDS);

@@ -116,15 +116,12 @@ uint32_t _start() {
 
     EARLY_RETURN_FOR_DEBUG
 
+    disable_trisc_instrn_cache();
 #ifdef ARCH_QUASAR
-    // Raise the Memory Access Hang timeout so that it does not falsely trip a 0x19/0x119 hw trap.
-#ifndef CSR_TIMEOUT_COUNT
-#define CSR_TIMEOUT_COUNT 0xBD0
-#endif
-    asm volatile("csrw %0, %1" : : "i"(CSR_TIMEOUT_COUNT), "r"(0x100000));
+    // A previous kernel may have turned TTSync off: re-enable it before this kernel's first MMIO write.
+    ckernel::set_ttsync_enables<ckernel::TRACK_ALL>(ckernel::TRISC_ID);
 #endif
 
-    disable_trisc_instrn_cache();
     WAYPOINT("K");
     RiscvPmcBegin();
     run_kernel();

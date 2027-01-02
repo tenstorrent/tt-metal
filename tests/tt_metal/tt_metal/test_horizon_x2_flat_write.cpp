@@ -154,6 +154,8 @@ protected:
             mgd_path,
             {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
              {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
+        // With fabric disabled, setting the topology does not rebuild a control plane that already exists.
+        MetalContext::instance().initialize_control_plane();
         QuasarMeshDeviceSingleCardFixture::SetUp();
     }
 
@@ -187,6 +189,8 @@ protected:
             mgd_path,
             {{tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 0), 0},
              {tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, 1), 1}});
+        // With fabric disabled, setting the topology does not rebuild a control plane that already exists.
+        MetalContext::instance().initialize_control_plane();
         QuasarMeshDeviceSingleCardFixture::SetUp();
     }
 

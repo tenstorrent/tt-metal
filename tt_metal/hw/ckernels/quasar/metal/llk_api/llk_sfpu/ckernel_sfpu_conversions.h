@@ -34,7 +34,7 @@ sfpi_inline sfpi::vInt _float_to_int32_positive_(sfpi::vFloat in) {
 
         result = man;
     }
-    v_endif;
+    v_endif
     return result;
 }
 

@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,29 @@ inline double bf16_spacing(double x) {
     const double mantissa = std::frexp(magnitude, &exponent);
     const int binade = mantissa >= 1.0 - std::ldexp(1.0, -(kMantissaBits + 2)) ? exponent : exponent - 1;
     return std::ldexp(1.0, binade - kMantissaBits);
+}
+
+// Whether `got`, read back from a bf16 DEST, is `expected` within `max_ulp`. An infinity is measured as 2^128, one
+// ULP above the largest bf16 value, so a result next to the overflow has the tolerance of any other. A bf16 DEST
+// stores a NaN as +inf, so the two are one class. A result below the smallest normal is flushed, so zero is accepted
+// for it.
+inline bool matches_bf16_dest(float got, double expected, double max_ulp) {
+    constexpr double kOverflow = 0x1p128;
+    constexpr double kLargest = 0x1.fep127;
+    if (std::isnan(expected)) {
+        return std::isnan(got) || got == std::numeric_limits<float>::infinity();
+    }
+    if (got == 0.0F && std::abs(expected) < std::ldexp(1.0, -126)) {
+        return true;
+    }
+    double value = got;
+    double target = expected;
+    if (!std::isfinite(got)) {
+        // Every value from 2^128 up is that infinity.
+        value = std::isinf(got) && got < 0.0F ? -kOverflow : kOverflow;
+        target = std::clamp(expected, -kOverflow, kOverflow);
+    }
+    return std::abs(value - target) / bf16_spacing(std::min(std::abs(expected), kLargest)) <= max_ulp;
 }
 
 // |got - expected| in bf16 ULP, as assert_within_bf16_ulp measures it: the peak error in ULP at

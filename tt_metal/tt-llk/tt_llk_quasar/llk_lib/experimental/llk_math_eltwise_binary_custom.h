@@ -69,8 +69,8 @@ inline void _llk_math_eltwise_binary_init_custom_([[maybe_unused]] const ckernel
  * @param dst_index: First destination tile index.
  * @note Call @ref _llk_math_eltwise_binary_init_custom_ first.
  * @note Programs ADDR_MOD_5/6/7 itself (mirroring Blackhole) so no other init can leave them stale,
- *       and restores ADDR_MOD_7 to all-zeroes on the way out because the SFPU addresses Dest through
- *       that slot; see @ref _sfpu_configure_addrmod_. ADDR_MOD_5/6 are left holding this op's values.
+ *       and on the way out restores ADDR_MOD_6/7 to what @ref _sfpu_configure_addrmod_ programs, because
+ *       the SFPU addresses and steps Dest through those slots. ADDR_MOD_5 is left holding this op's value.
  */
 inline void _llk_math_sub_bcast_cols_reuse_custom_(
     const std::uint32_t ct_dim = 1, const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE, const std::uint32_t dst_index = 0)
@@ -99,13 +99,12 @@ inline void _llk_math_sub_bcast_cols_reuse_custom_(
     addr_mod_t {.srca = {.incr = ELTWISE_MATH_ROWS}, .srcb = {.incr = SRCB_NEXT_FROW}, .dest = {.incr = ELTWISE_MATH_ROWS}}.set(ADDR_MOD_6);
 
     // Dest slots are as tall as the tile, which is how the packer reads them back: @ref _llk_pack_
-    // scales its dest tile index by the face count and its unit is one face (16 dest rows), so a 4-face
-    // tile owns 64 rows and a 2-face tile 32. Deriving the stride from the shape (rather than switching
-    // on a full-tile bool) single-sources that rule with the packer instead of restating it here.
-    // find_max mirrors @ref _llk_math_reduce_init_: dest never packs tighter than one face.
-    // Programmed here rather than in the init for the same reason as the addr-mods above: the GPR is
-    // shared with the datacopy and reduce paths, whose inits may have run in between.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
+    // scales its dest tile index by the face count and the padded face height, so each face takes
+    // at least MAX_FPU_ROWS (8) rows (a 4-face tile owns 64 rows, a 2-face tile 32). padded_tile_rows
+    // is the same rule the packer uses, so the stride is single-sourced instead of restated here.
+    // Programmed here rather than in the init for the same reason as the addr-mods above: the
+    // tile-shape index is shared with the datacopy and reduce paths, whose inits may have run in between.
+    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
 
     for (std::uint32_t i = 0; i < ct_dim; i++)
     {
@@ -142,6 +141,9 @@ inline void _llk_math_sub_bcast_cols_reuse_custom_(
     // through this slot and relies on it being all-zeroes, but @ref _sfpu_configure_addrmod_ only runs
     // from the SFPU init, which may already have happened before this op. Same literal as that function.
     addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(ADDR_MOD_7);
+
+    // ADDR_MOD_6 likewise: the shared SFPU Dest loop steps Dest through it on its store. Same literal as that function.
+    addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = SFP_ROWS}}.set(ADDR_MOD_6);
 
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }

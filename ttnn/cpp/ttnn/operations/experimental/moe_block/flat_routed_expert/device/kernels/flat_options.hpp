@@ -27,15 +27,18 @@ constexpr uint32_t rows_per_sub_block = get_named_compile_time_arg_val("rows_per
 constexpr uint32_t gate_up_ring_regions = get_named_compile_time_arg_val("gate_up_ring_regions");
 // column passes of this many 16-column units in a half-sync DST (gate_up_compute.cpp); 0: one pass
 constexpr uint32_t gate_up_col_pass_units = get_named_compile_time_arg_val("gate_up_col_pass_units");
-// pinning (expert_schedule.hpp, schedule_pin_hot_expert): the hot expert's chunk size in sub-blocks; 0: no pinning
+// Minimum sub-blocks per pinned chunk. Zero disables pinning (expert_schedule.hpp).
 constexpr uint32_t pin_chunk_sub_blocks = get_named_compile_time_arg_val("pin_chunk_sub_blocks");
-// pin only when the hot expert has at least this many times the other experts' mean sub-blocks; 0: always
+// Base ratio of the longest run to the others' mean. Long runs with resident down weights use half this ratio.
 constexpr uint32_t pin_min_ratio = get_named_compile_time_arg_val("pin_min_ratio");
 // with pinning, the down weights are read once per gate/up load into that load's ring region (as the gate/up weights)
 // instead of once per schedule entry
 constexpr bool down_weights_per_load = get_named_compile_time_arg_val("down_weights_per_load") != 0;
 // bytes of CB 7 scratch a RISC reads the schedule's DRAM rows into (each RISC owns two of them)
 constexpr uint32_t schedule_scratch_bytes = get_named_compile_time_arg_val("schedule_scratch_bytes");
+constexpr uint32_t is_schedule_leader = get_named_compile_time_arg_val("is_schedule_leader");
+constexpr uint32_t schedule_leader_xy = get_named_compile_time_arg_val("schedule_leader_xy");
+constexpr uint32_t schedule_ready_sem = get_named_compile_time_arg_val("schedule_ready_sem");
 // bytes of the schedule page a data-movement kernel hands its compute kernel (CB 6, schedule_meta.hpp)
 constexpr uint32_t schedule_page_bytes = get_named_compile_time_arg_val("schedule_page_bytes");
 
@@ -64,14 +67,23 @@ constexpr uint32_t super_blocks_per_sub_block = get_named_compile_time_arg_val("
 constexpr uint32_t x_block_k_tiles = get_named_compile_time_arg_val("x_block_k_tiles");
 // x pieces a gate/up core's x block arrives in (the x arrival semaphore counts pieces)
 constexpr uint32_t x_chain_pieces = get_named_compile_time_arg_val("x_chain_pieces");
-// unicast VC of the x writes (the primaries' into the snake heads, the snake's forwarding): their own
+// unicast VC of the x writes (the feeders' into the snake heads, the snake's forwarding): their own
 constexpr uint32_t x_vc = get_named_compile_time_arg_val("x_vc");
-// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the primary relay, else from the
+// semaphore: the pieces of x that arrived in a gate/up core's x ring (on the head from the feeders, else from the
 // predecessor); and the count of x blocks the core's successor freed (the forwarder's, on the predecessor)
 constexpr uint32_t x_arrived_sem = get_named_compile_time_arg_val("x_arrived_sem");
 constexpr uint32_t x_slot_free_sem = get_named_compile_time_arg_val("x_slot_free_sem");
-// x primary relays: the semaphore on the helpers that this primary returns freed landing slots on
-constexpr uint32_t x_credit_sem = get_named_compile_time_arg_val("x_credit_sem");
+// Direct feeders post arrivals separately. Each head returns credits to all feeders.
+constexpr uint32_t x_feeder0_xy = get_named_compile_time_arg_val("x_feeder0_xy");
+constexpr uint32_t x_feeder1_xy = get_named_compile_time_arg_val("x_feeder1_xy");
+constexpr uint32_t x_feeder2_xy = get_named_compile_time_arg_val("x_feeder2_xy");
+constexpr uint32_t x_feeder3_xy = get_named_compile_time_arg_val("x_feeder3_xy");
+constexpr uint32_t x_feeder0_arr_sem = get_named_compile_time_arg_val("x_feeder0_arr_sem");
+constexpr uint32_t x_feeder1_arr_sem = get_named_compile_time_arg_val("x_feeder1_arr_sem");
+constexpr uint32_t x_feeder2_arr_sem = get_named_compile_time_arg_val("x_feeder2_arr_sem");
+constexpr uint32_t x_feeder3_arr_sem = get_named_compile_time_arg_val("x_feeder3_arr_sem");
+constexpr uint32_t x_head0_freed_sem = get_named_compile_time_arg_val("x_head0_freed_sem");
+constexpr uint32_t x_head1_freed_sem = get_named_compile_time_arg_val("x_head1_freed_sem");
 // gate/up cores: the semaphores the x receiver publishes its consumed-block count and its end count in, for the x
 // forwarder on the other RISC
 constexpr uint32_t x_consumed_sem = get_named_compile_time_arg_val("x_consumed_sem");
@@ -96,15 +108,40 @@ constexpr uint32_t gate_up_data_sem = get_named_compile_time_arg_val("gate_up_da
 constexpr uint32_t gate_up_core_count = get_named_compile_time_arg_val("gate_up_core_count");
 constexpr uint32_t gate_up_tile_pairs = get_named_compile_time_arg_val("gate_up_tile_pairs");
 // the h buffers of a down core (h(v) lives in buffer v % h_buffers) and the semaphores counting the gate/up slices that
-// arrived in buffers 0, 1 and 2 (one shared count could be completed by a fast core's next slice)
+// arrived in each buffer (one shared count could be completed by a fast core's next slice)
 constexpr uint32_t h_buffers = get_named_compile_time_arg_val("h_buffers");
 constexpr uint32_t h_gather_sem_0 = get_named_compile_time_arg_val("h_gather_sem_0");
 constexpr uint32_t h_gather_sem_1 = get_named_compile_time_arg_val("h_gather_sem_1");
 constexpr uint32_t h_gather_sem_2 = get_named_compile_time_arg_val("h_gather_sem_2");
+constexpr uint32_t h_gather_sem_3 = get_named_compile_time_arg_val("h_gather_sem_3");
 // a gate/up core's go semaphore (the down cores' coordinator releases the next h with it)
 constexpr uint32_t go_sem = get_named_compile_time_arg_val("go_sem");
 // gate/up weights interleaved at 16 columns (half tiles) instead of 32: the activation works on faces (glu_faces.hpp)
 constexpr bool half_width_gate_up = get_named_compile_time_arg_val("half_width_gate_up") != 0;
+// The down projection K split (FlatRoutedExpertPlan::down_projection_k_split; 1: none): the team's size and its y
+// writers, whether this core is one, the y columns it writes and those its team multiplies, the gate/up slices of one h
+// buffer (a K slice's), and the reduce's semaphores (partials arrived in / freed from landing buffer 0 and 1, a relayed
+// column arrived)
+constexpr uint32_t down_projection_k_split = get_named_compile_time_arg_val("down_projection_k_split");
+constexpr uint32_t down_writers = get_named_compile_time_arg_val("down_writers");
+constexpr bool down_writes_y = get_named_compile_time_arg_val("down_writes_y") != 0;
+constexpr bool down_relays = down_writers < down_projection_k_split;
+constexpr uint32_t down_out_columns = get_named_compile_time_arg_val("down_out_columns");
+constexpr uint32_t down_team_columns = get_named_compile_time_arg_val("down_team_columns");
+constexpr uint32_t h_gather_slices = get_named_compile_time_arg_val("h_gather_slices");
+constexpr uint32_t reduce_depth = get_named_compile_time_arg_val("reduce_depth");
+constexpr uint32_t reduce_arrived_sem = get_named_compile_time_arg_val("reduce_arrived_sem");
+constexpr uint32_t reduce_arrived_sem1 = get_named_compile_time_arg_val("reduce_arrived_sem1");
+constexpr uint32_t reduce_free_sem = get_named_compile_time_arg_val("reduce_free_sem");
+constexpr uint32_t reduce_free_sem1 = get_named_compile_time_arg_val("reduce_free_sem1");
+constexpr uint32_t reduce_relay_sem = get_named_compile_time_arg_val("reduce_relay_sem");
+constexpr uint32_t team_arg_base = get_named_compile_time_arg_val("team_arg_base");
+// the down BRISC's down weight args (down_weight_blocks.hpp)
+constexpr uint32_t down_weight_arg_base = get_named_compile_time_arg_val("down_weight_arg_base");
+// Columns this core reduces (one with a relay). The partials are packed reducer by reducer, column by column, so what
+// goes to one member is one run: the place of team column c in that order.
+constexpr uint32_t down_reduced_columns = down_relays ? 1 : down_out_columns;
+constexpr uint32_t partial_column_place(uint32_t c) { return down_relays ? c / 2 + (c % 2) * down_writers : c; }
 // 16-column units a gate/up core computes per row (0: whole gate/up tile pairs, 2 x NP tiles a row)
 constexpr uint32_t gate_up_units = get_named_compile_time_arg_val("gate_up_units");
 // h tiles a gate/up core produces per row with 16-column units
@@ -132,9 +169,7 @@ constexpr uint32_t down_done_sem = get_named_compile_time_arg_val("down_done_sem
 constexpr uint32_t down_columns = get_named_compile_time_arg_val("down_columns");
 constexpr uint32_t down_k_block_tiles = get_named_compile_time_arg_val("down_k_block_tiles");
 constexpr uint32_t down_block_tiles = get_named_compile_time_arg_val("down_block_tiles");
-// (the divisor is never a literal 0, even in the branch the 0 skips: GCC's -Wdiv-by-zero sees through the ternary)
-constexpr uint32_t down_blocks_per_expert =
-    down_k_block_tiles ? intermediate_tiles / (down_k_block_tiles ? down_k_block_tiles : 1u) : 0;
+constexpr uint32_t down_blocks_per_expert = get_named_compile_time_arg_val("down_blocks_per_expert");
 // y is written row major (bf16 rows), not as bfp8 tiles: the down compute pack-untilizes, and down_weight_reader
 // (NCRISC, NoC 0) writes the rows (y_row_major.hpp) - not down_core_writer (BRISC), whose NoC 1 carries the h chain
 constexpr bool y_row_major = get_named_compile_time_arg_val("y_row_major") != 0;

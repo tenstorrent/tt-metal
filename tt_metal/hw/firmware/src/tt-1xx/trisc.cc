@@ -23,6 +23,9 @@
 #include "internal/hw_thread.h"
 #endif
 #include "api/circular_buffer_constants.h"
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK)
+#include "llk_unpack_boot.h"
+#endif
 // clang-format on
 
 #if defined(PROFILE_KERNEL)
@@ -125,6 +128,9 @@ int main(int argc, char* argv[]) {
         cfg[PRNG_SEED_Seed_Val_ADDR32] = 0;
         riscv_wait(600);
     }
+#if defined(ARCH_BLACKHOLE) && defined(UCK_CHLKC_UNPACK)
+    _llk_unpack_boot_warm_up_srcb_unpacker_();
+#endif
     my_logical_x_ = mailboxes->core_info.absolute_logical_x;
     my_logical_y_ = mailboxes->core_info.absolute_logical_y;
     *trisc_run = RUN_SYNC_MSG_DONE;

@@ -1633,7 +1633,7 @@
     wh_llmbox_perf:
       timeout: 6
       tier: 1
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: e2e
 
@@ -2118,13 +2118,13 @@
   team: train
   budget_type: e2e
 
-- name: Galaxy Tiny Deepseek v3 DDP=32 train e2e tests
+- name: Galaxy Deepseek MoE 16B TP=8 DP=4 train e2e tests
   cmd: |
-    tt-train/scripts/ci/run_galaxy_e2e.sh tiny_deepseek_v3_ddp32_char_shakespeare
-  model: "[tt-train] tiny_deepseek_v3_ddp32_char"
+    tt-train/scripts/ci/run_galaxy_e2e.sh deepseek_moe_16b_tp8_dp4
+  model: "[tt-train] deepseek_moe_16b_tp8_dp4"
   skus:
     bh_sc1_high_power:
-      timeout: 75
+      timeout: 30
       tier: 3
       release_ready: false
   owner_id: U07K00A281X # Kevin Wu
@@ -2250,8 +2250,8 @@
     # distinct prompts the pin on users 1..7) or its speculative ids leave its own plain ids (GLM53_MK_SPEC_TIE=0). The
     # gate values are checked before the build. The ids and digests are each row's validated greedy output; the floors
     # sit well below the measured decode rates.
-    GLM53_MK_B=16 GLM53_MK_LIVE=8 GLM53_MK_DISTINCT=1 GLM53_MK_ISL=32768 GLM53_MK_SEQ=131072 GLM53_MK_SPEC_AB=1 GLM53_MK_EXPECT_SPEC_STEP=1,8 GLM53_MK_SPEC_TIE=0 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_EXPECT_ALL_IDS=dc25693c5eaaa502 GLM53_MK_MIN_TOKS=25 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
-    GLM53_MK_B=1 GLM53_MK_ISL=1048448 GLM53_MK_SEQ=1048576 GLM53_MK_EXPECT_IDS=785,1196,702,2661,752,264,1467,429 GLM53_MK_MIN_TOKS=40 run python3 -m pytest --timeout 3600 models/demos/glm53_flash/tests/test_mk_e2e.py
+    GLM53_MK_B=16 GLM53_MK_LIVE=8 GLM53_MK_DISTINCT=1 GLM53_MK_ISL=32768 GLM53_MK_SEQ=131072 GLM53_MK_SPEC_AB=1 GLM53_MK_EXPECT_SPEC_STEP=1,8 GLM53_MK_SPEC_TIE=0 GLM53_MK_EXPECT_IDS=785,1196,702,3267,291,264,1602,1293,1467,429 GLM53_MK_EXPECT_ALL_IDS=e9f7629246ea0670 GLM53_MK_MIN_TOKS=25 run python3 -m pytest --timeout 6000 models/demos/glm53_flash/tests/test_mk_e2e.py
+    GLM53_MK_B=1 GLM53_MK_ISL=1048448 GLM53_MK_SEQ=1048576 GLM53_MK_EXPECT_IDS=785,1196,702,2661,752,264,1602,1293 GLM53_MK_MIN_TOKS=40 run python3 -m pytest --timeout 3600 models/demos/glm53_flash/tests/test_mk_e2e.py
   model: glm53-flash
   model_family: GLM
   skus:

@@ -21,6 +21,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include <yaml-cpp/yaml.h>
 
 #include <algorithm>
+#include <cctype>
 #include <stdexcept>
 
 #include "nanobind/nb_export_enum.hpp"
@@ -210,11 +211,29 @@ void py_module(nb::module_& m) {
                         "weight_decay_skip_1d was removed, use a param group with weight_decay: 0.0 instead "
                         "(see tt-train/configs/README.md)");
                 }
-                // They also have no param groups, so reject the key or it silently does nothing.
-                if (config.contains("param_groups")) {
+                // They also have no param groups, so reject non-null values or they silently do nothing.
+                if (config.contains("param_groups") && !config["param_groups"].is_none()) {
                     throw std::runtime_error("param_groups is not supported by optimizer type: " + type);
                 }
                 return py_registry[type.c_str()](config, std::move(params));
+            }
+            if (config.contains("param_groups") && (nb::isinstance<nb::list>(config["param_groups"]) ||
+                                                    nb::isinstance<nb::tuple>(config["param_groups"]))) {
+                for (nb::handle group_handle : config["param_groups"]) {
+                    if (!nb::isinstance<nb::dict>(group_handle)) {
+                        continue;
+                    }
+                    auto group = nb::borrow<nb::dict>(group_handle);
+                    if (!group.contains("modules") ||
+                        (!nb::isinstance<nb::list>(group["modules"]) && !nb::isinstance<nb::tuple>(group["modules"]))) {
+                        continue;
+                    }
+                    for (nb::handle mod_handle : group["modules"]) {
+                        if (!nb::isinstance<nb::str>(mod_handle)) {
+                            throw std::invalid_argument("Every entry in param group 'modules' must be a string");
+                        }
+                    }
+                }
             }
             return nb::cast(create_optimizer(ttml::nanobind::util::obj_to_yaml(config), std::move(params)));
         },
@@ -224,7 +243,26 @@ void py_module(nb::module_& m) {
 
     m.def(
         "register_optimizer",
-        [py_registry](const std::string& type, nb::object creator) { py_registry[type.c_str()] = creator; },
+        [py_registry](const std::string& type, nb::object creator) {
+            const bool non_blank = std::ranges::any_of(type, [](unsigned char ch) { return !std::isspace(ch); });
+            if (!non_blank) {
+                throw std::invalid_argument("an optimizer needs a non-empty name");
+            }
+            if (!PyCallable_Check(creator.ptr())) {
+                throw nb::type_error(("the optimizer '" + type + "' needs a callable creator").c_str());
+            }
+            const auto cpp_types = OptimizerRegistry::instance().types();
+            if (std::ranges::find(cpp_types, type) != cpp_types.end()) {
+                throw std::invalid_argument("an optimizer named '" + type + "' is already registered");
+            }
+            if (py_registry.contains(type.c_str())) {
+                if (py_registry[type.c_str()].is(creator)) {
+                    return;
+                }
+                throw std::invalid_argument("an optimizer named '" + type + "' is already registered");
+            }
+            py_registry[type.c_str()] = creator;
+        },
         nb::arg("type"),
         nb::arg("creator"),
         "Register a custom optimizer creator function");

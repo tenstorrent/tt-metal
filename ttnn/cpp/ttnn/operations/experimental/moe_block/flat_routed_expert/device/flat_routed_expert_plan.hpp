@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -26,9 +27,8 @@ namespace ttnn::operations::experimental::moe_block::flat_routed_expert {
 
 // Layout constants shared by the planner and the program factory.
 inline constexpr uint32_t kKBlk = 8;      // K tiles per gate/up weight / x block
-inline constexpr uint32_t kRmChunks = 4;  // x relay: row-major chunks (32 rows x SBT tiles) buffered
-inline constexpr uint32_t kSbSlots = 3;   // x relay: tilized super-blocks buffered
-inline constexpr uint32_t kRelayLandingSlots = 2;  // slots in each helper's ring on a primary relay
+inline constexpr uint32_t kRmChunks = 4;  // x feeder: row-major chunks (32 rows x SBT tiles) buffered
+inline constexpr uint32_t kSbSlots = 3;   // x feeder: tilized super-blocks buffered
 // the tiles' bytes in the formats the op moves (x / h / weights / y)
 inline constexpr uint32_t kBf16TileBytes = tt::tile_size(tt::DataFormat::Float16_b);
 inline constexpr uint32_t kBfp8TileBytes = tt::tile_size(tt::DataFormat::Bfp8_b);
@@ -50,7 +50,7 @@ inline constexpr uint32_t kDstFp32HalfSyncTiles = 4;
 // The spatial pipeline's layout: role cores, the work split and the per-core L1 arena. A pure function of the
 // device grid and the config (the program factory, the host wrapper's scratch tensors and the weight layout all use
 // the same plan). One subgrid; the gate/up cores read their own weight blocks (each weight slot's cores from the
-// slot's bank); even gate/up and down splits; x read once by the helper relays and fed along unicast snakes.
+// slot's bank); even gate/up and down splits; x read once by the direct feeders and fed along unicast snakes.
 struct FlatRoutedExpertPlan {
     using Core = tt::tt_metal::CoreCoord;
 
@@ -100,7 +100,7 @@ struct FlatRoutedExpertPlan {
     // gate/up core j of weight slot r
     uint32_t gate_up_core_index(uint32_t r, uint32_t j) const { return r * gate_up_cores_per_weight_slot + j; }
 
-    // ---- the x relays
+    // ---- the x feeders
     uint32_t super_block_tiles = 32;    // x tiles (K) a super-block
     uint32_t row_segment_bytes = 2048;  // a row-major row's slice of a super-block (super_block_tiles x 64 B)
     uint32_t super_blocks = 1;          // super-blocks over H
@@ -114,9 +114,8 @@ struct FlatRoutedExpertPlan {
     // the schedule page (CB 6) and the dynamic counts (CB 7): bytes, and 4 x the schedule scratch buffer the program
     // factory sizes (schedule_scratch_bytes)
     uint32_t schedule_page_bytes = 0, dynamic_counts_bytes = 0;
-    // weight reads in flight a gate/up core (pieces), and the pieces a weight block is read as (the most of at least
-    // 6 KB each)
-    static constexpr uint32_t gate_up_reads_in_flight = 2;
+    // Each gate/up worker reads a weight block in equal pieces. The window counts pieces in flight.
+    uint32_t gate_up_reads_in_flight = 2;
     uint32_t gate_up_block_pieces = 1;
 
     // ---- the down projection
@@ -126,10 +125,40 @@ struct FlatRoutedExpertPlan {
     uint32_t down_h_buffers = 3;            // h buffers a down core
     float down_weight_ring_experts = 2.0f;  // the down weight ring: experts it holds (2 pinned, else 1.5)
     std::vector<uint32_t> down_columns_per_core, down_first_columns;  // per down core: its output columns, first one
+    // The down projection K split. A team of down_projection_k_split cores shares its output columns
+    // (down_columns_per_core): member s multiplies the h K tiles from down_k_first and sends each member the partials
+    // of the columns that one reduces. Without a relay the members split the team's columns evenly (the first take the
+    // remainder), reduce and write them. With down_writers < down_projection_k_split each member reduces one column,
+    // and member down_writers + w relays its column to member w, which writes both.
+    uint32_t down_projection_k_split = 1, down_writers = 1;
+    std::string down_projection_k_split_summary;  // the choice and its reason, for the MoE block's log
+    uint32_t down_k_tiles = 0;                    // K tiles a down core multiplies
+    static constexpr uint32_t down_rs_depth = 2;  // sub-blocks of partials in flight
+    std::vector<uint32_t> down_k_first, down_member, down_team;
+    // the y columns a writer writes (a non-writer: its partner's)
+    std::vector<uint32_t> down_out_columns, down_out_first;
+    std::vector<std::vector<uint32_t>> down_teams;  // [team][member]: the down core
+    uint32_t down_weight_blocks(uint32_t columns) const {
+        return down_k_tiles / down_k_block_tiles(columns, down_k_tiles);
+    }
+    bool down_relays() const { return down_writers < down_projection_k_split; }
+    // tiles of one landing buffer: a slot a member, then the relayed column
+    uint32_t down_landing_tiles(uint32_t out_columns) const {
+        return row_tiles_per_sub_block *
+               (down_relays() ? down_projection_k_split + 1 : down_projection_k_split * out_columns);
+    }
+    // Down cores that take the same kernels: the y writers first, in the order the combine counts them.
+    struct DownGroup {
+        bool writes_y;
+        uint32_t columns, out_columns;
+        std::vector<uint32_t> cores;
+    };
+    std::vector<DownGroup> down_groups() const;
+    uint32_t down_partial_offset = 0, down_reduce_offset = 0;
 
     // ---- the arena (per core, offsets aligned to kArenaUnitBytes)
     // the gate/up cores: weight ring at 0, x ring, h_local (CB 3), the pack CB (16); the down cores: weight ring at 0,
-    // h buffers, output; the helper relays: row-major chunks at 0, super-blocks, landing rings; every arena core: the
+    // h buffers, output; the x feeders: row-major chunks at 0, super-blocks; every arena core: the
     // schedule page (CB 6) and the dynamic counts (CB 7) at one offset past every role's own bytes (one address on all
     // of them, as the static CBs had)
     uint32_t x_ring_offset = 0, h_local_offset = 0, pack_cb_offset = 0;
@@ -137,15 +166,15 @@ struct FlatRoutedExpertPlan {
     // Gather 64 tiles per read barrier, with two batches in flight. Each
     // 32-row plane has full 1,024-value row strides even for 512-value segments.
     uint32_t gather_batch() const { return 2 * tt::constants::TILE_WIDTH / super_block_tiles; }
-    uint32_t relay_input_bytes(bool packed) const {
+    uint32_t feeder_input_bytes(bool packed) const {
         return tt::constants::TILE_HEIGHT *
                (packed ? 2 * gather_batch() * kBfp8TileBytes : kRmChunks * row_segment_bytes);
     }
-    uint32_t super_block_offset = 0, relay_landing_offset = 0;
+    uint32_t super_block_offset = 0;
     uint32_t arena_tiles = 0;  // the arena's bytes a core in kArenaUnitBytes units
     uint32_t schedule_page_offset = 0, dynamic_counts_offset = 0;
     // arena bytes each role uses (the arena is max of them: the rest of a role core's arena is free)
-    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, relay_arena_bytes = 0;
+    uint32_t gate_up_arena_bytes = 0, down_arena_bytes = 0, x_feeder_arena_bytes = 0;
     // a weight slot's gate/up region (bytes per core region)
     uint32_t gate_up_weight_region_bytes = 0;
     // The down weights' layout (down_weight_reader.cpp reads by it, flat_weight_regions packs by it):
@@ -165,20 +194,20 @@ struct FlatRoutedExpertPlan {
     // ---- role cores (logical)
     // each DRAM bank's anchor: its optimal worker core (gate/up cores are placed by their NOC0 hops from it)
     std::vector<Core> bank_anchor_cores;
-    std::vector<Core> gate_up_cores, idle_gate_up_cores, relay_cores, down_cores;
-    std::vector<Core> coordinator_cores;  // the core that holds the call's done words (the first down core)
+    std::vector<Core> gate_up_cores, idle_gate_up_cores, x_feeder_cores, down_cores;
+    std::vector<Core> coordinator_cores;  // the core that holds the call's done words (a chain's last down core)
     // the gate/up rectangles: x0, x1, y0, y1
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>> gate_up_rectangles;
     // the down chains: each down core's predecessor / successor, and the chains' first cores
     std::map<uint32_t, uint32_t> down_chain_predecessor, down_chain_successor;
     std::vector<uint32_t> down_chain_heads;
 
-    // gate_up_cores + down_cores + relay_cores + idle_gate_up_cores
+    // gate_up_cores + down_cores + x_feeder_cores + idle_gate_up_cores
     std::vector<Core> arena_cores() const;
     // The arena a call leaves free on the flat expert cores, up to arena_end (the caller's arena bytes a core): cores
     // with the same free spans ([begin, end) offsets, 64 B aligned) - what the combine lands rows in
-    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; primary relays: below their landing
-    // rings (they read / tilize nothing) and past them; helper relays: from the landing rings' offset (they only send);
+    // (CombineLanding::FlatCores). Gate/up: past its own bytes up to CBs 6 / 7; x feeders: after their row-major
+    // and tilized super-block buffers up to CBs 6 / 7;
     // idle / spare cores: all of it (no kernel there, no CB bound); every arena core: past CBs 6 / 7. Down cores: past
     // CBs 6 / 7 (their out CB takes the room up to them).
     struct FreeL1 {
@@ -186,12 +215,14 @@ struct FlatRoutedExpertPlan {
         std::vector<std::pair<uint32_t, uint32_t>> spans;
     };
     std::vector<FreeL1> free_l1(uint32_t arena_end) const;
-    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, relays)
+    // the cores that run kernels / bind CBs 6 / 7 (gate/up, down, feeders)
     std::vector<Core> work_cores() const;
     // the gate/up rectangle a core is in
     uint32_t rectangle_of(const Core& c) const;
     // a down core's K-block (tiles) at its output columns
     static uint32_t down_k_block_tiles(uint32_t columns, uint32_t intermediate_tiles);
+    // Both projection rings can retain the same pinned expert across schedule entries.
+    bool down_weights_per_load() const;
 };
 
 // The expert schedule's sizes, from one place for the plan (CBs 6 / 7 in its arena) and the program factory (the

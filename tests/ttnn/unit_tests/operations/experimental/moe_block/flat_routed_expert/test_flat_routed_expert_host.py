@@ -99,11 +99,38 @@ def test_flat_weight_regions_places_every_tile(units):
     assert sorted(nz.tolist()) == sorted(want.tolist())
 
 
+@pytest.mark.parametrize("units", [False, True], ids=["pairs", "units"])
+def test_flat_weight_regions_moves_whole_faces(units):
+    """tile = 2 (one value a 16 x 16 face, flat_gather's face map) packs as the full tiles do: every packed face is one
+    source face with its values in order, the one the small packing names - no transposed or split face."""
+    E, H, I, banks = 2, 256, 1024 if not units else 1536, 8
+    lay = _layout(E, H, I, banks, nd=4, np_=0 if units else 1, nu=3 if units else 0)
+    faces, base = [], 1  # (0: padding)
+    for r, c in [(H, I), (H, I), (I, H)] * E:
+        n = (r // 16) * (c // 16)
+        faces.append(torch.arange(base, base + n).reshape(r // 16, c // 16))
+        base += n
+    place = torch.arange(256).reshape(16, 16)
+
+    def values(f):  # face id f -> its 16 x 16 values f * 256 + position (padding: zeros)
+        full = f.repeat_interleave(16, -2).repeat_interleave(16, -1)
+        return torch.where(full > 0, full * 256 + place.repeat(*f.shape[-2:]), 0)
+
+    by_expert = lambda l: [tuple(l[3 * e : 3 * e + 3]) for e in range(E)]  # noqa: E731
+    small = weights_py.flat_weight_regions(by_expert(faces), lay, tile=2)
+    full = weights_py.flat_weight_regions(by_expert([values(f) for f in faces]), lay)
+    for s_regions, f_regions in zip(small, full):
+        assert len(s_regions) == len(f_regions)
+        s_host, f_host = (weights_py.bank_host_tensor(r, banks) for r in (s_regions, f_regions))
+        assert torch.equal(values(s_host), f_host)
+
+
 # Synthetic down layouts (8 banks; H 256: 8 tile columns), as (patterns, region bases, regions per bank): rotation over
 # all banks, one-bank cores, cores split over two banks (contiguous or interleaved entries), cores stacked in one bank,
 # and split cores whose region bases leave gaps. Block k of a core reads from the bank in its pattern's entry k % 8.
 DOWN_PATTERNS = {
     "rotate": (4, _rotate(4, 8)),
+    "k-split2": (8, _rotate(8, 8)),
     "one-bank": (8, ([[d] * 8 for d in range(8)], [0] * 8, 8)),
     "two-banks": (4, ([[2 * d] * 4 + [2 * d + 1] * 4 for d in range(4)], [0] * 4, 4)),
     "mixed": (
@@ -135,13 +162,23 @@ def test_down_weight_regions_match_the_reader(name):
     region base there."""
     E, H, I, banks = 3, 256, 1024, 8
     nd, patterns = DOWN_PATTERNS[name]
-    lay = _layout(E, H, I, banks, nd=nd, np_=1, nu=0, patterns=patterns)
+    # (k-split2: teams of two down cores, each member a contiguous half of the K tiles by all of the team's columns)
+    split = 2 if name == "k-split2" else 1
+    kt = I // (32 * split)
+    lay = _layout(E, H, I, banks, nd=nd // split, np_=1, nu=0, patterns=patterns)
+    if split > 1:
+        lay.update(down_core_count=nd, down_k_tiles=kt, down_k_first=[d // (nd // split) * kt for d in range(nd)])
+        lay["down_columns_per_core"] *= split
+        lay["down_first_columns"] *= split
     W = [
         (_tagged(H, I, 1e6 * (3 * e + 1)), _tagged(H, I, 1e6 * (3 * e + 2)), _tagged(I, H, 1e6 * (3 * e + 3)))
         for e in range(E)
     ]
     _, dregs = weights_py.flat_weight_regions(W, lay)
-    sub, it = lay["down_weight_region_tiles"], I // 32
+    if split > 1:
+        for change in ({"down_k_first": [0] * nd}, {"down_k_tiles": 2 * kt}):
+            assert not weights_py.same_packing(lay, {**lay, **change})
+    sub = lay["down_weight_region_tiles"]
     assert len(dregs) == lay["down_weight_regions_per_bank"] * banks and all(r.shape[0] == sub for r in dregs)
     # (the device tensor is sized by flat_weight_shapes: the same packing on shape-only tensors)
     assert weights_py.flat_weight_shapes(H, I, E, lay)["w_d"] == (len(dregs), sub)
@@ -149,8 +186,9 @@ def test_down_weight_regions_match_the_reader(name):
     pats, bases = lay["down_bank_patterns"], lay["down_weight_region_bases"]
     for d in range(nd):
         p, c0 = lay["down_columns_per_core"][d], lay["down_first_columns"][d]
-        kb = weights_py.down_k_block_tiles(p, it)
-        want = [w[2][::32, ::32][c * kb : (c + 1) * kb, c0 : c0 + p].flatten() for w in W for c in range(it // kb)]
+        kb = weights_py.down_k_block_tiles(p, kt)
+        k0 = lay["down_k_first"][d] if split > 1 else 0
+        want = [w[2][::32, ::32][k : k + kb, c0 : c0 + p].flatten() for w in W for k in range(k0, k0 + kt, kb)]
         pat = pats[d]
         for k, block in enumerate(want):
             j = k % banks
@@ -174,8 +212,10 @@ def test_flat_layout_options():
     a = moe_block_utils.FlatLayoutOptions(arena_bytes=40960)
     assert a.arena_bytes == 40960
     assert a == weights_py.flat_layout(dict(arena_bytes=40960))
-    # (arena_bytes, x_bf16, h_bf16)
-    assert list(a.key()) == [40960, 0, 0]
+    # (arena_bytes, x_bf16, h_bf16, down_projection_k_split: 0, from the shape)
+    assert list(a.key()) == [40960, 0, 0, 0]
     b = moe_block_utils.FlatLayoutOptions(arena_bytes=40960, x_bf16=True, h_bf16=True)
-    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1]
+    assert (b.x_bf16, b.h_bf16) == (True, True) and list(b.key()) == [40960, 1, 1, 0]
     assert b != a and b == weights_py.flat_layout(a, x_bf16=True, h_bf16=True)
+    split = weights_py.flat_layout(a, down_projection_k_split=2)
+    assert a.down_projection_k_split == 0 and split != a and tuple(split.key()) != tuple(a.key())
