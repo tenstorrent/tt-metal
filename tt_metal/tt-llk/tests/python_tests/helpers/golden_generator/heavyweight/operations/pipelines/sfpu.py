@@ -11,7 +11,7 @@ the instructions.
 """
 
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple, Union
 
 import torch
 from helpers.format_config import DataFormat
@@ -28,6 +28,7 @@ from ...data_transfer_blocks.units.sfpu import (
     AbsMod1,
     CastMod1,
     ConfigMod1,
+    Dst,
     EnccMod1,
     GtMod1,
     Mod0,
@@ -101,6 +102,33 @@ def harness_boot(vu: VectorUnit) -> None:
     vu.sfpconfig(0, 11, ConfigMod1.IMM16_IS_VALUE)
 
 
+def _start(
+    blocks: "DataTransferBlocks",
+    dest_values: torch.Tensor,
+    dest_format: DataFormat,
+    geometry: Geometry,
+    name: str,
+) -> Tuple[Dst, VectorUnit, torch.Tensor]:
+    """A Dst holding the tile, a booted Vector Unit with one pass per two rows
+    of it, and the Dest address of each pass.
+
+    Face f, pass i is at row f * 16 + 2 * i. A kernel whose loop body reloads
+    its LRegs every pass and leaves the flags as it found them runs all its
+    passes side by side.
+    """
+    if geometry.face_r_dim != MAX_FACE_R_DIM:
+        raise ValueError(
+            f"the SFPU {name} is modelled on {MAX_FACE_R_DIM}-row faces, "
+            f"got face_r_dim={geometry.face_r_dim}"
+        )
+    dst = blocks.sfpu_dst()
+    dst.write_values(dest_values, dest_format)
+    passes = geometry.num_faces * _PASSES_PER_FACE
+    vu = blocks.sfpu_vector_unit(dst, passes)
+    harness_boot(vu)
+    return dst, vu, torch.arange(passes) * _SFP_ROWS
+
+
 @dataclass(frozen=True)
 class Typecast:
     """``calculate_typecast<src_format, dst_format>``, one Dest tile at a time.
@@ -169,21 +197,8 @@ class Typecast:
         dest_format: DataFormat,
         geometry: Geometry,
     ) -> torch.Tensor:
-        if geometry.face_r_dim != MAX_FACE_R_DIM:
-            raise ValueError(
-                f"the SFPU typecast is modelled on {MAX_FACE_R_DIM}-row faces, "
-                f"got face_r_dim={geometry.face_r_dim}"
-            )
-        dst = blocks.sfpu_dst()
-        dst.write_values(dest_values, dest_format)
-        # Every pass of the loop body reloads its LRegs and leaves the flags
-        # all set, so the passes can run side by side.
-        passes = geometry.num_faces * _PASSES_PER_FACE
-        vu = blocks.sfpu_vector_unit(dst, passes)
-        harness_boot(vu)
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, "typecast")
         self._init(vu)
-        # Face f, pass i is at row f * 16 + 2 * i.
-        addr = torch.arange(passes) * _SFP_ROWS
         self._loop_body(vu, dest_format in DEST_32_BIT_FORMATS, addr)
         after = self.dest_format_after(dest_format)
         return dst.read_values(after, dest_values.numel())
@@ -303,6 +318,105 @@ class Typecast:
         return _simplified_store(values, self.dest_format_after(dest_format))
 
 
+_FILL_INT_MODE = {
+    DataFormat.Int32: Mod0.INT32,
+    DataFormat.Int16: Mod0.INT16,
+    DataFormat.Int8: Mod0.INT8,
+    DataFormat.UInt8: Mod0.UINT8,
+}
+
+
+@dataclass(frozen=True)
+class Fill:
+    """``_calculate_fill_`` of a float, or with an `int_format`
+    ``_calculate_fill_int_<int_format>`` of an integer, on one Dest tile.
+
+    The float fill stores in mode SRCB, which takes the format Dest holds, and
+    is modelled into a Float32 or Float16_b Dest. The integer fill stores in the mode of
+    `int_format`, and below Int32 it loads only the low 16 bits of the value
+    into an LReg that starts at 0.
+    """
+
+    value: Union[float, int]
+    int_format: Optional[DataFormat] = None
+
+    def __post_init__(self) -> None:
+        if self.int_format is None:
+            return
+        if self.int_format not in _FILL_INT_MODE:
+            raise ValueError(f"an integer fill of {self.int_format} is not modelled")
+        if not isinstance(self.value, int):
+            raise ValueError(f"an integer fill takes an int, got {self.value!r}")
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always, as a fill has no plain-copy case."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """What Dest holds for the pack, once the fill has run on a Dest
+        holding `dest_format`.
+
+        The float fill keeps the format. The integer fill leaves its own, and
+        Int32 is only modelled into a 32-bit Dest and the rest into a 16-bit one.
+        """
+        if self.int_format is None:
+            return dest_format
+        wide = dest_format in DEST_32_BIT_FORMATS
+        if wide != (self.int_format == DataFormat.Int32):
+            raise ValueError(
+                f"an {self.int_format} fill of a {dest_format} Dest is not modelled"
+            )
+        return self.int_format
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The fill of one Dest tile holding `dest_format`, as the new Dest."""
+        after = self.dest_format_after(dest_format)
+        if self.int_format is None and dest_format not in _FLOAT_FORMATS:
+            raise ValueError(
+                f"a float fill of a {dest_format} Dest stores a float into an "
+                f"integer format, which is not modelled"
+            )
+        if model == SfpuModel.Simplified:
+            return self._simplified(dest_values, after)
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, "fill")
+        if self.int_format is None:
+            value = torch.tensor(float(self.value), dtype=torch.float32).item()
+        elif self.int_format == DataFormat.Int32:
+            value = self.value
+        else:
+            # The kernel loads the low 16 bits alone, into an LReg that starts at 0.
+            value = self.value & 0xFFFF
+        vu.sfploadi(_L1, value)
+        mode = Mod0.SRCB if self.int_format is None else _FILL_INT_MODE[self.int_format]
+        vu.sfpstore(_L1, mode, addr)
+        return dst.read_values(after, dest_values.numel())
+
+    def _simplified(self, dest_values: torch.Tensor, after: DataFormat) -> torch.Tensor:
+        """The value in every datum, as a Dest holding `after` keeps it.
+
+        A negative integer below Int32 is refused, as the kernel loads its low
+        16 bits alone, which no longer read as the value.
+        """
+        if self.int_format is None:
+            values = torch.full(dest_values.shape, float(self.value))
+        else:
+            if self.int_format != DataFormat.Int32 and self.value < 0:
+                raise ValueError(
+                    f"an {self.int_format} fill of {self.value} is not modelled by "
+                    f"SfpuModel.Simplified. Use SfpuModel.Granular."
+                )
+            values = torch.full(dest_values.shape, self.value, dtype=torch.int64)
+        return _simplified_store(values, after)
+
+
 def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Tensor:
     """The values as a Dest holding `dest_format` keeps them.
 
@@ -325,7 +439,7 @@ def _simplified_store(values: torch.Tensor, dest_format: DataFormat) -> torch.Te
 
 
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast]
+SfpuOp = Union[Typecast, Fill]
 
 
 class SfpuGolden(Golden):
@@ -403,4 +517,4 @@ class SfpuGolden(Golden):
         )
 
 
-__all__ = ["SfpuGolden", "SfpuOp", "Typecast", "harness_boot"]
+__all__ = ["Fill", "SfpuGolden", "SfpuOp", "Typecast", "harness_boot"]

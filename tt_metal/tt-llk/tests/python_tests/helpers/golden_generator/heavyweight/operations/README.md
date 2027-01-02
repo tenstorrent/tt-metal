@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today only `Typecast` |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast` and `Fill` |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -748,6 +748,19 @@ own format. Run it with `dest_format` set to the format the SFPU loads.
 Both models match the Quasar simulator bit for bit on all 132 typecast
 variants the simulator runs. The 12 it skips cast to Int8 through a rounding
 mode the simulator lacks, so those are checked on silicon only.
+
+`Fill(value)` runs `_calculate_fill_` on each tile, and `Fill(value, int_format)`
+runs `_calculate_fill_int_<int_format>`:
+
+| Fill | Instructions |
+|---|---|
+| float | SFPLOADI of the value as fp32 into LReg[1], and SFPSTORE in mode SRCB, so in the format Dest holds. A Float16_b Dest keeps the top 16 bits of the value. An integer Dest raises |
+| `Int32` | SFPLOADI of the value, and SFPSTORE in mode INT32 |
+| `Int16`, `Int8`, `UInt8` | SFPLOADI of the low 16 bits of the value alone, into an LReg that starts at 0, and SFPSTORE in that format's mode. A negative value loses its sign, which `Simplified` refuses rather than modelling |
+
+Int32 fills only a 32-bit Dest and the narrower formats only a 16-bit one.
+Run it with `dest_format` set to the input format, which is what an unpack to
+Dest leaves.
 
 ## One factory, three registries
 
