@@ -2,6 +2,8 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
+import functools
+import multiprocessing
 import os
 import pprint
 from loguru import logger
@@ -13,9 +15,20 @@ import tracy.device_post_proc_config as device_post_proc_config
 
 from tracy.common import PROFILER_LOGS_DIR, PROFILER_DEVICE_SIDE_LOG
 
+from models.common.utility_functions import is_single_chip
+
 profiler_log_path = PROFILER_LOGS_DIR / PROFILER_DEVICE_SIDE_LOG
 
 results_per_sender_link = {}
+
+
+@functools.cache
+def is_single_chip_in_subprocess():
+    """is_single_chip() opens the cluster, and the process then holds every chip's lock until it exits. These tests
+    run the benchmark binary as a child process, which would wait on that lock forever (#70601), so ask in a spawned
+    process that releases the chips when it exits."""
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        return pool.apply(is_single_chip)
 
 
 def append_to_csv(file_path, data=[], header=None, write_header=False, add_newline=False):
