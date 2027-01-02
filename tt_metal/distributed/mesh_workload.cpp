@@ -769,12 +769,14 @@ void MeshWorkloadImpl::compile(MeshDevice* mesh_device) {
             this->compile_program(device_range, mesh_device);
         }
     } else {
-        for (auto& [device_range, _] : programs_) {
-            // Multi-Threaded Compile: Useful for heterogeneous MeshWorkloads
-            mesh_device->enqueue_to_thread_pool(
-                [device_range, mesh_device, this]() { this->compile_program(device_range, mesh_device); });
+        // Multi-Threaded Compile: Useful for heterogeneous MeshWorkloads
+        std::vector<const MeshCoordinateRange*> device_ranges;
+        device_ranges.reserve(programs_.size());
+        for (const auto& [device_range, _] : programs_) {
+            device_ranges.push_back(&device_range);
         }
-        mesh_device->wait_for_thread_pool();
+        mesh_device->impl().parallel_for_on_thread_pool(
+            device_ranges.size(), [&](size_t i) { this->compile_program(*device_ranges[i], mesh_device); });
     }
     if (uses_fd_program_configs(mesh_device->impl().metal_env())) {
         finalize_offsets(mesh_device);
@@ -1307,18 +1309,22 @@ void compile(distributed::MeshDevice& mesh_device, distributed::MeshWorkload& wo
     }
     // Slow dispatch launches each program on its own (slow_dispatch::LaunchProgramAsync), compiling and laying it out
     // on the first device it runs on and reusing that on the others. Do the same on the first local device.
+    struct Preparation {
+        tt::tt_metal::Device* device;
+        Program* program;
+    };
+    std::vector<Preparation> preparations;
     for (auto& [device_range, program] : workload.get_programs()) {
         for (const auto& coord : device_range) {
             if (mesh_device.is_local(coord)) {
-                mesh_device.enqueue_to_thread_pool(
-                    [device = mesh_device.impl().get_device(coord), program = &program]() {
-                        slow_dispatch::PrepareProgram(*device, *program);
-                    });
+                preparations.push_back({mesh_device.impl().get_device(coord), &program});
                 break;
             }
         }
     }
-    mesh_device.wait_for_thread_pool();
+    mesh_device.impl().parallel_for_on_thread_pool(preparations.size(), [&preparations](size_t i) {
+        slow_dispatch::PrepareProgram(*preparations[i].device, *preparations[i].program);
+    });
 }
 
 }  // namespace tt::tt_metal::experimental::program_preparation

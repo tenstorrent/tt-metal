@@ -599,6 +599,10 @@ public:
     // Currently expose users to the dispatch thread pool through the MeshDevice
     void enqueue_to_thread_pool(ttsl::move_only_function<void()>&& f);
     void wait_for_thread_pool();
+    // Calls fn(i) for each i in [0, count) on the dispatch thread pool, as ThreadPool::parallel_for. Call i is keyed to
+    // the worker of local device i % get_devices().size(), so with at most one call per local device each call gets
+    // its own worker.
+    void parallel_for_on_thread_pool(size_t count, ttsl::move_only_function<void(size_t)>&& fn);
     static std::shared_ptr<MeshDevice> create(
         const MeshDeviceConfig& config,
         size_t l1_small_size = DEFAULT_L1_SMALL_SIZE,

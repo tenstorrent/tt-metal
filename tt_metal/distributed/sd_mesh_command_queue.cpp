@@ -534,28 +534,28 @@ void SDMeshCommandQueue::enqueue_mesh_workload_impl(
 #endif
 
     if (launch_thread_pool_) {
-        // Dispatch programs in parallel
+        // Dispatch programs in parallel, each on the worker of its first local device
+        struct Launch {
+            const MeshCoordinateRange* coord_range;
+            Program* program;
+            const PerDeviceRuntimeArgs* per_device_runtime_args;
+        };
+        std::vector<Launch> launches;
+        std::vector<uint32_t> device_ids;
         for (auto& [coord_range, program] : range_program_map) {
-            // Find first local device for thread binding
-            IDevice* device = nullptr;
             for (const auto& coord : coord_range) {
                 if (mesh_device_->impl().is_local(coord)) {
-                    device = mesh_device_->impl().get_device(coord);
+                    launches.push_back({&coord_range, &program, per_device_runtime_args_of(coord_range)});
+                    device_ids.push_back(mesh_device_->impl().get_device(coord)->id());
                     break;
                 }
             }
-            if (!device) {
-                continue;  // No local work for this host
-            }
-            auto* program_ptr = &program;
-            const auto* per_device = per_device_runtime_args_of(coord_range);
-            launch_thread_pool_->enqueue(
-                [this, coord_range, program_ptr, blocking, per_device, kernel_config_buffer]() {
-                    dispatch_program(coord_range, *program_ptr, blocking, per_device, kernel_config_buffer);
-                },
-                device->id());
         }
-        launch_thread_pool_->wait();
+        launch_thread_pool_->parallel_for(device_ids, [&](size_t i) {
+            const Launch& launch = launches[i];
+            dispatch_program(
+                *launch.coord_range, *launch.program, blocking, launch.per_device_runtime_args, kernel_config_buffer);
+        });
     } else {
         // Single device: sequential launch
         for (auto& [coord_range, program] : range_program_map) {

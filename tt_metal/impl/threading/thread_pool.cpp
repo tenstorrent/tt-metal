@@ -573,8 +573,8 @@ public:
     ParallelJob& operator=(ParallelJob&&) = delete;
     ~ParallelJob() = default;
 
-    // Caller: takes the job if no caller holds it, starting its next generation in the same step, then waits for
-    // any worker still holding its last use.
+    // Caller: takes the job if no caller holds it and no worker still holds its last use, starting its next
+    // generation in the same step.
     bool try_acquire(const std::vector<std::unique_ptr<NumaAwareExecutor>>& workers) noexcept {
         uint64_t state = state_.load(std::memory_order_relaxed);
         if ((state & LOW_HALF) != 0) {
@@ -590,10 +590,16 @@ public:
             return false;
         }
         for (const auto& worker : workers) {
-            uint64_t held = worker->held_job();
-            while (held != 0 && slot_of(held) == slot_) {
-                ttsl::pause();
-                held = worker->held_job();
+            // A holder clears its hold within a few polls unless it was preempted, maybe by this thread on its CPU,
+            // which would make waiting for it take a whole time slice. Leave the job then: the holder sees that the
+            // new generation is not its own.
+            const bool cleared = spin_until([&] {
+                const uint64_t held = worker->held_job();
+                return held == 0 || slot_of(held) != slot_;
+            });
+            if (!cleared) {
+                release();
+                return false;
             }
         }
         generation_ = generation_of(next);
