@@ -598,16 +598,20 @@ def test_permute_5d_yw_padded(device, shape, perm, dtype, pad_value):
         assert torch.sum(output_padded == pad_value) == num_padded_values
 
 
+def generate_5d_yw_perm_dtype_cases():
+    # The permutation only changes reader/writer index math within a program factory; the dtype
+    # changes element size and data format, the same for every permutation on a factory. So sweep
+    # every permutation in bfloat16, and the other dtypes on one permutation per path: identity
+    # (no device op), tile-invariant, tile-row-invariant and tiled-generic.
+    for perm in generate_fixed_no_dim0_dim1_transpose_permutations(5, 4, 3):
+        yield perm, ttnn.bfloat16
+    for dtype in [ttnn.float32, ttnn.int32]:
+        for perm in [(0, 1, 2, 3, 4), (1, 0, 2, 3, 4), (2, 3, 1, 0, 4), (0, 1, 4, 3, 2)]:
+            yield perm, dtype
+
+
 @pytest.mark.parametrize("shape", [[33, 1, 17, 33, 33]])
-@pytest.mark.parametrize("perm", generate_fixed_no_dim0_dim1_transpose_permutations(5, 4, 3))
-@pytest.mark.parametrize(
-    "dtype",
-    [
-        ttnn.bfloat16,
-        ttnn.float32,
-        ttnn.int32,
-    ],
-)
+@pytest.mark.parametrize("perm, dtype", generate_5d_yw_perm_dtype_cases())
 def test_permute_5d_yw_permutations(device, shape, perm, dtype):
     torch.manual_seed(2005)
     torch_tensor = random_torch_tensor(dtype, shape)
