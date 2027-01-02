@@ -159,46 +159,6 @@ sfpi_inline void _round_even_pair_(sfpi::vFloat& v0, sfpi::vFloat& v1) {
     }
 }
 
-template <bool APPROXIMATE, int ITERATIONS = 8>
-void _calculate_round_(const int decimals) {
-    const auto exp10i = [](int n) {
-        if (n > 38)  // 38 is max decimal places float32 can store for positive values
-        {
-            return 1.0F / 0.0F;
-        }
-
-        if (n < -45)  // 45 is max decimal places float32 can store for negative values
-        {
-            return 0.0F;
-        }
-
-        return PRECOMPUTED_POW10_TABLE[n + 45];
-    };
-
-    const sfpi::vFloat coeff = exp10i(decimals);
-    const sfpi::vFloat inverse = exp10i(-decimals);
-
-    // Two rows per iteration, the steps of the two rows alternating; the stores step Dest through ADDR_MOD_6, so
-    // there is no INCRWC.
-    for (int d = 0; d + 1 < ITERATIONS; d += 2) {
-        sfpi::vFloat v0 = sfpi::dst_reg[0];
-        sfpi::vFloat v1 = sfpi::dst_reg[1];
-        v0 = v0 * coeff;
-        v1 = v1 * coeff;
-        _round_even_pair_(v0, v1);
-        v0 = inverse * v0;
-        v1 = inverse * v1;
-        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v0;
-        // The store above has moved Dest to the second row of the pair.
-        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v1;
-    }
-    if constexpr (ITERATIONS % 2 != 0) {
-        sfpi::vFloat v = sfpi::dst_reg[0];
-        sfpi::vFloat result = inverse * _round_even_(v * coeff);
-        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
-    }
-}
-
 // Performs stochastic rounding of values in DST from fp32 to fp16b format.
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 sfpi_inline void _calculate_stochastic_round_() {
