@@ -501,6 +501,10 @@ void cb_wait_front(int32_t operand, int32_t num_pages) {
  * Initiates an asynchronous read for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_read for more details.
  *
+ * The read request uses read_req_vc on Wormhole and Blackhole in kernels whose DataMovementConfig sets noc_mode to
+ * NOC_MODE::DM_DYNAMIC_NOC, and on Quasar with NoC API v2 (the default) or v3. Otherwise it goes on the VC already
+ * set on the read command buffer: VC 1, unless noc_async_read_one_packet_set_state<true> set another.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                      | required |
@@ -509,6 +513,7 @@ void cb_wait_front(int32_t operand, int32_t num_pages) {
  * | dst_local_l1_addr                 | Address in local L1 memory                         | uint32_t  | 0..L1 size                       | True     |
  * | size                              | Size of data transfer in bytes                     | uint32_t  | 0..NOC_MAX_BURST_SIZE            | True     |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 to NUM_NOCS - 1                | False    |
+ * | read_req_vc                       | Which VC to use for the read request (see the note above) | uint32_t  | 0-3 (Unicast VCs); 0-7 on Quasar | False    |
  * | enable_noc_tracing (template argument) | NOC tracing enable                                 | bool      | true or false                    | False    |
  */
 // clang-format on
