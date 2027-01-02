@@ -612,9 +612,10 @@ inline void record_kernel_runtime(std::uint64_t kernel_runtime)
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // A lane takes its seed only while the Vector Unit clock runs, and lane 31 takes it almost at once.
-    // A RISC store held the SFPNOPs back until it landed, so the top lanes could miss it. WRCFG writes the
-    // seed in order between SFPNOPs, so the clock is already running (tt-metal#71513). Uses MATH's TMP0 GPR.
+    // A lane takes its seed only while the Vector Unit clock runs; on silicon the lanes take it about
+    // 32-96 cycles after the write (lane 31 first). WRCFG puts the write in order with the SFPNOP loop,
+    // so the loop covers that window. Measured, not guaranteed: 2 pre-NOPs or a dense post-write NOP
+    // run lost lanes on WH n300 (tt-metal#71513). Uses MATH's TMP0 GPR.
     constexpr std::uint32_t PRNG_SEED_PRE_SFPNOPS    = 8;
     constexpr std::uint32_t PRNG_SEED_SETTLE_SFPNOPS = 600;
     TT_SETDMAREG(0 /*Payload_SigSelSize*/, seed & 0xFFFF, 0 /*SetSignalsMode*/, 2 * p_gpr_math::TMP0);
