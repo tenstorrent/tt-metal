@@ -348,6 +348,36 @@ TEST_F(MeshBufferViewBoundsTest, RespectsAllocatorRegions) {
         end - alignment);
 }
 
+TEST_F(MeshBufferViewTest, ReadShardedBufferLargerThanCompletionQueue) {
+    // 8192 shards of 4 KiB, read back with one read per core: 32 MiB in total. With DRAM-backed command queues
+    // (TT_METAL_DRAM_BACKED_CQ=1) that overflows the completion queue while the host is still enqueuing, and on grids
+    // with more than 64 cores there are also more reads than fetch queue entries.
+    constexpr uint32_t num_shards = 8192;
+    constexpr uint32_t pages_per_shard = 2;
+    constexpr uint32_t page_size = 2048;
+    const CoreCoord grid = mesh_device_->compute_with_storage_grid_size();
+    const BufferDistributionSpec distribution_spec(
+        Shape{num_shards * pages_per_shard, 1},
+        Shape{pages_per_shard, 1},
+        CoreRangeSet(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+        ShardOrientation::ROW_MAJOR);
+    DeviceLocalBufferConfig per_device_buffer_config{
+        .page_size = page_size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(distribution_spec),
+        .bottom_up = false};
+    constexpr uint32_t buf_size = num_shards * pages_per_shard * page_size;
+    auto buf =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = buf_size}, per_device_buffer_config, mesh_device_.get());
+    std::vector<uint32_t> src(buf_size / sizeof(uint32_t));
+    std::iota(src.begin(), src.end(), 0);
+
+    EnqueueWriteMeshBuffer(mesh_device_->mesh_command_queue(0), buf, src);
+    std::vector<uint32_t> dst;
+    EnqueueReadMeshBuffer(mesh_device_->mesh_command_queue(0), dst, buf);
+    EXPECT_EQ(dst, src);
+}
+
 // Different per-core addresses must survive transfers and view destruction without touching neighbors.
 TEST_F(MeshBufferViewTest, DistinctCoreAddressesPreserveBacking) {
     using namespace tt::tt_metal::experimental::per_core_allocation;

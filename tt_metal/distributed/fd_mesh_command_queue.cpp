@@ -1165,6 +1165,10 @@ void FDMeshCommandQueue::read_shard_from_device(
         auto& read_descriptor_queue = this->get_read_descriptor_queue(device);
         // Pushed one behind, so that the last descriptor of the read can own the mapping.
         std::optional<ReadBufferDescriptor> pending;
+        // The completion reader only sees submitted reads. Submit in batches, or a read from many cores fills the fetch
+        // queue while nothing drains the completion queue (DRAM-backed command queues have only 64 entries).
+        const uint32_t max_unsubmitted_reads =
+            std::max<uint32_t>(1, mesh_device_->impl().metal_context().dispatch_mem_map().prefetch_q_entries() / 4);
         for (uint32_t core_id = 0; core_id < shard_view->num_cores(); ++core_id) {
             for (const auto& core_page_mapping : dispatch_params.buffer_page_mapping->core_page_mappings[core_id]) {
                 buffer_dispatch::copy_sharded_buffer_from_core_to_completion_queue(
@@ -1179,6 +1183,12 @@ void FDMeshCommandQueue::read_shard_from_device(
                     num_txns_per_device[device]++;
                     if (pending) {
                         read_descriptor_queue.push(std::move(*pending));
+                        // The newest transaction is still pending; all the others have their descriptor pushed.
+                        if (num_txns_per_device[device] > max_unsubmitted_reads) {
+                            std::unordered_map<IDevice*, uint32_t> pushed{{device, num_txns_per_device[device] - 1}};
+                            num_txns_per_device[device] = 1;
+                            this->submit_memcpy_request(pushed, /*blocking=*/false);
+                        }
                     }
                     pending =
                         buffer_dispatch::generate_sharded_buffer_read_descriptor(dst, dispatch_params, *shard_view);
