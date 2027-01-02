@@ -325,11 +325,11 @@ void py_graph_module(nb::module_& m) {
         Emit a function_start node into the active graph capture.
 
         This is used by Python-level operation decorators to wrap high-level
-        operations (e.g. ttnn.fold, ttnn.conv2d) so that the graph trace
+        operations (e.g. ttnn.space_to_depth, ttnn.conv2d) so that the graph trace
         correctly nests their internal C++ sub-operations.
 
         Args:
-            function_name: The operation name (e.g. "ttnn.fold")
+            function_name: The operation name (e.g. "ttnn.space_to_depth")
         )doc",
         nb::arg("function_name"));
 

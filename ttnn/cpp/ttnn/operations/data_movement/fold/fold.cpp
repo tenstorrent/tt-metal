@@ -420,7 +420,7 @@ MemoryConfig derive_effective_override_memory_config(
 
 namespace ttnn {
 
-Tensor fold(
+Tensor space_to_depth(
     const ttnn::Tensor& input_tensor_,
     uint32_t stride_h,
     uint32_t stride_w,
@@ -623,6 +623,28 @@ Tensor fold(
     }
 
     return result;
+}
+
+Tensor fold(
+    const ttnn::Tensor& input_tensor_,
+    uint32_t stride_h,
+    uint32_t stride_w,
+    bool use_transpose_as_fold,
+    const std::optional<const ttnn::Shape>& output_shape,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>, std::array<uint32_t, 6>> padding,
+    const std::optional<CoreRangeSet>& core_grid,
+    const std::optional<MemoryConfig>& override_memory_config,
+    bool collapse_output) {
+    return space_to_depth(
+        input_tensor_,
+        stride_h,
+        stride_w,
+        use_transpose_as_fold,
+        output_shape,
+        padding,
+        core_grid,
+        override_memory_config,
+        collapse_output);
 }
 
 }  // namespace ttnn

@@ -134,7 +134,7 @@ def test_fold_with_permute_for_dram_tensor(device, nhw, channels, stride, paddin
     tt_input_tensor = ttnn.from_torch(
         torch_input_tensor_nhwc, input_dtype, layout=input_layout, device=device, memory_config=input_memory_config
     )
-    tt_output_tensor = ttnn.fold(
+    tt_output_tensor = ttnn.space_to_depth(
         tt_input_tensor,
         stride_h=stride_h,
         stride_w=stride_w,
@@ -344,7 +344,7 @@ def test_fold_with_permute_reshape_on_device_sharded(device, n, c, h, w, pad_h, 
         torch_input_tensor, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_sharded_memory_config
     )
     grid_size = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 7))})
-    tt_output_tensor = ttnn.fold(
+    tt_output_tensor = ttnn.space_to_depth(
         tt_input_tensor,
         stride_h,
         stride_w,
@@ -382,7 +382,7 @@ def test_fold_with_permute_reshape_on_device(device, n, c, h, w, pad_h, pad_w, s
     tt_input_tensor = ttnn.from_torch(
         torch_input_tensor_padded, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=ttnn.L1_MEMORY_CONFIG
     )
-    tt_output_tensor = ttnn.fold(
+    tt_output_tensor = ttnn.space_to_depth(
         tt_input_tensor,
         stride_h,
         stride_w,
@@ -421,14 +421,14 @@ def test_fold(act_shape, stride_h, stride_w, device):
         tt_memory_config=ttnn.L1_MEMORY_CONFIG,
     )
 
-    tt_out = ttnn.fold(tt_input, stride_h, stride_w)
+    tt_out = ttnn.space_to_depth(tt_input, stride_h, stride_w)
     actual = tt2torch_tensor(tt_out)
 
     torch.testing.assert_close(actual, expected)
 
 
 def _fold_reference(x, stride_h, stride_w, padding=(0, 0), collapse_output=False):
-    """torch fold of an [N, H, W, C] tensor after the zero padding ttnn.fold takes: [pad_h, pad_w],
+    """torch fold of an [N, H, W, C] tensor after the zero padding ttnn.space_to_depth takes: [pad_h, pad_w],
     [top, bottom, left, right] or [top, bottom, left, right, c_front, c_back]. Computed in float64, which holds every
     value of the dtypes under test exactly."""
     if len(padding) == 2:
@@ -457,10 +457,10 @@ _DOCSTRING_PADDED_CASES = [
 ]
 
 
-@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.fold))
-@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fold))
+@pytest.mark.parametrize("buffer_type", docstring_interleaved_buffer_type_params(ttnn.space_to_depth))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.space_to_depth))
 def test_fold_docstring_supported_inputs(dtype, layout, buffer_type, device):
-    """Runs every dtype, layout and interleaved buffer type the ttnn.fold docstring lists, and a ROW_MAJOR input with
+    """Runs every dtype, layout and interleaved buffer type the ttnn.space_to_depth docstring lists, and a ROW_MAJOR input with
     each padding form. The output takes the input's memory configuration by default, and the other interleaved buffer
     type through override_memory_config together with collapse_output.
 
@@ -481,7 +481,7 @@ def test_fold_docstring_supported_inputs(dtype, layout, buffer_type, device):
             memory_config=memory_config,
         )
         for collapse_output, override in ((False, None), (True, interleaved_memory_config(other_buffer_type))):
-            output = ttnn.fold(
+            output = ttnn.space_to_depth(
                 input_tensor,
                 stride_h,
                 stride_w,
@@ -505,9 +505,9 @@ def _height_sharded_l1(rows, width, num_cores, device):
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
-@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fold))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.space_to_depth))
 def test_fold_docstring_sharded_inputs(dtype, layout, device):
-    """Runs every dtype and layout the ttnn.fold docstring lists on a HEIGHT_SHARDED L1 input with a shard width of C.
+    """Runs every dtype and layout the ttnn.space_to_depth docstring lists on a HEIGHT_SHARDED L1 input with a shard width of C.
     A TILE input has W=32, so its rows hold no tile padding. A ROW_MAJOR input, with C=8 (16 or 32 bytes), also takes
     H and W padding, and C padding to 16. The output stays HEIGHT_SHARDED in L1."""
     check_readable(dtype, layout)
@@ -524,7 +524,7 @@ def test_fold_docstring_sharded_inputs(dtype, layout, device):
         memory_config=_height_sharded_l1(n * h * w, c, num_cores, device),
     )
     for padding in paddings:
-        output = ttnn.fold(input_tensor, 2, 2, padding=padding)
+        output = ttnn.space_to_depth(input_tensor, 2, 2, padding=padding)
 
         assert output.layout == ttnn.ROW_MAJOR_LAYOUT
         assert output.dtype == _fold_output_dtype(dtype)
@@ -535,9 +535,9 @@ def test_fold_docstring_sharded_inputs(dtype, layout, device):
 
 
 def _docstring_override_shard_layouts():
-    """Shard layouts the ttnn.fold docstring lists for override_memory_config."""
+    """Shard layouts the ttnn.space_to_depth docstring lists for override_memory_config."""
     try:
-        line = next(line for line in ttnn.fold.__doc__.splitlines() if "override_memory_config (" in line)
+        line = next(line for line in ttnn.space_to_depth.__doc__.splitlines() if "override_memory_config (" in line)
         names = re.findall(r"\b((?:HEIGHT|WIDTH|BLOCK)_SHARDED)\b", line.split("Defaults to")[0])
         assert names, f"no shard layouts named on: {line.strip()!r}"
         return [pytest.param(getattr(ttnn.TensorMemoryLayout, name), id=name) for name in dict.fromkeys(names)]
@@ -566,7 +566,7 @@ def test_fold_docstring_sharded_override(memory_layout, device):
         memory_layout, ttnn.BufferType.L1, ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
     )
     for override in (with_spec, ttnn.MemoryConfig(memory_layout, ttnn.BufferType.L1)):
-        output = ttnn.fold(input_tensor, 2, 2, override_memory_config=override)
+        output = ttnn.space_to_depth(input_tensor, 2, 2, override_memory_config=override)
 
         assert output.memory_config().memory_layout == memory_layout
         assert output.memory_config().buffer_type == ttnn.BufferType.L1
@@ -575,7 +575,7 @@ def test_fold_docstring_sharded_override(memory_layout, device):
 
 
 def _sharded_input_overrides():
-    """override_memory_config values for a HEIGHT_SHARDED input: interleaved in DRAM and in L1, as the ttnn.fold
+    """override_memory_config values for a HEIGHT_SHARDED input: interleaved in DRAM and in L1, as the ttnn.space_to_depth
     docstring lists, and each shard layout it lists, in L1 without a shard spec."""
     params = [
         pytest.param(ttnn.DRAM_MEMORY_CONFIG, id="interleaved-DRAM"),
@@ -592,10 +592,10 @@ def _sharded_input_overrides():
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
 @pytest.mark.parametrize("override", _sharded_input_overrides())
-@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.fold))
+@pytest.mark.parametrize("dtype, layout", docstring_dtype_layout_params(ttnn.space_to_depth))
 def test_fold_docstring_sharded_input_override(dtype, layout, override, device):
     """Folds the HEIGHT_SHARDED L1 inputs of test_fold_docstring_sharded_inputs with override_memory_config set to
-    each output memory configuration the ttnn.fold docstring lists: interleaved in DRAM or L1, or a shard layout in L1
+    each output memory configuration the ttnn.space_to_depth docstring lists: interleaved in DRAM or L1, or a shard layout in L1
     without a shard spec, for which the operation chooses one."""
     check_readable(dtype, layout, override)
     bfloat16_tile = dtype == ttnn.bfloat16 and layout == ttnn.TILE_LAYOUT
@@ -611,7 +611,7 @@ def test_fold_docstring_sharded_input_override(dtype, layout, override, device):
         memory_config=_height_sharded_l1(n * h * w, c, num_cores, device),
     )
     for padding in paddings:
-        output = ttnn.fold(input_tensor, 2, 2, padding=padding, override_memory_config=override)
+        output = ttnn.space_to_depth(input_tensor, 2, 2, padding=padding, override_memory_config=override)
 
         assert output.layout == ttnn.ROW_MAJOR_LAYOUT
         assert output.dtype == _fold_output_dtype(dtype)
@@ -631,7 +631,7 @@ def test_fold_rejects_unsupported_row_major_dtype(device, dtype, expect_error):
         torch.zeros((1, 16, 16, 32), dtype=torch.int32), dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
     )
     with expect_error(RuntimeError, r"row-major output dtype \(.*\) must match the input dtype"):
-        ttnn.fold(tt_input, 2, 2)
+        ttnn.space_to_depth(tt_input, 2, 2)
 
 
 def run_fold_sharded_test(
@@ -688,7 +688,7 @@ def run_fold_sharded_test(
             tt_memory_config=ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec),
             tt_dtype=dtype,
         )
-        tt_out = ttnn.fold(tt_input, stride_h=stride_h, stride_w=stride_w, padding=list(padding))
+        tt_out = ttnn.space_to_depth(tt_input, stride_h=stride_h, stride_w=stride_w, padding=list(padding))
         actual = tt2torch_tensor(tt_out)
 
         assert torch.equal(expected, actual), f"Expected: {expected}, Actual: {actual}"
@@ -720,7 +720,7 @@ def test_fold_tile_partial_tile_width_rejected(device, expect_error):
     x = torch.rand(shape, dtype=torch.bfloat16)
     ttnn_in = ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16, device=device)
     with expect_error(RuntimeError, "stride_w|logical W"):
-        ttnn.fold(ttnn_in, 32, 32)
+        ttnn.space_to_depth(ttnn_in, 32, 32)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
@@ -739,7 +739,9 @@ def test_fold_transpose_rejects_empty_grid(device, expect_error):
     )
     tt_in = ttnn.from_torch(x, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=in_sharded_memory_config)
     with expect_error(RuntimeError, "core_grid must contain at least one core"):
-        ttnn.fold(tt_in, 2, 2, use_transpose_as_fold=True, padding=[0, 0, 0, 0, 0, 1], grid_size=ttnn.CoreRangeSet([]))
+        ttnn.space_to_depth(
+            tt_in, 2, 2, use_transpose_as_fold=True, padding=[0, 0, 0, 0, 0, 1], grid_size=ttnn.CoreRangeSet([])
+        )
 
 
 def _grid(cores):
@@ -814,7 +816,7 @@ def test_fold_padded_pixels(device, shape, dtype, memory_config):
     )
     assert tt_input.padded_shape[-1] > tt_input.shape[-1], "the case must have padded pixels"
 
-    tt_out = ttnn.fold(tt_input, 2, 2)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2)
 
     expected = fold_torch(ttnn.to_torch(tt_input), 2, 2)
     actual = ttnn.to_torch(tt_out)
@@ -844,7 +846,7 @@ def test_fold_padded_pixels_with_padding(device, shape, buffer_type, padding):
     tt_input = ttnn.from_torch(torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config)
     assert tt_input.padded_shape[-1] > tt_input.shape[-1], "the case must have padded pixels"
 
-    tt_out = ttnn.fold(tt_input, 2, 2, padding=padding)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2, padding=padding)
 
     top, bottom, left, right, c_front, c_back = padding
     padded = torch.nn.functional.pad(ttnn.to_torch(tt_input), (c_front, c_back, left, right, top, bottom))
@@ -867,7 +869,7 @@ def test_fold_tile_height_sharded_narrow_channels(device, padding):
     memory_config = _legacy_config(HEIGHT, L1, ((0, 0), (7, 0)), [128, 32])
     tt_input = ttnn.from_torch(torch_input, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
 
-    tt_out = ttnn.fold(tt_input, 2, 2, padding=padding) if padding else ttnn.fold(tt_input, 2, 2)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2, padding=padding) if padding else ttnn.space_to_depth(tt_input, 2, 2)
 
     top, bottom, left, right, c_front, c_back = padding or [0] * 6
     padded = torch.nn.functional.pad(torch_input, (c_front, c_back, left, right, top, bottom))
@@ -894,7 +896,7 @@ def test_fold_fast_path_unaligned_pixels(device, dtype):
         torch_input, dtype=dtype, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=memory_config
     )
 
-    tt_out = ttnn.fold(tt_input, 2, 2)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2)
 
     expected = fold_torch(torch_input, 2, 2)
     actual = ttnn.to_torch(tt_out)
@@ -919,7 +921,7 @@ def test_fold_nd_sharded_subaligned_output_rows(device):
         torch_input, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=_nd_config(ONE_CORE, list(shape))
     )
 
-    tt_out = ttnn.fold(tt_input, 2, 2)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2)
 
     out_config = tt_out.memory_config()
     shard_width = (
@@ -943,7 +945,7 @@ def test_fold_nd_sharded_subaligned_input_rows(device):
         memory_config=_nd_config(((0, 0), (3, 0)), [1, 4, 12, 4]),
     )
 
-    tt_out = ttnn.fold(tt_input, 2, 2)
+    tt_out = ttnn.space_to_depth(tt_input, 2, 2)
 
     assert tt_out.memory_config().is_sharded(), tt_out.memory_config()
     assert_equal(fold_torch(torch_input, 2, 2), ttnn.to_torch(tt_out))

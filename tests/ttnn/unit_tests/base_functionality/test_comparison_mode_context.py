@@ -31,8 +31,10 @@ def _global_comparison_mode(tmp_path):
     # Global goldens are retained only while a report path is configured.
     existing_tensor_ids = set(ttnn.decorators.TENSOR_ID_TO_GLOBAL_LEVEL_GOLDEN_TENSOR)
     try:
-        with comparison_mode(), ttnn.manage_config("root_report_path", tmp_path), ttnn.manage_config(
-            "report_name", "global_golden_state"
+        with (
+            comparison_mode(),
+            ttnn.manage_config("root_report_path", tmp_path),
+            ttnn.manage_config("report_name", "global_golden_state"),
         ):
             yield
     finally:
@@ -1311,7 +1313,9 @@ def test_fold_legacy_transpose_with_asymmetric_padding_in_comparison_mode(device
     # The legacy transpose path honors only pad_top, pad_left and pad_c_back, and a sharded input pads both sides of
     # H and W by them; the golden used to apply all six pad values on their own sides.
     with comparison_mode():
-        ttnn.fold(input_tensor, 2, 2, use_transpose_as_fold=True, padding=[2, 4, 2, 4, 0, 1], grid_size=grid_size)
+        ttnn.space_to_depth(
+            input_tensor, 2, 2, use_transpose_as_fold=True, padding=[2, 4, 2, 4, 0, 1], grid_size=grid_size
+        )
 
 
 @pytest.mark.requires_fast_runtime_mode_off

@@ -202,7 +202,7 @@ def test_fold(device):
     input_tensor = ttnn.rand((1, 4, 6, 8), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
 
     # Move each 2x3 block of pixels into the channel dimension
-    folded_tensor = ttnn.fold(input_tensor, stride_h=2, stride_w=3)
+    folded_tensor = ttnn.space_to_depth(input_tensor, stride_h=2, stride_w=3)
     logger.debug(f"Folded Tensor Shape: {folded_tensor.shape}")  # Shape([1, 2, 2, 48])
 
 

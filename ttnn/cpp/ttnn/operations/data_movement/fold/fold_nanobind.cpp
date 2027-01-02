@@ -17,9 +17,36 @@
 #include "ttnn/operations/data_movement/fold/fold.hpp"
 #include "ttnn/operations/data_movement/fold/device/fold_device_op.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "ttnn/types.hpp"
 
 namespace ttnn::operations::data_movement {
+
+namespace {
+// `ttnn.fold` is a deprecated alias for `ttnn.space_to_depth`; warn, then run the deprecated C++ op.
+ttnn::Tensor fold_with_warning(
+    const ttnn::Tensor& input,
+    uint32_t stride_h,
+    uint32_t stride_w,
+    bool use_transpose_as_fold,
+    const std::optional<const ttnn::Shape>& output_shape,
+    std::variant<std::array<uint32_t, 2>, std::array<uint32_t, 4>, std::array<uint32_t, 6>> padding,
+    const std::optional<CoreRangeSet>& core_grid,
+    const std::optional<MemoryConfig>& override_memory_config,
+    bool collapse_output) {
+    ttnn::warn_deprecated("ttnn.fold", "ttnn.space_to_depth");
+    return ttnn::fold(
+        input,
+        stride_h,
+        stride_w,
+        use_transpose_as_fold,
+        output_shape,
+        padding,
+        core_grid,
+        override_memory_config,
+        collapse_output);
+}
+}  // namespace
 
 void bind_fold_operation(nb::module_& mod) {
     // The BFLOAT16 NaN rule in this docstring tracks tenstorrent/tt-metal#31406; drop it once that issue is fixed.
@@ -64,10 +91,32 @@ void bind_fold_operation(nb::module_& mod) {
             - Sharded: HEIGHT_SHARDED in L1, with a shard width equal to ``C``. A ROW_MAJOR input needs ``C`` and ``Cp`` times the element size to be multiples of 16 bytes. With ``H`` or ``W`` padding, a device opened with a non-zero ``l1_small_size`` is needed.
     )doc";
 
-    ttnn::bind_function<"fold">(
+    ttnn::bind_function<"space_to_depth">(
         mod,
         doc,
-        &ttnn::fold,
+        &ttnn::space_to_depth,
+        nb::arg("input"),
+        nb::arg("stride_h"),
+        nb::arg("stride_w"),
+        nb::arg("use_transpose_as_fold") = false,
+        nb::arg("output_shape") = nb::none(),
+        nb::arg("padding") = std::array<uint32_t, 2>{0, 0},
+        nb::arg("grid_size") = nb::none(),
+        nb::arg("override_memory_config") = nb::none(),
+        nb::arg("collapse_output") = false);
+
+    // `fold` is the legacy name for this space-to-depth op; it is not torch's col2im `fold`.
+    const auto* fold_alias_doc = R"doc(
+        Deprecated alias for :func:`ttnn.space_to_depth`. This op is channels-last space-to-depth,
+        not torch's ``fold`` (col2im); prefer ``ttnn.space_to_depth``. Same arguments and semantics.
+
+        .. deprecated:: 0.86
+           Use ``ttnn.space_to_depth`` instead.
+    )doc";
+    ttnn::bind_function<"fold">(
+        mod,
+        fold_alias_doc,
+        &fold_with_warning,
         nb::arg("input"),
         nb::arg("stride_h"),
         nb::arg("stride_w"),

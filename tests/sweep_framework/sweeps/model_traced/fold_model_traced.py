@@ -27,7 +27,7 @@ TIMEOUT = 300
 # Load traced configurations from real model tests (V2 format)
 loader = MasterConfigLoader()
 # Default: Run exact traced configs from real models with all parameter values in vectors
-model_traced_params = loader.get_suite_parameters("fold")
+model_traced_params = loader.get_suite_parameters("space_to_depth")
 
 # Parameters provided to the test vector generator are defined here.
 parameters = {
@@ -94,7 +94,7 @@ def run(
         partial(torch_random, low=-100, high=100, dtype=torch.float32), input_a_dtype
     )(shape)
 
-    # ttnn.fold treats the input as NHWC and requires H (dim 1) divisible by
+    # ttnn.space_to_depth treats the input as NHWC and requires H (dim 1) divisible by
     # stride_h and W (dim 2) by stride_w ("Input height must be divisible by
     # stride_h"). A trace can record the shape in NCHW order (N, C, H, W) — e.g.
     # (16, 3, 224, 224) with stride 2 has dim 1 = 3 (indivisible) but is really a
@@ -179,7 +179,7 @@ def run(
 
     start_time = start_measuring_time()
     # fold expects stride_h and stride_w as positional args
-    output_tensor = ttnn.fold(input_tensor_a, stride_h, stride_w, **op_kwargs)
+    output_tensor = ttnn.space_to_depth(input_tensor_a, stride_h, stride_w, **op_kwargs)
     if _permuted and is_mesh_device:
         # Replicated placement — read one device instead of concatenating (which would multiply the batch by the mesh factor).
         output_tensor = mesh_tensor_to_torch(output_tensor, device, force_single_device=True)

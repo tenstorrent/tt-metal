@@ -403,7 +403,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
         patch_embed_weight = state_dict["embeddings.patch_embedding.weight"]
         patch_embed_bias = state_dict["embeddings.patch_embedding.bias"]  # [1152]
 
-        # Step 1: Pad channels from 3 to 4 (required by ttnn.fold for tile alignment)
+        # Step 1: Pad channels from 3 to 4 (required by ttnn.space_to_depth for tile alignment)
         preprocessed_weight = torch.nn.functional.pad(patch_embed_weight, (0, 0, 0, 0, 0, 1))
 
         # Step 2: Permute to HWIO (height, width, in_channels, out_channels)
@@ -451,7 +451,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
 
     def patchify(self, images):
         """
-        Convert images to patch embeddings using ttnn.fold + ttnn.linear
+        Convert images to patch embeddings using ttnn.space_to_depth + ttnn.linear
 
         Args:
             images: torch.Tensor [B, 3, 384, 384]
@@ -461,7 +461,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
         """
         batch_size = images.shape[0]
 
-        # Step 1: Permute to NHWC (required by ttnn.fold)
+        # Step 1: Permute to NHWC (required by ttnn.space_to_depth)
         # [B, 3, 384, 384] -> [B, 384, 384, 3]
         images = torch.permute(images, (0, 2, 3, 1))
 
@@ -477,7 +477,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
         cropped = grid_per_side * self._patch_size  # 378
         images = images[:, :cropped, :cropped, :]  # [B, 378, 378, 3]
 
-        # Step 2: Pad channels from 3 to 4 (required by ttnn.fold for tile alignment)
+        # Step 2: Pad channels from 3 to 4 (required by ttnn.space_to_depth for tile alignment)
         # [B, 378, 378, 3] -> [B, 378, 378, 4]
         images = torch.nn.functional.pad(images, (0, 1, 0, 0, 0, 0, 0, 0))
 
@@ -486,7 +486,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
         img_h, img_w = cropped, cropped
         images = images.reshape(batch_size, img_h, img_w // self._patch_size, 4 * self._patch_size)
 
-        # Step 4: Convert to ttnn tensor (ROW_MAJOR for ttnn.fold)
+        # Step 4: Convert to ttnn tensor (ROW_MAJOR for ttnn.space_to_depth)
         images_ttnn = ttnn.from_torch(
             images,
             dtype=ttnn.bfloat16,
@@ -497,7 +497,7 @@ class SigLIPVisionEncoder(BaseVisionEncoder):
         )
 
         # Step 5: Fold patches
-        folded = ttnn.fold(images_ttnn, stride_h=self._patch_size, stride_w=1)
+        folded = ttnn.space_to_depth(images_ttnn, stride_h=self._patch_size, stride_w=1)
         ttnn.deallocate(images_ttnn)
 
         # Step 6: Convert to TILE layout for linear projection

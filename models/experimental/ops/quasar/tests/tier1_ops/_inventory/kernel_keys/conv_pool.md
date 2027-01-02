@@ -12,7 +12,7 @@ Ops covered:
 - `ttnn.conv2d` / `ttnn.experimental.quasar.conv2d`
 - `ttnn.conv1d` / `quasar.conv1d`
 - `ttnn.max_pool2d` / `ttnn.avg_pool2d` / `quasar.max_pool2d` / `quasar.avg_pool2d`
-- `ttnn.fold`
+- `ttnn.space_to_depth`
 - `ttnn.experimental.conv3d` / `quasar.conv3d`
 - `ttnn.experimental.prepare_conv3d_weights`
 - `ttnn.prepare_conv_weights` / `ttnn.prepare_conv_bias`
@@ -134,7 +134,7 @@ Auto shard picks the smallest of HS/WS/BS by `calculate_L1_usage` (`pool_utils.c
 an unsharded input is assumed HS unless `applied_shard_scheme` is given. No tier-1 record hits it, since all pool
 inputs are sharded.
 
-## fold (ttnn.fold → QX/fold/fold.cpp)
+## fold (ttnn.space_to_depth → QX/fold/fold.cpp)
 
 | input | chain | cite |
 |---|---|---|
