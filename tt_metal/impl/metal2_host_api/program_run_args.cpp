@@ -2000,6 +2000,7 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
         // ---- Per-node RTA buffer: patch supplied named RTAs at their declaration-order slot ----
         if (!kernel_params.runtime_arg_values.empty()) {
             const auto& rta_index = schema->runtime_arg_name_to_slot;
+            auto& args_by_core = kernel->runtime_args_data();
             for (const auto& [name, per_node] : kernel_params.runtime_arg_values) {
                 const auto it = rta_index.find(name);
                 TT_FATAL(
@@ -2008,6 +2009,16 @@ void Program::update_program_run_args(const ProgramRunArgs& params, ValidationMo
                     name,
                     kernel_name);
                 for (const auto& [node, value] : per_node) {
+                    // An in-range word already demonstrates that this core has a runtime-arg
+                    // buffer. Reuse the dense storage instead of searching the core set for
+                    // every argument on the same core.
+                    if (node.x < args_by_core.size() && node.y < args_by_core[node.x].size()) {
+                        auto& args = args_by_core[node.x][node.y];
+                        if (it->second < args.size()) {
+                            args.data()[it->second] = value.to_uint32();
+                            continue;
+                        }
+                    }
                     TT_FATAL(
                         kernel->cores_with_runtime_args().contains(node),
                         "Program::update_program_run_args: kernel '{}' has no runtime-arg buffer for node {}. Call "
