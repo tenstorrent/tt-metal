@@ -40,3 +40,12 @@ def test_reshape_fallback(input_shape, output_shape, on_device, device):
     _, comp_out = comp_allclose_and_pcc(pt_out, output)
     logger.debug(comp_out)
     assert comp_pass
+
+
+def test_reshape_fallback_uint16_keeps_values_above_int16_max():
+    values = torch.tensor([0, 1, 32767, 40000, 65535], dtype=torch.uint16)
+    tensor = ttnn.from_torch(values, dtype=ttnn.uint16)
+    result = fallback_ops.reshape(tensor, 1, 1, 1, 5, output_on_device=False, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    assert result.dtype == ttnn.uint16
+    torch.testing.assert_close(ttnn.to_torch(result).reshape(-1), values, rtol=0, atol=0)
