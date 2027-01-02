@@ -434,12 +434,12 @@ HostBuffer convert_py_tensor_to_host_buffer(const nb::ndarray<nb::array_api>& py
 }
 
 std::optional<HostBuffer> try_copy_transposed_bfp_input(
-    const nb::ndarray<nb::array_api>& tensor, DataType host_dtype, DataType destination) {
+    const nb::ndarray<nb::array_api>& tensor, PyDType source, DataType host_dtype, DataType destination) {
     constexpr size_t min_elements = 8 * 1024 * 1024;
     if (host_dtype != DataType::BFLOAT16 ||
         (destination != DataType::BFLOAT8_B && destination != DataType::BFLOAT4_B) ||
         tensor.device_type() != nb::device::cpu::value || tensor.ndim() < 2 || tensor.size() < min_elements ||
-        get_PyDType_from_dtype(tensor.dtype()) != PyDType::BFLOAT16) {
+        source != PyDType::BFLOAT16) {
         return std::nullopt;
     }
     const size_t row_dim = tensor.ndim() - 2;
@@ -802,7 +802,7 @@ void pytensor_module(nb::module_& mod) {
                     src_dtype,
                     [&](DataType dtype) -> HostBuffer {
                         if (auto transposed = CMAKE_UNIQUE_NAMESPACE::try_copy_transposed_bfp_input(
-                                dlpack_tensor, dtype, dst_dtype)) {
+                                dlpack_tensor, src_dtype, dtype, dst_dtype)) {
                             return std::move(*transposed);
                         }
                         nb::gil_scoped_acquire gil;
