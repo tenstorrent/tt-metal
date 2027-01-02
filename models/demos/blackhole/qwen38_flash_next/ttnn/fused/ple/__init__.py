@@ -25,7 +25,10 @@ LOCAL_TILES = LOCAL_HIDDEN // fp.TILE  # 20
 GATE_SCALE = HIDDEN**-0.5
 BF16, FP32 = ttnn.bfloat16, ttnn.float32
 TILE_BF16, TILE_FP32 = fp.TILE_BYTES[BF16], fp.TILE_BYTES[FP32]
-NORM_COMPUTE = fp.kernel_source(NAME, "norm_gamma_rows_compute.cpp")
+# The group norm's unit and per-branch weight: gr_read's norm stage (unit RMS norm packed bf16, then the SFPU product
+# with the fp32 weight), i.e. the chain's rms_norm_post_all_gather without gamma + ttnn.multiply. Every branch row has
+# its own weight, so the post op's FUSE_GAMMA (gamma row 0 broadcast over the rows) cannot apply it.
+NORM_COMPUTE = fp.kernel_source("gr_read", "norm_compute.cpp")
 STATS_TILES = TP_SIZE  # gathered stats tiles per row-block
 EPS = 1e-6
 CONV_COMPUTE = fp.kernel_source(NAME, "conv_compute.cpp")
@@ -95,9 +98,9 @@ def stats(x):
 
 
 def normalize(x, gathered_stats, weight):
-    """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of one row-block, then the chain's FUSE_GAMMA multiply.
+    """``rms_norm_post_all_gather(x, gathered, eps)`` of one row-block, then the chain's elementwise weight multiply.
 
-    ``weight`` fp32 TILE ``[1,1,4,640]``; its row 0 scales every row."""
+    ``weight`` fp32 TILE ``[1,1,4,640]``; its row r scales row r (branch r)."""
 
     from .. import gr_read as gr
 
@@ -115,7 +118,7 @@ def normalize(x, gathered_stats, weight):
         fp.cb_descriptor(4, FP32, TILE_FP32, LOCAL_TILES, one),
         fp.cb_descriptor(5, FP32, TILE_FP32, 1, one),
         fp.cb_descriptor(6, FP32, TILE_FP32, 1, one),
-        fp.cb_descriptor(7, FP32, TILE_FP32, LOCAL_TILES, one),  # x_normed: fp32 under the op's fp32 dest (FUSE_GAMMA)
+        fp.cb_descriptor(7, BF16, TILE_BF16, LOCAL_TILES, one),  # the unit, packed bf16 as the chain's post op does
         fp.cb_descriptor(16, BF16, TILE_BF16, LOCAL_TILES, one),
     ]
     reader = gr._reader(
@@ -136,7 +139,9 @@ def normalize(x, gathered_stats, weight):
             )
         ],
     )
-    compute = fp.compute_kernel(NORM_COMPUTE, one, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True)
+    compute = fp.compute_kernel(
+        NORM_COMPUTE, one, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7)
+    )
     writer = gr._writer(one, [(out, 16)], [(core, [(LOCAL_TILES, 0, 1, 4)])])
     return fp.run_program([x, gathered_stats, weight, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
 
@@ -510,8 +515,9 @@ def stats_lanes(x, lanes: int):
 
 
 def normalize_lanes(x, gathered_stats, weight, lanes: int):
-    """``rms_norm_post_all_gather(x, gathered, eps, weight=)`` of the B row-blocks: ``gathered_stats`` ``[1,B,4,128]``
-    (lane u's four devices' stats tiles), ``weight`` fp32 TILE ``[1,1,4,640]`` (every lane); one core per lane."""
+    """``rms_norm_post_all_gather(x, gathered, eps)`` x ``weight`` (elementwise) of the B row-blocks: ``gathered_stats``
+    ``[1,B,4,128]`` (lane u's four devices' stats tiles), ``weight`` fp32 TILE ``[1,1,4,640]`` (every lane); one core
+    per lane."""
 
     from .. import gr_read as gr
 
@@ -529,7 +535,7 @@ def normalize_lanes(x, gathered_stats, weight, lanes: int):
         fp.cb_descriptor(4, FP32, TILE_FP32, LOCAL_TILES, core_set),
         fp.cb_descriptor(5, FP32, TILE_FP32, 1, core_set),
         fp.cb_descriptor(6, FP32, TILE_FP32, 1, core_set),
-        fp.cb_descriptor(7, FP32, TILE_FP32, LOCAL_TILES, core_set),
+        fp.cb_descriptor(7, BF16, TILE_BF16, LOCAL_TILES, core_set),
         fp.cb_descriptor(16, BF16, TILE_BF16, LOCAL_TILES, core_set),
     ]
     reader = gr._reader(
@@ -551,7 +557,9 @@ def normalize_lanes(x, gathered_stats, weight, lanes: int):
             for u, c in enumerate(cores)
         ],
     )
-    compute = fp.compute_kernel(NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True)
+    compute = fp.compute_kernel(
+        NORM_COMPUTE, core_set, [LOCAL_TILES, STATS_TILES, 4, 16], fp32_dest=True, unpack_to_dest_fp32=(4, 7)
+    )
     writer = gr._writer(
         core_set, [(out, 16)], [(c, [(LOCAL_TILES, u * LOCAL_TILES, 1, 4)]) for u, c in enumerate(cores)]
     )
