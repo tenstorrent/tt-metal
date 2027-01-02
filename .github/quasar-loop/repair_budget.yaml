@@ -1,0 +1,475 @@
+# Quasar loop configuration (see README.md). Each run reads it fresh, so edits take effect the next night. Times are
+# minutes unless a key says seconds.
+target:
+  base: main
+  # Branches with fixes that are not on main yet, applied on top of main before testing.
+  carry: []
+build:
+  dir: build_Release
+  # The build makes the CMake target of each test program in suite.programs, plus its extra_targets.
+  timeout_minutes: 120
+  configure:
+  - cmake
+  - -S
+  - .
+  - -B
+  - build_Release
+  - -G
+  - Ninja
+  - -DCMAKE_BUILD_TYPE=Release
+  - -DCMAKE_TOOLCHAIN_FILE={checkout}/cmake/x86_64-linux-clang-20-libstdcpp-toolchain.cmake
+  - -DTT_METAL_BUILD_TESTS=ON
+  - -DTTNN_BUILD_TESTS=OFF
+  - -DWITH_PYTHON_BINDINGS=OFF
+  - -DENABLE_TRACY=OFF
+  - -DTT_UMD_BUILD_SIMULATION=ON
+  - -DENABLE_CCACHE=TRUE
+  - -DTT_UNITY_BUILDS=ON
+  - -DBUILD_PROGRAMMING_EXAMPLES=OFF
+  - -DBUILD_TT_TRAIN=OFF
+  ccache_dir: ccache
+  ccache_maxsize: 20G
+  keep_ignored:
+  - build_Release
+  - build
+  - .cpmcache
+  - runtime
+  - tt_metal/llrt/hal/generated
+  generated_paths:
+  - runtime/hw
+  - tt_metal/llrt/hal/generated
+  watched_ignored:
+  - runtime/sfpi
+  - .cpmcache
+  - build_Release/_deps
+sim:
+  version_file: tt_metal/ttsim-version
+  min_version: v1.19.0  # with --sim-dir (CI), the oldest ttsim the loop runs on when the tested tree pins another one
+  lib: libttsim_qsr.so
+  url: https://github.com/tenstorrent/ttsim/releases/download/{version}/{lib}
+  soc_descriptor: tt_metal/soc_descriptors/quasar_32_arch.yaml
+  env:
+    TT_METAL_SLOW_DISPATCH_MODE: '1'
+    TT_METAL_DISABLE_SFPLOADMACRO: '1'
+    TT_METAL_INSPECTOR_RPC: '0'
+    TT_METAL_SHM_TRACKING_DISABLED: '1'  # no tt-smi memory-stats file in /dev/shm, which a test that dies leaves behind
+suite:
+  # The test programs: paths under <build>/test/tt_metal, with target: their CMake target when it is not the file name.
+  # A program's tests are those matching name_regex or listed under tests, minus the exclude patterns. Each test runs in
+  # its own process; host-only CPU_ tests run together, one process per program (host_tests: false leaves them out).
+  programs:
+  - program: unit_tests_api
+    name_regex: (DFB|Dataflow|dfb|PrefetcherPipe|[Pp]refetcher|A1Blocked|A1Fanout|A1_2_0|ImplicitSync)
+    tests:
+    - UnitMeshFixture.BorrowedMemoryDMDM1Sx1S
+    - UnitMeshAnyDispatchFixture.BorrowedMemoryDMDM1Sx1S_UpdateAddress
+    - UnitMeshAnyDispatchFixture.BorrowedMemoryDMDM1Sx1S_UpdateAddressAndSize
+    - UnitMeshFixture.BorrowedMemoryDMDM1Sx1S_NumEntriesOverride
+    - UnitMeshFixture.BorrowedMemoryDMDM1Sx1S_SizeOverrideExceedsBackingFails
+    - UnitMeshFixture.BorrowedMemoryDMDM2Sx4S
+    - UnitMeshFixture.BorrowedMemoryDMDM4Sx2S
+    - UnitMeshFixture.BorrowedMemoryDMTensix2Sx4B
+    - UnitMeshFixture.DfbSerializeGlobalHeader1Sx1S
+    - UnitMeshFixture.DfbSerializeBlockedInitEntries
+    - UnitMeshFixture.B2_TxnIdAllocator_Boundaries_Config_2_0
+    - UnitMeshFixture.B4_CachedThreshold_Config_2_0
+    - UnitMeshFixture.B10_NumEntriesDivisibility_2_0
+    - UnitMeshFixture.B6_AllProducer_Rejected_2_0
+    - UnitMeshFixture.B8_FiveAllConsumers_Rejected_2_0
+    - UnitMeshFixture.B9_InterTensixScope_Rejected_2_0
+    - UnitMeshFixture.IntraPackerRemapperPairsTopDownConfig
+    - UnitMeshFixture.MaxEightIntraPerNeoConfig
+    - UnitMeshFixture.DfbSerializeGlobalHeaderGappedDeviceSlots
+    - UnitMeshFixture.DirectApi_BlockedAll_ImplicitBroadcastProducer_rejected
+    - UnitMeshFixture.B10_Blocked_Rejected_2_0
+    - UnitMeshAnyDispatchFixture.CoordinatorWorkerSlotReuseOnDevice
+    - UnitMeshAnyDispatchFixture.CoordinatorWorkerGappedSlotsOnDevice
+    - UnitMeshFixture.ImplicitReadPendingPostReservesFreeSlot
+    - UnitMeshFixture.ImplicitReadAvailability_1Producer2Consumer_2TC
+    - UnitMeshFixture.ImplicitWritePendingAckIsNotNewData
+    - UnitMeshFixture.ImplicitWriteAvailability_2Producer1Consumer_2TC
+    - UnitMeshFixture.D2_2_0_AllDMsConcurrent_6Sx2S_ImplicitOff
+    - UnitMeshFixture.D2_2_0_AllDMsConcurrent_6Sx2S_ImplicitOn
+    - UnitMeshFixture.TensixBlockedOut_DMTensixDM_1Bx2A_blk4
+    - UnitMeshFixture.TensixBlockedOut_DMTensixDM_1Bx4A_blk4
+    - UnitMeshFixture.TensixBlockedOut_DMTensixDM_2Bx2A_blk4
+    - UnitMeshFixture.TensixBlockedOut_DMTensixDM_2Bx1A_blk4
+    - UnitMeshFixture.C2_2_0_DMTriscSelfLoopDM_DoubleRelu
+    - UnitMeshFixture.TensixIntraAndRemapperTest_4Neo_DM1Sx4B_2_0
+    - UnitMeshFixture.TensixIntraIsolatesOverlayTCs
+    - UnitMeshFixture.TensixIntraRemapperTeardownDoesNotAliasOverlay
+    - UnitMeshAnyDispatchFixture.IdleCoreStaleLaunchSlot_DMDM
+    - ProgramSpecHWTest.TensorAccessorBindingLoopback
+    - ProgramSpecHWTest.NamedArgsLoopback
+    - ProgramSpecHWTest.TtKernelNamedArgsLoopback
+    - ProgramSpecHWTest.CrtaAllFourSectionsSetAndPartialUpdate
+    - ProgramSpecHWTest.LLKOperandDfbMul
+    - ProgramSpecHWTest.LLKOperandScratchpadMul
+    - MeshWorkloadFactoryHWTest.MakeMeshWorkloadFromSpecSupportsDfbResizeBetweenEnqueues
+    - ProgramSpecHWTest.ScratchpadBaseReDeliveredAfterDfbResize
+    - LLKOperandInterop.TileGettersWithoutMetadataUseDefaults
+    - LLKOperandInterop.MetadataGettersDistinguishBindings
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheFlushProducerStrided1Sx1S
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheFlushProducerStrided1Sx1S_LockOne
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheFlushProducerStrided2Sx1S
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheFlushProducerAll
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheFlushProducerWrap
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheInvalidateProducerStrided1Sx1S
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheInvalidateProducerStrided2Sx1S
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheInvalidateConsumer
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheInvalidateMultiConsumerAll
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheHandshakeDmToDmWrap
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheHandshakeNonSnoopingProducerWrap
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApi
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiBatchedL1
+    # ATT: L1 bank order with the NoC address translation tables
+    - QuasarMeshDeviceSingleCardFixture.L1BanksAreInRowMajorOrderWithAtt
+    # DFB tests the name pattern misses
+    - ProgramSpecTestQuasar.CPU_DataFormatNotSupportedOnTargetArchitectureFails
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.DfbWriteBarrierBenchCoupledIdle
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.DfbWriteBarrierBenchCrossHartTrid
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.DfbWriteBarrierBenchExplicitWrites
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.DfbWriteBarrierBenchIdle
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.DfbWriteBarrierBenchTridWrites
+    - TxnIdAllocatorTest.CPU_AllocatesTopDownFromDfbPool
+    - UnitMeshFixture.B4_CachedThreshold_BlockedCountsPacketsPerBlock_Config_2_0
+    - UnitMeshFixture.B4_CachedThreshold_CountsNocPackets_Config_2_0
+    - UnitMeshFixture.BootClearDisarmsStaleClient0ProducerPairs
+    - UnitMeshFixture.C3_2_0_DMTriscTrisc3TriscDM_DoubleRelu
+    - UnitMeshFixture.C4_2_0_DestAndTrisc3SelfLoop
+    - UnitMeshFixture.DfbTrisc3RoleMask
+    - UnitMeshFixture.SfpuOpDestAdd
+    - UnitMeshFixture.SfpuOpDestAddInt32
+    - UnitMeshFixture.SfpuOpDestExp
+    - UnitMeshFixture.SfpuOpDestExpAfterFpuAdd
+    - UnitMeshFixture.SfpuOpSrcsAdd
+    - UnitMeshFixture.SfpuOpSrcsAddDestAndL1Inputs
+    - UnitMeshFixture.SfpuOpSrcsExp
+    - UnitMeshFixture.SfpuOpSrcsExpRingPressure
+    - UnitMeshFixture.TensixIntraIsolatesOverlayTCs_BothOnTrisc3
+    - UnitMeshFixture.TensixIntraIsolatesOverlayTCs_PackOnTrisc3
+    - UnitMeshFixture.TensixIntraIsolatesOverlayTCs_UnpackOnTrisc3
+    - UnitMeshFixture.TileCountersAndRemapperIdleAfterFirmwareReboot
+    # caches
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheCLMFlushOnRelease
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheCLMInvalidateOnAcquire
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheCLMLockedRangeOnly
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheLTAFlushOnRelease
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheLTAInvalidateOnAcquire
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheLTALockedRangeOnly
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheScratchpadFlushOnRelease
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheScratchpadInvalidateOnAcquire
+    - QuasarAnyDispatchMeshDeviceSingleCardFixture.ScopedLockCacheScratchpadLockedRangeOnly
+    - QuasarMeshDeviceSingleCardFixture.TriscL1CacheRuntimeArgNotStale
+    # semaphores and thread sync
+    - KernelThreadSyncTest.BarrierSynchronizesThreads
+    - KernelThreadSyncTest.ComputeBarrierSynchronizesAllTriscs
+    - KernelThreadSyncTest.DmComputeBarrierSynchronizesDmAndTriscs
+    - KernelThreadSyncTest.PerKernelBarriersAreIndependentAcrossDmAndCompute
+    - MeshDeviceFixture.TensixCreateMultipleSemaphoresOnSameCore
+    - MeshDeviceFixture.TensixCreateSemaphoreOnMultipleRanges
+    - MeshDispatchFixture.CreateMultipleGlobalSemaphoresOnSameCore
+    - MeshDispatchFixture.GlobalSemaphoresRejectOutOfRangeCqId
+    - MeshDispatchFixture.GlobalSemaphoresWithExplicitQueue
+    - MeshDispatchFixture.InitializeGlobalSemaphores
+    - MeshDispatchFixture.ResetGlobalSemaphores
+    # device
+    - AnyDispatchMeshDeviceFixture.TensixSingleCoreDirectDramReaderDatacopyWriter
+    - MeshDeviceFixture.TensixSingleCoreDirectDramReaderWriter
+    - NOC.TensixVerifyNocNodeIDs
+    # kernel arguments
+    - MeshDeviceFixture.Metal2RejectsLegacyRuntimeArgsAPIs
+    - QuasarMeshDeviceSingleCardFixture.QuasarCRTASharedL1Address
+    - QuasarMeshDeviceSingleCardFixture.QuasarCRTAUniqueL1Addresses
+    - QuasarMeshDeviceSingleCardFixture.QuasarMergeProgramRunArgs
+    - QuasarMeshDeviceSingleCardFixture.QuasarUpdateProgramRunArgs
+    # memory
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiCoreLocalMemL1
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiDramFromCoreLocalMem
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiDramFromLocalTensorAccessor
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiDramFromScratchpad
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiLocalTensorAccessorL1
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiRawL1Batched
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiRawL1LargeWindow
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiRawL1ZeroLength
+    - UnitMeshAnyDispatchFixture.ZeroMemoryApiScratchpadL1
+    # buffers and sharding
+    - BufferDistributionSpec/MeshBufferAllocationTests.Allocation/0
+    - BufferDistributionSpec/MeshBufferAllocationTests.Allocation/1
+    - BufferDistributionSpec/MeshBufferAllocationTests.Allocation/2
+    - BufferDistributionSpec/MeshBufferAllocationTests.Allocation/3
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/0
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/1
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/10
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/11
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/12
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/13
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/14
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/15
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/16
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/17
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/18
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/19
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/2
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/3
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/4
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/5
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/6
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/7
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/8
+    - BufferDistributionSpec/MeshBufferReadWriteTests.WriteReadLoopback/9
+    - BufferDistributionSpecFixture.ContiguousBufferRequiresUniformShardsPerNode
+    - BufferDistributionSpecFixture.DistributionSpecOnlyBufferIsNdSharded
+    - BufferDistributionSpecFixture.NumDevPagesFollowsDistributionSpec
+    - BufferDistributionSpecFixture.ZeroPageSizeIsRejected
+    - MeshDeviceFixture.TestHeightShardFilteredWrite_EmptyFilterIsNoop
+    - MeshDeviceFixture.TestHeightShardFilteredWrite_FullFilterMatchesUnfiltered
+    - MeshDeviceFixture.TestHeightShardFilteredWrite_WritesOnlyFilteredCores
+    - MeshDeviceFixture.TestHeightShardReadWrite
+    - MeshDeviceFixture.TestInterleavedReadWrite
+    - MeshDeviceFixture.TestWidthShardReadWrite
+    - MeshDeviceFixtureWithL1Small.TestHeightShardReadWrite
+    - MeshDeviceFixtureWithL1Small.TestWidthShardReadWrite
+  - program: unit_tests_data_movement
+    name_regex: .
+    exclude:
+    # PCIe and host bandwidth, NoC latency and estimator tests: not for Quasar
+    - UnitMeshFastDispatchFixture.PCIe*
+    - UnitMeshFastDispatchFixture.TensixNocApiLatency*
+    - UnitMeshFastDispatchFixture.NocEstimator*
+    - QuasarMeshDeviceSingleCardFixture.HostHugepagePcieLoopback
+    # they check that the hardware address generator did the transfers; ttsim does not model it (its counters stay 0)
+    - ShardedPerf/TensorAccessorAddrgenShardedPerf.*_HwStats
+    # uses the old DataMovementKernel API, which Quasar does not have
+    - UnitMeshFastDispatchFixture.TensixDataMovementOneToAllMulticastLinkedSemaphoreDirectedIdeal
+    # too slow on ttsim: over or close to the 300 s limit
+    - UnitMeshFastDispatchFixture.TensixDataMovement6x6MultiInterleaved*Sizes
+    - UnitMeshFastDispatchFixture.TensixDataMovement2x2MultiInterleaved*Sizes
+    - UnitMeshFastDispatchFixture.TensixDataMovementMultiInterleaved*Sizes
+    - UnitMeshFastDispatchFixture.TensixDataMovementCoreBidirectionalPacketSizes*
+    - UnitMeshFastDispatchFixture.TensixDirectWriteAddressPatterns
+    # ttsim does not support the address generator command these use yet
+    - LoopNest/AddrgenLoopProbe.*
+    - QuasarAddrgenOps.*
+    - QuasarIdmaOps.IDMA_1D_Strided
+    - QuasarIm2ColOps.Im2Col_Dilation1
+    - QuasarIm2ColOps.Im2Col_FullImage
+    - QuasarNarrowRowUntilize.EngineParity
+    - QuasarNarrowRowUntilize.SubFaceWidths
+    - QuasarNarrowRowUntilize.WidthAndTileRowSweep
+    # ttsim does not support writing register 5 of command buffer 1 yet (the ATT rerun runs these)
+    - Raw/AddrgenRawPerf.*
+    # ttsim does not support iDMA with source protocol 1 yet
+    - QuasarIdmaOps.IDMA_Basic
+    # ttsim stops on the L1 data cache discard (cdiscard) these use
+    - QuasarL1DCacheOps.InvalidateFreshRead
+    - QuasarL1DCacheOps.InvalidateFull
+    - QuasarL1DCacheOps.InvalidateLine
+  - program: unit_tests_dispatch
+    name_regex: .
+    exclude:
+    # too slow on ttsim: over or close to the 300 s limit
+    - UnitMeshCQEventFixture.TestEventsEnqueueRecordEventIssueQueueWrap
+    - UnitMeshCQProgramFixture.TensixTestRandomizedProgram
+    - UnitMeshCQSingleCardSharedBufferFixture.ShardedBufferL1ReadWrites
+    - UnitMeshRandomProgramFixture.NIGHTLY_TensixTestLargeProgramFollowedBySmallPrograms
+    - UnitMeshRandomProgramFixture.TensixTestAlternatingLargeAndSmallPrograms
+    - UnitMeshRandomProgramFixture.TensixTestLargeProgramInBetweenFiveSmallPrograms
+    - UnitMeshRandomProgramFixture.TensixTestSimplePrograms
+    - UnitMeshRandomProgramTraceFixture.NIGHTLY_TensixTestAlternatingLargeAndSmallProgramsTrace
+    - UnitMeshRandomProgramTraceFixture.NIGHTLY_TensixTestLargeProgramFollowedBySmallProgramsTrace
+    - UnitMeshRandomProgramTraceFixture.NIGHTLY_TensixTestProgramsTrace
+    - UnitMeshRandomProgramTraceFixture.TensixTestLargeProgramInBetweenFiveSmallProgramsTrace
+    - UnitMeshRandomProgramTraceFixture.TensixTestProgramsTraceAndNoTrace
+    - UnitMeshRandomProgramTraceFixture.TensixTestSimpleProgramsTrace
+    - UnitMeshMultiCQ*BufferFixture.Sending131072Pages
+    - UnitMeshMultiCQSingleDeviceProgramFixture.TensixTestRandomizedProgram
+    # ttsim has no SMC telemetry; it skips only after opening a two-queue device
+    - DispatchTelemetryMultiCQReadApiTest.*
+  - program: unit_tests_debug_tools
+    name_regex: .
+    exclude:
+    # ttsim does not implement the Tensix config register read (register 3) these use yet
+    - DevicePrintDestTests/DevicePrintDestTest.RunTest/*_NoRemapNoSwizzle
+  - program: unit_tests_legacy
+    name_regex: .
+    exclude:
+    # ttsim does not support reading word 1 of a global semaphore yet
+    - SemScopeFixture.TestClusterSemaphoreBatchedCredits
+    - SemScopeFixture.TestClusterSemaphoreChain
+    - SemScopeFixture.TestClusterSemaphoreClosedRing
+    - SemScopeFixture.TestClusterSemaphoreDatacopy
+    - SemScopeFixture.TestClusterSemaphorePublicationControl
+    - SemScopeFixture.TestClusterSemaphoreSlotReuse
+    # ttsim does not support the reply this atomic needs (word 2) yet
+    - NocSelfAtomicFixture.TestDmCacheLineWidth
+    # ttsim does not space out the auto-dispatch releases (about 90 cycles, 40,965 needed); passes on the RTL emulator
+    - QuasarFdsFixture.DispatchEngineAutoDispatchPacing
+  - program: perf_microbenchmark/dispatch/test_prefetcher
+    target: test_prefetcher
+    name_regex: .
+  - program: perf_microbenchmark/dispatch/test_dispatcher
+    target: test_dispatcher
+    name_regex: .
+  - program: unit_tests_tensor
+    tests:
+    # buffers and sharding
+    - MeshDeviceSingleCardFixture.AllocateFp8E4m3OnDevice
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXFP4
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXFP6_E2M3
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXFP6_E3M2
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXFP8_E4M3
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXFP8_E5M2
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXINT2
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXINT4
+    - MeshTensorMxDevice/MeshTensorMxDeviceTest.RoundTripOnQuasarRejectedElsewhere/MXINT8
+  - program: unit_tests_device
+    # TensixReleaseOwnership.ReleaseOwnershipWithSubprocess starts test_clean_init, a separate CMake target
+    extra_targets:
+    - test_clean_init
+    tests:
+    # device
+    - AnyDispatchSimulatorFixture.QuasarIoWindowReadWrite
+    - DeviceInit/DeviceParamFixture.TensixDeviceLoadBlankKernels/0
+    - DeviceInit/DeviceParamFixture.TensixDeviceLoadBlankKernels/1
+    - MeshDeviceFixture.TensixConfigureProgramWithoutLaunchInstallsButDoesNotRun
+    - TensixReleaseOwnership.ReleaseOwnershipWithSubprocess
+  workers: 16
+  test_timeout_seconds: 300
+  host_timeout_seconds: 1800
+  infra_fraction: 0.6
+  # Tests that skip because they need another setting run once more with it, and that result counts. A test's log is
+  # matched against each skip_regex in turn; the first match decides. unset removes variables of sim.env. name marks
+  # the test in reports; enabled: false, or a min_sim_version newer than the run's ttsim, turns a rerun off.
+  reruns:
+  - name: fast dispatch
+    describe: in fast dispatch on Quasar's dispatch engines (two command queues for the multi-queue tests)
+    skip_regex: (?i)can only be run with fast dispatch|only be run in fast dispatch mode|can only run in fast dispatch
+      mode|unsupported with slow dispatch|needs fast dispatch|requires fast dispatch|only fast dispatch waits for the
+      workers
+    unset:
+    - TT_METAL_SLOW_DISPATCH_MODE
+    env:
+      TT_METAL_GTEST_NUM_HW_CQS: '2'  # only the multi-queue fixtures read it
+  - name: watcher
+    describe: in slow dispatch with the watcher on (test mode, so a tripped assert fails the test)
+    skip_regex: needs the watcher \(TT_METAL_WATCHER=1\)
+    env:
+      TT_METAL_WATCHER: '1'
+      TT_METAL_WATCHER_TEST_MODE: '1'
+  - name: ATT
+    describe: in slow dispatch with ttsim's NoC address translation tables
+    skip_regex: needs TT_METAL_NOC_ATT|address translation tables are not enabled \(TT_METAL_NOC_ATT\)
+    env:
+      TT_METAL_NOC_ATT: quasar_ttsim_8x4
+      TT_METAL_ATT_PROGRAM_FOR_TEST: '1'
+known_failures: []
+repair:
+  # The program that runs each attempt: claude (Claude Code, below) or copilot (the GitHub Copilot CLI, see copilot:).
+  agent: copilot
+  claude: claude
+  model: claude-opus-5-5
+  max_turns: 150
+  attempt_minutes: 60
+  attempts_per_group: 3
+  attempts_per_run: 6
+  groups_per_run: 5
+  rehandoff_days: 7
+  effort: xhigh
+  # The agent's tools: only these exist in its session, and they run without asking.
+  tools:
+  - Bash
+  - Read
+  - Edit
+  - Write
+  - Grep
+  - Glob
+  allowed_tools:
+  - Bash
+  - Read
+  - Edit
+  - Write
+  - Grep
+  - Glob
+  setting_sources: project
+  disallowed_tools:
+  - Bash(git commit:*)
+  - Bash(git push:*)
+  - Bash(git reset:*)
+  - Bash(git rebase:*)
+  - Bash(git stash:*)
+  - Bash(git cherry-pick:*)
+  - Bash(git merge:*)
+  - Bash(git branch:*)
+  - Bash(gh:*)
+  - WebFetch
+  - WebSearch
+  - Bash(kill:*)
+  - Bash(pkill:*)
+  - Bash(killall:*)
+  copilot:
+    bin: copilot-cli/node_modules/@github/copilot-linux-x64/copilot
+    model: claude-opus-5.5
+    effort: xhigh
+    home: copilot-home
+    max_ai_credits: 1000
+    excluded_tools:
+    - task
+    - web_fetch
+    - web_search
+    - skill
+    - fetch_copilot_cli_documentation
+    - sql  # its local and cloud session stores: earlier sessions, not this one
+    - session_store_sql
+    disabled_mcp_servers:
+    - github-agentic-workflows
+budget:
+  deadline_minutes: 420
+  final_suite_reserve_minutes: 15
+guards:
+  max_files: 10
+  max_changed_lines: 400
+  forbidden_paths:
+  - .github/*
+  - tests/pipeline_reorg/*
+  - tests/scripts/*
+  - tt_metal/ttsim-version
+  - tt_metal/soc_descriptors/*
+  - '*skip*list*'
+  - tt_metal/third_party/*
+  - cmake/*
+  - CMakeLists.txt
+  - '*/CMakeLists.txt'
+  - '*.cmake'
+  - '*.yaml'
+  - '*.yml'
+  - CODEOWNERS
+  - .clang-format
+  - .pre-commit-config.yaml
+  - build*
+  - runtime/*
+  - NOTES.md
+  - '*/NOTES.md'
+  - HANDOFF.md
+  - '*/HANDOFF.md'
+  forbidden_added:
+  - \bGTEST_SKIP\b
+  - \bDISABLED_\w+
+  - ^\s*#\s*if\s+0\b
+  test_paths:
+  - tests/*
+  assertion_regex: \b(EXPECT|ASSERT)_[A-Z_]+\s*\(|\bTT_FATAL\s*\(|\bTT_ASSERT\s*\(
+  simulator_regex: '(?i)simulat|emulat|TargetDevice::'
+  new_file_roots:
+  - tt_metal/
+  - tests/
+pr:
+  push_url: git@github.com:tenstorrent/tt-metal.git
+  repo: tenstorrent/tt-metal
+  branch_prefix: quasar-loop-bot
+  max_per_run: 3
+  title_prefix: '[Quasar loop bot]'
+summary:
+  # A verified fix whose patch has at most this many lines is also shown in the run's summary (and so in the CI job
+  # summary). 0 shows none.
+  diff_max_lines: 80
