@@ -384,7 +384,7 @@ def sfpu_softcap(value: float, beta: float) -> float:
 def sfpu_clamp(value: float, low: float, high: float) -> float:
     """clamp under the SFPU's total order, in the kernel's order of operations.
 
-    Metal `calculate_clamp` and `calculate_hardtanh` (`sfpi::clamp`) are both this same
+    Metal `calculate_clamp` and the hardtanh kernel (`sfpi::clamp`) are both this same
     max-then-min composition of SFPSWAP min/max, so one golden models both. A +NaN
     outranks every value: the max leaves it in place and the min lands it on *high*,
     where torch.clamp would keep IEEE semantics and return NaN.
@@ -3399,7 +3399,7 @@ class UnarySFPUGolden:
         return sfpu_clamp(x, min_val, max_val)
 
     def _hardtanh(self, x, min_val=CLAMP_MIN, max_val=CLAMP_MAX):
-        # Metal calculate_hardtanh is sfpi::clamp, the same composition sfpu_clamp models,
+        # Metal's hardtanh kernel is sfpi::clamp, the same composition sfpu_clamp models,
         # so Hardtanh's golden IS Clamp's. The identity is pinned in test_sfpu_domains
         # (test_hardtanh_golden_matches_the_clamp_golden).
         return sfpu_clamp(x, min_val, max_val)
