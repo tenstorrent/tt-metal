@@ -8,6 +8,15 @@
 
 #include <tt_stl/reflection.hpp>
 
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <tuple>
+#include <variant>
+#include <vector>
+
 namespace ttnn::operations::generic {
 
 using namespace tt::tt_metal;
@@ -47,6 +56,140 @@ tensor_return_value_t GenericOpDeviceOperation::create_output_tensors(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
     // Don't create anything, user is passing output tensor.
     return tensor_args.output_tensor;
+}
+
+namespace {
+
+// The math fidelity the program declares, or that of its first compute kernel
+MathFidelity effective_math_fidelity(
+    const ProgramDescriptor& program, const tt::tt_metal::experimental::ProgramPerformanceDescriptor& declared) {
+    if (declared.math_fidelity) {
+        return *declared.math_fidelity;
+    }
+    for (const auto& kernel : program.kernels) {
+        if (const auto* config = std::get_if<ComputeConfigDescriptor>(&kernel.config)) {
+            return config->math_fidelity;
+        }
+    }
+    return MathFidelity::LoFi;
+}
+
+bool declares_work(const tt::tt_metal::experimental::ProgramPerformanceDescriptor& declared) {
+    return declared.dram_bytes_read.has_value() || declared.dram_bytes_written.has_value() ||
+           declared.flops.has_value();
+}
+
+// The larger of a running maximum and a declared count; a count not declared leaves the maximum as it is.
+void max_declared(std::optional<std::uint64_t>& maximum, const std::optional<std::uint64_t>& declared) {
+    if (declared) {
+        maximum = std::max(maximum.value_or(0), *declared);
+    }
+}
+
+}  // namespace
+
+std::tuple<
+    std::size_t,
+    std::optional<std::uint64_t>,
+    std::optional<std::uint64_t>,
+    std::optional<std::uint64_t>,
+    std::optional<MathFidelity>>
+operation_attributes_t::attribute_values() const {
+    std::optional<std::uint64_t> bytes_read;
+    std::optional<std::uint64_t> bytes_written;
+    std::optional<std::uint64_t> flops;
+    std::optional<MathFidelity> math_fidelity;
+    for (const auto& declared : performance) {
+        if (!declared) {
+            continue;
+        }
+        max_declared(bytes_read, declared->dram_bytes_read);
+        max_declared(bytes_written, declared->dram_bytes_written);
+        max_declared(flops, declared->flops);
+        if (declared->math_fidelity &&
+            (!math_fidelity || static_cast<int>(*declared->math_fidelity) > static_cast<int>(*math_fidelity))) {
+            math_fidelity = declared->math_fidelity;
+        }
+    }
+    return std::make_tuple(mesh_programs.size(), bytes_read, bytes_written, flops, math_fidelity);
+}
+
+tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t>
+GenericOpDeviceOperation::create_op_performance_model(
+    const operation_attributes_t& operation_attributes,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& tensor_return_value) {
+    using PerformanceModel = tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t>;
+
+    // The costliest program on any device: the most DRAM bytes, and the most FLOPs weighted by each program's own
+    // fidelity, since the devices run their programs in parallel.
+    bool declared_any = false;
+    double dram_bytes = 0;
+    double weighted_flops = 0;
+    for (std::size_t i = 0; i < operation_attributes.performance.size(); ++i) {
+        const auto& declared = operation_attributes.performance[i];
+        if (!declared || !declares_work(*declared)) {
+            continue;
+        }
+        declared_any = true;
+        const auto& program = operation_attributes.mesh_programs[i].second;
+        // A count not declared adds nothing to the modeled times
+        dram_bytes = std::max(
+            dram_bytes,
+            static_cast<double>(declared->dram_bytes_read.value_or(0) + declared->dram_bytes_written.value_or(0)));
+        weighted_flops = std::max(
+            weighted_flops,
+            static_cast<double>(declared->flops.value_or(0)) *
+                PerformanceModel::fidelity_multiplier(effective_math_fidelity(program, *declared)));
+    }
+    const auto& output = tensor_args.output_tensor;
+    if (!declared_any || output.storage_type() != StorageType::DEVICE) {
+        return PerformanceModel{};
+    }
+
+    // Same peak as the matmul model: 4096 FLOPs per core per cycle at LoFi on the full compute grid
+    constexpr double tensix_flops_per_cycle_lofi = 4096;
+    const CoreCoord compute_grid = output.device()->compute_with_storage_grid_size();
+    const double num_cores = static_cast<double>(compute_grid.x * compute_grid.y);
+    const int ideal_compute_cycles =
+        static_cast<int>(std::ceil(weighted_flops / (num_cores * tensix_flops_per_cycle_lofi)));
+
+    std::vector<Tensor> input_tensors(tensor_args.io_tensors.begin(), tensor_args.io_tensors.end() - 1);
+    PerformanceModel model(input_tensors, tensor_return_value, ideal_compute_cycles);
+
+    // At least 1 ns: the profiler divides by ideal_ns for the input and output bandwidths
+    model.ideal_bandwidth_ns = std::max(
+        1,
+        static_cast<int>(
+            std::ceil(dram_bytes / tt::tt_metal::operation::peak_dram_bandwidth_gb_per_s(output.device()->arch()))));
+    model.ideal_ns = std::max({1, model.ideal_compute_ns, model.ideal_bandwidth_ns});
+    return model;
+}
+
+ttsl::hash::hash_t GenericOpDeviceOperation::compute_op_info_hash(
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    size_t hash = 0;
+    for (const auto& tensor : tensor_args.io_tensors) {
+        ttsl::hash::hash_combine(
+            hash, ttsl::hash::hash_objects_with_default_seed(tensor.logical_shape(), tensor.padded_shape()));
+    }
+    for (const auto& declared : operation_attributes.performance) {
+        ttsl::hash::hash_combine(hash, declared.has_value());
+        if (declared) {
+            ttsl::hash::hash_combine(
+                hash,
+                ttsl::hash::hash_objects_with_default_seed(
+                    declared->dram_bytes_read.has_value(),
+                    declared->dram_bytes_read.value_or(0),
+                    declared->dram_bytes_written.has_value(),
+                    declared->dram_bytes_written.value_or(0),
+                    declared->flops.has_value(),
+                    declared->flops.value_or(0),
+                    declared->math_fidelity.has_value(),
+                    declared->math_fidelity.value_or(MathFidelity::LoFi)));
+        }
+    }
+    return hash;
 }
 
 ttsl::hash::hash_t compute_program_descriptor_hash(const tt::tt_metal::ProgramDescriptor& program_descriptor) {

@@ -273,6 +273,14 @@ public:
         return DeviceOperation::skip_launch(attrs, tensor_args, tensor_return_value);
     }
 
+    // For the op profiler's op-info cache: values the op reports that its program hash leaves out
+    static ttsl::hash::hash_t compute_op_info_hash(
+        const operation_attributes_t& attrs, const tensor_args_t& tensor_args)
+        requires requires { DeviceOperation::compute_op_info_hash(attrs, tensor_args); }
+    {
+        return DeviceOperation::compute_op_info_hash(attrs, tensor_args);
+    }
+
     static ttsl::hash::hash_t compute_program_hash(
         const operation_attributes_t& attrs, const tensor_args_t& tensor_args) {
         if constexpr (requires { DeviceOperation::compute_program_hash(attrs, tensor_args); }) {

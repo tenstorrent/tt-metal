@@ -281,6 +281,19 @@ inline auto compute_program_hash(
     }
 }
 
+// The key of the op-info cache, also reported as op_hash: the program hash, with what the op reports that the program
+// hash leaves out (compute_op_info_hash), so a call that reports other values does not reuse another call's info.
+template <typename device_operation_t>
+inline auto compute_op_info_cache_key(
+    const typename device_operation_t::operation_attributes_t& operation_attributes,
+    const typename device_operation_t::tensor_args_t& tensor_args) {
+    auto hash = compute_program_hash<device_operation_t>(operation_attributes, tensor_args);
+    if constexpr (requires { device_operation_t::compute_op_info_hash(operation_attributes, tensor_args); }) {
+        ttsl::hash::hash_combine(hash, device_operation_t::compute_op_info_hash(operation_attributes, tensor_args));
+    }
+    return hash;
+}
+
 // ---------------------------------------------------------------------------
 // make_tensor_meta — extract TensorMeta from a Tensor (no JSON)
 // ---------------------------------------------------------------------------
@@ -337,7 +350,7 @@ inline std::string op_meta_data_serialized_json(
         return {};
     }
     const bool useCachedOps = std::getenv("TT_METAL_PROFILER_NO_CACHE_OP_INFO") == nullptr;
-    auto program_hash = compute_program_hash<device_operation_t>(operation_attributes, tensor_args);
+    auto program_hash = compute_op_info_cache_key<device_operation_t>(operation_attributes, tensor_args);
 
     if (!useCachedOps || (cached_ops.find(device_id) == cached_ops.end()) ||
         (cached_ops.at(device_id).find(program_hash) == cached_ops.at(device_id).end())) {
