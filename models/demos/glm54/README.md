@@ -2,8 +2,8 @@
 
 [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4), prefill and decode in one process on one 8x4 Galaxy, for vLLM.
 
-**Status: bring-up.** One layer of each type runs on one chip and on the 8x4 mesh and agrees with the CPU reference.
-The model code runs six of the 78 layers from the embedding to the logits. The full model has not run yet. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
+**Status: bring-up.** All 78 layers run on one Galaxy and agree with the CPU reference. Decode is slow, and only one user is
+possible. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
 
 ## Model
 
@@ -43,13 +43,14 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 | 2 | One layer of each type on one chip against the CPU reference, real weights: dense, sparse, both loop cycles, gates. Prefill and decode, up to 2048 tokens | Done |
 | 2b | The indexer and chunked prefill: contexts above 2048 tokens | Done |
 | 3a | The layers on the 8x4 mesh, one copy of each large weight | Done |
-| 3b | All 78 layers on the 8x4 mesh against the full CPU reference | Next |
+| 3b | All 78 layers on the 8x4 mesh against the full CPU reference | Done |
 | 4a | Traced decode, caches split over the chips, decode with up to 1M tokens of cache | Done |
 | 4b | Prefill with sparse attention and one op for all experts, with the same weights as decode | Done |
 | 4c | Less transfer between the chips in prefill | Done |
-| 4d | Fewer, larger ops in decode, traces in prefill | |
+| 4d | Decode ops that use more cores, masks and logits on the chips | Done |
+| 4e | Fused decode ops, traces in prefill | |
 | 5 | MTP speculative decode | |
-| 6 | vLLM adapter: one user, sampling on the host | Runs in `tests/test_model.py`, not yet in a server |
+| 6 | vLLM adapter: one user, sampling on the host | Done |
 | 6b | More users, sampling on the chips, evaluations | |
 | 7 | Image input | |
 
@@ -108,7 +109,19 @@ or better.
 | Logits of the prefill | 0.99987 |
 | Logits of a prompt and 16 decode steps through the vLLM adapter, from a trace (the same values without) | 0.99993 |
 
-The expert op works with LoFi math. With exact math for the experts, the logits of the prefill had PCC 0.99993.
+`test_full` runs all 78 layers against `reference/stack.py`, 160 tokens of the book. The expert op works with LoFi math, and
+the last column has exact math for the experts:
+
+| | The model | With exact math for the experts (an earlier version) |
+|---|---|---|
+| Logits of the prefill, PCC | 0.9923 | 0.9928 |
+| The same best token | 158 of 160 | 158 of 160 |
+| Logits of a prompt and 16 decode steps, PCC | 0.9895 | 0.9947 |
+| The same best token | 17 of 17 | 16 of 16 |
+| Traced decode, one user | 9.2 tokens/s | 5.5 tokens/s |
+
+The PCC after each pass falls slowly, from 0.9999 after layer 25 to 0.994 after layer 77; no layer has a jump. The 64 tokens
+that the model generates after the 160 tokens continue the book passage.
 
 `reference/stack.py` computes the reference of the full model on the CPU, one layer in memory at a time.
 
@@ -117,17 +130,19 @@ The expert op works with LoFi math. With exact math for the experts, the logits 
 `tests/test_layer_perf.py`, layer 26, one user, each part as its own trace. Layer 26 has an indexer; only 21 of the 78 layers
 have one. The numbers are for single passes. The full model has 106 of them.
 
-Decode, one token, in microseconds. A pass has about 60 small ops.
+Decode, one token, in microseconds. An expert that the token chose costs 130 microseconds, for
+the read of its weights from DRAM, and the chip with the most of them sets the time.
 
 | Part | 1K tokens of cache | 32K | 1M |
 |---|---|---|---|
-| Pass, cycle 0 | 1231 | 1942 | 4229 |
-| Pass, cycle 1 | 1362 | 1602 | 3432 |
-| Attention, cycle 0 | 537 | 1101 | 3391 |
-| Indexer | - | 406 | 864 |
-| Attend the cache | 179 | 266 | 2083 |
-| Router and experts | 150 | 189 | 342 |
-| Shared expert | 38 | 73 | 79 |
+| Pass, cycle 0 | 887 | 1284 | 2899 |
+| Pass, cycle 1 | 994 | 1030 | 2226 |
+| Attention, cycle 0 | 476 | 871 | 2489 |
+| Indexer | - | 358 | 779 |
+| Attend the cache | 206 | 246 | 1445 |
+| Router and experts | 377 | 249 | 250 |
+| Shared expert | 58 | 58 | 47 |
+| Sum over the chips | 59 | 59 | 58 |
 
 Prefill, in milliseconds:
 
@@ -148,17 +163,28 @@ Calculated from these numbers for the full model (not measured):
 |---|---|---|
 | Prefill, chunks of 1024 | 1410 tokens/s | 360 tokens/s |
 | Prefill, chunks of 8192 | 2170 tokens/s | 1340 tokens/s |
-| Decode, one user | 5.8 tokens/s | 2.7 tokens/s |
+| Decode, one user | 9.2 tokens/s | 4.1 tokens/s |
 
 ## vLLM
 
-`tt/generator_vllm.py` is the model class for [vllm-tt-plugin](https://github.com/tenstorrent/vllm-tt-plugin): one user
-(`--max-num-seqs 1`), text only, sampling on the host. `vllm_bundle` registers it, so the plugin does not change:
+`tt/generator_vllm.py` is the model class for [vllm-tt-plugin](https://github.com/tenstorrent/vllm-tt-plugin) with vLLM 0.34: one
+user, text only, sampling on the host. `vllm_bundle` registers the class and the config, so the plugin does not change:
 
 ```bash
 export EXTRA_MODELS_DIR=$TT_METAL_HOME/models/demos/glm54/vllm_bundle
 export GLM54_CACHE=<folder for the converted weights, 0.8 TB>
+MESH_DEVICE="(8, 4)" vllm serve <GLM-5.4-BF16 folder> --max-num-seqs 1 --max-model-len 32768 --no-enable-prefix-caching \
+    --additional-config '{"tt": {"trace_region_size": 400000000, "l1_small_size": 32768}}'
 ```
+
+With converted weights the server is ready after 4 minutes. One user, chunks of 1024 tokens, a number hidden in book text
+(measured before step 4d, so decode is faster now):
+
+| Prompt | Time to the first token | Prefill | Decode | The number |
+|---|---|---|---|---|
+| 2,977 tokens | 2.5 s | 1204 tokens/s | 5.1 tokens/s | Found |
+| 9,804 tokens | 7.9 s | 1235 tokens/s | 5.1 tokens/s | Found |
+| 29,347 tokens | 22.5 s | 1307 tokens/s | 5.1 tokens/s | Found |
 
 ## Tests
 

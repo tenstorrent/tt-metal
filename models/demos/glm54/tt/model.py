@@ -105,13 +105,21 @@ class FunctionalModel(LightweightModule):
     def decode(self, token: int, position: int) -> torch.Tensor:
         """-> logits [vocab], without a trace"""
         step = DecodeInputs.build(self.device, self.cfg, position, self.layout)
-        return self.to_host(self.logits(self.run(self.tokens(torch.tensor([token])), step)))[0]
+        return self.read_row(self.one_row(self.run(self.tokens(torch.tensor([token])), step)))
 
     def row_logits(self, x: ttnn.Tensor, row: int) -> torch.Tensor:
         """-> logits [vocab] of one row on the host. The row is an input of the matmul, so each row uses the same program."""
         pick = torch.zeros(1, 1, 1, x.shape[2])
         pick[0, 0, 0, row] = 1.0
-        return self.to_host(self.logits(self.ops.linear(copied(pick, self.device), x)))[0]
+        return self.read_row(self.one_row(self.ops.linear(copied(pick, self.device), x)))
+
+    def one_row(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """x [1, 1, 1, hidden] -> its logits for the whole vocabulary on every chip, in row-major layout"""
+        return ttnn.to_layout(self.ops.gather(self.logits(x), dim=3), ttnn.ROW_MAJOR_LAYOUT)
+
+    def read_row(self, logits: ttnn.Tensor) -> torch.Tensor:
+        """-> [vocab], from the first chip"""
+        return ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).reshape(-1)[: self.cfg.vocab_size]
 
     def to_host(self, logits: ttnn.Tensor) -> torch.Tensor:
         """-> [S, vocab]"""
@@ -141,18 +149,19 @@ class DecodeTrace:
         self.model, device = model, model.device
         self.step = DecodeInputs.build(device, model.cfg, position, model.layout)
         self.tokens = model.tokens(torch.tensor([token]))
-        model.logits(model.run(self.tokens, self.step))
+        model.one_row(model.run(self.tokens, self.step))
         self.trace = ttnn.begin_trace_capture(device, cq_id=0)
-        self.logits = model.logits(model.run(self.tokens, self.step))
+        self.step.set_masks()
+        self.logits = model.one_row(model.run(self.tokens, self.step))
         ttnn.end_trace_capture(device, self.trace, cq_id=0)
 
     def __call__(self, token: int, position: int) -> torch.Tensor:
         """-> logits [vocab]"""
         model = self.model
         ttnn.copy_host_to_device_tensor(model.tokens(torch.tensor([token]), on_device=False), self.tokens)
-        self.step.move(model.device, model.cfg, position, model.layout)
+        self.step.move(model.device, model.cfg, position)
         ttnn.execute_trace(model.device, self.trace, cq_id=0, blocking=True)
-        return model.to_host(self.logits)[0]
+        return model.read_row(self.logits)
 
     def release(self) -> None:
         ttnn.release_trace(self.model.device, self.trace)

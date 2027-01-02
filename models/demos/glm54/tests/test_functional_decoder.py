@@ -132,6 +132,16 @@ def load(checkpoint, layer: int) -> dict[str, torch.Tensor]:
     return checkpoint.layer(layer)
 
 
+def check_masks(step: DecodeInputs, cfg: GLM54Config, start: int) -> None:
+    """The masks that the chips compute, against the tokens in the rows of the caches"""
+    layout = step.layout
+    age, ring = start - layout.order(), layout.ring_order(start)
+    window = (ring >= 0) & (start - ring >= 0) & (start - ring < cfg.loop_swa_window)
+    for mask, keep in ((step.mask, age >= 0), (step.window, window)):
+        got = torch.cat([ttnn.to_torch(chip)[0, 0, 0] for chip in ttnn.get_device_tensors(mask)])
+        assert torch.equal(got == 0, keep) and (got[~keep] <= -1e8).all()
+
+
 def check_topk(name: str, reference: ReferenceLayer, model: FunctionalLayer, start: int) -> None:
     """The share of the reference's picks that the chip also picks, over the rows that must choose."""
     picks, k = reference.topk[0], model.cfg.index_topk  # [S, k] once a chunk ends above k tokens
@@ -164,6 +174,8 @@ def run_layer(device, checkpoint, layer: int, x: torch.Tensor, steps, shared=Non
     for n, (start, length) in enumerate(steps):
         kind, fill = (DecodeInputs, 0) if length == 1 else (PrefillInputs, layout.chunk - length)
         step = kind.build(device, cfg, start, layout)
+        if length == 1:
+            check_masks(step, cfg, start)
         on_chip = lambda t: to_device(torch.nn.functional.pad(t, (0, 0, 0, fill)), device)
         picks, mask = shared[n] if shared else (None, None)
         x_in = x[:, start : start + length]
@@ -174,9 +186,10 @@ def run_layer(device, checkpoint, layer: int, x: torch.Tensor, steps, shared=Non
             check(name + " after attention", reference.after_attention, model.after_attention, PCC_ATTENTION)
             target, limit = expected, PCC
             if model.sparse and length == 1 and reference.expert_margin.item() < NEAR_TIE:
-                if not comp_pcc(expected.float(), rows_like(expected, got), PCC)[0]:
+                match = lambda choice: comp_pcc((choice - x_in).float(), rows_like(expected, got) - x_in.float(), 0)[1]
+                if match(reference.swapped) > match(expected):
                     logger.info(
-                        f"GLM54_TIE {name}: margin {reference.expert_margin.item():.1e}, compared with the swapped experts"
+                        f"GLM54_TIE {name}: margin {reference.expert_margin.item():.1e}, the chip has the swapped experts"
                     )
                     name, target = name + " swapped", reference.swapped
             elif model.sparse:

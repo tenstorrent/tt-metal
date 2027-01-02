@@ -47,7 +47,7 @@ class GLM54ForCausalLM:
         "fabric_config": fabric_arguments(),
     }
 
-    def __init__(self, model):
+    def __init__(self, model, vllm_config=None):
         """``model``: a ``FunctionalModel``"""
         self.model, self.trace, self.warm = model, None, False
         self.vocab_size = model.cfg.vocab_size
@@ -122,3 +122,13 @@ class GLM54ForCausalLM:
         if self.trace is not None:
             self.trace.release()
             self.trace = None
+
+    # vLLM accepts a class as a text generation model if it has these methods and ``vllm_config`` above. Nothing calls them.
+    def embed_input_ids(self, input_ids):
+        raise NotImplementedError("the plugin calls prefill_forward and decode_forward")
+
+    def forward(self, input_ids, positions, **kwargs):
+        raise NotImplementedError("the plugin calls prefill_forward and decode_forward")
+
+    def compute_logits(self, hidden_states):
+        raise NotImplementedError("the plugin calls prefill_forward and decode_forward")
