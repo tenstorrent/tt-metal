@@ -115,6 +115,12 @@ class Unpack:
             # because it reports neither exponent family and would otherwise
             # fall through unchanged.
             return DataFormat.Float16
+        if l1_format is DataFormat.Int4:
+            # The unpacker widens the sign-magnitude nibble to Int8.
+            return DataFormat.Int8
+        if l1_format is DataFormat.UInt4:
+            # And the unsigned nibble to UInt8.
+            return DataFormat.UInt8
         if l1_format.is_exponent_A():
             return DataFormat.Float16
         if l1_format.is_exponent_B():
@@ -360,31 +366,35 @@ class Unpack:
         self.l1.check(l1_input_format)
         dest_acc = as_dest_acc(dest_acc)
         if l1_input_format.is_integer():
+            # Dest takes the src register's format, so an input the unpacker
+            # widens, Int4 to Int8 or UInt4 to UInt8, is checked as what it
+            # lands as.
+            src_format = self._src_format(l1_input_format)
             # Enforce the same pairing as resolve_dest_format. Deriving the
             # format is no reason to skip the check.
             if dest_acc:
-                if l1_input_format not in INT32_DEST_COMPATIBLE:
+                if src_format not in INT32_DEST_COMPATIBLE:
                     raise ValueError(
-                        f"{l1_input_format} cannot drive a 32-bit Dest, so "
+                        f"{src_format} cannot drive a 32-bit Dest, so "
                         f"dest_acc has no valid Dest format for it. The FPU "
                         f"takes {sorted(f.name for f in INT32_DEST_COMPATIBLE)} "
                         f"into Int32."
                     )
                 return DataFormat.Int32
-            if l1_input_format in DEST_32_BIT_FORMATS:
+            if src_format in DEST_32_BIT_FORMATS:
                 raise ValueError(
-                    f"{l1_input_format} is a 32-bit format, so its Dest is "
+                    f"{src_format} is a 32-bit format, so its Dest is "
                     f"32-bit and dest_acc has to be enabled. With it off there "
                     f"is no narrower Dest to put it in."
                 )
-            if l1_input_format not in self.l1.dest_formats:
+            if src_format not in self.l1.dest_formats:
                 raise ValueError(
                     f"{self.l1.name} can read {l1_input_format} from L1 "
                     f"but cannot hold it in Dest, and this golden models no "
                     f"conversion for it. Dest can hold "
                     f"{sorted(str(f) for f in self.l1.dest_formats)}."
                 )
-            return l1_input_format
+            return src_format
         if dest_acc:
             return DataFormat.Float32
         if l1_input_format in (DataFormat.Float32, DataFormat.Tf32):

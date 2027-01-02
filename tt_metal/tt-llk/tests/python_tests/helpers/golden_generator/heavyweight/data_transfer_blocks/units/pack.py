@@ -17,9 +17,11 @@ from helpers.llk_params import PackerReluType, StochasticRounding
 from ..l1_support import Geometry, L1Support
 from ..storage import (
     DEST_32_BIT_FORMATS,
+    INT_FORMAT_RANGE,
     L1_BLOCK_MAGNITUDE_BITS,
     pack_early_round,
     round_to_block_lattice,
+    saturate_to_integer,
     to_dest_storage,
     truncate_mantissa,
     truncate_to_l1_lattice,
@@ -48,6 +50,7 @@ class Pack:
         edge_mask_masked_when_set: bool = False,
         promotes_outlier_to_32_bit_dest: bool = True,
         gasket_converts_wide_dest: bool = True,
+        saturates_integer_output: bool = False,
         truncating_outputs: FrozenSet[DataFormat] = frozenset(),
         truncating_from_16_bit_dest: FrozenSet[DataFormat] = frozenset(),
         block_float_via_bfp8: bool = False,
@@ -67,6 +70,10 @@ class Pack:
         # Whether the gasket converts a 32-bit Dest before the packer sees it,
         # so the packer reads the *output* format rather than Dest's.
         self.gasket_converts_wide_dest = gasket_converts_wide_dest
+
+        # Whether an integer output saturates, with a signed value packed to
+        # UInt8 keeping its magnitude. Off, the L1 codec's cast decides.
+        self.saturates_integer_output = saturates_integer_output
 
         # Output formats this packer truncates toward zero.
         self.truncating_outputs = truncating_outputs
@@ -230,4 +237,12 @@ class Pack:
                 )
             else:
                 values = truncated
+        if self.saturates_integer_output and l1_format in INT_FORMAT_RANGE:
+            if l1_format is DataFormat.UInt8 and not values.is_floating_point():
+                # Packing a signed integer to UInt8 drops the sign and keeps
+                # the magnitude, so -5 lands as 5, not 0.
+                values = values.to(torch.int64).abs()
+            # The packer saturates a narrowing integer, where the L1 codec's
+            # cast would wrap: an Int32 Dest of 1000 lands as 255 in UInt8.
+            values = saturate_to_integer(values, values.dtype, l1_format)
         return self.l1.write(values, l1_format, geometry)
