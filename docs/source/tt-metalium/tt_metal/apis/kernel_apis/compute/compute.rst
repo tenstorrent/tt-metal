@@ -98,6 +98,7 @@ Exponential and logarithmic functions
   expm1_tile
   log_tile
   log1p_tile
+  logit_bw_tile
   log_with_base_tile
   xlogy_binary_tile
 
