@@ -8,6 +8,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 #include <tt-metalium/experimental/realtime_profiler.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
 #include "program/program_impl.hpp"
@@ -15,6 +16,7 @@
 
 namespace tt {
 namespace tt_metal {
+class Device;
 class Program;
 struct KernelGroup;
 }  // namespace tt_metal
@@ -66,6 +68,13 @@ bool IsProgramMetadataRecordingEnabled(tt::tt_metal::ContextId context_id);
 
 // Record metadata used by profiler lookups for this program dispatch.
 void RecordProgramMetadata(tt::tt_metal::ContextId context_id, tt_metal::detail::ProgramImpl& program);
+
+// Record the program's core count for each of `devices`. Per chip, because the programs of a MeshWorkload share one
+// runtime_id.
+void RecordProgramCoreCount(
+    tt::tt_metal::ContextId context_id,
+    const tt_metal::detail::ProgramImpl& program,
+    const std::vector<tt_metal::Device*>& devices);
 
 struct ProgramSubDeviceInfo {
     uint8_t sub_device_id = 0;

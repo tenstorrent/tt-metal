@@ -83,6 +83,14 @@ void RecordProgramMetadata(ContextId context_id, ProgramImpl& program) {
     data_collector.RecordProgramMetadata(program);
 }
 
+void RecordProgramCoreCount(ContextId context_id, const ProgramImpl& program, const std::vector<Device*>& devices) {
+    auto& data_collector = *MetalContext::instance(context_id).data_collector();
+    if (!data_collector.IsProgramMetadataRecordingEnabled()) {
+        return;
+    }
+    data_collector.RecordProgramCoreCount(program, devices);
+}
+
 bool IsProgramMetadataRecordingEnabled(ContextId context_id) {
     return MetalContext::instance(context_id).data_collector()->IsProgramMetadataRecordingEnabled();
 }
