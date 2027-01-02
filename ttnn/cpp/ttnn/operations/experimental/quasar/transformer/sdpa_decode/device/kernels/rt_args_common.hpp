@@ -43,7 +43,7 @@ inline std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> ge
     uint32_t window_start_unaligned = 0;  // Keep track of the actual window start for masking
     uint32_t valid_seq_len;
 
-    if (sliding_window_size.has_value() && sliding_window_size.value() > 0) {
+    if (sliding_window_size.has_value() && (sliding_window_size.value() > 0)) {
         // Calculate actual window bounds
         uint32_t window_end = cur_pos + 1;  // exclusive end
         window_start_unaligned =
@@ -75,8 +75,8 @@ inline std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> ge
     // Distribute active chunks among cores
     if (num_cores_per_batch > int(num_chunks_value)) {
         int chunks_per_core = (core_num < int(num_chunks_value)) ? 1 : 0;
-        k_chunk_start = window_start_chunk + (num_chunks_value - core_num - 1) * chunks_per_core;
-        k_chunk_end = window_start_chunk + (num_chunks_value - core_num) * chunks_per_core;
+        k_chunk_start = window_start_chunk + ((num_chunks_value - core_num - 1) * chunks_per_core);
+        k_chunk_end = window_start_chunk + ((num_chunks_value - core_num) * chunks_per_core);
     } else {
         int chunks_per_core = num_chunks_value / num_cores_per_batch;
         int residuals = num_chunks_value % num_cores_per_batch;
@@ -97,7 +97,7 @@ inline uint32_t get_dynamic_Sk_chunk_t(int cur_pos) {
     if constexpr (Sk_chunk_t == 0) {
         // Cur_pos + 1 for position, but -1 for divup, so cancels out
         // ie. divup(a, b) = (a - 1) / b + 1
-        uint32_t seq_len_in_tiles = cur_pos / tt::constants::TILE_HEIGHT + 1;
+        uint32_t seq_len_in_tiles = (cur_pos / tt::constants::TILE_HEIGHT) + 1;
 
         // Use nearest power of 2 to nicely divide total DFB size which is some factor of max_size
         // Technically, should not be an issue but seeing PCC issues when using 3 tiles eg.

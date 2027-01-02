@@ -182,7 +182,7 @@ void kernel_main() {
     const std::uint32_t exps_t = ((Wt + ndst - 1) / ndst) * ndst;  // dfb_exps/dfb_x capacity, rounded to ndst
     // Every CB capacity is a multiple of ndst, so when ndst divides Wt the blocks tile each fifo
     // exactly: a row already ends on the base and no pad is needed. Zero guards keep the modulo safe.
-    const bool pad_to_fifo_base = Wt > 0 && ndst > 0 && (Wt % ndst) != 0;
+    const bool pad_to_fifo_base = (Wt > 0) && (ndst > 0) && ((Wt % ndst) != 0);
     // Tiles needed after Wt to finish each CB's cycle, named for the capacity they align.
     const std::uint32_t in0_pad = pad_to_fifo_base ? ((in0_t - (Wt % in0_t)) % in0_t) : 0;
     const std::uint32_t out0_pad = pad_to_fifo_base ? ((out0_t - (Wt % out0_t)) % out0_t) : 0;

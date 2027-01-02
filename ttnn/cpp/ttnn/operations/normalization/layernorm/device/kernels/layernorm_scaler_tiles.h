@@ -14,6 +14,6 @@ namespace norm::layernorm {
 // Number of reduce-scaler tiles the reader pushes into dfb_scaler (and compute must pop): one
 // full-row tile, plus a second tile when the last column tile is partial (W not a multiple of
 // tile_width). Both sides must pass the same tile_width.
-constexpr uint32_t reduce_scaler_tile_count(uint32_t W, uint32_t tile_width) { return (W % tile_width > 0) ? 2 : 1; }
+constexpr uint32_t reduce_scaler_tile_count(uint32_t W, uint32_t tile_width) { return ((W % tile_width) > 0) ? 2 : 1; }
 
 }  // namespace norm::layernorm

@@ -87,7 +87,7 @@ inline void accumulate_compute_loop(
             dfb.wait_front(static_cast<uint16_t>(num_tiles_to_wait));
             for (auto j : block.local()) {
                 // If it's the last tile and it's partial, use the second tile in dfb_scalar
-                const uint32_t scaler_tile_idx = block.to_global(j) == num_tiles - 1 && last_tile_partial ? 1 : 0;
+                const uint32_t scaler_tile_idx = ((block.to_global(j) == (num_tiles - 1)) && last_tile_partial) ? 1 : 0;
                 reduce_tile<reduce_type, reduce_dim>(
                     dfb.get_id(), dfb_scalar.get_id(), num_previous_tiles + j, scaler_tile_idx, detail::dst0);
             }
@@ -169,7 +169,7 @@ inline void row_wise_accumulate_with_epilogue(
     constexpr bool wait_at_end = wait_at_end_policy == policies::WaitAtEndPolicy::WAIT;
     // If the last tile is partial, we need two scalar tiles:
     // One for the full tiles, and one for the partial tile
-    const auto last_tile_partial = N % tile_width > 0;
+    const auto last_tile_partial = (N % tile_width) > 0;
     const uint32_t num_scaler_tiles_needed = last_tile_partial ? 2 : 1;
     dfb_scalar.wait_front(static_cast<uint16_t>(num_scaler_tiles_needed));
     reconfig_data_format(dfb_in.get_id(), dfb_scalar.get_id());

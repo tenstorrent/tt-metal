@@ -81,10 +81,10 @@ TT_KERNEL void compute(uint32_t num_C_slices) {  // num_C_slices: this core's C 
                 B_slice.pop_front(B_slice_tiles);
                 continue;
             }
-            const bool last_K_chunk = K_chunk == K_chunks_per_C_slice - 1;
+            const bool last_K_chunk = K_chunk == (K_chunks_per_C_slice - 1);
             // Without packer L1 accumulation every later K chunk reloads the partials; with it in C_partials only
             // the last one does, and accumulating in C_slice none.
-            const bool reload_partials = !accumulate_in_C_slice && K_chunk > 0 && (last_K_chunk || !packer_l1_acc);
+            const bool reload_partials = !accumulate_in_C_slice && (K_chunk > 0) && (last_K_chunk || !packer_l1_acc);
             // Pack target: C_slice on the last K chunk (or always when accumulating in it), C_partials before that.
             const bool pack_to_C_slice = accumulate_in_C_slice || last_K_chunk;
             auto& pack_target = pack_to_C_slice ? C_slice : C_partials;
@@ -103,7 +103,7 @@ TT_KERNEL void compute(uint32_t num_C_slices) {  // num_C_slices: this core's C 
                 pack_reconfig_data_format(pack_target_id);
             }
             if constexpr (packer_l1_acc) {
-                pack_reconfig_l1_acc((K_chunk > 0 && (accumulate_in_C_slice || !last_K_chunk)) ? 1 : 0);
+                pack_reconfig_l1_acc(((K_chunk > 0) && (accumulate_in_C_slice || !last_K_chunk)) ? 1 : 0);
             }
 #ifdef ARCH_QUASAR
             // Quasar bakes the pack target into pack_init (pack_reconfig_data_format only reprograms the gasket), so
@@ -118,12 +118,12 @@ TT_KERNEL void compute(uint32_t num_C_slices) {  // num_C_slices: this core's C 
             // C_entries_per_thread entries, so the cursor returns to them, and this NEO is its only writer (each
             // subblock is reloaded before it is overwritten). dummy_unpack orders the pop after the wait on Quasar
             // (a no-op elsewhere).
-            if (!accumulate_in_C_slice && K_chunk > 0) {
+            if (!accumulate_in_C_slice && (K_chunk > 0)) {
                 C_partials.wait_front(C_entries_per_thread);
                 dummy_unpack(dfb::C_partials);
                 C_partials.pop_front(C_entries_per_thread);
             }
-            if (!accumulate_in_C_slice || K_chunk == 0) {
+            if (!accumulate_in_C_slice || (K_chunk == 0)) {
                 pack_target.reserve_back(C_entries_per_thread);
             }
 
@@ -134,7 +134,7 @@ TT_KERNEL void compute(uint32_t num_C_slices) {  // num_C_slices: this core's C 
             for (uint32_t m_tile = 0; m_tile < C_slice_M_padded_tiles; m_tile += subblock_M_tiles) {
                 const uint32_t A_subblock_first_tile = m_tile * K_chunk_tiles;  // A slice tile (m_tile, 0)
                 for (uint32_t n_tile = 0; n_tile < C_slice_N_padded_tiles; n_tile += subblock_N_tiles) {
-                    if (subblock++ % num_compute_threads != thread) {
+                    if ((subblock++ % num_compute_threads) != thread) {
                         continue;
                     }
                     const uint32_t B_subblock_first_tile = n_tile;  // B slice tile (0, n_tile)
@@ -173,7 +173,7 @@ TT_KERNEL void compute(uint32_t num_C_slices) {  // num_C_slices: this core's C 
                         for (uint32_t m = 0; m < subblock_M_tiles; ++m) {
                             for (uint32_t n = 0; n < subblock_N_tiles; ++n) {
                                 const uint32_t bias_tile = n_tile + n;  // C slice column of DST tile (m, n)
-                                const uint32_t dst_tile = m * subblock_N_tiles + n;
+                                const uint32_t dst_tile = (m * subblock_N_tiles) + n;
                                 unary_bcast<BroadcastType::ROW>(dfb::bias, bias_tile, dst_tile);
                             }
                         }

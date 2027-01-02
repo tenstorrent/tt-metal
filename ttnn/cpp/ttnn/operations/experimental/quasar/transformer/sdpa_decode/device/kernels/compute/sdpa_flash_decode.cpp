@@ -91,7 +91,7 @@ void kernel_main() {
 #else
     constexpr bool use_attention_mask = false;
 #endif
-    constexpr bool has_block_padding = original_block_size > 0 && original_block_size < 32;
+    constexpr bool has_block_padding = (original_block_size > 0) && (original_block_size < 32);
 
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
     constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
@@ -195,7 +195,7 @@ void kernel_main() {
         get_arg(args::children_per_round_5)};
 
     // Get cur_pos
-    constexpr uint32_t cur_pos_base = St * 32 - 1;
+    constexpr uint32_t cur_pos_base = (St * 32) - 1;
     uint32_t cur_pos = cur_pos_base;  // default to non-causal, which we do attention on the entire kv cache. In this
                                       // case we set cur_pos to the last position
     if constexpr (is_causal) {
@@ -223,7 +223,7 @@ void kernel_main() {
     // When block_size < TILE_HEIGHT, convert cur_pos to padded tile space.
     // Only for causal mode; non-causal cur_pos is already in padded space.
     if constexpr (has_block_padding && is_causal) {
-        cur_pos = (cur_pos / original_block_size) * 32 + (cur_pos % original_block_size);
+        cur_pos = ((cur_pos / original_block_size) * 32) + (cur_pos % original_block_size);
     }
 
     // Get dynamic chunk size for K in tiles
@@ -305,7 +305,7 @@ void kernel_main() {
 
     for (uint32_t r = 0; r < MAX_TREE_REDUCTION_ROUNDS; ++r) {
         uint32_t child_id = children_per_round[r];
-        if (child_id != UINT32_MAX && child_id < k_num_chunks) {
+        if ((child_id != UINT32_MAX) && (child_id < k_num_chunks)) {
             // This child has data
             active_children_per_round[r] = child_id;
             num_active_children++;
@@ -512,7 +512,7 @@ void kernel_main() {
             if (!add_mask_fusion) {
                 if constexpr (is_causal) {
                     // For decode, we only apply mask at the last chunk for causal mode
-                    if (k_chunk == k_chunk_end - 1 && apply_mask_at_last_chunk) {
+                    if ((k_chunk == (k_chunk_end - 1)) && apply_mask_at_last_chunk) {
                         reconfig_data_format(dfb_qk_im, dfb_mask_in);
                         add_block_inplace<false>(dfb_qk_im_buf, dfb_mask_in_buf, qk_chunk_tiles_dynamic);
                     }
@@ -525,7 +525,7 @@ void kernel_main() {
 
                 // Apply sliding window mask to the first chunk (only on the core that processes it)
 #ifdef SLIDING_WINDOW
-                if (k_chunk == window_start_chunk && window_start_unaligned > 0) {
+                if ((k_chunk == window_start_chunk) && (window_start_unaligned > 0)) {
                     reconfig_data_format(dfb_qk_im, dfb_sliding_window_mask_in);
                     add_block_inplace<false>(dfb_qk_im_buf, dfb_sliding_window_mask_in_buf, qk_chunk_tiles_dynamic);
                 }
@@ -857,7 +857,7 @@ void kernel_main() {
         release_writer_constant(dfb_mask_in_buf, Sq_chunk_t * Sk_chunk_t_dynamic);
     }
 #ifdef SLIDING_WINDOW
-    if (k_chunk_start == window_start_chunk && window_start_unaligned > 0) {
+    if ((k_chunk_start == window_start_chunk) && (window_start_unaligned > 0)) {
         release_writer_constant(dfb_sliding_window_mask_in_buf, Sq_chunk_t * Sk_chunk_t_dynamic);
     }
 #endif
