@@ -55,15 +55,19 @@ class BuiltModel:
     Attributes:
         model: What trains: a ``LoraModel`` with LoRA, whose adapters alone take a gradient.
         base: The model under the adapters; ``model`` itself without LoRA.
-        hf_spec: Optional declarative HuggingFace spec (``ttml.formats.hf.HfSpec``) for downstream HF/PEFT export;
-            None when the model has no HuggingFace form.
-        hf_source_dir: Optional HF directory providing config and tokenizer metadata for export.
+        hf_spec: The base model's declarative HuggingFace spec (``ttml.formats.hf.HfSpec``), which the ``peft`` and
+            ``hf`` checkpoint formats write by; None when the model has no HF form (it saves ``tt`` checkpoints alone).
+        hf_source_dir: An HF directory whose config and tokenizer files an ``hf`` checkpoint copies.
+        loaded: Optional :class:`ttml.formats.hf.LoadResult` returned by ``ttml.formats.hf.load`` so
+            ``ttml.jobs.verify`` can verify no parameter was left at initialization; None when a provider does not
+            report a load result.
     """
 
     model: Any
     base: Any
     hf_spec: Optional[Any] = None
     hf_source_dir: Optional[str] = None
+    loaded: Optional[Any] = None
 
 
 class ModelProvider(Protocol):
@@ -325,7 +329,7 @@ class HfModelProvider:
             fsdp=self.mesh.fsdp_replicate if self.mesh.fsdp else None,
             fsdp_lazy_init=self.mesh.lazy_parameter_init,
         )
-        return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory)
+        return BuiltModel(built.model, built.base, built.hf_spec, hf_source_dir=self.directory, loaded=built.loaded)
 
 
 register_model_provider("hf", HfModelProvider)
