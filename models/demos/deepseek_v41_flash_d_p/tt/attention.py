@@ -291,6 +291,7 @@ class WindowTables:
         self._scalars = {}
         self._rings = {}  # WINDOW_KV_KEEP=none (P.32): {layer: the working WindowRing every slot's cache shares}
         self._snap_send = None  # CHEAP_CCL=on (P.65): the snapshot's prepared broadcast (tt/snapshot_send.py)
+        self._snap_scratch = None
         # GLUE_FOLD (P.19): the server-order index row of the latest start, sliced once for every cache write of
         # the chunk (window caches, compressed caches); the device scalars memoized likewise (tt/served.DeviceScalars)
         self._srv_row = None  # (k, [1, 1, 1, W] uint32)
@@ -490,6 +491,14 @@ class WindowTables:
 
             self._snap_send = SnapshotSend(self.mesh)
         return self._snap_send
+
+    def snapshot_scratch(self) -> ttnn.Tensor:
+        """A snapshot no request is served from (TtWindowCache._send_partial_record), made at its first use (warm-up)."""
+        if self._snap_scratch is None:
+            self._snap_scratch = ttnn.zeros(
+                [1, 1, SNAP, 512], dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh, memory_config=DRAM
+            )
+        return self._snap_scratch
 
     def shared_ring(self, layer: int) -> "WindowRing":
         """WINDOW_KV_KEEP=none (P.32): layer's working ring (made at the first slot's state, then shared): what the
@@ -1153,11 +1162,35 @@ class TtWindowCache:
         assert src.ring is not None, "write_snapshot: the source cache keeps no ring"
         assert src is self or src.keep != "none" or src.ring.writer is src, "the tail ring was written by another cache"
         cap = snapshot_cap(end)
+        send = self.tables.snapshot_send(send)
+        whole = cap // 32 * 32
+        self._send_snapshot(whole, src, send, batch)
+        if cap > whole:  # a cap inside a record: its rows below cap over the rows of 128 positions before
+            self._send_partial_record(whole, cap, src, batch)
+        self.snap_cap = cap
+
+    def _send_partial_record(self, p0: int, cap: int, src: "TtWindowCache", batch) -> None:
+        """Positions [p0, cap) of the record at ``p0`` into the served snapshot, through a scratch snapshot: the
+        broadcast writes whole records, and this one's other rows hold positions [cap - 128, p0 - 96)."""
+        from .page_copy import page_copy
+
+        assert batch is None, f"a packed chunk's snapshot ends on a record, not at {cap}"
+        ring, j = src.ring, (p0 // 32) % src.ring.BLOCKS
+        assert ring.pos[j] == p0 and ring.vend[j] >= cap, (p0, cap, ring.pos, ring.vend)
+        row = p0 % SNAP
+        blocks = [("zero", 0)] * (SNAP // 32)
+        blocks[row // 32] = ("local" if ring.own[j] is None else int(ring.own[j]), p0 % RING)
+        scratch = self.tables.snapshot_scratch()
+        # an instance of its own: back-to-back sends of different owners must not share arrival counters
+        self.tables.snapshot_send(-1)(ring.t, scratch, 0, blocks)
+        page_copy(scratch, self.snap.tensor, row, self.snap.batch * self.snap.rows + row, cap - p0)
+
+    def _send_snapshot(self, cap: int, src: "TtWindowCache", send, batch) -> None:
+        """``write_snapshot`` at a 32-aligned ``cap``."""
         lo = cap
         while lo > max(0, cap - SNAP) and src.history and src.ring.holds(lo - 32, lo):
             lo -= 32
         self.snap_missing = (max(0, cap - SNAP), lo) if lo > max(0, cap - SNAP) else None
-        send = self.tables.snapshot_send(send)
         # CHEAP_CCL (P.65): one prepared program, the owner's rows only (tt/snapshot_send.py)
         ring = src.ring
         blocks = []
@@ -1173,7 +1206,6 @@ class TtWindowCache:
             batch.append((send, ring.t, snap.tensor, snap.batch * snap.rows, blocks))
         else:
             send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)
-        self.snap_cap = cap
 
     def snapshot_host(self) -> torch.Tensor:
         """The served snapshot [128, 512] bf16 of every chip (chip-linear list), host (tests)."""

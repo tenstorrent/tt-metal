@@ -81,8 +81,9 @@ def _rel(got, want):
     return ((got - want).norm(dim=-1) / want.norm(dim=-1).clamp_min(1e-6)).mean().item()
 
 
+@pytest.mark.parametrize("block", [64, 2])
 @mesh_parametrize(timeout_s=3600)
-def test_image_prompt_matches_the_reference(mesh_device, monkeypatch):
+def test_image_prompt_matches_the_reference(mesh_device, monkeypatch, block):
     if mesh_device is None:
         pytest.skip("device test")
     from models.demos.deepseek_v41_flash_d_p.tests.packed.isolation_common import Bench
@@ -108,6 +109,7 @@ def test_image_prompt_matches_the_reference(mesh_device, monkeypatch):
     monkeypatch.setattr(Adapter, "_open_media_reader", staticmethod(lambda *_: Reader(dict(zip(keys, values)))))
     # (Bench serves DECODER_SKIP=decode; a prefill that fills decode's window keeps the loaded fill)
     monkeypatch.setenv("DS41_DECODER_SKIP", "fill")
+    monkeypatch.setenv("DS41_KV_BLOCK_SIZE", str(block))
     monkeypatch.setattr(TtDS41Model, "use_decoder_skip", lambda *_: None)
     bench = Bench(mesh_device, S, 4 * chunk, 8, layers=LAYERS)
     runtime, model = bench.runtime, bench.model
@@ -158,6 +160,19 @@ def test_image_prompt_matches_the_reference(mesh_device, monkeypatch):
     again = device(text, [], 7)
     w = ref.cfg.hc * ref.cfg.dim
     bad = []
+    # the served window of a stop inside a 32-row record equals those of the stops around it where they overlap
+    if block < 32:
+        snaps, stops = {}, [chunk + k for k in (1024, 1042, 1088)]
+        below, stop, above = stops
+        for e in stops:
+            device(ids[:e], [r for r in refs if r.start_pos < e], 7, [(0, chunk), (chunk, e)])
+            window = runtime.state(bench.kv, 7).window
+            snaps[e] = {i: torch.stack(list(window[i].snapshot_host())) for i in LAYERS}
+        for i in LAYERS:
+            for other, lo, hi in ((below, stop - 128, below), (above, above - 128, stop)):
+                rows_ = [p % 128 for p in range(lo, hi)]
+                if not torch.equal(snaps[stop][i][:, rows_], snaps[other][i][:, rows_]):
+                    bad.append(f"L{i}: the window at {stop} differs from the one at {other}")
     # the second chunk again as a request resumed at its start: the 128 rows before it, part of an image, replayed
     resumed = device(ids, refs, 7, [(chunk - 128, end)], chunk)
     base = _rel(got_text[0][:, :w], want_text[0][:, :w])
