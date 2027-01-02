@@ -32,7 +32,7 @@ Note: ttnn stable diffusion utilizes `PNDMScheduler` and requires `num_inference
 
 ### Inputs
 Inputs by default are provided from `input_data.json`. If you wish to change the inputs, provide a different path to test_demo.We do not recommend modifying `input_data.json` file.
-The entry point to  functional_stable_diffusion model is UNet2DConditionModel in `models/demos/vision/generative/stable_diffusion/wormhole/tt/ttnn_functional_unet_2d_condition_model.py`. The model picks up certain configs and weights from huggingface pretrained model. We have used `CompVis/stable-diffusion-v1-4` version from huggingface as our reference.
+The entry point to  functional_stable_diffusion model is UNet2DConditionModel in `models/demos/vision/generative/stable_diffusion/wormhole/tt/ttnn_functional_unet_2d_condition_model_new_conv.py`. The model picks up certain configs and weights from huggingface pretrained model. We have used `CompVis/stable-diffusion-v1-4` version from huggingface as our reference.
 
 ### Metrics  Interpretation
 `FID Score (Fréchet Inception Distance)` evaluates the quality of generated images by measuring the similarity between their feature distributions and those of real images. A lower FID score indicates better similarity between generated and real images.
