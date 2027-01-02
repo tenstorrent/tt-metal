@@ -32,7 +32,7 @@ import ttnn
 import ttml
 from ttml.common.memory_utils import memory_snapshot
 from ttml.common.profiler_utils import profiler_marker
-from ttml.modules import AbstractModuleBase, Buffer, LinearLayer, ModuleList, Parameter
+from ttml.modules import AbstractModuleBase, Buffer, LinearLayer, ModuleList, Parameter, RunMode
 
 from .transformer import DeepSeekMLP
 from .autograd_ops import (
@@ -227,12 +227,13 @@ class MoE(AbstractModuleBase):
         else:
             self.shared_experts = None
 
-        # Load balancing bias buffer (on device, TILE layout)
+        # Load balancing bias buffer (on device, TILE layout). FP32: an update moves it by about 0.001, which BF16
+        # rounds away once the bias reaches 0.5, where its spacing is 0.0039. Routing reads it as a BF16 copy.
         device = ttml.autograd.AutoContext.get_instance().get_device()
         shape = [1, 1, 1, config.n_routed_experts]
         self._expert_bias = Buffer(
             ttml.autograd.create_tensor(
-                ttnn.zeros(shape, device=device, dtype=ttnn.DataType.BFLOAT16, layout=ttnn.Layout.TILE)
+                ttnn.zeros(shape, device=device, dtype=ttnn.DataType.FLOAT32, layout=ttnn.Layout.TILE)
             )
         )
 
@@ -248,7 +249,7 @@ class MoE(AbstractModuleBase):
         # Both buffers are replicated: one bias and one count per expert on every device. A ttnn op on them takes the
         # topology of its other operand (the counts are summed from the routing activations, which are sharded over
         # the batch), so prepare_routing_weights stores the counts with this one.
-        self._buffer_topology = self._expert_bias.tensor.get_value().tensor_topology()
+        self._buffer_topology = self._expert_bias.tensor.get_value(NATIVE).tensor_topology()
 
         # Local expert-id vector [E] consumed by moe_group / moe_ungroup. It is
         # constant across forwards, so build it once here instead of per-step.
@@ -295,11 +296,14 @@ class MoE(AbstractModuleBase):
         else:
             routing_weights = scores
 
-        mask_bs_flat = ttnn.reshape(expert_mask_all, [1, 1, B * S, self.num_experts])
-        batch_counts = ttnn.sum(ttnn.typecast(mask_bs_flat, ttnn.DataType.FLOAT32), dim=-2, keepdim=True)
-        new_counts = ttnn.add(self._token_counts.tensor.get_value(NATIVE), batch_counts)
-        new_counts.update_tensor_topology(self._buffer_topology)
-        self._token_counts.tensor.set_value(new_counts)
+        # Only a training forward counts: the counts drive the next bias update, which a forward in eval mode
+        # (generation, a validation pass) must not move.
+        if self.get_run_mode() == RunMode.TRAIN:
+            mask_bs_flat = ttnn.reshape(expert_mask_all, [1, 1, B * S, self.num_experts])
+            batch_counts = ttnn.sum(ttnn.typecast(mask_bs_flat, ttnn.DataType.FLOAT32), dim=-2, keepdim=True)
+            new_counts = ttnn.add(self._token_counts.tensor.get_value(NATIVE), batch_counts)
+            new_counts.update_tensor_topology(self._buffer_topology)
+            self._token_counts.tensor.set_value(new_counts)
 
         scores_for_routing = self.gather_topk_weights(routing_weights, topk_indices_u32) if gather_topk else None
         return expert_mask_all, routing_weights, scores_for_routing, topk_indices_u32
@@ -330,7 +334,7 @@ class MoE(AbstractModuleBase):
 
         # ── 2. Top-k routing on device (with optional group selection) ──
         scores_val = scores.get_value()
-        biased = ttnn.add(scores_val, self._expert_bias.tensor.get_value())
+        biased = ttnn.add(scores_val, self._expert_bias.tensor.get_value())  # the FP32 bias as a BF16 copy
 
         if self.n_groups > 1:
             experts_per_group = self.num_experts // self.n_groups
@@ -453,15 +457,19 @@ class MoE(AbstractModuleBase):
 
         Returns the fraction of tokens for which each expert was selected,
         accumulated across all forward passes since the last
-        ``update_expert_biases`` (which resets ``_token_counts``). Shape:
-        ``(num_experts,)``, dtype ``float32``, values in ``[0, 1]``.
+        ``update_expert_biases`` (which resets ``_token_counts``) on this
+        process's devices. Shape: ``(num_experts,)``, dtype ``float32``,
+        values in ``[0, 1]``.
 
         Uses the self-normalising identity
         ``sum(counts) == n_activated * total_tokens`` so no batch-size /
         grad-accum bookkeeping is required at the call site.
         """
-        counts = ttnn.to_torch(self._token_counts.tensor.get_value(NATIVE))
-        counts_np = counts.float().cpu().numpy().flatten()
+        # Each device counts the tokens it routed. Devices that route the same tokens (along a tensor- or
+        # expert-parallel axis) hold equal counts, so the sum weighs every token alike and the fraction below cancels
+        # the repeat. Read per device: a mesh tensor has no single host buffer.
+        counts_val = self._token_counts.tensor.get_value(NATIVE)
+        counts_np = sum(ttnn.to_torch(copy).float().numpy().reshape(-1) for copy in ttnn.get_device_tensors(counts_val))
         total = float(counts_np.sum())
         if total <= 0.0:
             return np.zeros_like(counts_np, dtype=np.float32)
@@ -482,9 +490,9 @@ class MoE(AbstractModuleBase):
         delta_mean = ttnn.mean(delta, dim=-1, keepdim=True)
         delta = ttnn.subtract(delta, delta_mean)
 
-        # Update bias
-        bias = self._expert_bias.tensor.get_value()
-        new_bias = ttnn.add(bias, ttnn.typecast(delta, bias.dtype))
+        # Update bias, in FP32 like the delta
+        bias = self._expert_bias.tensor.get_value(NATIVE)
+        new_bias = ttnn.add(bias, delta)
         self._expert_bias.tensor.set_value(new_bias)
 
         # Reset token counts

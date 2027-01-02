@@ -59,14 +59,29 @@ def _sharded_placements(value) -> list:
     return [p for p in value.tensor_topology().placements() if isinstance(p, ttnn.PlacementShard)]
 
 
+def _batch(mesh) -> ttml.autograd.Tensor:
+    """``SEQ`` random tokens per device, the batch sharded over every device."""
+    ctx = ttml.autograd.AutoContext.get_instance()
+    tokens = np.random.default_rng(SEED).standard_normal((mesh.num_devices(), 1, SEQ, DIM), dtype=np.float32)
+    batch_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(ctx.get_device(), 0, None)
+    return ttml.autograd.Tensor.from_numpy(tokens, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, batch_mapper)
+
+
+def _store(buffer, local: np.ndarray) -> None:
+    """Set each device's copy of ``buffer`` to its row of ``local``, keeping the buffer's dtype and replicated label."""
+    ctx = ttml.autograd.AutoContext.get_instance()
+    stored = buffer.tensor.get_value(NATIVE)
+    mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(ctx.get_device(), 0, None)
+    value = ttml.autograd.Tensor.from_numpy(local, ttnn.Layout.TILE, stored.dtype, mapper).get_value(NATIVE)
+    value.update_tensor_topology(stored.tensor_topology())
+    buffer.tensor.set_value(value)
+
+
 def test_expert_bias_update_uses_the_counts_of_the_whole_batch(hsdp_mesh):
     ctx = ttml.autograd.AutoContext.get_instance()
     ttml.manual_seed(SEED)  # the C++ generator and ttml.init's, which draws the gate and expert weights
     layer = SparseMoEEP(_Cfg())
-    tokens = np.random.default_rng(SEED).standard_normal((hsdp_mesh.num_devices(), 1, SEQ, DIM), dtype=np.float32)
-    batch_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(ctx.get_device(), 0, None)
-    x = ttml.autograd.Tensor.from_numpy(tokens, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, batch_mapper)
-    layer(x)
+    layer(_batch(hsdp_mesh))
     ctx.reset_graph()
     stored = layer._token_counts.tensor.get_value(NATIVE)
     assert stored.dtype == ttnn.DataType.FLOAT32, f"token counts are {stored.dtype} after the forward"
@@ -77,6 +92,10 @@ def test_expert_bias_update_uses_the_counts_of_the_whole_batch(hsdp_mesh):
     # Precondition: devices 0 and 1 are neighbours along "fsdp", devices 0 and 2 along "dp".
     for other, axis in ((1, "fsdp"), (2, "dp")):
         assert not np.array_equal(counts[0], counts[other]), f"precondition: the {axis} neighbours routed alike"
+    # The logging read sums the devices' counts: each routed its own slice here, so the sum is the whole batch's.
+    whole_counts = np.sum(counts, axis=0)
+    expected_probs = whole_counts * _Cfg.n_activated_experts / whole_counts.sum()
+    np.testing.assert_allclose(layer.read_activation_probabilities(), expected_probs, rtol=1e-6)
 
     coeff = 0.001
     update_expert_biases([layer], coeff)
@@ -102,16 +121,11 @@ def test_the_update_compares_averages_bf16_cannot_hold(hsdp_mesh):
     """Each device's counts are integers, but their average is not, and near the mean its fraction decides the sign:
     against a mean of 300, averages of 300.5 and 299.5 must move the bias down and up, while BF16, two apart there,
     rounds both to the mean. Each device's counts are set directly, to even numbers BF16 holds exactly."""
-    ctx = ttml.autograd.AutoContext.get_instance()
     ttml.manual_seed(SEED)  # the C++ generator and ttml.init's, which draws the gate and expert weights
     layer = SparseMoEEP(_Cfg())
     local = np.full((hsdp_mesh.num_devices(), 1, 1, N_EXPERTS), 300.0, dtype=np.float32)
     local[0, 0, 0] = [302, 298, 300, 302, 298, 300, 302, 298]
-    stored = layer._token_counts.tensor.get_value(NATIVE)
-    mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(ctx.get_device(), 0, None)
-    counts = ttml.autograd.Tensor.from_numpy(local, ttnn.Layout.TILE, stored.dtype, mapper).get_value(NATIVE)
-    counts.update_tensor_topology(stored.tensor_topology())
-    layer._token_counts.tensor.set_value(counts)
+    _store(layer._token_counts, local)
 
     coeff = 0.001
     update_expert_biases([layer], coeff)
@@ -130,9 +144,7 @@ def test_the_layers_share_one_synchronization_of_their_counts(hsdp_mesh, monkeyp
     ctx = ttml.autograd.AutoContext.get_instance()
     ttml.manual_seed(SEED)  # the C++ generator and ttml.init's, which draws the gate and expert weights
     layers = [SparseMoEEP(_Cfg()) for _ in range(2)]
-    tokens = np.random.default_rng(SEED).standard_normal((hsdp_mesh.num_devices(), 1, SEQ, DIM), dtype=np.float32)
-    batch_mapper = ttml.core.distributed.shard_tensor_to_mesh_mapper(ctx.get_device(), 0, None)
-    x = ttml.autograd.Tensor.from_numpy(tokens, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, batch_mapper)
+    x = _batch(hsdp_mesh)
     for layer in layers:
         layer(x)
     ctx.reset_graph()
@@ -159,3 +171,45 @@ def test_the_layers_share_one_synchronization_of_their_counts(hsdp_mesh, monkeyp
         expected = coeff * np.sign(whole.mean() - whole)
         expected -= expected.mean()
         np.testing.assert_allclose(bias.reshape(-1), expected, atol=1e-5)
+
+
+def test_the_bias_keeps_moving_where_bf16_rounds_the_step_away(hsdp_mesh):
+    """An update moves a bias by about 0.001, while BF16's spacing is 0.0039 from 0.5 up: a BF16 bias stops moving
+    there, and an expert whose balance needs a larger bias stays unbalanced. Biases start at +-0.6 and take ten updates
+    away from zero; each one moves by the full step."""
+    ttml.manual_seed(SEED)  # the C++ generator and ttml.init's, which draws the gate and expert weights
+    layer = SparseMoEEP(_Cfg())
+    devices = hsdp_mesh.num_devices()
+    counts = np.tile(300.0 + 2.0 * np.arange(N_EXPERTS, dtype=np.float32), (devices, 1, 1, 1))  # 0-3 below the mean
+    start = np.array([0.6] * 4 + [-0.6] * 4, dtype=np.float32)  # every expert moves away from zero
+    _store(layer._expert_bias, np.tile(start, (devices, 1, 1, 1)))
+    coeff, steps = 0.001, 10
+    for _ in range(steps):
+        _store(layer._token_counts, counts)  # each update resets them
+        update_expert_biases([layer], coeff)
+
+    stored = layer._expert_bias.tensor.get_value(NATIVE)
+    bias = assert_identical_across_devices(stored, "the expert bias").reshape(-1)
+    step = coeff * np.sign(counts[0].mean() - counts[0].reshape(-1))
+    step -= step.mean()
+    np.testing.assert_allclose(bias, start + steps * step, atol=1e-5)
+    assert stored.dtype == ttnn.DataType.FLOAT32, f"the expert bias is {stored.dtype}"
+
+
+def test_an_eval_forward_leaves_the_token_counts_alone(hsdp_mesh):
+    """The counts drive the next bias update, so a forward in eval mode (generation, a validation pass) adds none, and
+    the same forward in training mode counts every token."""
+    ctx = ttml.autograd.AutoContext.get_instance()
+    ttml.manual_seed(SEED)  # the C++ generator and ttml.init's, which draws the gate and expert weights
+    layer = SparseMoEEP(_Cfg())
+    x = _batch(hsdp_mesh)
+    layer.eval()
+    layer(x)
+    ctx.reset_graph()
+    counted = device_slices(layer._token_counts.tensor.get_value(NATIVE))
+    assert not any(c.any() for c in counted), "a forward in eval mode counted tokens"
+    layer.train()
+    layer(x)
+    ctx.reset_graph()
+    for device, c in enumerate(device_slices(layer._token_counts.tensor.get_value(NATIVE))):
+        assert c.sum() == _Cfg.n_activated_experts * SEQ, f"device {device} counted {c.sum()} expert selections"
