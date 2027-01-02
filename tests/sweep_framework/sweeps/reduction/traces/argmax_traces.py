@@ -9,9 +9,10 @@ import torch
 import ttnn
 from loguru import logger
 
-from tests.ttnn.utils_for_testing import check_with_pcc, start_measuring_time, stop_measuring_time
+from tests.ttnn.utils_for_testing import start_measuring_time, stop_measuring_time
 from models.common.utility_functions import torch_random
-from tests.sweep_framework.sweep_utils.roofline_utils import get_run_return
+from tests.sweep_framework.sweep_utils.roofline_utils import get_rooofline_message
+from tests.sweep_framework.sweep_utils.argmax_utils import check_argmax_indices
 
 TIMEOUT = 15
 
@@ -42,9 +43,9 @@ def run_argmax(device, height, width, dim, dtype, layout):
     op_output_tensor = ttnn.argmax(ttnn_input_tensor, dim=dim)
     ttnn_output_tensor = ttnn.to_torch(op_output_tensor)
     e2e_perf = stop_measuring_time(start_time)
-    expected_pcc = 0.999
+    matched, message = check_argmax_indices(torch_output_tensor, ttnn_output_tensor)
     tensors = [ttnn_input_tensor, op_output_tensor]
-    return get_run_return(torch_output_tensor, ttnn_output_tensor, expected_pcc, tensors, e2e_perf)
+    return [(matched, f"{message} {get_rooofline_message(tensors)}"), e2e_perf]
 
 
 @pytest.mark.parametrize("height", parameters["pytorch"]["height"])
