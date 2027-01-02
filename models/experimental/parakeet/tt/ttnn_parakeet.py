@@ -73,7 +73,9 @@ import numpy as np
 
 SUPPORTED_PRECISIONS = ("bf16", "fp32")
 DEFAULT_ACT_DTYPE = "fp32"
-DEVICE_OPTIONS = {"l1_small_size": 32768, "trace_region_size": 96 * 1024 * 1024}
+# l1_small_size: ttnn.conv2d keeps L1_SMALL config tensors for every input shape in the program cache. The 13 clip
+# length buckets up to 32 s need about 34 KB at batch 1 and about 85 KB at batch 1 and 2 together.
+DEVICE_OPTIONS = {"l1_small_size": 98304, "trace_region_size": 96 * 1024 * 1024}
 TIME_ALIGN = 32  # subsampled frames per tile row
 TILE = 32
 FP32_WEIGHT_DROP_BITS = 14  # fp32 weight operands keep 23 - 14 = 9 mantissa bits on device
