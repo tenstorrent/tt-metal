@@ -5,6 +5,7 @@
 // JIT-compile smoke test for GlobalSemaphore bindings (mock Wormhole): a data-movement kernel constructs
 // GlobalSemaphore(global_sem::<accessor>) and calls every on-chip method and address(). The fabric methods are compiled
 // in tests/tt_metal/tt_fabric/fabric_data_movement/test_global_semaphore_fabric.cpp.
+// Mock Quasar: a compute kernel calls every method it has, on each of its threads.
 
 #include <gtest/gtest.h>
 #include <gmock/gmock.h>
@@ -24,6 +25,7 @@ namespace {
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::ProgramSpecTestGen1;
+using test_helpers::ProgramSpecTestQuasar;
 
 constexpr const char* kKernelSource = R"(
 #include "api/dataflow/dataflow_api.h"
@@ -48,10 +50,10 @@ void kernel_main() {
 }
 )";
 
-ProgramSpec MakeSpec(KernelSpec dm_kernel) {
-    dm_kernel.source = KernelSpec::SourceCode{kKernelSource};
+ProgramSpec MakeSpec(KernelSpec kernel, const char* source) {
+    kernel.source = KernelSpec::SourceCode{source};
     for (const char* name : {"first", "second"}) {
-        dm_kernel.global_semaphore_bindings.push_back(GlobalSemaphoreBinding{
+        kernel.global_semaphore_bindings.push_back(GlobalSemaphoreBinding{
             .global_semaphore_parameter_name = GlobalSemaphoreParamName{name}, .accessor_name = name});
     }
     ProgramSpec spec;
@@ -60,13 +62,40 @@ ProgramSpec MakeSpec(KernelSpec dm_kernel) {
         GlobalSemaphoreParameter{.unique_id = GlobalSemaphoreParamName{"first"}},
         GlobalSemaphoreParameter{.unique_id = GlobalSemaphoreParamName{"second"}},
     };
-    spec.work_units = std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {"dm_kernel"})};
-    spec.kernels = {std::move(dm_kernel)};
+    spec.work_units =
+        std::vector<WorkUnitSpec>{MakeMinimalWorkUnit("work_unit", NodeCoord{0, 0}, {kernel.unique_id.get()})};
+    spec.kernels = {std::move(kernel)};
     return spec;
 }
 
 TEST_F(ProgramSpecTestGen1, CPU_GlobalSemaphoreBindingJITSmoke) {
-    Program program(*mesh_device_, MakeSpec(MakeMinimalGen1DMKernel("dm_kernel")));
+    Program program(*mesh_device_, MakeSpec(MakeMinimalGen1DMKernel("dm_kernel"), kKernelSource));
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
+}
+
+// up() and down() exist on the UNPACK and PACK threads only; the rest on every compute thread.
+constexpr const char* kQuasarComputeKernelSource = R"(
+#include "api/dataflow/global_semaphore.h"
+
+void kernel_main() {
+    GlobalSemaphore first(global_sem::first);
+    GlobalSemaphore second(global_sem::second);
+#if defined(TRISC_UNPACK) || defined(TRISC_PACK)
+    first.up();
+    first.down(1);
+#endif
+    first.wait_min(0);
+    second.set(0);
+    second.wait(0);
+    volatile uint32_t value = first.value() + second.address();
+    (void)value;
+}
+)";
+
+TEST_F(ProgramSpecTestQuasar, CPU_GlobalSemaphoreComputeBindingJITSmoke) {
+    Program program(
+        *mesh_device_,
+        MakeSpec(test_helpers::MakeMinimalGen2ComputeKernel("compute_kernel"), kQuasarComputeKernelSource));
     EXPECT_NO_THROW(program.impl().compile(mesh_device_.get()));
 }
 

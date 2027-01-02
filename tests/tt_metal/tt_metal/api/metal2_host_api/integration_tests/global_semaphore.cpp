@@ -38,6 +38,7 @@ constexpr const char* kCounterKernel = "tests/tt_metal/tt_metal/test_kernels/dat
 constexpr const char* kMcastKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/global_semaphore_mcast.cpp";
 constexpr const char* kStopFlagKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/global_semaphore_stop_flag.cpp";
 constexpr const char* kAddressKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/global_semaphore_address.cpp";
+constexpr const char* kRelayKernel = "tests/tt_metal/tt_metal/test_kernels/dataflow/global_semaphore_relay.cpp";
 
 const CoreCoord kHub{0, 0};
 const CoreRange kSenders({1, 0}, {3, 0});
@@ -567,6 +568,81 @@ TEST_F(GlobalSemaphoreQuasarTest, MulticastSetAndInc) {
             << (increment ? "inc_multicast" : "set_multicast");
         EXPECT_EQ(ReadWord(mesh_device, nodes[0], sem.address()), increment ? 5u : 3u);
     }
+}
+
+// A data-movement kernel and a compute kernel on one node pass kCredits credits around a ring: data movement a -> b,
+// the compute UNPACK thread b -> c, the compute PACK thread c -> a. Data movement updates a and b with NoC atomics
+// while compute updates them with RISC-V atomics, so a lost update leaves a count off or stalls the ring.
+// The data-movement kernel also hands the iteration count to compute through L1, behind `ready`.
+TEST_F(GlobalSemaphoreQuasarTest, DataMovementAndComputeConserveCredits) {
+    auto& mesh_device = *devices_.at(0);
+    const CoreCoord node{0, 0};
+    const CoreRangeSet cores(CoreRange(node, node));
+    constexpr uint32_t kCredits = 4;
+    constexpr uint32_t kRelayIterations = 1024;
+    auto ready = CreateGlobalSemaphore(mesh_device, cores, 0);
+    auto a = CreateGlobalSemaphore(mesh_device, cores, kCredits);
+    auto b = CreateGlobalSemaphore(mesh_device, cores, 0);
+    auto c = CreateGlobalSemaphore(mesh_device, cores, 0);
+
+    auto bind = [](const char* parameter, const char* accessor) {
+        return GlobalSemaphoreBinding{
+            .global_semaphore_parameter_name = GlobalSemaphoreParamName{parameter}, .accessor_name = accessor};
+    };
+    ProgramSpec spec;
+    spec.name = "global_semaphore_relay_quasar";
+    for (const char* name : {"ready", "a", "b", "c"}) {
+        spec.global_semaphore_parameters.push_back(
+            GlobalSemaphoreParameter{.unique_id = GlobalSemaphoreParamName{name}});
+    }
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = KernelSpecName{"data_movement"},
+        .source = kRelayKernel,
+        .num_threads = 1,
+        .global_semaphore_bindings = {bind("ready", "ready"), bind("a", "from"), bind("b", "to")},
+        .runtime_arg_schema = {.runtime_arg_names = {"report_addr", "iterations"}},
+        .hw_config = DataMovementHardwareConfig{},
+    });
+    spec.kernels.push_back(KernelSpec{
+        .unique_id = KernelSpecName{"compute"},
+        .source = kRelayKernel,
+        .num_threads = 1,
+        .global_semaphore_bindings = {bind("ready", "ready"), bind("b", "from"), bind("c", "mid"), bind("a", "to")},
+        .runtime_arg_schema = {.runtime_arg_names = {"report_addr"}},
+        .hw_config = ComputeHardwareConfig{},
+    });
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "node", .kernels = {KernelSpecName{"data_movement"}, KernelSpecName{"compute"}}, .target_nodes = node});
+
+    const uint32_t report_addr = ReportAddr(mesh_device);
+    ProgramRunArgs args;
+    args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+        .kernel = KernelSpecName{"data_movement"},
+        .runtime_arg_values =
+            MakeRuntimeArgsForSingleNode(node, {{"report_addr", report_addr}, {"iterations", kRelayIterations}}),
+    });
+    args.kernel_run_args.push_back(ProgramRunArgs::KernelRunArgs{
+        .kernel = KernelSpecName{"compute"},
+        .runtime_arg_values = MakeRuntimeArgsForSingleNode(node, {{"report_addr", report_addr}}),
+    });
+    args.global_semaphore_args = {
+        {GlobalSemaphoreParamName{"ready"}, std::cref(ready)},
+        {GlobalSemaphoreParamName{"a"}, std::cref(a)},
+        {GlobalSemaphoreParamName{"b"}, std::cref(b)},
+        {GlobalSemaphoreParamName{"c"}, std::cref(c)}};
+
+    std::vector<uint32_t> no_iterations{0};
+    slow_dispatch::WriteToL1(mesh_device, node, report_addr, no_iterations);
+    Program program(mesh_device, spec);
+    program.set_program_run_args(args);
+    auto workload = MakeWorkload(mesh_device, std::move(program));
+    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), workload, /*blocking=*/true);
+
+    EXPECT_EQ(ReadWord(mesh_device, node, report_addr), kRelayIterations);
+    EXPECT_EQ(ReadWord(mesh_device, node, a.address()), kCredits);
+    EXPECT_EQ(ReadWord(mesh_device, node, b.address()), 0u);
+    EXPECT_EQ(ReadWord(mesh_device, node, c.address()), 0u);
+    EXPECT_EQ(ReadWord(mesh_device, node, ready.address()), 1u);
 }
 
 // ---------------------------------------------------------------------------------------------------------------

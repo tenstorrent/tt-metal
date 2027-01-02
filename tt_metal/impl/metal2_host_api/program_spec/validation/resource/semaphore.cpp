@@ -107,13 +107,15 @@ void ValidateComputeSemaphores(const ValidationContext& ctx) {
     }
 }
 
-void ValidateGlobalSemaphoreBindings(const KernelSpec& kernel) {
+void ValidateGlobalSemaphoreBindings(const KernelSpec& kernel, tt::ARCH arch) {
     if (kernel.global_semaphore_bindings.empty()) {
         return;
     }
+    // A compute kernel reaches a GlobalSemaphore only on Quasar (api/dataflow/global_semaphore.h).
     TT_FATAL(
-        kernel.is_data_movement_kernel(),
-        "Kernel '{}' binds a GlobalSemaphore, but only data-movement kernels can bind a GlobalSemaphore",
+        kernel.is_data_movement_kernel() || is_gen2_arch(arch),
+        "Kernel '{}' binds a GlobalSemaphore, but only data-movement kernels can bind a GlobalSemaphore "
+        "(compute kernels can on Quasar only)",
         kernel.unique_id);
 
     std::unordered_set<std::string> accessor_names;

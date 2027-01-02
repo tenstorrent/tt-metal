@@ -94,14 +94,13 @@ TEST_F(ProgramSpecTestGen1, CPU_GlobalSemaphoreBindingOnComputeKernelFails) {
             ::testing::HasSubstr("only data-movement kernels can bind a GlobalSemaphore")));
 }
 
+// Quasar: the data-movement kernel and the compute kernel both bind it.
 TEST_F(ProgramSpecTestQuasar, CPU_GlobalSemaphoreBindingOnQuasarIsAccepted) {
     ProgramSpec spec = MakeMinimalValidProgramSpec();
     spec.global_semaphore_parameters = {GlobalSemaphoreParameter{.unique_id = GlobalSemaphoreParamName{"sem"}}};
+    ASSERT_TRUE(spec.kernels[kComputeKernel].is_compute_kernel());
     for (auto& kernel : spec.kernels) {
-        if (kernel.is_data_movement_kernel()) {
-            kernel.global_semaphore_bindings = {Bind("sem", "sem")};
-            break;
-        }
+        kernel.global_semaphore_bindings = {Bind("sem", "sem")};
     }
     EXPECT_NO_THROW(Program(*mesh_device_, spec));
 }

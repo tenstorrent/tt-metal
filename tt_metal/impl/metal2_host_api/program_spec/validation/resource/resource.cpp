@@ -11,7 +11,7 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateSemaphoreBindings(kernel, arch);
     ValidateScratchpadBindings(kernel);
     ValidateTensorBindings(kernel);
-    ValidateGlobalSemaphoreBindings(kernel);
+    ValidateGlobalSemaphoreBindings(kernel, arch);
     ValidateFabricConnectionBindings(kernel);
     ValidateSocketBindings(kernel, arch);
     ValidateFabricMuxBindings(kernel, arch);
