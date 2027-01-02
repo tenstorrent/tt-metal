@@ -306,10 +306,10 @@ void test_dropout(const std::shared_ptr<distributed::MeshDevice>& mesh_device, c
     uint32_t seed_0 = test_config.seed_0;
     uint32_t seed_1 = test_config.seed_1;
 
-    // p = 0 and p = 1 do not depend on the mask. The other probabilities repeat the same seed
-    // several times: one pair misses the Wormhole PRNG seed race often enough that a single
-    // nightly run is not decisive. See issue #71513.
-    const int same_seed_repeats = (probability == 0.0f || probability == 1.0f) ? 2 : 8;
+    // Wormhole repeats non-trivial probabilities; one pair misses the seed-store race (#71513).
+    // p = 0, p = 1, and Quasar (override-port seed) stay at two launches.
+    const bool quasar = mesh_device->arch() == tt::ARCH::QUASAR;
+    const int same_seed_repeats = (probability == 0.0f || probability == 1.0f || quasar) ? 2 : 8;
     std::vector<bfloat16> res_0, res_repeat, res_2;
     pass &= test_dropout_standalone(mesh_device, probability, seed_0, fill_constant, res_0, test_config.fpu_add_input);
     for (int attempt = 1; attempt < same_seed_repeats; ++attempt) {
