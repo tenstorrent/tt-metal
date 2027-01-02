@@ -103,6 +103,9 @@ struct StreamPlacementInputs {
     bool vc2_present;           // IntermeshVCConfig::requires_vc2 -- config, not per router
     bool tensix_relay_present;  // UDM mode -- config, not per router
     bool vc2_forwards = false;
+    // Where each router sizes its own channels: all of a router's VC2 senders can be forwarding, so VC2's forwarding
+    // senders get max_sender_counts[2] registers. The stock layout always has a VC2 worker, so its table has one fewer.
+    bool vc2_forwarding_by_role = false;
 };
 
 // What one fabric configuration needs, derived from the placement inputs (the fabric's family
@@ -154,8 +157,9 @@ public:
     bool has(StreamRole role, uint32_t vc, uint32_t index) const;
 
     // The register that counts the free slots of a router's sender; k_unused_stream_id where the table has none for it.
-    // VC2's first sender is its worker, on the pinned register; its forwarding senders take the table's in order.
-    uint32_t sender_free_slots(uint32_t vc, uint32_t vc_index) const;
+    // VC2's worker, its first sender, is on the pinned register, and its forwarding senders take the table's in order.
+    // `vc2_worker`: whether the router has a VC2 worker, as it always does in the stock layout.
+    uint32_t sender_free_slots(uint32_t vc, uint32_t vc_index, bool vc2_worker = true) const;
     // The register that counts the packets a receiver channel was sent; k_unused_stream_id where the table has none.
     uint32_t receiver_packets_received(uint32_t receiver_channel) const;
 

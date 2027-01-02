@@ -40,7 +40,6 @@ RouterVcShape GraphFabricBuilder::shape_of(RouterIndex router) const {
     const auto& counts = graph_.sender_counts[router];
     shape.num_vcs = static_cast<uint32_t>(counts.size());
     std::copy(counts.begin(), counts.end(), shape.sender_counts.begin());
-    // stock-sized receivers until #65720, as the senders
     for (size_t vc = 0; vc < shape.receiver_counts.size(); ++vc) {
         shape.receiver_counts[vc] = graph_.layouts[router].receivers[vc].empty() ? 0 : 1;
     }
@@ -134,6 +133,14 @@ RouterGraphInputs GraphFabricBuilder::inputs_of(RouterIndex router) const {
             auto& acks = in.first_level_ack[from.router == router ? from.vc : to.vc];
             acks = acks.value_or(false) || e.first_level_ack;  // the graph checked that a router's edges agree
         }
+    }
+    for (const auto& turn : g.routers[router].trimmed_turns) {
+        const size_t entry = fabric_context_.is_2D_routing_enabled()
+                                 ? get_receiver_channel_compact_index(
+                                       builder::routing_direction_to_eth_direction(*g.routers[router].port.direction),
+                                       builder::routing_direction_to_eth_direction(*turn.to))
+                                 : 0;
+        in.trimmed_downstreams.at(turn.vc) |= 1u << entry;
     }
     for (ChannelIndex c : g.channels_of(router, ChannelKind::Sender)) {
         const uint32_t i = base[g.channels[c].vc] + graph_.index_in_vc[c];

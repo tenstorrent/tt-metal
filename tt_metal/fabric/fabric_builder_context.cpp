@@ -119,7 +119,8 @@ StreamAssignment FabricBuilderContext::compute_stream_assignment([[maybe_unused]
         .max_receiver_counts = max_receivers,
         .vc2_present = intermesh_vc_config_.requires_vc2,
         .tensix_relay_present = fabric_context_.get_fabric_tensix_config() == tt::tt_fabric::FabricTensixConfig::UDM,
-        .vc2_forwards = intermesh_vc_config_.vc2_forwards};
+        .vc2_forwards = intermesh_vc_config_.vc2_forwards,
+        .vc2_forwarding_by_role = fabric_context_.sizes_channels_per_router()};
     return make_stream_assignment(stream_requirements(placement, plan));
 }
 

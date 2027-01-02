@@ -105,7 +105,10 @@ StreamRequirements stream_requirements(const StreamPlacementInputs& placement, c
     need.add(StreamRole::SENDER_FREE_SLOTS, 1, placement.max_sender_counts[1]);
     if (placement.vc2_forwards) {
         need.add(StreamRole::DOWNSTREAM_FREE_SLOTS, 2, downstream_span_per_vc);
-        need.add(StreamRole::SENDER_FREE_SLOTS, 2, placement.max_sender_counts[2] - 1);
+        need.add(
+            StreamRole::SENDER_FREE_SLOTS,
+            2,
+            placement.vc2_forwarding_by_role ? placement.max_sender_counts[2] : placement.max_sender_counts[2] - 1);
     }
 
     need.vc2_present = placement.vc2_present;
@@ -181,8 +184,8 @@ bool StreamAssignment::has(StreamRole role, uint32_t vc, uint32_t index) const {
     return false;
 }
 
-uint32_t StreamAssignment::sender_free_slots(uint32_t vc, uint32_t vc_index) const {
-    if (vc == 2) {
+uint32_t StreamAssignment::sender_free_slots(uint32_t vc, uint32_t vc_index, bool vc2_worker) const {
+    if (vc == 2 && vc2_worker) {
         if (vc_index == 0) {
             return StreamRegAssignments::IncrementOnWrite::vc2_sender_free_slots_stream_id;
         }

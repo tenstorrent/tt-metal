@@ -183,6 +183,11 @@ bool vc0_speedy_path_enabled(
            ((info.worker_only_nonforwarding || info.enable_terminal_speedy_rx) && deadlock_avoidance_off);
 }
 
+bool vc0_receiver_can_be_speedy(const std::optional<Vc0TrimFastPathInfo>& profile, uint32_t num_downstreams) {
+    return num_downstreams == 0 ||
+           (profile.has_value() && (profile->worker_only_nonforwarding || profile->enable_terminal_speedy_rx));
+}
+
 void apply_vc0_trim_fast_path_link_symmetry(
     Vc0TrimFastPathInfo& local_info, const std::optional<Vc0TrimFastPathInfo>& peer_info) {
     const bool peer_known = peer_info.has_value();
@@ -319,6 +324,39 @@ ChannelTrimmingOverrideMap load_channel_trimming_overrides(const std::string& ya
 
     log_info(tt::LogFabric, "Loaded {} channel trimming overrides from profile", overrides.size());
     return overrides;
+}
+
+uint32_t captured_sender_id(const CapturedRouterMap& routers, uint64_t key, uint32_t channel) {
+    const auto router = routers.find(key);
+    if (router == routers.end()) {
+        return channel;
+    }
+    const auto& senders = router->second.senders;
+    const auto sender =
+        std::find_if(senders.begin(), senders.end(), [&](const CapturedSender& s) { return s.channel == channel; });
+    TT_FATAL(sender != senders.end(), "Channel trimming: router {} has no sender {}", router->second.router, channel);
+    return sender->id;
+}
+
+CapturedRouterMap load_captured_routers(const std::string& yaml_path) {
+    const YAML::Node root = YAML::LoadFile(yaml_path);
+    CapturedRouterMap routers;
+    for (const auto& chip : root["channel_trimming_capture"]) {
+        const ChipId chip_id = parse_chip_key(chip.first.as<std::string>());
+        for (const auto& chan : chip.second) {
+            const auto& row = chan.second;
+            if (!row["router"] || !row["senders"]) {
+                continue;
+            }
+            CapturedRouter router{.router = row["router"].as<std::string>()};
+            for (const auto& sender : row["senders"]) {
+                router.senders.push_back({.name = sender["name"].as<std::string>(), .id = sender["id"].as<uint32_t>()});
+            }
+            routers.emplace(
+                make_override_key(chip_id, parse_eth_channel_key(chan.first.as<std::string>())), std::move(router));
+        }
+    }
+    return routers;
 }
 
 ChannelTrimmingGlobalOverrides load_channel_trimming_global_overrides(const std::string& yaml_path) {

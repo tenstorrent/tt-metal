@@ -19,6 +19,13 @@ namespace tt::tt_fabric {
 class FabricDatamoverBuilderBase;
 class ControlPlane;
 
+// The channels the stock builder gives the router facing `direction`, asked without building it.
+RouterVcShape stock_router_vc_shape(
+    const FabricContext& fabric_context,
+    const ControlPlane& control_plane,
+    const FabricNodeId& fabric_node_id,
+    RoutingDirection direction);
+
 /**
  * ComputeMeshRouterBuilder
  *

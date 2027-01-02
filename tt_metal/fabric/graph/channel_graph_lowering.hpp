@@ -12,6 +12,7 @@
 #include "fabric_graph_types.hpp"
 #include "fabric_wiring_rules.hpp"
 #include "tt_metal/fabric/builder/protected_domain_effect.hpp"
+#include "tt_metal/fabric/builder/router_wiring_rules.hpp"
 
 namespace tt::tt_fabric::graph {
 
@@ -37,6 +38,12 @@ struct ChannelGraph {
 // The slot the kernel expects this channel in: the worker's, or the one stock gives the producer's direction.
 uint32_t stock_channel_index(const LogicalGraph& graph, ChannelIndex channel, Topology topology);
 
+// Each chip's port capabilities, as the stock builder classifies them.
+std::map<FabricNodeId, PerDirectionCapabilities> chip_capabilities(const LogicalGraph& graph);
+
+// The channels the stock builder gives this router (router_vc_shape), by its family and not by what feeds it.
+RouterVcShape stock_router_shape(const Port& port, const PerDirectionCapabilities& chip, const WiringOptions& options);
+
 // A router gets the senders it uses (at least one per fabric VC, so the kernel sees every VC).
 ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);
 
@@ -45,12 +52,9 @@ ChannelGraph lower_to_channels(LogicalGraph logical, Topology topology);
 // parity and goes away with #65720.
 void legacy_stock_sender_counts(ChannelGraph& cg, const WiringOptions& options);
 
-// The chip's protected-ring queries, for express meshes. On device: make_protected_ring_queries.
-using RingQueries = std::function<ProtectedRingQueries(const FabricNodeId&)>;
-
 // Which senders acquire a protected ring (the kernel's injection flag, for bubble flow control): the
 // stock injection policy, asked about each channel's producer. Also marks the turns on no route, which only
-// express meshes have. Run after the legacy pass so its slots get flags too.
-void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options, const RingQueries& ring_queries);
+// express meshes with stock-sized routers have. Run after the legacy pass so its slots get flags too.
+void mark_ring_entries(ChannelGraph& cg, const WiringOptions& options);
 
 }  // namespace tt::tt_fabric::graph

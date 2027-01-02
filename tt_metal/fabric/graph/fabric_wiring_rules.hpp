@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,6 +16,7 @@
 
 #include "fabric_graph_types.hpp"
 #include "tt_metal/fabric/builder/fabric_edge_capability.hpp"
+#include "tt_metal/fabric/builder/protected_domain_effect.hpp"
 #include "tt_metal/fabric/fabric_builder_context.hpp"  // IntermeshVCConfig
 
 namespace tt::tt_fabric::graph {
@@ -36,6 +38,9 @@ public:
     virtual bool folds_corners(MeshId mesh) const = 0;
 };
 
+// The protected-ring queries of a chip of an express mesh
+using RingQueries = std::function<ProtectedRingQueries(const FabricNodeId&)>;
+
 struct WiringOptions {
     Topology topology = Topology::Mesh;
     IntermeshVCConfig vc_config;
@@ -43,6 +48,11 @@ struct WiringOptions {
     std::set<MeshId> wrap_around_meshes;
     // where VC2 forwards: each port on a domain edge, by its direction in the domain
     std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions;
+    // Only where each router sizes its own channels: leave out the VC0 and VC1 turns no route takes, so no channel is
+    // allocated for them. Off, the graph keeps every turn stock wires, which stock-sized routers have channels for.
+    bool only_turns_routes_take = false;
+    // Needed on express meshes to tell which turns those are. On device: make_protected_ring_queries.
+    RingQueries ring_queries;
 };
 
 // The stock builder's view of an edge. A cardinal inter-domain or VC2-only router is shaped like a mesh router: its
@@ -59,7 +69,7 @@ inline EdgeCapability stock_capability(EdgeCapability c, RoutingDirection direct
     return c;
 }
 
-// Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.
+// Same routers, VCs and turns as the stock builder (turn_set_for_router), less the ones the options leave out.
 std::unique_ptr<WiringRules> stock_wiring_rules(const std::vector<Port>& ports, const WiringOptions& options);
 
 }  // namespace tt::tt_fabric::graph

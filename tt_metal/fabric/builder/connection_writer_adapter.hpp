@@ -60,7 +60,7 @@ struct SenderWorkerAdapterSpec {
 class ChannelConnectionWriterAdapter {
 public:
     // Adds downstream noc x/y. `sender_channel_idx` is what a trimming capture records of a forward there: the
-    // downstream sender channel's flat index on its router.
+    // downstream sender channel's id in the file, its flat index on a stock-sized router.
     virtual void add_downstream_connection(
         const SenderWorkerAdapterSpec& adapter_spec,
         uint32_t inbound_vc_idx,

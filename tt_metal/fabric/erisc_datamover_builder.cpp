@@ -1046,6 +1046,7 @@ FabricEriscDatamoverBuilder::FabricEriscDatamoverBuilder(
         on_domain_edge_ = graph_inputs->on_domain_edge;
         vc2_domain_ = graph_inputs->vc2_domain;
         graph_first_level_ack_ = graph_inputs->first_level_ack;
+        trimmed_downstreams_ = graph_inputs->trimmed_downstreams;
     }
 
     TT_FATAL(
@@ -1168,13 +1169,15 @@ std::array<uint32_t, 2> FabricEriscDatamoverBuilder::get_downstream_edm_array_si
         return std::numeric_limits<uint32_t>::digits - std::countl_zero(mask);
     };
 
+    // A trimmed downstream keeps its entry, without credits: the kernel would skip a forward past the array, and lose
+    // the packet, where it now waits.
+    const auto entries_of = [&](uint32_t vc) {
+        return this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(vc) |
+               trimmed_downstreams_[vc];
+    };
     const bool needs_vc1 = this->get_router_shape().has_vc1;  // VC1's downstream block (get_router_shape)
-    uint32_t vc0_downstream_edm_size =
-        calc_array_size_from_mask(this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(0));
-    uint32_t vc1_downstream_edm_size =
-        needs_vc1
-            ? calc_array_size_from_mask(this->receiver_channel_to_downstream_adapter->get_downstream_edm_mask_for_vc(1))
-            : 0;
+    uint32_t vc0_downstream_edm_size = calc_array_size_from_mask(entries_of(0));
+    uint32_t vc1_downstream_edm_size = needs_vc1 ? calc_array_size_from_mask(entries_of(1)) : 0;
 
     // Ensure minimum size of 1 to avoid zero-sized arrays (causes undefined behavior when accessed)
     // Even if mask is 0 (no downstream connections), we need at least 1 element for the array template
@@ -1345,6 +1348,14 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     // VC1 downstream EDM count (only relevant for multi-mesh 2D routing)
     const uint32_t num_vc1_downstream_edms = router_shape.downstreams_vc1;
 
+    // What the VC0 receiver forwards into: VC1's downstreams too where traffic from another mesh crosses onto VC1.
+    const uint32_t num_fed_by_vc0_receiver =
+        num_vc0_downstream_edms +
+        (this->fabric_context_.get_builder_context().get_intermesh_vc_config().vc0_crossover_to_vc1_for(
+             this->is_inter_mesh)
+             ? num_vc1_downstream_edms
+             : 0);
+
     const auto [vc0_downstream_edm_size, vc1_downstream_edm_size] = this->get_downstream_edm_array_sizes();
     const bool vc2_forwards = router_shape.vc2_forwards;
     const uint32_t num_vc2_downstream_edms = router_shape.downstreams_vc2;
@@ -1423,7 +1434,11 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
         vc0_trim_fast_path_usable && vc0_trim_fast_path_info_->terminal_or_source_only;
     // As the caller asked FabricContext::router_needs_deadlock_avoidance; trimming may turn it off below.
     const bool base_enable_deadlock_avoidance = deadlock_avoidance_;
-    const bool vc1_forwards = actual_sender_channels_vc1 > 0;
+    // Both ends of a link must decide this alike. A trimmed router can have lost its last VC1 sender while its peer
+    // kept one, so where routers size their own channels it is whether the link has VC1 at all (receivers aren't
+    // trimmed).
+    const bool vc1_forwards = actual_sender_channels_vc1 > 0 || (fabric_context.sizes_channels_per_router() &&
+                                                                 config.num_used_receiver_channels_per_vc[1] > 0);
     const bool final_enable_deadlock_avoidance = deadlock_avoidance_after_trim(
         base_enable_deadlock_avoidance, vc0_is_terminal_or_source_only_after_trim, vc1_forwards);
     const auto fabric_topology = fabric_context.get_fabric_topology();
@@ -1431,8 +1446,9 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     const bool final_enable_first_level_ack_vc0 = final_enable_deadlock_avoidance;
     const bool final_enable_first_level_ack_vc1 =
         final_enable_deadlock_avoidance && builder_config::bubble_flow_control_enabled_on_vc(1, fabric_topology);
-    // The fabric graph validated its first-level ACKs; the kernel must run the same (the graph models no trim).
-    if (!vc0_is_terminal_or_source_only_after_trim) {
+    // The fabric graph validated its first-level ACKs; the kernel must run the same, unless a trimmed link dropped them
+    // (at both ends: apply_vc0_trim_fast_path_link_symmetry).
+    if (final_enable_deadlock_avoidance == base_enable_deadlock_avoidance) {
         const std::array<bool, 2> kernel = {final_enable_first_level_ack_vc0, final_enable_first_level_ack_vc1};
         for (size_t vc = 0; vc < kernel.size(); ++vc) {
             TT_FATAL(
@@ -1485,12 +1501,9 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
                                       actual_sender_channels_vc0,
                                       base_enable_deadlock_avoidance,
                                       vc0_trim_fast_path_info_.value_or(Vc0TrimFastPathInfo{}));
-    // One VC0 sender because that is all the router has, not because trimming left one, does not say that its VC0
-    // receiver forwards nothing, and the speedy path turns forwarding off (DISABLE_RX_CH0_FORWARDING). So it also needs
-    // no VC0 downstream here. (The receiver credits each packet's source channel, router_receiver.hpp, so the peer's
-    // sender count does not matter.)
+    // The peer's sender count does not matter: the receiver credits each packet's source channel (router_receiver.hpp).
     const bool enable_speedy_vc0 =
-        stock_speedy_vc0 && (vc0_trim_fast_path_info_.has_value() || num_vc0_downstream_edms == 0);
+        stock_speedy_vc0 && vc0_receiver_can_be_speedy(vc0_trim_fast_path_info_, num_fed_by_vc0_receiver);
 
     // ===== Build named compile-time args (all non-pool/channel-mapping args) =====
     std::unordered_map<std::string, uint32_t> named_args;
@@ -1938,7 +1951,19 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
         const bool should_disable_rx_forwarding = !has_downstream_forwarding && !has_local_chip_delivery;
         return static_cast<uint32_t>(should_disable_rx_forwarding);
     };
+    // Only on a router with a trimmed downstream, so every other router's arguments stay as they are
+    if (std::any_of(trimmed_downstreams_.begin(), trimmed_downstreams_.end(), [](uint32_t m) { return m != 0; })) {
+        named_args["ZERO_TRIMMED_DOWNSTREAM_CREDITS"] = 1;
+    }
     named_args["DISABLE_RX_CH0_FORWARDING"] = compute_disable_rx_forwarding(0);
+    TT_FATAL(
+        !fabric_context_.sizes_channels_per_router() || num_fed_by_vc0_receiver == 0 ||
+            named_args["DISABLE_RX_CH0_FORWARDING"] == 0,
+        "Router at M={},D={} chan {}: its VC0 receiver feeds {} channels, but it would be built not to forward",
+        this->local_fabric_node_id.mesh_id,
+        this->local_fabric_node_id.chip_id,
+        this->my_eth_channel,
+        num_fed_by_vc0_receiver);
     named_args["DISABLE_RX_CH1_FORWARDING"] = compute_disable_rx_forwarding(1);
     named_args["DISABLE_RX_CH2_FORWARDING"] =
         fabric_context_.get_builder_context().get_intermesh_vc_config().vc2_forwards ? 0 : 1;
@@ -2479,9 +2504,17 @@ void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
     // Build connection using absolute and VC-relative indices (both computed and validated by caller)
     // For ERISC builders, use the VC-aware overload; for others, use base class interface (defaults to VC0)
     SenderWorkerAdapterSpec adapter_spec;
+    uint32_t captured_channel_id = absolute_channel_id;  // what a trimming capture records of a forward there
     if (auto* downstream_erisc_builder = dynamic_cast<FabricEriscDatamoverBuilder*>(downstream_builder)) {
         adapter_spec = downstream_erisc_builder->build_connection_to_fabric_channel(
             downstream_vc_idx, absolute_channel_id, vc_relative_channel_id);
+        captured_channel_id = captured_sender_id(
+            fabric_context_.get_builder_context().get_captured_routers(),
+            make_override_key(
+                fabric_context_.get_control_plane().get_physical_chip_id_from_fabric_node_id(
+                    downstream_erisc_builder->local_fabric_node_id),
+                downstream_erisc_builder->my_eth_channel),
+            absolute_channel_id);
     } else {
         // For non-ERISC builders (e.g., TENSIX), use base class interface (treats as VC0-relative)
         adapter_spec = downstream_builder->build_connection_to_fabric_channel(vc_relative_channel_id);
@@ -2497,7 +2530,7 @@ void FabricEriscDatamoverBuilder::setup_downstream_vc_connection(
     adapter_ptr->add_downstream_connection(
         adapter_spec,
         upstream_vc_idx,
-        absolute_channel_id,
+        captured_channel_id,
         ds_dir,
         tt::tt_metal::CoreCoord(ds_noc_x, ds_noc_y),
         is_2D_routing);

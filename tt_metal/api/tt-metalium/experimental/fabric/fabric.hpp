@@ -361,6 +361,8 @@ private:
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
     uint32_t validate_program_local_l1_placement() const;
 
+    // The router endpoint's depth at compile time: its worker channel's, or 0 to take it at run time
+    size_t router_endpoint_compile_time_depth() const;
     // Returns the base compile time args without stream IDs
     std::vector<uint32_t> get_fabric_mux_compile_time_main_args(
         size_t fabric_endpoint_channel_num_buffers, bool wait_for_fabric_endpoint_ready) const;
@@ -435,6 +437,9 @@ private:
     // count of 0 means that endpoint is unavailable in the context.
     bool connect_via_tensix_ = false;
     size_t fabric_router_channel_num_buffers_ = 0;
+    // Where each router sizes its own channels, the mux takes its router's worker-channel depth from the connection at
+    // run time (0 at compile time).
+    bool router_depth_from_connection_ = false;
     size_t fabric_tensix_channel_num_buffers_ = 0;
     size_t fabric_endpoint_status_address_ = 0;
 
