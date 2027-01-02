@@ -55,15 +55,17 @@ sfpi_inline sfpi::vFloat _sfpu_silu_bf16_(sfpi::vFloat x, C0 c0, C1 c1f, C2 c2f)
     xlog2 = sfpi::max(xlog2, 0.0f);
     sfpi::vFloat tk = _silu_exp2_(xlog2, c0, c1f, c2f);
     sfpi::vFloat d = tk * inv + 1.0f;  // 1 + t, in [1, 2]
+    // The numerator is x for x >= 0 and m = (x * tk) * 2^-32 for x < 0. m is computed for every lane, and its
+    // two multiplies sit between the steps of the reciprocal: each fills the cycle in which the next step would
+    // wait for the result of the one before. The lanes with x < 0 then take m * y instead of x * y.
+    sfpi::vFloat m = x * tk;
     sfpi::vFloat y = sfpi::approx_recip(d);
     sfpi::vFloat nr = sfpi::vConstFloatPrgm0 - d * y;  // 2 - d * y: one Newton step
-    // the numerator: x for x >= 0 and x * t for x < 0 (in place)
-    v_if(x < 0.0f) {
-        x = x * tk;
-        x = x * inv;
-    }
+    m = m * inv;
+    sfpi::vFloat r = x * y;
+    v_if(x < 0.0f) { r = m * y; }
     v_endif;
-    return (x * y) * nr;
+    return r * nr;
 }
 
 // t = e^-|x| is in (0, 1] and does not overflow.
@@ -144,20 +146,33 @@ inline void calculate_silu() {
     // calculate_silu. A constant that silu_init puts there would be overwritten.
     HoistedIf<!is_fp32_dest_acc_en> c0 = EXP_21F_C0, c1 = SILU_C1F, c2 = SILU_C2F;
     HoistedIf<is_fp32_dest_acc_en> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, neg_ln2_lo = EXP_FP32_NEG_LN2_LO, p1 = EXP_FP32_P1;
+    // The store advances Dest through ADDR_MOD_6 (dest += 2, set by the hw configure), so no row needs a counter
+    // instruction.
+    if constexpr (is_fp32_dest_acc_en) {
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat x = sfpi::dst_reg[0];
-
-        sfpi::vFloat result;
-        if constexpr (is_fp32_dest_acc_en) {
-            result = _sfpu_silu_fp32_(x, neg_ln2_hi, neg_ln2_lo, p1);
-        } else {
-            // Round to bfloat16 if not in fp32 accumulation mode
-            result = sfpi::convert<sfpi::vFloat16b>(_sfpu_silu_bf16_(x, c0, c1, c2), sfpi::RoundMode::Nearest);
+        for (int d = 0; d < ITERATIONS; d++) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+            sfpi::dst_reg[0].mode(ADDR_MOD_6) = _sfpu_silu_fp32_(x, neg_ln2_hi, neg_ln2_lo, p1);
         }
-
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+    } else {
+        // _sfpu_silu_bf16_ ends with a multiply, and the rounding to bfloat16 reads its result. The load of the
+        // next row is issued between the two, where the rounding would otherwise wait a cycle. So x is loaded
+        // one row ahead, and the last row is written out after the loop without a load behind it.
+        // The first load and the last row are outside the loop, so they are skipped for a call with no rows:
+        // like the fp32 arm, such a call writes nothing and leaves Dest where it is.
+        if constexpr (ITERATIONS > 0) {
+            sfpi::vFloat x = sfpi::dst_reg[0];
+#pragma GCC unroll 8
+            for (int d = 0; d < ITERATIONS - 1; d++) {
+                sfpi::vFloat result = _sfpu_silu_bf16_(x, c0, c1, c2);
+                x = sfpi::dst_reg[1];
+                result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+                sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+            }
+            sfpi::vFloat result = _sfpu_silu_bf16_(x, c0, c1, c2);
+            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
+            sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
+        }
     }
 }
 
