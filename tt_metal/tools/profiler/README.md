@@ -15,5 +15,5 @@ Automated test are run by:
 
 ```
     cd $TT_METAL_HOME
-    pytest -svvv tests/tt_metal/tools/profiler/test_device_profiler.py
+    TT_METAL_DEVICE_PROFILER=1 pytest -svvv tests/tt_metal/tools/profiler/test_device_profiler.py
 ```

@@ -68,10 +68,12 @@ TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="10,9" pytest models/experimental/panopt
 ```
 
 ### Run the Demo
+
+Place at least one PNG or JPEG image in `models/experimental/panoptic_deeplab/images/` before running the demo.
+
 ```bash
-# Runs on the images in models/experimental/panoptic_deeplab/images/ and writes results to
-# models/experimental/panoptic_deeplab/demo_outputs/<model_category>/
-TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" pytest models/experimental/panoptic_deeplab/demo/demo.py
+# Results go to demo_outputs/<model_category>/ under the model directory.
+TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE="4,3" pytest models/experimental/panoptic_deeplab/demo/demo.py::test_panoptic_deeplab_demo_pipeline
 ```
 
 ### Demo Output Files

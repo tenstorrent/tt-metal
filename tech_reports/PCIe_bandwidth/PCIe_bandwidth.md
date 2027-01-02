@@ -98,10 +98,10 @@ Both sweeps vary the transaction size by powers of 2:
 ./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*PCIeHost*"
 
 # Device-side only
-./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*PCIeBandwidthSweep*"
+./build/test/tt_metal/unit_tests_data_movement --gtest_filter="*PCIeReadBandwidthSweep*:*PCIeWriteBandwidthSweep*"
 
 # Device-side with profiler plots
-dmtest --gtest-filter="*PCIeBandwidthSweep*" --verbose-log --plot
+pytest tests/tt_metal/tt_metal/data_movement/python/test_data_movement.py --gtest-filter="*PCIeReadBandwidthSweep*:*PCIeWriteBandwidthSweep*" --verbose-log --plot
 ```
 
 ## Notes
