@@ -203,6 +203,17 @@ std::uint32_t uint32_scalar_word(UnaryOpType op_type, T param) {
     return static_cast<std::uint32_t>(param);
 }
 
+// Integer data takes a fractional float scalar truncated toward zero, as FILL, the ReLU clamps and MAXIMUM/MINIMUM
+// always have; the *_scalar_word checks then reject only what has no integer image (NaN, infinity, out of range).
+template <typename T>
+T truncated(T scalar) {
+    if constexpr (std::is_floating_point_v<T>) {
+        return std::trunc(scalar);
+    } else {
+        return scalar;
+    }
+}
+
 // Scalars passed through `scalar` are read at runtime for the ops takes_runtime_scalars lists, so in those cases every
 // other parameter use must stay one without_runtime_scalars keeps. The rest are literals: ELU and HARDSHRINK pick
 // their BF16 fast path by comparing the scalar, and the compiler folds ROUND's power-of-ten table.
@@ -234,11 +245,9 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                         as_int);
                     fill_val = static_cast<std::uint32_t>(as_int);
                 } else if (input_dtype == DataType::INT32) {
-                    // Cast through int32_t first: direct float-to-uint32_t cast is UB for
-                    // negative values and yields 0 on x86/LLVM (e.g. -29.5 -> 0, not -29).
-                    fill_val = static_cast<std::uint32_t>(static_cast<std::int32_t>(param0_raw));
+                    fill_val = int32_scalar_word(truncated(param0_raw), op_type);
                 } else {
-                    fill_val = static_cast<std::uint32_t>(param0_raw);
+                    fill_val = uint32_scalar_word(op_type, truncated(param0_raw));
                 }
                 // select data format based on input dtype
                 const char* data_format;
@@ -283,7 +292,10 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                 }
                 return {
                     "relu_max_tile_init();",
-                    fmt::format("relu_max_tile_uint32({}, {});", idst, scalar(static_cast<uint32_t>(param0_raw)))};
+                    fmt::format(
+                        "relu_max_tile_uint32({}, {});",
+                        idst,
+                        scalar(uint32_scalar_word(op_type, truncated(param0_raw))))};
             }
             if (input_dtype == DataType::INT32) {
                 return {
@@ -291,7 +303,7 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     fmt::format(
                         "relu_max_tile_int32({}, {});",
                         idst,
-                        scalar(static_cast<uint32_t>(static_cast<int32_t>(params[0]))))};
+                        scalar(int32_scalar_word(truncated(param0_raw), op_type)))};
             }
             return {
                 "relu_max_tile_init();",
@@ -322,7 +334,10 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                 }
                 return {
                     "relu_min_tile_init();",
-                    fmt::format("relu_min_tile_uint32({}, {});", idst, scalar(static_cast<uint32_t>(param0_raw)))};
+                    fmt::format(
+                        "relu_min_tile_uint32({}, {});",
+                        idst,
+                        scalar(uint32_scalar_word(op_type, truncated(param0_raw))))};
             }
             if (input_dtype == DataType::INT32) {
                 return {
@@ -330,7 +345,7 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     fmt::format(
                         "relu_min_tile_int32({}, {});",
                         idst,
-                        scalar(static_cast<uint32_t>(static_cast<int32_t>(params[0]))))};
+                        scalar(int32_scalar_word(truncated(param0_raw), op_type)))};
             }
             return {
                 "relu_min_tile_init();",
@@ -733,12 +748,15 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     fmt::format(
                         "unary_max_int32_tile({}, {});",
                         idst,
-                        scalar(static_cast<uint32_t>(static_cast<int32_t>(params[0]))))};
+                        scalar(int32_scalar_word(truncated(param0_raw), op_type)))};
             }
             if (input_dtype == DataType::UINT32) {
                 return {
                     "unary_max_uint32_tile_init();",
-                    fmt::format("unary_max_uint32_tile({}, {});", idst, scalar((uint)params[0]))};
+                    fmt::format(
+                        "unary_max_uint32_tile({}, {});",
+                        idst,
+                        scalar(uint32_scalar_word(op_type, truncated(param0_raw))))};
             }
             return {
                 "unary_max_tile_init();",
@@ -753,12 +771,15 @@ std::pair<std::string, std::string> get_op_init_and_func_parameterized(
                     fmt::format(
                         "unary_min_int32_tile({}, {});",
                         idst,
-                        scalar(static_cast<uint32_t>(static_cast<int32_t>(params[0]))))};
+                        scalar(int32_scalar_word(truncated(param0_raw), op_type)))};
             }
             if (input_dtype == DataType::UINT32) {
                 return {
                     "unary_min_uint32_tile_init();",
-                    fmt::format("unary_min_uint32_tile({}, {});", idst, scalar((uint)params[0]))};
+                    fmt::format(
+                        "unary_min_uint32_tile({}, {});",
+                        idst,
+                        scalar(uint32_scalar_word(op_type, truncated(param0_raw))))};
             }
             return {
                 "unary_min_tile_init();",

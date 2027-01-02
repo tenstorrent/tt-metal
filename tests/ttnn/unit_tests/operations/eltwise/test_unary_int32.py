@@ -157,3 +157,44 @@ def test_bitwise_scalar_int32(device, ttnn_function, scalar):
     tt_out = ttnn.to_torch(z_tt_out, dtype=torch.int32)
 
     assert torch.equal(z_torch, tt_out)
+
+
+INT_SCALAR_OPS = [ttnn.maximum, ttnn.minimum, ttnn.relu_max, ttnn.relu_min, ttnn.fill]
+
+
+@pytest.mark.parametrize("ttnn_function", INT_SCALAR_OPS)
+@pytest.mark.parametrize(
+    "ttnn_dtype, scalar",
+    [
+        (ttnn.int32, 3.0e9),
+        (ttnn.int32, -3.0e9),
+        (ttnn.int32, float("inf")),
+        (ttnn.int32, float("nan")),
+        (ttnn.uint32, -1.0),
+        (ttnn.uint32, 5.0e9),
+        (ttnn.uint32, float("nan")),
+    ],
+)
+def test_unary_int_scalar_out_of_range_raises(device, ttnn_function, ttnn_dtype, scalar, expect_error):
+    # A float scalar with no integer image in the dtype is rejected, not cast with undefined behavior.
+    x = ttnn.from_torch(
+        torch.tensor([[5, 0, 7, 100] * 8], dtype=torch.int32), dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "requires an integer scalar"):
+        ttnn_function(x, scalar)
+
+
+@pytest.mark.parametrize("ttnn_function", INT_SCALAR_OPS)
+@pytest.mark.parametrize("ttnn_dtype, scalar", [(ttnn.int32, -6.5), (ttnn.int32, 15.5), (ttnn.uint32, 6.9)])
+def test_unary_int_fractional_scalar_truncates(device, ttnn_function, ttnn_dtype, scalar):
+    # A fractional float scalar is truncated toward zero on integer data.
+    x_torch = torch.tensor([[-7, -6, 0, 6, 7, 15, 16, 100] * 4], dtype=torch.int32)
+    if ttnn_dtype == ttnn.uint32:
+        x_torch = x_torch.abs()
+    golden_fn = ttnn.get_golden_function(ttnn_function)
+    expected = golden_fn(x_torch, int(scalar))
+
+    x = ttnn.from_torch(x_torch, dtype=ttnn_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.to_torch(ttnn_function(x, scalar)).to(torch.int64)
+
+    assert torch.equal(out, expected.to(torch.int64))
