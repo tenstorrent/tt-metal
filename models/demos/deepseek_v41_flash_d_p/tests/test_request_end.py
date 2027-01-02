@@ -15,21 +15,66 @@ from models.demos.deepseek_v41_flash_d_p.tt.sparse_attention import TtSparseAtte
 CHUNK, TAIL, STRIPE = 5120, 1024, 160
 
 
-def ran(request_end, last_rows, start=0):
-    m = SimpleNamespace(last_rows=last_rows)
-    ends = [min(s + CHUNK, request_end) for s in range(start, request_end, CHUNK)]
-    return [TtDS41Model.runs_decoder(m, e, request_end) for e in ends]
+class Model(SimpleNamespace):
+    """The model's chunk rules, with one decoder window whose skipped or truncated rows are tracked as TtWindowCache does."""
+
+    tail_from_cap, exact_rows = lambda self: True, TtDS41Model.exact_rows
+    last_start, chunk_last = TtDS41Model.last_start, TtDS41Model.chunk_last
+
+    def __init__(self, mode):
+        last_rows = 2688 if mode == "exact" else 0
+        super().__init__(
+            skip_mode=mode, decoder=list(range(20, 40)), cfg=SimpleNamespace(window=128), last_rows=last_rows
+        )
+
+    def serve(self, request_start, request_end, chunk=CHUNK, first_end=None):
+        """``last`` of every chunk, each put through the model's own refusal."""
+        out, start, missing = [], request_start, request_start  # rows below ``missing`` are not computed
+        while start < request_end:
+            end = min(first_end if first_end and start == request_start else start + chunk, request_end)
+            last = self.chunk_last(start, end, request_end, first=start == request_start)
+            self._last, self._req = last is True, request_start
+            masked = start > 0 and missing > start - 128
+            state = SimpleNamespace(
+                window={i: SimpleNamespace(carry_masked=lambda s, m=masked: m) for i in self.decoder}
+            )
+            TtDS41Model._check_last_start(self, start, end, state)
+            if last is False:
+                missing = end
+            out.append(last)
+            start = end
+        return out, missing
+
+
+@pytest.fixture(autouse=True)
+def block64(monkeypatch):
+    monkeypatch.setenv("DS41_KV_BLOCK_SIZE", "64")
 
 
 def test_exact_runs_the_decoder_on_the_chunks_within_its_reach():
-    assert ran(4 * CHUNK, 2688) == [False, False, False, True]
-    assert ran(3 * CHUNK + 2688, 2688) == [False, False, False, True]
-    assert ran(3 * CHUNK + 64, 2688) == [False, False, True, True]  # a short last chunk needs the one before it
-    assert ran(64, 2688) == [True]
+    m = Model("exact")
+    assert m.serve(0, 4 * CHUNK)[0] == [False, False, False, True]
+    assert m.serve(0, 3 * CHUNK + 2688)[0] == [False, False, False, True]
+    assert m.serve(0, 3 * CHUNK + 64)[0] == [False, False, None, True]  # a short last chunk needs the one before it
+    assert m.serve(0, 64)[0] == [True]
 
 
-def test_replay128_runs_it_on_the_last_chunk_only():
-    assert ran(3 * CHUNK + 64, 0) == [False, False, False, True]
+def test_replay128_runs_every_layer_when_the_last_chunk_is_shorter_than_its_tail():
+    m = Model("replay128")
+    assert m.serve(0, 3 * CHUNK + 640)[0] == [False, False, False, True]
+    assert m.serve(0, 3 * CHUNK + 64)[0] == [False, False, None, None]
+    assert m.serve(0, 64)[0] == [True]
+
+
+@pytest.mark.parametrize("mode, reach", [("exact", 2668), ("replay128", 128)])
+@pytest.mark.parametrize("request_start", [0, 1920, 37312])
+def test_no_length_is_refused_and_the_rows_decode_reads_are_computed(mode, reach, request_start):
+    m = Model(mode)
+    for n in [*range(1, 2 * CHUNK, 31), *range(2 * CHUNK - 70, 3 * CHUNK, 7)]:
+        for first_end in (None, (request_start // CHUNK + 1) * CHUNK):
+            end = request_start + n
+            _, missing = m.serve(request_start, end, first_end=first_end)
+            assert missing <= max(request_start, end // 64 * 64 - reach), (n, first_end, missing)
 
 
 @pytest.mark.parametrize("forward_chunks", [1, 2])

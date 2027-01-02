@@ -465,6 +465,8 @@ class DS41PrefillRuntime:
                 self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws)
                 if self.model.skip_mode in ("exact", "replay128"):  # (the chunks that skip the decoder)
                     self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws, last=False)
+                if self.model.skip_mode == "replay128":  # (the decoder tail)
+                    self._run(ids, kv_cache, 0, start, end, acks=False, write_start=ws, last=True)
             ttnn.deallocate(ids)
         if len(chunks) == 1:  # (no second kind fits: the first again on the plain path)
             start, end, ws = chunks[0]
@@ -598,7 +600,7 @@ class DS41PrefillRuntime:
         gws = start if global_write_start is None else max(start, int(global_write_start))
         if last is None and request_end is not None and self.model.skip_mode in ("exact", "replay128"):
             assert end <= int(request_end), (end, request_end)
-            last = self.model.runs_decoder(end, int(request_end))
+            last = self.model.chunk_last(start, end, int(request_end), first=start == 0 or gws > start)
         images = self._fetch_images(media_refs, slot_id, start, end) if media_refs else None
         self._run(
             input_tensor,
