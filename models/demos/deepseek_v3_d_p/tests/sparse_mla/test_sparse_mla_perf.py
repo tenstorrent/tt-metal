@@ -125,8 +125,8 @@ MARGIN_OVERRIDES = {("glm_5_3-no_indexer", "Galaxy 4x4 subtorus", "long", "untra
 # Galaxy gates (untraced, traced) at 64k and 512k. The other lengths and subtorus only report.
 _REAL_TARGETS_MS = {
     flash.NAME: {
-        "L23-median": (1.77, 1.49, 4.04, 3.73),
-        "L32-max": (1.77, 1.49, 4.41, 4.11),
+        "L23-median": (1.77, 1.49, 3.68, 3.45),
+        "L32-max": (1.77, 1.49, 4.05, 3.84),
     },
     "glm_5_3": {
         "L58-median": (2.03, 1.82, 4.00, 3.69),
