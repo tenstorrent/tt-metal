@@ -8,6 +8,8 @@ import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+    from inspector_capnp import LogicalCoreRange
     from rich.theme import Theme
 
 
@@ -41,6 +43,11 @@ def safe_path(path: str | None) -> str | None:
         return path
     root, ext = os.path.splitext(path)
     return f"{root}_rank_{rank}{ext}"
+
+
+def core_ranges_contain(core_ranges: Iterable[LogicalCoreRange], x: int, y: int) -> bool:
+    """Whether the logical core (x, y) is in one of the core ranges that Inspector reports."""
+    return any(r.start.x <= x <= r.end.x and r.start.y <= y <= r.end.y for r in core_ranges)
 
 
 def should_use_color() -> bool:

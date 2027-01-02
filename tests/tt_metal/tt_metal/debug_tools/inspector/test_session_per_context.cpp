@@ -10,6 +10,7 @@
 #include <unistd.h>
 
 #include <cstdlib>
+#include <map>
 #include <optional>
 #include <string>
 #include <unordered_set>
@@ -21,7 +22,10 @@
 #include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/experimental/mock_device/mock_device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "impl/debug/inspector/rpc_server_controller.hpp"
@@ -79,6 +83,7 @@ private:
 struct SessionContents {
     std::unordered_set<int64_t> mesh_ids;
     std::unordered_set<uint64_t> program_ids;
+    std::map<uint64_t, std::map<CoreCoord, uint32_t>> runtime_arg_counts;  // by program id
 };
 
 SessionContents query_session(const std::string& address) {
@@ -96,6 +101,17 @@ SessionContents query_session(const std::string& address) {
     auto programs = inspector.getProgramsRequest().send().wait(wait_scope);
     for (auto program : programs.getPrograms()) {
         contents.program_ids.insert(program.getProgramId());
+        for (auto kernel : program.getKernels()) {
+            for (auto group : kernel.getRuntimeArgCounts()) {
+                for (auto range : group.getCoreRanges()) {
+                    for (size_t x = range.getStart().getX(); x <= range.getEnd().getX(); ++x) {
+                        for (size_t y = range.getStart().getY(); y <= range.getEnd().getY(); ++y) {
+                            contents.runtime_arg_counts[program.getProgramId()][{x, y}] = group.getCount();
+                        }
+                    }
+                }
+            }
+        }
     }
     return contents;
 }
@@ -182,6 +198,34 @@ TEST(InspectorSessionTest, HardwareSessionDoesNotRecordMockObjects) {
     for (uint64_t program_id : program_ids_of(mock_workload)) {
         EXPECT_FALSE(contents.program_ids.contains(program_id)) << "mock program " << program_id;
     }
+}
+
+// Cores of a kernel can have different numbers of runtime args.
+TEST(InspectorSessionTest, ReportsRuntimeArgCounts) {
+    const int port = find_free_port();
+    ASSERT_NE(port, 0);
+    const std::string address = "localhost:" + std::to_string(port);
+    ScopedEnvVars env_vars({
+        {"TT_METAL_INSPECTOR", "1"},
+        {"TT_METAL_INSPECTOR_RPC", "1"},
+        {"TT_METAL_INSPECTOR_RPC_SERVER_ADDRESS", address},
+        {"TT_METAL_INSPECTOR_INITIALIZATION_IS_IMPORTANT", "1"},
+    });
+    MetalEnv env;
+    auto mesh = distributed::MeshDevice::open_unit_mesh(env, /*device_id=*/0);
+
+    Program program = CreateProgram(*mesh);
+    const KernelHandle kernel =
+        CreateKernelFromString(program, "void kernel_main() {}", CoreRange({0, 0}, {2, 1}), DataMovementConfig{});
+    const std::map<CoreCoord, uint32_t> counts = {{{0, 0}, 1}, {{1, 0}, 3}, {{2, 0}, 3}, {{1, 1}, 3}};
+    for (const auto& [core, count] : counts) {
+        SetRuntimeArgs(program, kernel, core, std::vector<uint32_t>(count));
+    }
+    distributed::MeshWorkload workload;
+    workload.add_program(distributed::MeshCoordinateRange(mesh->shape()), std::move(program));
+    distributed::EnqueueMeshWorkload(mesh->mesh_command_queue(0), workload, /*blocking=*/true);
+
+    EXPECT_EQ(query_session(address).runtime_arg_counts[program_ids_of(workload).at(0)], counts);
 }
 
 // Closing a MeshDevice that owns its MetalContext destroys the context while the MeshDevice object remains alive;

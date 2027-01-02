@@ -26,6 +26,7 @@
 #include "device_fixture.hpp"
 #include "impl/context/metal_context.hpp"
 #include "jit_build/build.hpp"
+#include "jit_build/kernel_args.hpp"
 #include "llrt/rtoptions.hpp"
 #include "tt_metal/jit_build/build_cache_telemetry.hpp"
 
@@ -259,6 +260,10 @@ TEST_F(OfflineKernelCompileMockFixture, CPU_CompileKernelOfflineEmitsExpectedSub
     EXPECT_GT(hash_subdir_count, 1u) << "Expected >1 compile-hash buckets under " << kernel_subdir;
 
     EXPECT_TRUE(contains_nonempty_elf(kernel_subdir)) << "Expected at least one non-empty .elf under " << kernel_subdir;
+
+    for (const auto& hash_dir : fs::directory_iterator(kernel_subdir)) {
+        EXPECT_TRUE(fs::exists(hash_dir.path() / KERNEL_ARGS_FILE)) << "Expected the kernel's args in " << hash_dir;
+    }
 }
 
 }  // namespace

@@ -11,38 +11,22 @@ $Cxx.namespace("tt::tt_metal::inspector::rpc");
 
 # Inspector RPC interface for querying TT-Metal runtime state
 
-struct KernelArg {
-    name @0 :Text;  # empty if unnamed
-    value @1 :UInt32;
-}
-
 struct RuntimeArgCount {
-    core @0 :LogicalCoord;
+    coreRanges @0 :List(LogicalCoreRange);
     count @1 :UInt32;  # without the watcher count word
-}
-
-# Values live in L1 at kernel_config_base + rta_offset.
-struct RuntimeArgs {
-    names @0 :List(Text);  # names[i] names word i, empty if unnamed; words past the end, like varargs, are unnamed
-    counts @1 :List(RuntimeArgCount);  # kernel cores not listed have no args
-}
-
-# Values live in L1 at kernel_config_base + crta_offset.
-struct CommonRuntimeArgs {
-    names @0 :List(Text);  # like RuntimeArgs.names
-    count @1 :UInt32;  # the same on every core of the kernel, without the watcher count word
 }
 
 struct KernelData {
     watcherKernelId @0 :Int32;
     name @1 :Text;
+    # The directory of the kernel's build. The compile-time args and the names of the runtime args aren't sent, because
+    # some kernels have thousands of them. The JIT build writes them to kernel_args.yaml in this directory.
     path @2 :Text;
-    source @3 :Text;
-    programId @4 :UInt64;
-    processorElfPaths @5 :List(Text);
-    compileTimeArgs @6 :List(KernelArg);  # positional, then named
-    runtimeArgs @7 :RuntimeArgs;
-    commonRuntimeArgs @8 :CommonRuntimeArgs;
+    programId @3 :UInt64;
+    processorElfPaths @4 :List(Text);
+    # How many args there are. Values live in L1, at kernel_config_base + rta_offset (crta_offset for common ones).
+    runtimeArgCounts @5 :List(RuntimeArgCount);  # kernel cores not listed have no args
+    commonRuntimeArgCount @6 :UInt32;  # the same on every core of the kernel, without the watcher count word
 }
 
 enum BinaryStatus {

@@ -27,6 +27,7 @@ from triage import ScriptConfig, hex_serializer, run_script, triage_field, triag
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.tt_exalens_lib import read_word_from_device
+from utils import core_ranges_contain
 
 script_config = ScriptConfig(
     data_provider=True,
@@ -74,10 +75,6 @@ class SemaphoreProvider:
     def get_semaphores(self, location: OnChipCoordinate) -> list[SemaphoreData]:
         return self._read_program_semaphores(location) + self._read_global_semaphores(location)
 
-    @staticmethod
-    def _covers(core_ranges, x: int, y: int) -> bool:
-        return any(r.start.x <= x <= r.end.x and r.start.y <= y <= r.end.y for r in core_ranges)
-
     def _read_program_semaphores(self, location: OnChipCoordinate) -> list[SemaphoreData]:
         core = self.dispatcher_data.get_cached_core_data(location.noc_block.all_riscs[0].risc_location)
         if core.go_message == "DONE" or core.mailboxes is None:
@@ -91,7 +88,7 @@ class SemaphoreProvider:
         (x, y), core_type = location.to("logical")
         result = []
         for s in semaphores:
-            if s.coreType != core_type or not self._covers(s.coreRanges, x, y):
+            if s.coreType != core_type or not core_ranges_contain(s.coreRanges, x, y):
                 continue
             address = base + s.offset
             value = read_word_from_device(location, address)
@@ -105,7 +102,7 @@ class SemaphoreProvider:
         return [
             SemaphoreData("global", None, address, read_word_from_device(location, address), initial)
             for address, core_ranges, device_ids, initial in self.global_semaphores
-            if location.device.id in device_ids and self._covers(core_ranges, x, y)
+            if location.device.id in device_ids and core_ranges_contain(core_ranges, x, y)
         ]
 
 

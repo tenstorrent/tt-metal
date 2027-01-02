@@ -197,7 +197,7 @@ def generate_source(methods: List[MethodInfo]) -> str:
 
 #include "impl/debug/inspector/rpc_server_generated.hpp"
 #include <fstream>
-#include <capnp/serialize-packed.h>
+#include <capnp/serialize.h>
 #include <kj/std/iostream.h>
 #include <tt-logger/tt-logger.hpp>
 
@@ -240,6 +240,8 @@ namespace tt::tt_metal::inspector {
         std::filesystem::create_directories(directory);
     }
 """
+    # The messages are not packed: triage reads them with pycapnp, which can abort the process when a packed message is
+    # cut short.
     for method in methods:
         if method.params:
             continue
@@ -253,7 +255,7 @@ namespace tt::tt_metal::inspector {
         if (file) {{
             ::kj::std::StdOutputStream ostream(file);
             ::kj::BufferedOutputStreamWrapper buffered_output(ostream);
-            ::capnp::writePackedMessage(buffered_output, message);
+            ::capnp::writeMessage(buffered_output, message);
         }}
     }}
 """

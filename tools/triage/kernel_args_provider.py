@@ -11,7 +11,9 @@ Description:
     Data provider for the arguments of the kernel each RISC runs: its compile-time args, its runtime
     args on this core and its common runtime args.
 
-    Compile-time args come from Inspector; they never change.
+    Compile-time args and the names of all args come from the file that the JIT build writes to the
+    kernel's directory in the kernel cache; they never change. Without that file compile-time args
+    are N/A, and the others have no names.
     Runtime args are read from L1, where the kernel reads them: kernel_config_base plus the
     RISC's rta_offset (crta_offset for common args) from the launch message. The host's copies can be
     older or newer than what a hung kernel uses, so L1 is the only exact source. L1 holds where each
@@ -29,20 +31,26 @@ Owner:
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
+import os
 
 from rich.markup import escape
+import yaml
 
 from configuration_provider import run as get_configuration_provider
 from dispatcher_data import run as get_dispatcher_data, DispatcherData
-from triage import ScriptConfig, run_script, triage_field, triage_singleton
+from triage import ScriptConfig, log_warning, run_script, triage_field, triage_singleton
 from ttexalens.context import Context
 from ttexalens.coordinate import OnChipCoordinate
 from ttexalens.hardware.risc_debug import RiscLocation
+from utils import core_ranges_contain
 
 script_config = ScriptConfig(
     data_provider=True,
     depends=["dispatcher_data", "configuration_provider"],
 )
+
+# The C loader is much faster, but not every build of PyYAML has it.
+YamlLoader = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
 
 
 @dataclass
@@ -73,6 +81,19 @@ class KernelArgsProvider:
         self.count_word_bytes = 4 if watcher_asserts else 0
 
     @cache
+    def _get_build_args(self, kernel_path: str) -> tuple[list[KernelArg] | None, list[str], list[str]]:
+        """The compile-time args of a kernel, and the names of its runtime and its common runtime args."""
+        try:
+            with open(os.path.join(kernel_path, "kernel_args.yaml"), "rb") as f:
+                args = yaml.load(f, Loader=YamlLoader)
+        except (OSError, yaml.YAMLError) as e:
+            log_warning(f"Cannot read the args of a kernel: {e}")
+            return None, [], []
+        compile_time_args = [KernelArg(arg.get("name"), arg["value"]) for arg in args["compile_time_args"]]
+        compile_time_args += [KernelArg(name, value) for name, value in args["named_compile_time_args"].items()]
+        return compile_time_args, args["runtime_arg_names"], args["common_runtime_arg_names"]
+
+    @cache
     def get_cached_kernel_args(self, risc_location: RiscLocation) -> KernelArgsData:
         return self.get_kernel_args(risc_location)
 
@@ -83,13 +104,16 @@ class KernelArgsProvider:
             return KernelArgsData(None, None, None)
         location = risc_location.location
         (x, y), _ = location.to("logical")
-        runtime_arg_count = next((c.count for c in kernel.runtimeArgs.counts if (c.core.x, c.core.y) == (x, y)), 0)
+        compile_time_args, runtime_arg_names, common_runtime_arg_names = self._get_build_args(kernel.path)
+        runtime_arg_count = next(
+            (c.count for c in kernel.runtimeArgCounts if core_ranges_contain(c.coreRanges, x, y)), 0
+        )
         base = core.kernel_config_base + self.count_word_bytes
         return KernelArgsData(
-            compile_time_args=[KernelArg(arg.name or None, arg.value) for arg in kernel.compileTimeArgs],
-            runtime_args=self._read_args(location, base + core.rta_offset, kernel.runtimeArgs.names, runtime_arg_count),
+            compile_time_args=compile_time_args,
+            runtime_args=self._read_args(location, base + core.rta_offset, runtime_arg_names, runtime_arg_count),
             common_runtime_args=self._read_args(
-                location, base + core.crta_offset, kernel.commonRuntimeArgs.names, kernel.commonRuntimeArgs.count
+                location, base + core.crta_offset, common_runtime_arg_names, kernel.commonRuntimeArgCount
             ),
         )
 

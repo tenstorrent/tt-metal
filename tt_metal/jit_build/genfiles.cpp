@@ -36,6 +36,7 @@
 #include "build.hpp"
 #include "hlk_desc.hpp"
 #include "jit_build/jit_build_utils.hpp"
+#include "jit_build/kernel_args.hpp"
 #include "jit_build/kernel_signature_parser.hpp"
 #include "jit_build_options.hpp"
 #include "jit_build_settings.hpp"
@@ -963,6 +964,7 @@ void jit_build_genfiles_kernel_include(
     // No #include line: this one is force-included by the compile recipe so the map is defined
     // before any header that reads it (api/compile_time_args.h) can be pulled in.
     write_named_ct_arg_map_header(out_dir, settings);
+    write_file(out_dir + string(KERNEL_ARGS_FILE), kernel_args_yaml(settings));
     ////////////////////////////////////////////////////////////
     // Blaze-only experimental named args
     // Removal is tracked by issue #50953
@@ -1006,6 +1008,7 @@ void jit_build_genfiles_triscs_src(
     // No prolog #include: force-included by the compile recipe instead, so the map is defined ahead
     // of any header that reads it (api/compile_time_args.h).
     write_named_ct_arg_map_header(out_dir, settings);
+    write_file(out_dir + string(KERNEL_ARGS_FILE), kernel_args_yaml(settings));
     ////////////////////////////////////////////////////////////
     // Blaze-only experimental named args
     // Removal is tracked by issue #50953

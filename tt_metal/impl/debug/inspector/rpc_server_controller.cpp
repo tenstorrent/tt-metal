@@ -11,6 +11,50 @@
 
 namespace tt::tt_metal::inspector {
 
+namespace {
+
+// Like capnp::TwoPartyServer, but without a limit for the size of messages. Cap'n Proto doesn't send messages over the
+// limit for received ones, which is 64 MiB in a TwoPartyServer, but the list of programs can be larger. The client has
+// a limit of its own, which tt-triage turns off.
+class UnlimitedTwoPartyServer final : private kj::TaskSet::ErrorHandler {
+public:
+    explicit UnlimitedTwoPartyServer(capnp::Capability::Client inspector) :
+        inspector(kj::mv(inspector)), connections(*this) {}
+
+    kj::Promise<void> listen(kj::ConnectionReceiver& listener) {
+        return listener.accept().then([this, &listener](kj::Own<kj::AsyncIoStream>&& stream) {
+            auto connection = kj::heap<Connection>(kj::mv(stream), inspector);
+            auto disconnected = connection->network.onDisconnect();
+            connections.add(disconnected.attach(kj::mv(connection)));
+            return listen(listener);
+        });
+    }
+
+private:
+    struct Connection {
+        kj::Own<kj::AsyncIoStream> stream;
+        capnp::TwoPartyVatNetwork network;
+        capnp::RpcSystem<capnp::rpc::twoparty::VatId> rpc_system;
+
+        Connection(kj::Own<kj::AsyncIoStream>&& client_stream, capnp::Capability::Client inspector) :
+            stream(kj::mv(client_stream)),
+            network(
+                *stream,
+                capnp::rpc::twoparty::Side::SERVER,
+                capnp::ReaderOptions{.traversalLimitInWords = kj::maxValue}),
+            rpc_system(capnp::makeRpcServer(network, kj::mv(inspector))) {}
+    };
+
+    void taskFailed(kj::Exception&& exception) override {
+        log_warning(tt::LogInspector, "Inspector RPC connection failed: {}", exception.getDescription().cStr());
+    }
+
+    capnp::Capability::Client inspector;
+    kj::TaskSet connections;
+};
+
+}  // namespace
+
 RpcServerController::~RpcServerController() {
     stop();
 }
@@ -85,7 +129,7 @@ void RpcServerController::run_server() {
         kj::Own<kj::ConnectionReceiver> listener = address->listen();
 
         // Start the RPC server.
-        capnp::TwoPartyServer server(::kj::Own<RpcServer>(&rpc_server_implementation, ::kj::NullDisposer::instance));
+        UnlimitedTwoPartyServer server(::kj::Own<RpcServer>(&rpc_server_implementation, ::kj::NullDisposer::instance));
         uint port = listener->getPort();
 
         // Signal back to RpcServerController::start that the server is ready to accept connections

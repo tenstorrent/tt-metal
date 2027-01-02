@@ -20,6 +20,7 @@
 #include "distributed/mesh_socket_utils.hpp"
 #include "tt-metalium/workload/program.hpp"
 #include <atomic>
+#include <filesystem>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -240,7 +241,7 @@ void Inspector::program_kernel_compile_finished(
     const detail::ProgramImpl* program,
     const IDevice* device,
     const std::shared_ptr<Kernel>& kernel,
-    const tt::tt_metal::JitBuildOptions& build_options,
+    const tt::tt_metal::JitBuildOptions& /*build_options*/,
     const std::string& binary_root) noexcept {
     auto* data = get_inspector_data(*program);
     if (!data) {
@@ -257,7 +258,7 @@ void Inspector::program_kernel_compile_finished(
         kernel_data.kernel = kernel;
         kernel_data.watcher_kernel_id = kernel->get_watcher_kernel_id();
         kernel_data.name = kernel->name();
-        kernel_data.path = build_options.path;
+        kernel_data.path = (std::filesystem::path(binary_root) / kernel->get_full_kernel_name()).string();
         if (!processor_elf_paths.empty()) {
             if (data->kernel_path_collection_enabled) {
                 std::lock_guard<std::mutex> path_lock(data->kernel_path_mutex);
