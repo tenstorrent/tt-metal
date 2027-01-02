@@ -37,6 +37,50 @@ def golden_to_output_dtype(tensor, dtype):
     return tensor.to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
 
 
+def with_binary_activations(golden_function, *, scalar_overload_applies=True, mutates_first_operand=False):
+    """Wrap a binary golden so it applies fused activations in the binary kernels' order: operand activations,
+    then the operation, then result activations. Wrap it before the stored output dtype is applied.
+
+    Set scalar_overload_applies=False if the device accepts activations with a scalar second operand but ignores
+    them. Set mutates_first_operand=True if the golden writes its result into the first operand.
+    """
+
+    def golden_function_with_activations(
+        input_tensor_a,
+        input_tensor_b,
+        *args,
+        activations=None,
+        input_tensor_a_activations=None,
+        input_tensor_b_activations=None,
+        **kwargs,
+    ):
+        import torch
+
+        # Looked up on use: importing the binary module here would run it again and replace later registrations.
+        apply_activations = ttnn.operations.binary.apply_activations
+
+        if not scalar_overload_applies and not torch.is_tensor(input_tensor_b):
+            activations = input_tensor_a_activations = input_tensor_b_activations = None
+
+        operand_a = apply_activations(input_tensor_a, input_tensor_a_activations, input_tensor_b)
+        operand_b = apply_activations(input_tensor_b, input_tensor_b_activations, operand_a)
+        output_tensor = golden_function(operand_a, operand_b, *args, **kwargs)
+        if activations:
+            result = output_tensor
+            if result.dtype == torch.bool:
+                # The device keeps relational and logical results as 0 and 1 in the operand dtype.
+                result = result.to(operand_a.dtype if torch.is_tensor(operand_a) else operand_b.dtype)
+            result = apply_activations(result, activations)
+            output_tensor = ttnn.decorators._copy_golden_comparison_config(output_tensor, result)
+        if mutates_first_operand and output_tensor is not input_tensor_a:
+            # An activation returned a new tensor, so write the result back to the caller's operand.
+            input_tensor_a.copy_(output_tensor)
+            return input_tensor_a
+        return output_tensor
+
+    return golden_function_with_activations
+
+
 def golden_compute_gradients(output, inputs, grad_output):
     """Compute ordered gradients, preserving None for inputs unused by the output."""
 
