@@ -1,0 +1,335 @@
+name: CI-only manage
+run-name: "CI-only command on #${{ github.event.issue.number }}"
+
+# /ci-test add | update | remove on a PR (DSCI-150). Guide: .github/CI_ONLY.md.
+# Must stay uneditable: CI-jailor's Vault role is bound to this file on main.
+# The CI-jailor app token only creates, moves and deletes ci-only/** branches; the rest uses GITHUB_TOKEN.
+# Keep branch writes on the app token: its pushes fire `push` workflows on the branch, GITHUB_TOKEN's don't.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  parse:
+    if: >-
+      github.repository == 'tenstorrent/tt-metal'
+      && github.event.issue.pull_request != null
+      && startsWith(github.event.comment.body, '/ci-test ')
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    outputs:
+      command: ${{ steps.parse.outputs.command }}
+      sha: ${{ steps.pr.outputs.sha }}
+      branch: ${{ steps.pr.outputs.branch }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      COMMENT_ID: ${{ github.event.comment.id }}
+    steps:
+      - name: Acknowledge the command
+        continue-on-error: true
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/comments/${COMMENT_ID}/reactions" \
+            -f content=eyes --silent
+
+      - name: Parse the command
+        id: parse
+        env:
+          # Untrusted: read via env only.
+          COMMENT_BODY: ${{ github.event.comment.body }}
+        run: |
+          set -euo pipefail
+          line="${COMMENT_BODY%%$'\n'*}"
+          line="${line%$'\r'}"
+          read -r command action extra <<< "$line"
+          usage="Expected '/ci-test add', '/ci-test update' or '/ci-test remove'"
+          if [ "$command" != "/ci-test" ] || [ -n "${extra:-}" ]; then
+            echo "::error::${usage}"
+            exit 1
+          fi
+          case "${action:-}" in
+            add|update|remove) echo "command=${action}" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::${usage}"; exit 1 ;;
+          esac
+
+      - name: "Check 1: the PR author ran the command"
+        env:
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENTER_TYPE: ${{ github.event.comment.user.type }}
+          PR_AUTHOR: ${{ github.event.issue.user.login }}
+        run: |
+          set -euo pipefail
+          if [ "$COMMENTER_TYPE" != "User" ]; then
+            echo "::error::Only a person can run /ci-test; ${COMMENTER} is a ${COMMENTER_TYPE}"
+            exit 1
+          fi
+          if [ "$COMMENTER" != "$PR_AUTHOR" ]; then
+            echo "::error::Only the PR author (${PR_AUTHOR}) can run /ci-test on this PR"
+            exit 1
+          fi
+
+      # Check 2 runs for every command: it makes this PR the only one that owns ci-only/<head branch>.
+      # Every later check uses only this SHA.
+      - name: "Check 2: open same-repo PR into main; take the snapshot"
+        id: pr
+        run: |
+          set -euo pipefail
+          pr="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"
+          state="$(jq -r .state <<< "$pr")"
+          head_repo="$(jq -r .head.repo.full_name <<< "$pr")"
+          head_ref="$(jq -r .head.ref <<< "$pr")"
+          base_ref="$(jq -r .base.ref <<< "$pr")"
+          sha="$(jq -r .head.sha <<< "$pr")"
+          if [ "$state" != "open" ]; then
+            echo "::error::PR #${PR_NUMBER} is not open"
+            exit 1
+          fi
+          if [ "$head_repo" != "$GITHUB_REPOSITORY" ]; then
+            echo "::error::The PR must come from a branch in ${GITHUB_REPOSITORY}, not ${head_repo}"
+            exit 1
+          fi
+          if [ "$base_ref" != "main" ]; then
+            echo "::error::The PR must target main, not ${base_ref}"
+            exit 1
+          fi
+          # Keeps the branch name safe in API paths and comments.
+          if ! [[ "$head_ref" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Branch names may only use letters, digits, '.', '_', '/' and '-'; rename ${head_ref}"
+            exit 1
+          fi
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read the PR head SHA"
+            exit 1
+          fi
+          echo "branch=ci-only/${head_ref}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "Snapshot: ${sha}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: "Update: the ci-only/ branch exists"
+        if: steps.parse.outputs.command == 'update'
+        env:
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          set -euo pipefail
+          err="$RUNNER_TEMP/err"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${BRANCH}" --silent 2>"$err"; then
+            cat "$err" >&2
+            echo "::error::${BRANCH} does not exist; use /ci-test add."
+            exit 1
+          fi
+
+      - name: "Check 3: every changed path is under .github/"
+        if: steps.parse.outputs.command == 'add' || steps.parse.outputs.command == 'update'
+        env:
+          SHA: ${{ steps.pr.outputs.sha }}
+        run: |
+          set -euo pipefail
+          paths="$RUNNER_TEMP/paths"
+          # A rename counts both paths. Files come only on the first page, so no --paginate.
+          gh api "repos/${GITHUB_REPOSITORY}/compare/main...${SHA}" \
+            --jq '(.files // [])[] | .filename, (.previous_filename // empty)' > "$paths"
+          count="$(sort -u "$paths" | wc -l)"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::The snapshot changes nothing relative to main"
+            exit 1
+          fi
+          # The compare API lists at most 300 files; reject potentially truncated results.
+          if [ "$(wc -l < "$paths")" -ge 300 ]; then
+            echo "::error::Too many changed files to check"
+            exit 1
+          fi
+          outside="$(grep -v '^\.github/' "$paths" | sort -u || true)"
+          if [ -n "$outside" ]; then
+            echo "::error::Only .github/ changes are allowed. Outside it:"
+            head -20 <<< "$outside"
+            exit 1
+          fi
+          echo "${count} changed paths, all under .github/"
+
+  # Check 4. PREDICTED interface: OSPO's team check is not released yet. Assumed to match
+  # org-member-check plus a `team` input; pin the release commit SHA once it exists.
+  membership:
+    needs: parse
+    if: needs.parse.outputs.command == 'add' || needs.parse.outputs.command == 'update'
+    permissions:
+      id-token: write
+    uses: tenstorrent/.github/.github/workflows/org-team-check.yml@main
+    with:
+      team: ci-only-maintainers
+    secrets:
+      user-id: ${{ github.event.issue.user.id }}
+
+  reject:
+    needs: [parse, membership]
+    if: needs.membership.outputs.member == 'false'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: "Check 4 failed: the PR author is not in ci-only-maintainers"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent \
+            -f body="Author required to be a member of ci-only-maintainers." || true
+          echo "::error::Author required to be a member of ci-only-maintainers"
+          exit 1
+
+  add:
+    needs: [parse, membership]
+    if: needs.parse.outputs.command == 'add' && needs.membership.outputs.member == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-only-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      SHA: ${{ needs.parse.outputs.sha }}
+      BRANCH: ${{ needs.parse.outputs.branch }}
+    steps:
+      - id: app
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
+
+      - name: Create the ci-only/ branch at the snapshot
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          err="$RUNNER_TEMP/err"
+          if ! gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+                 -f ref="refs/heads/${BRANCH}" -f sha="${SHA}" --silent 2>"$err"; then
+            cat "$err" >&2
+            if grep -q "Reference already exists" "$err"; then
+              echo "::error::${BRANCH} already exists; use /ci-test update."
+            else
+              echo "::error::Could not create ${BRANCH}"
+            fi
+            exit 1
+          fi
+          echo "Created ${BRANCH} at ${SHA}"
+
+      - name: Report on the PR
+        run: |
+          set -euo pipefail
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
+          \`${BRANCH}\` is in CI-testing at ${SHA}.
+          Workflows whose \`push\` trigger matches \`ci-only/**\` run now. Run others with \`gh workflow run <workflow> --ref ${BRANCH}\`.
+          New commits need \`/ci-test update\`. It is deleted after 7 days or once this PR closes.
+          EOF
+          )"
+
+  update:
+    needs: [parse, membership]
+    if: needs.parse.outputs.command == 'update' && needs.membership.outputs.member == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-only-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR_NUMBER: ${{ github.event.issue.number }}
+      SHA: ${{ needs.parse.outputs.sha }}
+      BRANCH: ${{ needs.parse.outputs.branch }}
+    steps:
+      - id: app
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
+
+      # Force: the PR branch may have been rebased. A move to the same SHA fires no push, so it is skipped.
+      - name: Move the ci-only/ branch to the snapshot
+        id: move
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: |
+          set -euo pipefail
+          branch="$BRANCH"
+          err="$RUNNER_TEMP/err"
+          current="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${branch}" --jq .object.sha)"
+          if [ "$current" = "$SHA" ]; then
+            echo "moved=false" >> "$GITHUB_OUTPUT"
+            echo "${branch} is already at ${SHA}"
+            exit 0
+          fi
+          if ! gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/heads/${branch}" \
+                 -f sha="${SHA}" -F force=true --silent 2>"$err"; then
+            cat "$err" >&2
+            echo "::error::Could not move ${branch}"
+            exit 1
+          fi
+          echo "moved=true" >> "$GITHUB_OUTPUT"
+          echo "Moved ${branch} to ${SHA}"
+
+      # A move is not a new branch_creation, so the time added stays.
+      - name: Report on the PR
+        env:
+          MOVED: ${{ steps.move.outputs.moved }}
+        run: |
+          set -euo pipefail
+          if [ "$MOVED" = true ]; then
+            moved="now points at ${SHA}; push-triggered workflows run again"
+          else
+            moved="is already at ${SHA}, so nothing new runs; re-run with \`gh workflow run\`"
+          fi
+          added_at="$(gh api "repos/${GITHUB_REPOSITORY}/activity?ref=refs/heads/${BRANCH}&activity_type=branch_creation&per_page=1" \
+                        --jq '.[0].timestamp // empty')" || true
+          added_at="${added_at:-it was added}"
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments" --silent -f body="$(cat <<EOF
+          \`${BRANCH}\` ${moved}. It still expires 7 days after ${added_at}.
+          EOF
+          )"
+
+  remove:
+    needs: parse
+    if: needs.parse.outputs.command == 'remove'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: ci-only-pr-${{ github.event.issue.number }}
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts/ci-only
+
+      - id: app
+        uses: tenstorrent/.github/actions/vault-secrets@8f2f581a6813d822db3441fe22292b38fc5362bd # vault-secrets-v1.2.0
+        with:
+          role: tenstorrent--tt-metal--ci-only
+          github-token: tenstorrent--tt-metal--ci-only
+
+      - name: Delete the ci-only/ branch
+        env:
+          APP_TOKEN: ${{ steps.app.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          BRANCH: ${{ needs.parse.outputs.branch }}
+        run: bash .github/scripts/ci-only/teardown.sh "$BRANCH" "$PR_NUMBER" "removed by the PR author"
