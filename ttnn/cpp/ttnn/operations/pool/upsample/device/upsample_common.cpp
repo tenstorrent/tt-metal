@@ -9,7 +9,13 @@
 
 namespace ttnn::operations::pool::upsample {
 
-bool is_integer_scale(float scale) { return scale == std::floor(scale); }
+bool is_integer_scale(double scale) { return scale == std::floor(scale); }
+
+double compute_upsample_output_extent(uint32_t in_extent, double scale) {
+    return std::floor(static_cast<double>(in_extent) * scale);
+}
+
+float compute_upsample_nearest_reciprocal(double scale) { return static_cast<float>(1.0 / scale); }
 
 uint32_t compute_num_cores_nhw(const tt::tt_metal::ShardSpec& shard_spec, tt::tt_metal::TensorMemoryLayout mem_layout) {
     if (mem_layout == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED) {
@@ -23,7 +29,7 @@ uint32_t compute_num_cores_nhw(const tt::tt_metal::ShardSpec& shard_spec, tt::tt
     return (shard_spec.orientation == tt::tt_metal::ShardOrientation::ROW_MAJOR) ? grid_size.y : grid_size.x;
 }
 
-UpsamplePath select_upsample_path(const Tensor& input, float scale_h, float scale_w, const std::string& mode) {
+UpsamplePath select_upsample_path(const Tensor& input, double scale_h, double scale_w, const std::string& mode) {
     const bool scales_are_integer = is_integer_scale(scale_h) && is_integer_scale(scale_w);
     const auto& mem_config = input.memory_config();
     const tt::tt_metal::Layout layout = input.layout();
@@ -66,7 +72,7 @@ UpsamplePath select_upsample_path(const Tensor& input, float scale_h, float scal
 }
 
 tt::tt_metal::MemoryConfig compute_nd_output_mem_config(
-    const tt::tt_metal::MemoryConfig& input_mem_config, float scale_h, float scale_w) {
+    const tt::tt_metal::MemoryConfig& input_mem_config, double scale_h, double scale_w) {
     const auto& in_spec = input_mem_config.nd_shard_spec().value();
     const ttnn::Shape output_shard_shape(std::array<uint32_t, 4>{
         in_spec.shard_shape[0],
@@ -83,8 +89,8 @@ tt::tt_metal::MemoryConfig compute_integer_output_mem_config(
     const tt::tt_metal::MemoryConfig& output_mem_config,
     const Tensor& input,
     const std::string& mode,
-    float scale_h,
-    float scale_w,
+    double scale_h,
+    double scale_w,
     uint32_t out_n,
     uint32_t out_h,
     uint32_t out_w) {
@@ -112,7 +118,7 @@ tt::tt_metal::MemoryConfig compute_float_output_mem_config(
 }
 
 std::string generate_unsupported_config_message(
-    const Tensor& input, float scale_h, float scale_w, const std::string& mode) {
+    const Tensor& input, double scale_h, double scale_w, const std::string& mode) {
     std::string msg = "Unsupported upsample configuration:";
 
     if (mode == "bilinear" && !(is_integer_scale(scale_h) && is_integer_scale(scale_w))) {
