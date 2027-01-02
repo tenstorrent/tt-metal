@@ -59,7 +59,7 @@ inline void disarm_sfploadmacro_misc() {
 // subtraction (max(0, x) - 0.5 rounds 0 to 1). Values from 65535 up saturate to 65535.
 // The plain loops need an SFPNOP after SFPADDI: SFPSWAP reads its operands before the SFPADDI
 // result is visible, and the hardware does not stall for it.
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_typecast_fp32_to_uint16() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 8
@@ -129,7 +129,7 @@ inline void calculate_typecast_fp32_to_uint16() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_uint16_to_fp16b() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
@@ -162,7 +162,7 @@ inline void calculate_typecast_uint16_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_int32_to_fp16b() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
@@ -221,7 +221,7 @@ inline void calculate_typecast_int32_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_fp32_to_int32() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -267,7 +267,7 @@ inline void calculate_typecast_fp32_to_int32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_fp32_to_uint32() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -296,7 +296,7 @@ inline void calculate_typecast_fp32_to_uint32() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_fp32_to_fp16b() {
     // Kept as a plain loop (no SFPLOADMACRO): #46231 rewrote this to round, mask off the
     // low 16 bits (&0xFFFF0000), and store FP32 for 32-bit-Dest correctness. The historical
@@ -315,7 +315,7 @@ inline void calculate_typecast_fp32_to_fp16b() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_typecast_uint16_to_fp32() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
@@ -363,7 +363,7 @@ inline void calculate_typecast_uint16_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_int32_to_fp32() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
@@ -419,7 +419,7 @@ inline void calculate_typecast_int32_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_uint32_to_fp16b() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 0
@@ -473,7 +473,7 @@ inline void calculate_typecast_uint32_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_uint32_to_fp32() {
     // Split x = high * 2^23 + low. Both high - 1 and 2^23 + low are exact FP32
     // values, so (high - 1) * 2^23 + (2^23 + low) rounds only once.
@@ -529,7 +529,7 @@ inline void calculate_typecast_uint32_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, bool is_fp32_dest_acc_en>
 inline void calculate_typecast_uint16_to_uint32() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 8
@@ -573,7 +573,7 @@ inline void calculate_typecast_uint16_to_uint32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_uint32_to_uint16() {
     // Saturation: x >= 2^16 exactly when clz(x) < 16 (SFPLZ returns 32 for x == 0, and reads
     // bit 31 as data), so those lanes are overwritten with 0xFFFF and the rest keep x, whose
@@ -590,7 +590,7 @@ inline void calculate_typecast_uint32_to_uint16() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_int32_to_uint16() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 8
@@ -637,7 +637,7 @@ inline void calculate_typecast_int32_to_uint16() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_fp32_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 1;
@@ -645,7 +645,7 @@ inline void init_typecast_fp32_to_fp16b() {
     sfpi::vConstIntPrgm2 = 0xffff0000;
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint16_to_uint32() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifdef DISABLE_SFPLOADMACRO
@@ -686,7 +686,7 @@ inline void init_typecast_uint16_to_uint32() {
 // to extract that bit.
 inline void preload_sign_magnitude_cast_fixup() { sfpi::vConstIntPrgm0 = -31; }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint32_to_fp32() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = -23;
@@ -727,7 +727,7 @@ inline void init_typecast_uint32_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_int32_to_fp32() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -762,7 +762,7 @@ inline void init_typecast_int32_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_int32_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -800,7 +800,7 @@ inline void init_typecast_int32_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint16_to_fp32() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifdef DISABLE_SFPLOADMACRO
@@ -838,7 +838,7 @@ inline void init_typecast_uint16_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint16_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -869,7 +869,7 @@ inline void init_typecast_uint16_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint32_to_fp16b() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -905,7 +905,7 @@ inline void init_typecast_uint32_to_fp16b() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_fp32_to_uint16() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -947,12 +947,12 @@ inline void init_typecast_fp32_to_uint16() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint32_to_uint16() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_int32_to_uint16() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 #ifndef DISABLE_SFPLOADMACRO
@@ -984,7 +984,7 @@ inline void init_typecast_int32_to_uint16() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_fp32_to_uint8() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; ++d) {
@@ -1024,7 +1024,7 @@ inline void calculate_typecast_fp32_to_uint8() {
 // The uint8 wrap of any 32-bit input is its low byte: (x + 256) & 0xFF == x & 0xFF (adding 256
 // never touches bits 7:0, mod-2^32 wrap included) and (x & 0xFFFF) & 0xFF == x & 0xFF, so neither a
 // bias nor a UInt16 pre-mask is needed; `u16` is kept for the dispatchers but selects nothing.
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool u16 = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, bool u16 = false>
 inline void calculate_typecast_uint_to_uint8() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; ++d) {
@@ -1033,7 +1033,7 @@ inline void calculate_typecast_uint_to_uint8() {
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS, bool CLAMP_TO_UINT16 = false>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS, bool CLAMP_TO_UINT16 = false>
 inline void calculate_typecast_int8_to_int32() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; ++d) {
@@ -1062,7 +1062,7 @@ inline void calculate_typecast_int8_to_int32() {
 // Also serves the Float16_b/Bfp8_b/Bfp4_b outputs. Those need no FP32_TO_FP16B round before the
 // store the way the uint path does, because every value here is in [-128, 127] and so is exact in
 // bfloat16's 8-bit significand.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void calculate_typecast_int8_to_fp32() {
 #ifdef DISABLE_SFPLOADMACRO
 #pragma GCC unroll 8
@@ -1120,25 +1120,25 @@ inline void calculate_typecast_int8_to_fp32() {
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_fp32_to_uint8() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 0xFF;
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_uint_to_uint8() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = 0xFF;
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_int8_input() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = INT8_SIGN_MASK;
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void init_typecast_int8_to_fp32() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     sfpi::vConstIntPrgm0 = INT8_SIGN_MASK;

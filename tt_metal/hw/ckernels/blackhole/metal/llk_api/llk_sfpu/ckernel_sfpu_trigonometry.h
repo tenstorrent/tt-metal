@@ -947,7 +947,7 @@ sfpi_inline sfpi::vFloat _sfpu_cosine_maclaurin_series_(sfpi::vFloat val) {
 
 // Legacy implementation
 // Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool APPROXIMATION_MODE, int /*ITERATIONS*/>
 inline void _calculate_sine_(const int iterations) {
     // SFPU microcode
     for (int d = 0; d < iterations; d++) {
@@ -970,7 +970,7 @@ inline void _calculate_sine_(const int iterations) {
 
 // Legacy implementation, replaced by newer void _calculate_sine_() which produces more accurate results
 // Candidate for removal in future versions. See https://github.com/tenstorrent/tt-llk/issues/225 for more details.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool APPROXIMATION_MODE, int /*ITERATIONS*/>
 inline void _calculate_cosine_(const int iterations) {
     // SFPU microcode
     for (int d = 0; d < iterations; d++) {

@@ -13,7 +13,7 @@
 namespace ckernel {
 namespace sfpu {
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
 inline void _mul_int_(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     int offset0 = (dst_index_in0 * 32) << 1;
@@ -158,7 +158,7 @@ inline void _mul_int_(
 #endif
 }
 
-template <bool APPROXIMATION_MODE>
+template <bool /*APPROXIMATION_MODE*/>
 inline void _init_mul_int_() {
     sfpi::vConstIntPrgm0 = 0xff;  // LREG12
 #ifdef DISABLE_SFPLOADMACRO

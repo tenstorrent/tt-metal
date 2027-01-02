@@ -11,9 +11,8 @@ namespace ckernel
 namespace sfpu
 {
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _calculate_negative_()
-{
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
+inline void _calculate_negative_() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++)
     {
@@ -23,9 +22,8 @@ inline void _calculate_negative_()
     }
 }
 
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-inline void _calculate_negative_int_()
-{
+template <bool /*APPROXIMATION_MODE*/, int ITERATIONS>
+inline void _calculate_negative_int_() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++)
     {

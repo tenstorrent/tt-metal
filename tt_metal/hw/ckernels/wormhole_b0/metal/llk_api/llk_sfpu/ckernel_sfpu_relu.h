@@ -69,7 +69,7 @@ inline void _relu_max_float_impl_(const int iterations, const float threshold) {
 
 // Integer relu_max. No production caller (relu_max_tile_int32 uses the metal relu_clamp_int);
 // kept as it was.
-template <typename VecType, bool APPROXIMATION_MODE, int ITERATIONS>
+template <typename VecType, bool /*APPROXIMATION_MODE*/, int /*ITERATIONS*/>
 inline void _relu_max_impl_(const int iterations, VecType threshold) {
     for (int d = 0; d < iterations; d++) {
         VecType result = sfpi::dst_reg[0];
@@ -119,7 +119,7 @@ inline void _relu_max_(T threshold) {
 // SFPLOAD_INSTR_MOD has to stay a template parameter because it feeds an immediate asm operand:
 // as a runtime argument it compiles only while the optimiser folds it, and fails at -O0.
 // See tenstorrent/tt-metal#67147.
-template <bool APPROXIMATION_MODE, int ITERATIONS, InstrModLoadStore SFPLOAD_INSTR_MOD>
+template <bool /*APPROXIMATION_MODE*/, int /*ITERATIONS*/, InstrModLoadStore SFPLOAD_INSTR_MOD>
 inline void _relu_min_impl_(const int iterations) {
     static_assert(
         SFPLOAD_INSTR_MOD == InstrModLoadStore::DEFAULT || SFPLOAD_INSTR_MOD == InstrModLoadStore::INT32_2S_COMP,

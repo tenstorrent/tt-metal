@@ -169,12 +169,12 @@ inline void _llk_init_packer_dest_offset_registers_(const ckernel::TensorShape t
  * @note Pair with @ref _llk_math_pack_sync_init_ on the math thread, which re-seeds the MATH_PACK handshake.
  *
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
- * @tparam is_fp32_dest_acc_en: True if the destination register accumulates in FP32.
+ * @tparam is_fp32_dest_acc_en: Unused; kept for API compatibility. True if the destination register accumulates in FP32.
  * @tparam pack_mode: Packing layout, values = <Default/Untilize>
  * @param tensor_shape: Tile geometry. The tile is narrow when num_faces_c_dim == 1 (one face wide: 32x16, 16x16 or a single face).
  * @ref _llk_init_packer_dest_offset_registers_ performs the dest-offset register setup.
  */
-template <DstSync Dst, bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <DstSync Dst, bool /*is_fp32_dest_acc_en*/, PackMode pack_mode = PackMode::Default>
 inline void _llk_pack_dest_init_(const ckernel::TensorShape tensor_shape = ckernel::DEFAULT_TENSOR_SHAPE)
 {
     static_assert(

@@ -22,7 +22,7 @@ enum class BinaryBitwiseOp : std::uint8_t {
 };
 
 template <
-    bool APPROXIMATION_MODE,
+    bool /*APPROXIMATION_MODE*/,
     BinaryBitwiseOp BITWISE_OP,
     InstrModLoadStore INSTRUCTION_MODE = InstrModLoadStore::INT32,
     int ITERATIONS = 8>
