@@ -252,6 +252,14 @@ CoreRangeSet get_cores_with_work(
     return CoreRangeSet(CoreRange(range.start_coord, new_end));
 }
 
+// ROW_MAJOR block shards fill the grid's columns from its start; drops the columns past the last shard column,
+// which hold no shard.
+CoreRangeSet get_shard_column_cores(const CoreRangeSet& all_cores, std::uint32_t num_channel_shards) {
+    const auto& range = *all_cores.ranges().begin();
+    return CoreRangeSet(
+        CoreRange(range.start_coord, CoreCoord(range.start_coord.x + num_channel_shards - 1, range.end_coord.y)));
+}
+
 }  // namespace
 
 ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreShardedProgramFactory::create_program_artifacts(
@@ -298,7 +306,6 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreShardedProgramFactory:
     const auto shard_spec = input.shard_spec().value();
     const auto all_cores = shard_spec.grid;
     const std::uint32_t ncores = shard_spec.num_cores();
-    std::uint32_t ncores_x = device->compute_with_storage_grid_size().x;
 
     const auto out_shard_spec = output.shard_spec().value();
     TT_FATAL(
@@ -307,11 +314,21 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreShardedProgramFactory:
         out_shard_spec.num_cores(),
         ncores);
 
-    // extra limitation to avoid post upsample step of resharding
+    ShardSpec work_shard_spec = shard_spec;
     if (input.memory_config().memory_layout() == TensorMemoryLayout::BLOCK_SHARDED) {
-        ncores_x = all_cores.ranges().begin()->end_coord.x - all_cores.ranges().begin()->start_coord.x + 1;
-        input_stick_nbytes = input_stick_nbytes / ncores_x;
-        output_stick_nbytes = output_stick_nbytes / ncores_x;
+        if (shard_spec.orientation == ShardOrientation::ROW_MAJOR) {
+            // A block shard holds a shard width of each stick; the grid can have more columns than shard columns.
+            input_stick_nbytes = shard_spec.shape[1] * input.element_size();
+            output_stick_nbytes = out_shard_spec.shape[1] * output.element_size();
+            work_shard_spec.grid =
+                get_shard_column_cores(all_cores, tt::div_up(input.padded_shape()[-1], shard_spec.shape[1]));
+        } else {
+            // COL_MAJOR keeps the grid-column divisor (#64933).
+            const std::uint32_t ncores_x =
+                all_cores.ranges().begin()->end_coord.x - all_cores.ranges().begin()->start_coord.x + 1;
+            input_stick_nbytes = input_stick_nbytes / ncores_x;
+            output_stick_nbytes = output_stick_nbytes / ncores_x;
+        }
     }
 
     const std::uint32_t input_nsticks_per_core = shard_spec.shape[0];
@@ -320,12 +337,18 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreShardedProgramFactory:
     const std::uint32_t total_nhw = input.padded_shape()[0] * input.padded_shape()[1] * in_w;
 
     // Reduced core set - only cores that actually have work
-    const CoreRangeSet cores_with_work =
-        get_cores_with_work(all_cores, total_nhw, input_nsticks_per_core, is_height_sharded, shard_spec.orientation);
+    const CoreRangeSet cores_with_work = get_cores_with_work(
+        work_shard_spec.grid, total_nhw, input_nsticks_per_core, is_height_sharded, shard_spec.orientation);
 
     // --- Op-owned config tensor: construction UNCHANGED from legacy ---
     Tensor config_tensor = create_config_tensor(
-        *device, shard_spec, input.padded_shape()[0], input.padded_shape()[1], in_w, scale_factor_h, is_height_sharded);
+        *device,
+        work_shard_spec,
+        input.padded_shape()[0],
+        input.padded_shape()[1],
+        in_w,
+        scale_factor_h,
+        is_height_sharded);
 
     const auto shard_shape =
         std::array<std::uint32_t, 2>({1, static_cast<std::uint32_t>(config_tensor.logical_shape()[-1])});
@@ -387,7 +410,7 @@ ttnn::device_operation::ProgramArtifacts UpsampleMultiCoreShardedProgramFactory:
     log_debug(LogOp, "in_dfb: {}, npages: {}, pagesize: {}", SHARD_IN, in_cb_npages, in_cb_pagesize);
     log_debug(LogOp, "out_dfb: {}, npages: {}, pagesize: {}", SHARD_OUT, out_cb_npages, out_cb_pagesize);
     log_debug(LogOp, "input_stick_nbytes: {}, output_stick_nbytes: {}", input_stick_nbytes, output_stick_nbytes);
-    log_debug(LogOp, "ncores: {}, ncores_x: {}", ncores, ncores_x);
+    log_debug(LogOp, "ncores: {}", ncores);
     log_debug(
         LogOp,
         "input_nsticks_per_core: {}, output_nsticks_per_core: {}",
