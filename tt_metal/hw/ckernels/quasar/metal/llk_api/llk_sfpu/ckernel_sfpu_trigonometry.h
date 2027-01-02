@@ -1197,6 +1197,9 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
     return y;
 }
 
+// Whether BF16 DEST runs the generated cosh kernel as one call over the whole tile.
+inline constexpr bool cosh_bf16_whole_tile = false;
+
 // t = exp(a); cosh(a) = 0.5 * (t + 1/t)
 /** @brief Cosh math policy, shared by Dest and SrcS. */
 template <bool IS_FP32>
