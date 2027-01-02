@@ -9,7 +9,11 @@ on:
         description: "Supercluster config(s) to run"
         type: choice
         default: all
-        options: [all, sc4, sc1]
+        options: [all, sc4, sc1, sc4-roce]
+      sc4-roce:
+        description: "Also run the RoCE entries (sku bh_sc4_roce) on the RDMA workers; sp-config sc4-roce runs only those"
+        type: boolean
+        default: false
 
 permissions:
   id-token: write
@@ -51,6 +55,19 @@ jobs:
       wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
       build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
       sp-config: sc4
+
+  fabric-sc4-roce-tests:
+    name: "SC4 Fabric Tests over RoCE"
+    needs: build-artifact
+    if: ${{ !cancelled() && needs.build-artifact.result == 'success' && (inputs.sp-config == 'sc4-roce' || inputs.sc4-roce == true) }}
+    secrets: inherit
+    uses: ./.github/workflows/fabric-multihost-exabox-impl.yaml
+    with:
+      docker-image: ${{ needs.build-artifact.outputs.dev-docker-image }}
+      wheel-artifact-name: ${{ needs.build-artifact.outputs.wheel-artifact-name }}
+      build-artifact-name: ${{ needs.build-artifact.outputs.build-artifact-name }}
+      sp-config: sc4
+      sku: bh_sc4_roce
 
   fabric-sc1-tests:
     name: "SC1 Fabric Tests"
