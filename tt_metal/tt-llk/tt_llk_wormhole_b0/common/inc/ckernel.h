@@ -10,6 +10,7 @@
 
 #include "ckernel_common_ops.h"
 #include "ckernel_fence.h"
+#include "ckernel_gpr_map.h"
 #include "ckernel_instr_params.h"
 #include "ckernel_ops.h"
 #include "internal/risc_attribs.h"
@@ -611,12 +612,21 @@ inline void record_kernel_runtime(std::uint64_t kernel_runtime)
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // The seed for PRNG should at least be initialized during chip boot-up time.
-    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
-    cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
-
-    // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
-    for (int i = 0; i < 600; i++)
+    // A lane takes its seed only while the Vector Unit clock runs; on silicon the lanes take it about
+    // 32-96 cycles after the write (lane 31 first). WRCFG puts the write in order with the SFPNOP loop,
+    // so the loop covers that window. Measured, not guaranteed: 2 pre-NOPs or a dense post-write NOP
+    // run lost lanes on WH n300 (tt-metal#71513). Uses MATH's TMP0 GPR.
+    constexpr std::uint32_t PRNG_SEED_PRE_SFPNOPS    = 8;
+    constexpr std::uint32_t PRNG_SEED_SETTLE_SFPNOPS = 600;
+    TT_SETDMAREG(0 /*Payload_SigSelSize*/, seed & 0xFFFF, 0 /*SetSignalsMode*/, 2 * p_gpr_math::TMP0);
+    TT_SETDMAREG(0 /*Payload_SigSelSize*/, seed >> 16, 0 /*SetSignalsMode*/, 2 * p_gpr_math::TMP0 + 1);
+#pragma GCC unroll 8
+    for (std::uint32_t i = 0; i < PRNG_SEED_PRE_SFPNOPS; i++)
+    {
+        TTI_SFPNOP;
+    }
+    TTI_WRCFG(p_gpr_math::TMP0, p_cfg::WRCFG_32b, PRNG_SEED_Seed_Val_ADDR32);
+    for (std::uint32_t i = 0; i < PRNG_SEED_SETTLE_SFPNOPS; i++)
     {
         TTI_SFPNOP;
     }

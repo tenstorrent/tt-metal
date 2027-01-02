@@ -809,12 +809,13 @@ union bstatus_u
 
 inline void init_prng_seed(const std::uint32_t seed)
 {
-    // The seed for PRNG should at least be initialized during chip boot-up time.
-    volatile std::uint32_t tt_reg_ptr *cfg = get_cfg_pointer();
-    cfg[PRNG_SEED_Seed_Val_ADDR32]         = seed;
-
-    // TODO: ckernel::wait does not work properly. Use ckernel::wait when fixed.
-    for (int i = 0; i < 600; i++)
+    // The seed store and the SFPNOPs are different memory regions. TRISC_CFG (STALLWAIT C10)
+    // holds those NOPs until the store is processed. Settle length: tt-metal#71513.
+    constexpr std::uint32_t PRNG_SEED_SETTLE_SFPNOPS = 800;
+    volatile std::uint32_t tt_reg_ptr *cfg           = get_cfg_pointer();
+    cfg[PRNG_SEED_Seed_Val_ADDR32]                   = seed;
+    TTI_STALLWAIT(p_stall::STALL_SFPU, p_stall::TRISC_CFG);
+    for (std::uint32_t i = 0; i < PRNG_SEED_SETTLE_SFPNOPS; i++)
     {
         TTI_SFPNOP;
     }
