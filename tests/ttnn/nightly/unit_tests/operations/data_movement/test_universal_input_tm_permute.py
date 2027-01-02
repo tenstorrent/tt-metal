@@ -1128,17 +1128,17 @@ def test_permute_uint8_rm_sharded_input(device, shape, dims, buffer_type):
 
 
 # INT8 shares the 8-bit int-FPU reconstruct path with UINT8; covers the 4D BH workaround
-# (dims[-1] != rank-1). WH Int8 RM permute has pre-existing gaps (#63926), so BH-only.
+# (dims[-1] != rank-1) and the 2D and 4D cases that were wrong on WH (#63926).
 @pytest.mark.parametrize(
     "shape, dims",
     [
+        ((32, 32), (1, 0)),
+        ((64, 128), (1, 0)),
         ((1, 1, 64, 128), (0, 1, 3, 2)),
         ((2, 3, 96, 64), (0, 1, 3, 2)),
     ],
 )
 def test_permute_dtype_int8_rm(device, shape, dims):
-    if not ttnn.device.is_blackhole(device):
-        pytest.skip("Int8 RM permute WH gaps tracked in #63926; test covers BH pack_untilize workaround.")
     torch.manual_seed(0)
     x = torch.randint(-128, 128, shape, dtype=torch.int8)
     ttnn_in = ttnn.from_torch(x, dtype=ttnn.int8, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
