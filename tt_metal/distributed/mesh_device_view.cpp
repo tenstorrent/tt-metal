@@ -28,19 +28,6 @@
 namespace tt::tt_metal::distributed {
 namespace {
 
-template <typename DevicePtr>
-std::vector<DevicePtr> get_devices_from_coordinates(
-    const MeshDeviceViewImpl& mesh, const std::vector<MeshCoordinate>& coords) {
-    std::vector<DevicePtr> devices;
-    devices.reserve(coords.size());
-    for (const auto& coord : coords) {
-        if (auto* device = mesh.get_device(coord)) {
-            devices.push_back(device);
-        }
-    }
-    return devices;
-}
-
 std::vector<tt::tt_fabric::FabricNodeId> get_fabric_node_ids_from_coordinates(
     const MeshDeviceViewImpl& mesh, const std::vector<MeshCoordinate>& coords) {
     std::vector<tt::tt_fabric::FabricNodeId> fabric_node_ids;
@@ -86,12 +73,8 @@ MeshDeviceViewImpl::MeshDeviceViewImpl(
         *mesh_id_);
 
     // Build coordinate map.
-    idevices_.reserve(devices.size());
     for (const auto& [coord, maybe_device] : devices_) {
         maybe_device.if_local([this, &coord](const auto& device) { device_coordinates_.emplace(device->id(), coord); });
-        idevices_.push_back(maybe_device.when(
-            [](Device* device) { return MaybeRemote<IDevice*>::local(device); },
-            [] { return MaybeRemote<IDevice*>::remote(); }));
     }
 }
 
@@ -118,30 +101,6 @@ std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceViewImpl::get_fabric_node_ids
 
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceViewImpl::get_fabric_node_ids() const {
     return fabric_node_ids_.values();
-}
-
-std::vector<IDevice*> MeshDeviceViewImpl::get_devices_on_row(size_t row) const {
-    TT_FATAL(shape_2d_.has_value(), "MeshDeviceViewImpl is not 2D!");
-    TT_FATAL(row < shape_2d_->height(), "Row index out of bounds: {}", row);
-    std::vector<IDevice*> row_devices;
-    row_devices.reserve(shape_2d_->width());
-    for (int col = 0; col < shape_2d_->width(); ++col) {
-        const auto& coord = MeshCoordinate(row, col);
-        devices_.at(coord).if_local([&row_devices](const auto& device) { row_devices.push_back(device); });
-    }
-    return row_devices;
-}
-
-std::vector<IDevice*> MeshDeviceViewImpl::get_devices_on_column(size_t col) const {
-    TT_FATAL(shape_2d_.has_value(), "MeshDeviceViewImpl is not 2D!");
-    TT_FATAL(col < shape_2d_->width(), "Column index out of bounds: {}", col);
-    std::vector<IDevice*> col_devices;
-    col_devices.reserve(shape_2d_->height());
-    for (int row = 0; row < shape_2d_->height(); ++row) {
-        const auto& coord = MeshCoordinate(row, col);
-        devices_.at(coord).if_local([&col_devices](const auto& device) { col_devices.push_back(device); });
-    }
-    return col_devices;
 }
 
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceViewImpl::get_fabric_node_ids_on_row(size_t row) const {
@@ -401,14 +360,6 @@ std::vector<MeshCoordinate> MeshDeviceViewImpl::get_ring_coordinates() const {
     return get_ring_coordinates(*shape_2d_, *shape_2d_);
 }
 
-std::vector<IDevice*> MeshDeviceViewImpl::get_line_devices() const {
-    return get_devices_from_coordinates<IDevice*>(*this, get_line_coordinates());
-}
-
-std::vector<IDevice*> MeshDeviceViewImpl::get_ring_devices() const {
-    return get_devices_from_coordinates<IDevice*>(*this, get_ring_coordinates());
-}
-
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceViewImpl::get_line_fabric_node_ids() const {
     return get_fabric_node_ids_from_coordinates(*this, get_line_coordinates());
 }
@@ -474,23 +425,12 @@ std::vector<IDevice*> MeshDeviceView::get_devices(const MeshCoordinateRange& ran
     return {devices.begin(), devices.end()};
 }
 
-std::vector<IDevice*> MeshDeviceView::get_devices() const {
-    auto devices = pimpl_->get_devices();
-    return {devices.begin(), devices.end()};
-}
-
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceView::get_fabric_node_ids(const MeshCoordinateRange& range) const {
     return pimpl_->get_fabric_node_ids(range);
 }
 
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceView::get_fabric_node_ids() const {
     return pimpl_->get_fabric_node_ids();
-}
-
-std::vector<IDevice*> MeshDeviceView::get_devices_on_row(size_t row) const { return pimpl_->get_devices_on_row(row); }
-
-std::vector<IDevice*> MeshDeviceView::get_devices_on_column(size_t col) const {
-    return pimpl_->get_devices_on_column(col);
 }
 
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceView::get_fabric_node_ids_on_row(size_t row) const {
@@ -510,8 +450,6 @@ const MeshShape& MeshDeviceView::shape() const noexcept { return pimpl_->shape()
 tt::tt_fabric::MeshId MeshDeviceView::mesh_id() const noexcept { return pimpl_->mesh_id(); }
 
 bool MeshDeviceView::contains(const MeshCoordinate& coord) const noexcept { return pimpl_->contains(coord); }
-
-IDevice* MeshDeviceView::get_device(const MeshCoordinate& coord) const { return pimpl_->get_device(coord); }
 
 tt::tt_fabric::FabricNodeId MeshDeviceView::get_fabric_node_id(const MeshCoordinate& coord) const {
     return pimpl_->get_fabric_node_id(coord);
@@ -540,10 +478,6 @@ std::vector<MeshCoordinate> MeshDeviceView::get_ring_coordinates(const Shape2D& 
 
 std::vector<MeshCoordinate> MeshDeviceView::get_ring_coordinates() const { return pimpl_->get_ring_coordinates(); }
 
-std::vector<IDevice*> MeshDeviceView::get_line_devices() const { return pimpl_->get_line_devices(); }
-
-std::vector<IDevice*> MeshDeviceView::get_ring_devices() const { return pimpl_->get_ring_devices(); }
-
 std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceView::get_line_fabric_node_ids() const {
     return pimpl_->get_line_fabric_node_ids();
 }
@@ -555,9 +489,5 @@ std::vector<tt::tt_fabric::FabricNodeId> MeshDeviceView::get_ring_fabric_node_id
 bool MeshDeviceView::is_local(const MeshCoordinate& coord) const { return pimpl_->is_local(coord); }
 
 MeshCoordinateRange MeshDeviceView::get_local_mesh_coord_range() const { return pimpl_->get_local_mesh_coord_range(); }
-
-std::vector<MaybeRemote<IDevice*>>::const_iterator MeshDeviceView::begin() const { return pimpl_->idevices().begin(); }
-
-std::vector<MaybeRemote<IDevice*>>::const_iterator MeshDeviceView::end() const { return pimpl_->idevices().end(); }
 
 }  // namespace tt::tt_metal::distributed

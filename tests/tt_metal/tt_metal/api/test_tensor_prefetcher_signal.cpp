@@ -63,7 +63,7 @@ std::vector<BankSlots> read_slot_on_prefetcher_cores(distributed::MeshDevice& me
         return value;
     };
     std::vector<BankSlots> slots;
-    for (IDevice* device : mesh_device.get_devices()) {
+    for (auto* device : mesh_device.impl().get_devices()) {
         for (uint32_t bank = 0; bank < mesh_device.dram_grid_size().x; ++bank) {
             const std::vector<CoreCoord> senders = mesh_device.impl().dram_sender_logical_cores(device, bank);
             slots.push_back(
