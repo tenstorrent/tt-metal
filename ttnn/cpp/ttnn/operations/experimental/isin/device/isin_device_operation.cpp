@@ -7,9 +7,43 @@
 #include "../isin_common.hpp"
 
 #include <enchantum/enchantum.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/device_operation.hpp"
 
+#include <algorithm>
+#include <cstdint>
+
 namespace ttnn::experimental::prim {
+
+// Thresholds measured on all three paths; see Strategy Selection in docs/IsIn.md.
+IsInDeviceOperation::program_factory_t IsInDeviceOperation::select_program_factory(
+    const operation_attributes_t&, const tensor_args_t& tensor_args) {
+    const auto& elements = tensor_args.elements_tensor;
+    const auto in_l1 = [](const Tensor& tensor) {
+        return tensor.memory_config().buffer_type() == tt::tt_metal::BufferType::L1;
+    };
+    // Tensors in L1 can leave little room; only the multi-core compare's buffers shrink with each core's share.
+    if (in_l1(elements) || in_l1(tensor_args.test_elements_tensor) ||
+        (tensor_args.optional_out.has_value() && in_l1(*tensor_args.optional_out))) {
+        return IsInProgramFactory{};
+    }
+    const uint64_t elements_size = elements.logical_volume();
+    const uint64_t test_elements_size = tensor_args.test_elements_tensor.logical_volume();
+    const auto grid = elements.device()->compute_with_storage_grid_size();
+    const uint64_t elements_per_core =
+        std::min(elements_size, tt::round_up(tt::div_up(elements_size, uint64_t{grid.x} * grid.y), 64));
+    const bool is_float32 = elements.dtype() == tt::tt_metal::DataType::FLOAT32;
+    if ((test_elements_size == 1 && !is_float32) ||
+        elements_per_core * test_elements_size * (is_float32 ? 4 : 1) <= 1024) {
+        return IsInProgramFactory{};
+    }
+    const uint64_t max_sfpu_test_elements = elements.element_size() == 4 ? 256 : 128;
+    if (elements_per_core >= std::max<uint64_t>(512, 16 * test_elements_size) &&
+        test_elements_size <= max_sfpu_test_elements) {
+        return IsInSfpuProgramFactory{};
+    }
+    return IsInMapProgramFactory{};
+}
 
 void IsInDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t&, const tensor_args_t& tensor_args) {

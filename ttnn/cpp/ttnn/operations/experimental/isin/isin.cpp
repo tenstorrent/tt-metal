@@ -10,6 +10,7 @@
 #include "tt-metalium/vocabulary/shape.hpp"
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/creation/creation.hpp"
+#include "ttnn/operations/data_movement/copy/copy.hpp"
 
 #include <enchantum/enchantum.hpp>
 
@@ -47,6 +48,40 @@ void validate_inputs(const Tensor& elements, const Tensor& test_elements) {
         enchantum::to_string(dtype));
 }
 
+// Untilizing or flattening an L1 input would make it one page as large as the whole input, held in every bank.
+bool needs_dram_copy(const Tensor& tensor) {
+    if (tensor.is_sharded()) {
+        return true;
+    }
+    return tensor.memory_config().buffer_type() == BufferType::L1 &&
+           (tensor.layout() != ttnn::experimental::prim::OUTPUT_TENSOR_LAYOUT ||
+            tensor.logical_shape().rank() > ttnn::experimental::prim::OUTPUT_TENSOR_RANK);
+}
+
+Tensor to_dram_if_needed(const Tensor& tensor) {
+    return needs_dram_copy(tensor) ? ttnn::to_memory_config(tensor, ttnn::DRAM_MEMORY_CONFIG) : tensor;
+}
+
+// The device operation writes one flat row-major row, so it can write such an out directly.
+bool writes_out_directly(const Tensor& out, uint64_t elements_size) {
+    return out.logical_shape().rank() == ttnn::experimental::prim::OUTPUT_TENSOR_RANK &&
+           out.logical_volume() == elements_size && out.layout() == ttnn::experimental::prim::OUTPUT_TENSOR_LAYOUT &&
+           !out.is_sharded();
+}
+
+void validate_out(const Tensor& out, const Tensor& elements) {
+    TT_FATAL(
+        out.dtype() == ttnn::experimental::prim::OUTPUT_TENSOR_DATA_TYPE,
+        "Preallocated output should be of uint32 dtype");
+    TT_FATAL(
+        out.logical_shape() == elements.logical_shape() || writes_out_directly(out, elements.logical_volume()),
+        "Preallocated output must have the shape of elements ({}) or be a 1-D row-major interleaved tensor of {} "
+        "values, got shape {}",
+        elements.logical_shape(),
+        elements.logical_volume(),
+        out.logical_shape());
+}
+
 uint32_t calculate_max_fetch_size(const Tensor& elements, const Tensor& test_elements) {
     // Get available L1 memory per core
     const auto l1_size_per_core = elements.device()->l1_size_per_core();
@@ -68,9 +103,9 @@ uint32_t calculate_max_fetch_size(const Tensor& elements, const Tensor& test_ele
 
 IsInPreprocessingResult preprocess_isin_inputs(const Tensor& elements, const Tensor& test_elements) {
     IsInPreprocessingResult is_in_preprocessing_result;
-    // Initialize with input tensors
-    is_in_preprocessing_result.preprocessed_elements_tensor = elements;
-    is_in_preprocessing_result.preprocessed_test_elements_tensor = test_elements;
+    // Initialize with input tensors, sharded and L1 inputs that need reshaping moved to DRAM interleaved
+    is_in_preprocessing_result.preprocessed_elements_tensor = to_dram_if_needed(elements);
+    is_in_preprocessing_result.preprocessed_test_elements_tensor = to_dram_if_needed(test_elements);
     // Store original shape and layout for restoration in postprocessing
     is_in_preprocessing_result.original_elements_shape =
         is_in_preprocessing_result.preprocessed_elements_tensor.logical_shape();
@@ -112,14 +147,14 @@ IsInPreprocessingResult preprocess_isin_inputs(const Tensor& elements, const Ten
     return is_in_preprocessing_result;
 }
 
-Tensor process_isin_output(Tensor& output_tensor, const IsInPreprocessingResult& is_in_preprocessing_result) {
+Tensor process_isin_output(
+    Tensor& output_tensor, const IsInPreprocessingResult& is_in_preprocessing_result, Layout output_layout) {
     // Restore original shape if it was flattened during preprocessing
     if (is_in_preprocessing_result.original_elements_shape.rank() != ttnn::experimental::prim::OUTPUT_TENSOR_RANK) {
         output_tensor = ttnn::reshape(output_tensor, is_in_preprocessing_result.original_elements_shape);
     }
-    // Restore original layout if it was changed during preprocessing
-    if (is_in_preprocessing_result.original_elements_layout != ttnn::experimental::prim::OUTPUT_TENSOR_LAYOUT) {
-        output_tensor = ttnn::to_layout(output_tensor, is_in_preprocessing_result.original_elements_layout);
+    if (output_layout != ttnn::experimental::prim::OUTPUT_TENSOR_LAYOUT) {
+        output_tensor = ttnn::to_layout(output_tensor, output_layout);
     }
 
     return output_tensor;
@@ -133,7 +168,8 @@ Tensor isin(
     const Tensor& test_elements,
     bool assume_unique,
     bool invert,
-    const std::optional<Tensor>& opt_out) {
+    const std::optional<Tensor>& opt_out,
+    const std::optional<MemoryConfig>& memory_config) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
 
     // Validate the input tensors
@@ -142,7 +178,8 @@ Tensor isin(
     // An empty elements tensor gives an empty mask, as in torch.isin
     if (elements.logical_volume() == 0) {
         if (!opt_out.has_value()) {
-            return ttnn::empty_like(elements, ttnn::experimental::prim::OUTPUT_TENSOR_DATA_TYPE);
+            return ttnn::empty_like(
+                elements, ttnn::experimental::prim::OUTPUT_TENSOR_DATA_TYPE, std::nullopt, std::nullopt, memory_config);
         }
         TT_FATAL(
             opt_out->dtype() == ttnn::experimental::prim::OUTPUT_TENSOR_DATA_TYPE,
@@ -154,6 +191,11 @@ Tensor isin(
         return *opt_out;
     }
 
+    if (opt_out.has_value()) {
+        validate_out(*opt_out, elements);
+    }
+    const bool out_written_directly = opt_out.has_value() && writes_out_directly(*opt_out, elements.logical_volume());
+
     // Prepare tensors: convert to row-major layout, flatten to 1D, and calculate batch size
     const auto is_in_preprocessing_result = preprocess_isin_inputs(elements, test_elements);
 
@@ -164,10 +206,30 @@ Tensor isin(
         is_in_preprocessing_result.single_fetch_elements_number,
         assume_unique,
         invert,
-        opt_out);
+        out_written_directly ? opt_out : std::optional<Tensor>{});
 
-    // Restore output tensor to original shape and layout
-    return process_isin_output(output_tensor, is_in_preprocessing_result);
+    if (out_written_directly) {
+        return process_isin_output(
+            output_tensor, is_in_preprocessing_result, is_in_preprocessing_result.original_elements_layout);
+    }
+
+    // Any other out gets the mask in its own layout and memory configuration
+    if (opt_out.has_value()) {
+        output_tensor = process_isin_output(output_tensor, is_in_preprocessing_result, opt_out->layout());
+        if (output_tensor.memory_config() != opt_out->memory_config()) {
+            output_tensor = ttnn::to_memory_config(output_tensor, opt_out->memory_config());
+        }
+        ttnn::copy(output_tensor, *opt_out);
+        return *opt_out;
+    }
+
+    output_tensor = process_isin_output(
+        output_tensor, is_in_preprocessing_result, is_in_preprocessing_result.original_elements_layout);
+    const MemoryConfig output_memory_config = memory_config.value_or(elements.memory_config());
+    if (output_tensor.memory_config() != output_memory_config) {
+        output_tensor = ttnn::to_memory_config(output_tensor, output_memory_config);
+    }
+    return output_tensor;
 }
 
 }  // namespace ttnn::experimental

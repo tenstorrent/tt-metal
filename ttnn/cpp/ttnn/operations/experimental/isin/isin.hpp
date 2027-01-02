@@ -14,6 +14,7 @@ Tensor isin(
     const Tensor& test_elements,
     bool assume_unique = false,
     bool invert = false,
-    const std::optional<Tensor>& opt_out = std::nullopt);
+    const std::optional<Tensor>& opt_out = std::nullopt,
+    const std::optional<MemoryConfig>& memory_config = std::nullopt);
 
 }  // namespace ttnn::experimental
