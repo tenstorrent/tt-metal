@@ -916,3 +916,59 @@ def test_pre_allgather_residual_dtype_differs_from_input(device, is_rmsnorm, inp
     assert sum_err < 0.1, f"x + r written back: max abs error {sum_err:.3e}"
     assert ex_err < 0.01, f"E[x]: max abs error {ex_err:.3e}"
     assert ex2_err < 0.05, f"E[x^2]: max abs error {ex2_err:.3e}"
+
+
+@pytest.mark.parametrize("is_rmsnorm", [True, False], ids=["rmsnorm", "layernorm"])
+@pytest.mark.parametrize("stage", ["pre_all_gather", "post_all_gather"])
+def test_distributed_norm_rejects_batched_input(device, expect_error, is_rmsnorm, stage):
+    """#71154: the distributed stages reduce a single tile row. A batched width-sharded input (block_h = 2)
+    used to pass validation and hang the device; it must be rejected instead."""
+    batch, w, num_cores_h = 2, 1024, 4
+    shard_w = w // num_cores_h
+    core_range_set = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, num_cores_h - 1))})
+    input_sharded_config = ttnn.create_sharded_memory_config(
+        shape=(batch * 32, shard_w),
+        core_grid=core_range_set,
+        strategy=ttnn.ShardStrategy.WIDTH,
+        use_height_and_width_as_shard_shape=True,
+    )
+    tt_input = ttnn.to_memory_config(
+        ttnn.from_torch(
+            torch.randn(batch, 1, 32, w, dtype=torch.bfloat16),
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            dtype=ttnn.bfloat16,
+        ),
+        memory_config=input_sharded_config,
+    )
+    norm_prgm_cfg = ttnn.LayerNormShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=[1, num_cores_h],
+        subblock_w=shard_w // 32,
+        block_h=batch,
+        block_w=shard_w // 32,
+        inplace=False,
+    )
+
+    with expect_error(RuntimeError, "one tile row"):
+        if stage == "pre_all_gather":
+            pre_all_gather = ttnn.rms_norm_pre_all_gather if is_rmsnorm else ttnn.layer_norm_pre_all_gather
+            pre_all_gather(tt_input, program_config=norm_prgm_cfg)
+        else:
+            stats_w = 32 if is_rmsnorm else 64
+            stats_sharded_config = ttnn.create_sharded_memory_config(
+                shape=(batch * 32, stats_w),
+                core_grid=ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))]),
+                strategy=ttnn.ShardStrategy.WIDTH,
+                use_height_and_width_as_shard_shape=True,
+            )
+            tt_stats = ttnn.to_memory_config(
+                ttnn.from_torch(
+                    torch.zeros(batch, 1, 32, stats_w, dtype=torch.bfloat16),
+                    layout=ttnn.TILE_LAYOUT,
+                    device=device,
+                    dtype=ttnn.bfloat16,
+                ),
+                memory_config=stats_sharded_config,
+            )
+            post_all_gather = ttnn.rms_norm_post_all_gather if is_rmsnorm else ttnn.layer_norm_post_all_gather
+            post_all_gather(tt_input, tt_stats, program_config=norm_prgm_cfg, epsilon=1e-6)
