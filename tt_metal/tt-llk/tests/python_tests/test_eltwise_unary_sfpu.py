@@ -865,6 +865,67 @@ def test_erfinv_fp32_tail_ulp():
     )
 
 
+# GELU's float32 negative tail (tt-metal #56490). Float32 -> Float32 at dest_acc=Yes is the
+# branch ttnn.gelu takes for float32 input (fp32_dest_acc_en), in exact mode. The former kernel
+# formed x * (0.5 + 0.5 * erf(x / sqrt2)), which cancels for x < -3.8: up to 700 % off and not
+# monotone in [-5.54, -4.75]. The reference is 0.5 * x * erfc(-x / sqrt2) in float64 on the exact
+# float32 input, not torch float32, whose 1 + erf loses the same tail (pytorch#187806).
+# [-13, -3] stays above the smallest normal output; [-5.5425, -3] is the window of the report.
+@pytest.mark.nightly
+def test_gelu_fp32_negative_tail():
+    formats = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
+    dest_acc = DestAccumulation.Yes
+    input_dimensions = [32, 128]
+    half = input_dimensions[0] * input_dimensions[1] // 2
+    src_A = torch.cat(
+        [
+            torch.linspace(-13.0, -5.5425, half, dtype=torch.float32),
+            torch.linspace(-5.5425, -3.0, half, dtype=torch.float32),
+        ]
+    )
+    src_B = torch.zeros_like(src_A)
+
+    res = torch.tensor(
+        eltwise_unary_sfpu(
+            formats=formats,
+            dest_acc=dest_acc,
+            approx_mode=ApproximationMode.No,
+            mathop=MathOperation.Gelu,
+            fast_mode=FastMode.No,
+            input_dimensions=input_dimensions,
+            src_A=src_A,
+            src_B=src_B,
+            unpack_to_dest=True,
+            check_golden=False,
+        ),
+        dtype=torch.float32,
+    )
+
+    x64 = src_A.to(torch.float64)
+    ref = (0.5 * x64 * torch.special.erfc(-x64 / math.sqrt(2.0))).to(torch.float32)
+
+    def ordinal(t):
+        bits = t.view(torch.int32).to(torch.int64)
+        return torch.where(bits < 0, -(bits & 0x7FFFFFFF), bits)
+
+    # GELU decreases on (-inf, -0.7518]: no output may rise from one input to the next. The
+    # duplicated knot at -5.5425 is an equal pair and passes.
+    rises = (res[1:] > res[:-1]).nonzero().flatten()
+    assert rises.numel() == 0, (
+        f"GELU float32 output rises in {rises.numel()} adjacent pairs of the negative tail, "
+        f"first at x = {src_A[rises[0]].item()!r} -> {src_A[rises[0] + 1].item()!r}"
+    )
+    # At most 3 representable floats from the float64 reference rounded to float32 (the
+    # kernel is within 2.62 ULP of the exact value on Blackhole and 2.55 on Wormhole,
+    # wherever the result is a normal float).
+    dist = (ordinal(res) - ordinal(ref)).abs()
+    worst = int(dist.argmax())
+    assert dist.max().item() <= 3, (
+        f"GELU float32 at x = {src_A[worst].item()!r}: {res[worst].item()!r} is "
+        f"{dist[worst].item()} representable floats from {ref[worst].item()!r}"
+    )
+
+
 def _fp16_lanes(mask, x, got, limit=4):
     """The first *limit* lanes of *mask* as ``x -> got``."""
     return ", ".join(

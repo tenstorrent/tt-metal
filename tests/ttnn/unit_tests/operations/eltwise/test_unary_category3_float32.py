@@ -301,21 +301,22 @@ def test_erf_fast(device):
 def test_gelu_accurate(device):
     """Float32 sweep over every normal bfloat16 value for gelu, accurate mode.
 
-    | Input range            | Check         | Reason                                     |
-    |------------------------|---------------|--------------------------------------------|
-    | 2^-126 <= |x| < 2^-125 | not checked   | x/2 is subnormal and the device flushes it |
-    | x >= 0                 | ULP ≤ 2       | measured max 2                             |
-    | -1 < x < 0             | ULP ≤ 3       | measured max 3                             |
-    | x <= -1                | abs ≤ 4.5e-7  | ~2-4e-7 absolute error (max 4.44e-7 near   |
-    |                        |               | x = -5.06) as the result shrinks toward 0; |
-    |                        |               | ULP grows to 11 at -1.36, 595 at -2.95     |
-    | finite golden, outside | finite        | a stray NaN or inf must not slip through   |
-    | the flush band         |               |                                            |
-
-    The abs bound stops saying much below x ≈ -5.5, where |result| < 1e-7.
+    | Input range               | Check           | Reason                                  |
+    |---------------------------|-----------------|-----------------------------------------|
+    | 2^-126 <= |x| < 2^-125    | not checked     | x/2 is subnormal and the device flushes |
+    |                           |                 | it                                      |
+    | x >= 0                    | ULP ≤ 1         | measured max 1                          |
+    | -1 < x < 0                | ULP ≤ 2         | measured max 1 (BH), 2 (WH)             |
+    | x <= -1, normal golden    | ULP ≤ 2         | measured max 2; the tail no longer      |
+    |                           |                 | cancels (#56490)                        |
+    | x <= -1, golden < 2^-126  | abs ≤ 2^-126    | flushed to 0 (x below about -13.1)      |
+    | finite golden, outside    | finite          | a stray NaN or inf must not slip through|
+    | the flush band            |                 |                                         |
 
     The golden is computed in float64, because fp32's 1 + erf(x/sqrt(2))
-    cancels for |x| around 5-6.
+    cancels for |x| around 5-6. Over every float32 input whose result is a
+    normal float (not only this bfloat16 lattice), the kernel is within
+    2.62 ULP on Blackhole and 2.55 ULP on Wormhole.
     """
     input_tensor = generate_float32_bits()  # all normals; specials→0
     tt_in = to_float32_tt_tensor(input_tensor, device)
@@ -338,12 +339,15 @@ def test_gelu_accurate(device):
     x = input_tensor.float()
     non_negative = checked & (x >= 0)
     small_negative = checked & (x < 0) & (x > -1)
-    large_negative = checked & (x <= -1)
-    assert non_negative.any() and small_negative.any() and large_negative.any()
+    normal_golden = golden.abs() >= 2.0**-126
+    large_negative = checked & (x <= -1) & normal_golden
+    flushed_tail = checked & (x <= -1) & ~normal_golden
+    assert non_negative.any() and small_negative.any() and large_negative.any() and flushed_tail.any()
 
-    assert_with_ulp(expected_result=golden[non_negative], actual_result=result[non_negative], ulp_threshold=2)
-    assert_with_ulp(expected_result=golden[small_negative], actual_result=result[small_negative], ulp_threshold=3)
-    assert_allclose(expected_result=golden[large_negative], actual_result=result[large_negative], rtol=0, atol=4.5e-7)
+    assert_with_ulp(expected_result=golden[non_negative], actual_result=result[non_negative], ulp_threshold=1)
+    assert_with_ulp(expected_result=golden[small_negative], actual_result=result[small_negative], ulp_threshold=2)
+    assert_with_ulp(expected_result=golden[large_negative], actual_result=result[large_negative], ulp_threshold=2)
+    assert_allclose(expected_result=golden[flushed_tail], actual_result=result[flushed_tail], rtol=0, atol=2.0**-126)
 
 
 def test_gelu_fast(device):

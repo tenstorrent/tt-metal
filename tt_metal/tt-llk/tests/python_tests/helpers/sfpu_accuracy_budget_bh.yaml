@@ -474,30 +474,30 @@ Frac:
 - {input: Float32, output: Float32, dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 - {input: Float32, output: Float32, dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 0}]}
 Gelu:
-- {input: Float16, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 7}]}
+- {input: Float16, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16, output: Float16, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 9610}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 536}, {low: 0.5, high: .inf, ulp: 38}]}
-- {input: Float16, output: Float16_b, approx: 'No', dest: 'Yes', near_zero_atol: 7.082708179950714e-07, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float16, output: Float16_b, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16, output: Float16_b, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 29875}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 67}, {low: 0.5, high: .inf, ulp: 5}]}
-- {input: Float16, output: Float32, approx: 'No', dest: 'Yes', near_zero_atol: 7.064429610181833e-07, domains: [{low: -.inf, high: .inf, ulp: 40316}]}
+- {input: Float16, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 2}]}
 - {input: Float16, output: Float32, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 1957754757}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 4394113}, {low: 0.5, high: .inf, ulp: 308143}]}
-- {input: Float16_b, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: 65536.0, ulp: 5}, {low: 65536.0, high: .inf}]}
+- {input: Float16_b, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: 65536.0, ulp: 0}, {low: 65536.0, high: .inf}]}
 - {input: Float16_b, output: Float16, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 7002}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 535}, {low: 0.5, high: 65536.0, ulp: 37}, {low: 65536.0, high: .inf}]}
 - {input: Float16_b, output: Float16_b, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 1}]}
-- {input: Float16_b, output: Float16_b, approx: 'No', dest: 'Yes', near_zero_atol: 3.8743019104003906e-07, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float16_b, output: Float16_b, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float16_b, output: Float16_b, approx: 'Yes', dest: 'No', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 29549}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 66}, {low: 0.5, high: .inf, ulp: 5}]}
 - {input: Float16_b, output: Float16_b, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 29549}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 67}, {low: 0.5, high: .inf, ulp: 5}]}
 - {input: Float16_b, output: Float32, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float16_b, output: Float32, approx: 'No', dest: 'Yes', near_zero_atol: 3.747759933503403e-07, domains: [{low: -.inf, high: .inf, ulp: 116724}]}
+- {input: Float16_b, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 2}]}
 - {input: Float16_b, output: Float32, approx: 'Yes', dest: 'No', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 1936392194}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 4325376}, {low: 0.5, high: .inf, ulp: 327680}]}
 - {input: Float16_b, output: Float32, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 1936388395}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 4388510}, {low: 0.5, high: .inf, ulp: 308143}]}
-- {input: Float32, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: 65536.0, ulp: 5}, {low: 65536.0, high: .inf}]}
+- {input: Float32, output: Float16, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: 65536.0, ulp: 1}, {low: 65536.0, high: .inf}]}
 - {input: Float32, output: Float16, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 9656}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 535}, {low: 0.5, high: 65536.0, ulp: 36}, {low: 65536.0, high: .inf}]}
 - {input: Float32, output: Float16_b, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 1}]}
-- {input: Float32, output: Float16_b, approx: 'No', dest: 'Yes', near_zero_atol: 4.172325134277344e-07, domains: [{low: -.inf, high: .inf, ulp: 1}]}
+- {input: Float32, output: Float16_b, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float32, output: Float16_b, approx: 'Yes', dest: 'No', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 29549}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 66}, {low: 0.5, high: .inf, ulp: 5}]}
 - {input: Float32, output: Float16_b, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 29880}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 67}, {low: 0.5, high: .inf, ulp: 5}]}
 - {input: Float32, output: Float32, approx: 'No', dest: 'No', domains: [{low: -.inf, high: .inf, ulp: 65536}]}
-- {input: Float32, output: Float32, approx: 'No', dest: 'Yes', near_zero_atol: 4.169420151356462e-07, domains: [{low: -.inf, high: .inf, ulp: 60347}]}
+- {input: Float32, output: Float32, approx: 'No', dest: 'Yes', domains: [{low: -.inf, high: .inf, ulp: 1}]}
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'No', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 1936392194}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 4325376}, {low: 0.5, high: .inf, ulp: 327680}]}
 - {input: Float32, output: Float32, approx: 'Yes', dest: 'Yes', near_zero_atol: 0.001, domains: [{low: -.inf, high: -4.0, ulp: 0}, {low: -4.0, high: -0.00390625, ulp: 1958129331}, {low: -0.00390625, high: 0.00390625, ulp: 0}, {low: 0.00390625, high: 0.5, ulp: 4383515}, {low: 0.5, high: .inf, ulp: 292908}]}
 GeluAppx:
