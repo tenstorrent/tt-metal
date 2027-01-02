@@ -546,6 +546,9 @@ We use the spell-checker, Aspell, to ensure we don't sneak in some typos in
 our documentation. This is enforced by static-checks on github workflows as
 well.
 
+Use US English spelling (for example behavior, color, initialize, artifact) in
+documentation, comments and identifiers.
+
 To check if your updated docs pass this check you can run,
 
 ```bash
