@@ -285,9 +285,6 @@ def _run_case(case, iters):
 
     print(f"Running tracy capture for case={case}, iters={iters} ...")
     nodeid = f"{__file__}::test_sub_device_load_clear_tracy"
-    # Tracy's wrapper does `" ".join(args)` and runs via shell=True, so we embed
-    # quotes into the -k argument here to keep "<case> and iters_<N>" as a single
-    # token after the shell re-parses it.
     cmd = [
         sys.executable,
         "-m",
@@ -298,7 +295,7 @@ def _run_case(case, iters):
         "pytest",
         nodeid,
         "-k",
-        f'"{case} and iters_{iters}"',
+        f"{case} and iters_{iters}",
     ]
     HOST_PROFILER_FILE.unlink(missing_ok=True)
     rc = subprocess.run(cmd).returncode

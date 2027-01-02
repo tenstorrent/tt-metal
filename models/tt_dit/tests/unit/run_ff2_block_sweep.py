@@ -83,9 +83,7 @@ def run_batch(m_block, k_half, n_half, packet):
     env["SWEEP_M_BLOCKS"] = str(m_block)
     env["SWEEP_N_BLOCKS"] = f"{n_half[0]}:{n_half[-1]}"
     env["SWEEP_K_BLOCKS"] = f"{k_half[0]}:{k_half[-1]}"
-    # tracy re-shells the command, so the -k expression (which contains spaces) must be wrapped in
-    # single quotes so it survives as one argument.
-    cmd = [PY, "-m", "tracy", "-r", "-m", "pytest", TEST_NODE, "-k", f"'{_k_expr(packet)}'"]
+    cmd = [PY, "-m", "tracy", "-r", "-m", "pytest", TEST_NODE, "-k", _k_expr(packet)]
     print(
         f"  $ SWEEP_M_BLOCKS={m_block} SWEEP_K_BLOCKS={env['SWEEP_K_BLOCKS']} "
         f"SWEEP_N_BLOCKS={env['SWEEP_N_BLOCKS']} {' '.join(cmd)}",
