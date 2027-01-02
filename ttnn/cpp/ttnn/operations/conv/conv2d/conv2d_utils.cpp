@@ -281,7 +281,9 @@ void validate_conv_params(
     uint32_t batch_size,
     const std::array<uint32_t, 2>& kernel_size,
     const std::array<uint32_t, 2>& stride,
-    uint32_t groups) {
+    uint32_t groups,
+    const std::array<uint32_t, 2>& dilation,
+    const std::array<uint32_t, 2>& output_padding) {
     validate_stride(stride);
     TT_FATAL(
         kernel_size[0] > 0 && kernel_size[1] > 0,
@@ -295,6 +297,34 @@ void validate_conv_params(
         out_channels);
     TT_FATAL(batch_size > 0, "batch_size must be greater than 0");
     TT_FATAL(groups > 0, "groups must be greater than 0");
+    TT_FATAL(
+        in_channels % groups == 0,
+        "in_channels ({}) must be divisible by groups ({}), got a remainder of {}",
+        in_channels,
+        groups,
+        in_channels % groups);
+    TT_FATAL(
+        out_channels % groups == 0,
+        "out_channels ({}) must be divisible by groups ({}), got a remainder of {}",
+        out_channels,
+        groups,
+        out_channels % groups);
+    // Dilation is a host multiplier for the effective kernel and for the padding it contributes to
+    // the output image size, so a zero makes the effective kernel size wrap.
+    TT_FATAL(
+        dilation[0] > 0 && dilation[1] > 0, "dilation must be greater than 0, got ({}, {})", dilation[0], dilation[1]);
+    // Torch rejects output_padding only when it is at least both the stride and the dilation for a
+    // dimension; a value below either one is valid ("smaller than either stride or dilation").
+    TT_FATAL(
+        (output_padding[0] < stride[0] || output_padding[0] < dilation[0]) &&
+            (output_padding[1] < stride[1] || output_padding[1] < dilation[1]),
+        "output_padding ({}, {}) must be smaller than either stride ({}, {}) or dilation ({}, {})",
+        output_padding[0],
+        output_padding[1],
+        stride[0],
+        stride[1],
+        dilation[0],
+        dilation[1]);
 }
 
 void validate_act_block_h_override(uint32_t act_block_h_override) {
@@ -464,6 +494,13 @@ static std::pair<uint32_t, uint32_t> determine_largest_subblock_size(
     return {subblock_h, subblock_w};
 }
 
+// A width sharded block holds whole tiles of input channels for every kernel position.
+static bool is_valid_width_sharded_act_block_w_div(
+    uint32_t padded_in_channels, uint32_t num_cores, uint32_t act_block_w_div) {
+    return act_block_w_div > 0 &&
+           padded_in_channels % (static_cast<uint64_t>(tt::constants::TILE_WIDTH) * num_cores * act_block_w_div) == 0;
+}
+
 Conv2dBlockConfig determine_per_core_conv_block_config(
     const ParallelConfig& parallel_config,
     const Conv2dParallelizationConfig& conv_op_parallel_config,
@@ -529,13 +566,15 @@ Conv2dBlockConfig determine_per_core_conv_block_config(
 
     } else if (parallel_config.shard_scheme == TensorMemoryLayout::WIDTH_SHARDED) {
         TT_FATAL(act_block_w_div > 0, "Config Error: act_block_w_div must be greater than 0.");
-        TT_ASSERT(
-            padded_in_channels % (32 * parallel_config.grid.num_cores() * act_block_w_div) == 0,
-            "Padded In Channels = {}, num_cores = {}, act_block_w_div = {}",
+        const uint32_t width_shard_cores = parallel_config.grid.num_cores();
+        TT_FATAL(
+            is_valid_width_sharded_act_block_w_div(padded_in_channels, width_shard_cores, act_block_w_div),
+            "Invalid act_block_w_div {} for width sharded conv2d with {} padded input channels on {} cores: the "
+            "padded input channels must be divisible by 32 * cores * act_block_w_div",
+            act_block_w_div,
             padded_in_channels,
-            parallel_config.grid.num_cores(),
-            act_block_w_div);
-        act_block_w = (padded_in_channels * window_h * window_w) / (parallel_config.grid.num_cores() * act_block_w_div);
+            width_shard_cores);
+        act_block_w = (padded_in_channels * window_h * window_w) / (width_shard_cores * act_block_w_div);
     }
 
     TT_ASSERT(act_block_w % tt::constants::TILE_HEIGHT == 0);
@@ -1266,12 +1305,33 @@ Conv2dConfig determine_conv_config_for_auto_shard(
         padding,
         input_datatype,
         output_datatype);
+    const bool conv_is_1d_depthwise =
+        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
+
+    // 1d depthwise convs use kernels that only handle height sharding. Reject an explicit or pre-sharded
+    // non-height layout here, before the early return below, instead of letting those kernels hang.
+    if (conv_is_1d_depthwise) {
+        TT_FATAL(
+            !conv_config.shard_layout.has_value() ||
+                conv_config.shard_layout.value() == TensorMemoryLayout::HEIGHT_SHARDED,
+            "1D depthwise convs support only HEIGHT_SHARDED input; got conv_config.shard_layout {}",
+            conv_config.shard_layout.value());
+        const bool will_reshard_to_height =
+            conv_config.shard_layout == TensorMemoryLayout::HEIGHT_SHARDED &&
+            (conv_config.reshard_if_not_optimal ||
+             (conv_config.override_sharding_config && conv_config.core_grid.has_value()));
+        TT_FATAL(
+            !input_memory_config.has_value() || !input_memory_config.value().is_sharded() ||
+                input_memory_config.value().memory_layout() == TensorMemoryLayout::HEIGHT_SHARDED ||
+                will_reshard_to_height,
+            "1D depthwise convs support only HEIGHT_SHARDED input; got an input sharded with layout {}",
+            input_memory_config.value().memory_layout());
+    }
+
     if ((input_memory_config.has_value() && input_memory_config.value().is_sharded()) ||
         conv_config.shard_layout.has_value()) {
         return conv_config;
     }
-    const bool conv_is_1d_depthwise =
-        is_1d_depthwise_conv(groups, in_channels, out_channels, kernel_size[0], input_height, enable_bias);
 
     auto get_l1_usage_for_sharding = [&](TensorMemoryLayout shard_layout, const Conv2dConfig& conv_config) {
         return calculate_L1_usage_for_conv_op(
@@ -1306,7 +1366,6 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     }
 
     const core_count_and_size block = get_l1_usage_for_sharding(TensorMemoryLayout::BLOCK_SHARDED, conv_config);
-    const core_count_and_size width = get_l1_usage_for_sharding(TensorMemoryLayout::WIDTH_SHARDED, conv_config);
 
     core_count_and_size& winning_config = height;
     // Make sure that BS not only has smaller size but provides at least some slicing along the channels.
@@ -1314,8 +1373,31 @@ Conv2dConfig determine_conv_config_for_auto_shard(
     if (block.total_size < winning_config.total_size && block.core_count >= compute_grid_size.x) {
         winning_config = block;
     }
-    if (width.total_size < winning_config.total_size && !is_mm_conv) {
-        winning_config = width;
+    // Width sharding is the only layout that uses act_block_w_div, so a divisor it cannot honor rules it out.
+    const uint32_t width_shard_cores =
+        determine_parallel_config(
+            TensorMemoryLayout::WIDTH_SHARDED,
+            batch_size,
+            in_channels,
+            output_height,
+            output_width,
+            out_channels,
+            tt::constants::TILE_WIDTH,
+            compute_grid_size,
+            conv_config.transpose_shards ? ShardOrientation::COL_MAJOR : ShardOrientation::ROW_MAJOR,
+            !is_mm_conv,
+            true,
+            true,
+            conv_config.act_block_h_override)
+            .grid.num_cores();
+    if (!is_mm_conv && is_valid_width_sharded_act_block_w_div(
+                           tt::round_up(in_channels, width_shard_cores * tt::constants::TILE_WIDTH),
+                           width_shard_cores,
+                           conv_config.act_block_w_div)) {
+        const core_count_and_size width = get_l1_usage_for_sharding(TensorMemoryLayout::WIDTH_SHARDED, conv_config);
+        if (width.total_size < winning_config.total_size) {
+            winning_config = width;
+        }
     }
 
     log_trace(
