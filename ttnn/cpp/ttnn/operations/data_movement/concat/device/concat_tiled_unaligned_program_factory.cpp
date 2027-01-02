@@ -53,15 +53,25 @@ BandGeometry compute_band_geometry(const std::vector<Tensor>& input_tensors) {
 }
 
 // Per-core DFB bytes the factory allocates; keep in sync with create_program_artifacts.
-uint64_t required_dfb_bytes(const BandGeometry& g, uint32_t tile_bytes) {
+uint64_t required_dfb_bytes(uint32_t total_in_wt, uint32_t out_wt, uint32_t tile_bytes) {
     // in double-buffered, rm and asm_band single (whole band each), out double-buffered.
-    return static_cast<uint64_t>(3 * g.total_in_wt + 3 * g.out_wt) * tile_bytes;
+    return static_cast<uint64_t>(3 * total_in_wt + 3 * out_wt) * tile_bytes;
 }
 
-// Static conditions only (layout, dtype, dims, alignment); no L1 budget. Shared by the
-// eligibility check and the post-selection sanity check in create_program_artifacts, which runs
-// after the output buffer is allocated and therefore must not re-evaluate the budget.
-bool is_supported_tiled_unaligned_config(
+// L1 left for the DFBs when the output does not exist yet: its worst-case per-bank footprint is reserved.
+uint64_t free_l1_before_output(const Tensor& first, uint32_t out_wt, const tt::tt_metal::MemoryConfig& output_mem_config) {
+    using namespace ttnn::operations::data_movement;
+    ttnn::Shape out_padded_shape = first.padded_shape();
+    out_padded_shape[-1] = out_wt * TILE_WIDTH;
+    const uint64_t free_l1 = get_max_l1_space(first);
+    const uint64_t pending_output_bytes = get_pending_l1_output_reservation(
+        first, out_padded_shape, output_mem_config, first.dtype(), Layout::TILE, /*require_constructible=*/true);
+    return free_l1 > pending_output_bytes ? free_l1 - pending_output_bytes : 0;
+}
+
+// Static conditions of the factory with the input count ignored, so ttnn::concat can also ask it about a
+// list that has to be split into groups.
+bool is_tiled_unaligned_candidate(
     const std::vector<Tensor>& input_tensors,
     uint32_t normalized_dim,
     unsigned int groups,
@@ -69,16 +79,12 @@ bool is_supported_tiled_unaligned_config(
     if (groups != 1 || input_tensors.size() < 2) {
         return false;
     }
-    // Runtime args stay well within limits for any practical input count; cap defensively.
-    if (input_tensors.size() > 32) {
-        return false;
-    }
     if (output_mem_config.is_sharded()) {
         return false;
     }
     const auto& first = input_tensors[0];
     // device() below is null for host/unallocated storage; bail so concat_impl validates and raises.
-    if (first.storage_type() != StorageType::DEVICE) {
+    if (!is_device_tensor(first) || !first.is_allocated()) {
         return false;
     }
     // The writer kernel's row assembly (tt_memmove's CPU fallback + tail stores) isn't
@@ -114,7 +120,85 @@ bool is_supported_tiled_unaligned_config(
     return compute_band_geometry(input_tensors).num_bands > 0;
 }
 
+// Static conditions only (layout, dtype, dims, alignment); no L1 budget. Shared by the
+// eligibility check and the post-selection sanity check in create_program_artifacts, which runs
+// after the output buffer is allocated and therefore must not re-evaluate the budget.
+bool is_supported_tiled_unaligned_config(
+    const std::vector<Tensor>& input_tensors,
+    uint32_t normalized_dim,
+    unsigned int groups,
+    const tt::tt_metal::MemoryConfig& output_mem_config) {
+    if (!is_tiled_unaligned_candidate(input_tensors, normalized_dim, groups, output_mem_config)) {
+        return false;
+    }
+    // The DFBs hold a whole band of every input at once, so their size is what bounds
+    // how many inputs one program can carry. That bound is measured at runtime against the free L1
+    // window in can_use_tiled_unaligned_concat, which rejects a call that does not fit; the count
+    // limit here is the point past which ttnn::concat groups the inputs instead, so that a count
+    // which does not fit is served by several programs rather than falling back to the composite
+    // untilize/transpose/chunk pipeline.
+    return input_tensors.size() <= kMaxTiledUnalignedConcatInputs;
+}
+
 }  // namespace
+
+std::vector<size_t> tiled_unaligned_concat_group_sizes(size_t num_inputs) {
+    const size_t num_groups = tt::div_up(num_inputs, kMaxTiledUnalignedConcatInputs);
+    std::vector<size_t> sizes(num_groups, num_inputs / num_groups);
+    for (size_t i = 0; i < num_inputs % num_groups; ++i) {
+        ++sizes[i];
+    }
+    return sizes;
+}
+
+bool can_group_tiled_unaligned_concat(
+    const std::vector<Tensor>& input_tensors,
+    uint32_t normalized_dim,
+    unsigned int groups,
+    const tt::tt_metal::MemoryConfig& output_mem_config) {
+    if (input_tensors.size() <= kMaxTiledUnalignedConcatInputs ||
+        !is_tiled_unaligned_candidate(input_tensors, normalized_dim, groups, output_mem_config)) {
+        return false;
+    }
+
+    const auto& first = input_tensors[0];
+    const uint32_t tile_bytes = tt::tile_size(datatype_to_dataformat_converter(first.dtype()));
+    const BandGeometry g = compute_band_geometry(input_tensors);
+    const uint64_t free_l1 = free_l1_before_output(first, g.out_wt, output_mem_config);
+
+    struct Width {
+        uint32_t logical = 0;
+        uint32_t tiles = 0;
+    };
+    std::vector<Width> widths;
+    widths.reserve(input_tensors.size());
+    for (const auto& t : input_tensors) {
+        widths.push_back({t.logical_shape()[-1], t.padded_shape()[-1] / TILE_WIDTH});
+    }
+
+    // Walk the stages that grouping runs, each one concatenating the outputs of the stage before it.
+    while (widths.size() > 1) {
+        std::vector<Width> outputs;
+        auto it = widths.cbegin();
+        for (const size_t size : tiled_unaligned_concat_group_sizes(widths.size())) {
+            bool aligned = true;
+            Width total;
+            for (const auto end = it + static_cast<std::ptrdiff_t>(size); it != end; ++it) {
+                aligned &= it->logical == it->tiles * TILE_WIDTH;
+                total.logical += it->logical;
+                total.tiles += it->tiles;
+            }
+            const uint32_t out_wt = tt::div_up(total.logical, TILE_WIDTH);
+            // A tile-aligned group runs on ConcatProgramFactory, which does not hold a whole band.
+            if (!aligned && required_dfb_bytes(total.tiles, out_wt, tile_bytes) > free_l1) {
+                return false;
+            }
+            outputs.push_back({total.logical, out_wt});
+        }
+        widths = std::move(outputs);
+    }
+    return true;
+}
 
 bool can_use_tiled_unaligned_concat(
     const std::vector<Tensor>& input_tensors,
@@ -141,15 +225,9 @@ bool can_use_tiled_unaligned_concat(
     // worst-case per-bank footprint must be reserved on top; inside the device op the
     // launch infra has already allocated it, so the free window accounts for it and
     // reserving it again would double-count (and mis-route eligible concats).
-    const uint64_t free_l1 = get_max_l1_space(first);
-    uint64_t pending_output_bytes = 0;
-    if (!output_already_allocated) {
-        ttnn::Shape out_padded_shape = first.padded_shape();
-        out_padded_shape[-1] = g.out_wt * TILE_WIDTH;
-        pending_output_bytes = get_pending_l1_output_reservation(
-            first, out_padded_shape, output_mem_config, dtype, Layout::TILE, /*require_constructible=*/true);
-    }
-    return required_dfb_bytes(g, tile_bytes) + pending_output_bytes <= free_l1;
+    const uint64_t free_l1 =
+        output_already_allocated ? get_max_l1_space(first) : free_l1_before_output(first, g.out_wt, output_mem_config);
+    return required_dfb_bytes(g.total_in_wt, g.out_wt, tile_bytes) <= free_l1;
 }
 
 ttnn::device_operation::ProgramArtifacts ConcatTiledUnalignedProgramFactory::create_program_artifacts(
