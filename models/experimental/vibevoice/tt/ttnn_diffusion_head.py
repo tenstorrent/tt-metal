@@ -173,7 +173,7 @@ def _build_freq_table(frequency_embedding_size: int, max_period: int = 10000) ->
     half = frequency_embedding_size // 2
     freqs = torch.exp(-math.log(max_period) * torch.arange(0, half, dtype=torch.float32) / half)
     # Shape [1, 1, 1, half] for broadcasting with timestep [1, 1, 1, 1]
-    return freqs.view(1, 1, 1, half).to(torch.bfloat16)
+    return freqs.view(1, 1, 1, half)
 
 
 def preprocess_diffusion_head_weights(
@@ -236,7 +236,7 @@ def preprocess_diffusion_head_weights(
         "freq_table",
         lambda: _build_freq_table(frequency_embedding_size),
         device=device,
-        dtype=ttnn.bfloat16,
+        dtype=ttnn.float32,
         layout=ttnn.TILE_LAYOUT,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
@@ -330,13 +330,14 @@ class TTDiffusionHead:
         Returns: [B, 1, 1, freq_emb_size]
         """
         w = self.w
-        # t_tt * freqs → [B, 1, 1, half]
-        args = ttnn.mul(t_tt, w.freq_table, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        # Keep the sinusoidal phase in float32 to preserve precision at large timesteps.
+        t_f32 = ttnn.typecast(t_tt, ttnn.float32, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        args = ttnn.mul(t_f32, w.freq_table, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         cos_half = ttnn.cos(args, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         sin_half = ttnn.sin(args, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         # concat [B,1,1,half] and [B,1,1,half] → [B,1,1,freq_emb_size]
         embedding = ttnn.concat([cos_half, sin_half], dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        return embedding
+        return ttnn.typecast(embedding, ttnn.bfloat16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
 
     def _timestep_embedder(self, t_tt: ttnn.Tensor) -> ttnn.Tensor:
         """Full timestep embedder: sin_emb → MLP (silu → linear) → cond_dim."""
