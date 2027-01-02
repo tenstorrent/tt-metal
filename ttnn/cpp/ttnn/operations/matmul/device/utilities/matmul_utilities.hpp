@@ -8,6 +8,8 @@
 #include <optional>
 #include <vector>
 
+#include <tt-metalium/data_formats/bfloat16.hpp>
+
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/distributed/types.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
@@ -317,10 +319,20 @@ inline ttnn::operations::unary::UnaryWithParam with_fused_activation_defaults(
  * Extracts the activation type and both parameters. Prepares parameter values for the kernel.
  *
  * @param activation The UnaryWithParam containing the activation operation and parameters
+ * @param output_data_format The output's data format; a bf16 output gets its clamp bounds rounded to bf16
  * @return ActivationParams struct with type and activation specific param0, param1, param2
  */
-inline ActivationParams get_activation_params(const ttnn::operations::unary::UnaryWithParam& activation) {
+inline ActivationParams get_activation_params(
+    const ttnn::operations::unary::UnaryWithParam& activation,
+    tt::DataFormat output_data_format = tt::DataFormat::Invalid) {
     using ttnn::operations::unary::UnaryOpType;
+
+    // A clamp bound can be written to the output as is: round it to the nearest bf16 for a bf16 output, as the
+    // standalone unary ops do, since a 16-bit DEST keeps only the upper half of the float.
+    const auto output_bound_bits = [output_data_format](float value) {
+        return std::bit_cast<uint32_t>(
+            output_data_format == tt::DataFormat::Float16_b ? static_cast<float>(::bfloat16(value)) : value);
+    };
 
     // Activation parameters provided by the ttnn op.
     std::span<const float> params = activation.get_params();
@@ -359,7 +371,11 @@ inline ActivationParams get_activation_params(const ttnn::operations::unary::Una
         case UnaryOpType::RELU6:
             result.type = KernelActivation::RELU6;
             // param0 is max value (default 6.0)
-            result.param0 = has_first ? std::bit_cast<uint32_t>(params[0]) : 0x40c00000u;
+            result.param0 = has_first ? output_bound_bits(params[0]) : 0x40c00000u;
+            // The kernel reads a max of +0 as its 6.0 default, so a max that rounds to +0 keeps its given bits.
+            if (has_first && result.param0 == 0) {
+                result.param0 = std::bit_cast<uint32_t>(params[0]);
+            }
             break;
         case UnaryOpType::SIGMOID: {
             result.type = KernelActivation::SIGMOID;
@@ -380,9 +396,9 @@ inline ActivationParams get_activation_params(const ttnn::operations::unary::Una
         case UnaryOpType::HARDTANH:
             result.type = KernelActivation::HARDTANH;
             // param0 is min value (default -1.0)
-            result.param0 = has_first ? std::bit_cast<uint32_t>(params[0]) : 0xbf800000u;
+            result.param0 = has_first ? output_bound_bits(params[0]) : 0xbf800000u;
             // param1 is max value (default 1.0)
-            result.param1 = has_second ? std::bit_cast<uint32_t>(params[1]) : 0x3f800000u;
+            result.param1 = has_second ? output_bound_bits(params[1]) : 0x3f800000u;
             break;
 
         case UnaryOpType::SELU:

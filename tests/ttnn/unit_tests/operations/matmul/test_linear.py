@@ -1965,3 +1965,47 @@ def test_linear_l1_host_transpose(device, shape_a, shape_b, transpose_a, transpo
     assert_numeric_metrics(
         torch_output, output_tensor, pcc_threshold=0.999, check_ulp=False, check_frobenius=False, check_allclose=False
     )
+
+
+# A clamped output holds the bound rounded to the nearest bf16, as torch and ttnn.hardtanh give, not truncated.
+@pytest.mark.parametrize(
+    "activation, low, high",
+    [
+        (ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDTANH, -0.3, 0.3), -0.3, 0.3),
+        (ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDTANH, -1 / 3, 10.3), -1 / 3, 10.3),
+        (ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU6, 0.3), None, 0.3),
+        (ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU6, 1e-41), None, 1e-41),
+    ],
+    ids=["hardtanh_0.3", "hardtanh_1/3_10.3", "relu6_max_0.3", "relu6_max_1e-41"],
+)
+@pytest.mark.parametrize("config", ["core_grid", "program_config"])
+def test_linear_fused_clamp_bound_rounds_to_bfloat16(device, activation, low, high, config):
+    torch.manual_seed(0)
+    m, k, n = 64, 128, 128
+    a = torch.randn(1, 1, m, k, dtype=torch.bfloat16)
+    b = torch.randn(1, 1, k, n, dtype=torch.bfloat16)
+    a_t = ttnn.from_torch(a, layout=ttnn.TILE_LAYOUT, device=device)
+    b_t = ttnn.from_torch(b, layout=ttnn.TILE_LAYOUT, device=device)
+    if config == "core_grid":
+        out = ttnn.linear(a_t, b_t, activation=activation, core_grid=ttnn.CoreGrid(y=1, x=4))
+    else:
+        program_config = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(4, 1),
+            in0_block_w=1,
+            out_subblock_h=1,
+            out_subblock_w=1,
+            per_core_M=m // 32,
+            per_core_N=n // 4 // 32,
+            fuse_batch=True,
+            fused_activation=activation,
+            mcast_in0=True,
+        )
+        out = ttnn.matmul(a_t, b_t, program_config=program_config, dtype=ttnn.bfloat16)
+    out = ttnn.to_torch(out)
+
+    reference = a.float() @ b.float()
+    for bound, clamped in [(high, reference > high + 2.0), (low, reference < (low or 0) - 2.0)]:
+        if bound is None:
+            continue
+        assert clamped.any()
+        assert torch.equal(out[clamped], torch.full_like(out[clamped], bound))

@@ -500,3 +500,45 @@ def test_conv2d_docstring_prepared_weights(device, dtype, layout):
     assert (bias.dtype, bias.layout) == (dtype, layout)
     # The prepared weights and bias work as inputs to a later call with the same arguments.
     _docstring_conv2d(device, weights_dtype=dtype, prepared=(weights, bias))
+
+
+# A clamped output holds the bound rounded to the nearest bf16, as torch and ttnn.hardtanh give, not truncated.
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 16384}], indirect=True)
+@pytest.mark.parametrize("shard_layout", [HS, WS])
+def test_conv2d_fused_hardtanh_bound_rounds_to_bfloat16(device, shard_layout):
+    torch.manual_seed(0)
+    batch, in_channels, out_channels, height, width = 1, 32, 64, 8, 8
+    torch_input = torch.randn(batch, in_channels, height, width, dtype=torch.bfloat16)
+    torch_weight = torch.randn(out_channels, in_channels, 3, 3, dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(
+        torch_input.permute(0, 2, 3, 1).reshape(1, 1, batch * height * width, in_channels),
+        dtype=ttnn.bfloat16,
+        device=device,
+    )
+    tt_weight = ttnn.from_torch(torch_weight, dtype=ttnn.bfloat16)
+    conv_config = ttnn.Conv2dConfig(
+        weights_dtype=ttnn.bfloat16,
+        shard_layout=shard_layout,
+        activation=ttnn.UnaryWithParam(ttnn.UnaryOpType.HARDTANH, -0.3, 0.3),
+    )
+    out = ttnn.conv2d(
+        input_tensor=tt_input,
+        weight_tensor=tt_weight,
+        device=device,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch,
+        input_height=height,
+        input_width=width,
+        kernel_size=(3, 3),
+        stride=(1, 1),
+        padding=(1, 1),
+        dtype=ttnn.bfloat16,
+        conv_config=conv_config,
+    )
+    out = ttnn.to_torch(ttnn.from_device(out)).reshape(batch, height, width, out_channels)
+
+    reference = torch.nn.functional.conv2d(torch_input.float(), torch_weight.float(), padding=1).permute(0, 2, 3, 1)
+    for bound, clamped in [(0.3, reference > 2.3), (-0.3, reference < -2.3)]:
+        assert clamped.any()
+        assert torch.equal(out[clamped], torch.full_like(out[clamped], bound))

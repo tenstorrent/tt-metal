@@ -953,8 +953,15 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor_sharded(
     }
     bool pack_relu = fused_activation.has_value() && fused_activation.value().op_type == unary::UnaryOpType::RELU;
     if (fused_activation.has_value() && !pack_relu) {
+        // With fp32 DEST the activation reads float32 data, for which ckernel_sfpu_hardshrink.h takes an fp32 lambda.
+        const auto activation_dtype = fp32_dest_acc_en ? tt::tt_metal::DataType::FLOAT32 : output.dtype();
+        // compute_depthwise_conv1d.cpp ignores these defines; without a dtype, types that need one fail, not vanish.
         compute_defines.merge(ttnn::operations::unary::utils::get_defines(
-            fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i"));
+            fused_activation.value().op_type,
+            fused_activation.value().params,
+            "ACTIVATION",
+            "i",
+            is_conv_1d_depthwise_conv ? std::nullopt : std::make_optional(activation_dtype)));
     }
     if (enable_split_reader) {
         compute_defines["SPLIT_READER"] = "1";

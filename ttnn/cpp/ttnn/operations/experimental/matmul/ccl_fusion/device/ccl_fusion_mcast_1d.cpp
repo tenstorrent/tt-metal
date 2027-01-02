@@ -701,7 +701,7 @@ void create_program_mcast_in0_descriptor(
         };
         if (fused_activation.has_value() && fused_activation.value().op_type != UnaryOpType::RELU) {
             using ttnn::operations::matmul::utilities::get_activation_params;
-            const auto params = get_activation_params(fused_activation.value());
+            const auto params = get_activation_params(fused_activation.value(), output_data_format);
             named_compile_args.push_back({"activation_type", static_cast<uint32_t>(params.type)});
             named_compile_args.push_back({"activation_param0", params.param0});
             named_compile_args.push_back({"activation_param1", params.param1});
