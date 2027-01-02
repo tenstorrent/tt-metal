@@ -8,6 +8,9 @@
 #ifdef TRISC_MATH
 #include "ckernel_sfpu_isclose.h"
 #include "llk_math_eltwise_binary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/isclose.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -58,6 +61,10 @@ namespace ckernel {
 // clang-format on
 template <bool EQUAL_NAN = false>
 ALWI void isclose_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, uint32_t rtol_bits, uint32_t atol_bits) {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Isclose::execute<EQUAL_NAN, DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(
+        idst0, idst1, odst, rtol_bits, atol_bits)));
+#else
     MATH((SFPU_BINARY_CALL(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
@@ -69,11 +76,18 @@ ALWI void isclose_binary_tile(uint32_t idst0, uint32_t idst1, uint32_t odst, uin
         VectorMode::RC,
         rtol_bits,
         atol_bits)));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void isclose_binary_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(isclose, sfpu::isclose_init))); }
+ALWI void isclose_binary_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Isclose::init()));
+#else
+    MATH((SFPU_BINARY_INIT_FN_NO_ARGS(isclose, sfpu::isclose_init)));
+#endif
+}
 
 }  // namespace ckernel
