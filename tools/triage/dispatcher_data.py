@@ -26,7 +26,7 @@ from typing import Callable
 from ttexalens.umd_device import TimeoutDeviceRegisterError
 
 from inspector_capnp import BuildEnvData, KernelData
-from inspector_data import run as get_inspector_data, InspectorData
+from inspector_data import run as get_inspector_data, InspectorData, InspectorRpcController
 from metal_device_id_mapping import run as get_metal_device_id_mapping, MetalDeviceIdMapping
 from elfs_cache import run as get_elfs_cache, ElfsCache
 from triage import triage_singleton, ScriptConfig, run_script, log_check_location
@@ -118,8 +118,8 @@ class DispatcherData:
     ):
         self.inspector_data = inspector_data
         self.metal_device_id_mapping = metal_device_id_mapping
-        self.programs = inspector_data.getPrograms().programs
-        self.kernels = {kernel.watcherKernelId: kernel for program in self.programs for kernel in program.kernels}
+        # Kernels by id from the program list, built once; never over live RPC (capnp's message limit).
+        self._kernels: dict[int, KernelData] | None = None
         self.use_rpc_kernel_find = True
 
         # Caches that are populated on demand
@@ -281,11 +281,16 @@ class DispatcherData:
         if self.use_rpc_kernel_find:
             try:
                 return self.inspector_data.getKernel(watcher_kernel_id).kernel
-            except Exception:
-                pass
-        if watcher_kernel_id in self.kernels:
+            except Exception as error:
+                # Live RPC knows every live kernel; the whole program list would not fit one message.
+                if isinstance(self.inspector_data, InspectorRpcController):
+                    raise TTTriageError(f"Kernel {watcher_kernel_id} not found in inspector data.") from error
+        if self._kernels is None:
+            programs = self.inspector_data.getPrograms().programs
+            self._kernels = {kernel.watcherKernelId: kernel for program in programs for kernel in program.kernels}
+        if watcher_kernel_id in self._kernels:
             self.use_rpc_kernel_find = False
-            return self.kernels[watcher_kernel_id]
+            return self._kernels[watcher_kernel_id]
         raise TTTriageError(f"Kernel {watcher_kernel_id} not found in inspector data.")
 
     @staticmethod
