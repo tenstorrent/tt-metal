@@ -423,6 +423,54 @@ TEST_F(EltwiseSmoke, WhereTensorScalarVariants) {
     // it shares the scalar packing exercised above and needs no tensor operand to reach.
 }
 
+// A Python int up to INT32_MAX binds as int32_t, so only a C++ caller can pass a uint32_t that an INT32 tensor holds.
+TEST_F(EltwiseSmoke, WhereInt32TensorUint32Scalar) {
+    auto& device = *device_;
+    const ttnn::Shape shape({1, 1, 32, 64});
+    const auto count = static_cast<size_t>(shape.volume());
+
+    std::vector<int32_t> predicate_data(count);
+    std::vector<int32_t> tensor_data(count);
+    for (size_t i = 0; i < count; i++) {
+        predicate_data[i] = static_cast<int32_t>(i % 2);
+        tensor_data[i] = -static_cast<int32_t>(i) - 1;
+    }
+    const auto predicate =
+        detail::make_device_tensor(device, shape, predicate_data, DataType::INT32, ttnn::TILE_LAYOUT);
+    const auto values = detail::make_device_tensor(device, shape, tensor_data, DataType::INT32, ttnn::TILE_LAYOUT);
+
+    // 2^24 + 1 is not exact in float32, so a scalar rounded through float would select 16777216.
+    for (const std::uint32_t scalar : {16777217u, 2147483647u}) {
+        const auto tts = ttnn::where(predicate, values, scalar);
+        const auto tst = ttnn::where(predicate, scalar, values);
+        ASSERT_EQ(tts.dtype(), DataType::INT32);
+        ASSERT_EQ(tst.dtype(), DataType::INT32);
+        const auto tts_result = tts.cpu().to_vector<int32_t>();
+        const auto tst_result = tst.cpu().to_vector<int32_t>();
+        ASSERT_EQ(tts_result.size(), count);
+        ASSERT_EQ(tst_result.size(), count);
+        for (size_t i = 0; i < count; i++) {
+            const auto expected_scalar = static_cast<int32_t>(scalar);
+            ASSERT_EQ(tts_result[i], predicate_data[i] != 0 ? tensor_data[i] : expected_scalar)
+                << "where TTS with scalar " << scalar << " at flat index " << i;
+            ASSERT_EQ(tst_result[i], predicate_data[i] != 0 ? expected_scalar : tensor_data[i])
+                << "where TST with scalar " << scalar << " at flat index " << i;
+        }
+    }
+
+    EXPECT_ANY_THROW(ttnn::where(predicate, values, std::uint32_t{2147483648u}));
+
+    // Both scalars: two uint32_t arguments resolve to the where<uint32_t> overload.
+    const auto tss = ttnn::where(predicate, std::uint32_t{16777217u}, std::uint32_t{2147483647u});
+    ASSERT_EQ(tss.dtype(), DataType::INT32);
+    const auto tss_result = tss.cpu().to_vector<int32_t>();
+    ASSERT_EQ(tss_result.size(), count);
+    for (size_t i = 0; i < count; i++) {
+        ASSERT_EQ(tss_result[i], predicate_data[i] != 0 ? 16777217 : 2147483647) << "where TSS at flat index " << i;
+    }
+    EXPECT_ANY_THROW(ttnn::where(predicate, std::uint32_t{2147483648u}, std::uint32_t{0u}));
+}
+
 // Regression: cores past the first range got no runtime args. Output stays correct; the watcher catches it.
 TEST_F(EltwiseSmoke, WhereShardedMultiRangeSubCoreGridsStartingAtOrigin) {
     auto& device = *device_;

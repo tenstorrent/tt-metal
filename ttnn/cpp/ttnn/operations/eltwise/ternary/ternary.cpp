@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <initializer_list>
+#include <limits>
 #include <span>
 #include <utility>
 #include <variant>
@@ -160,17 +161,92 @@ void validate_dtypes(
     }
 }
 
-void validate_where_scalar_for_integer_tensor(float scalar, DataType tensor_dtype) {
-    if (tensor_dtype != DataType::INT32 && tensor_dtype != DataType::UINT32) {
+using WhereScalar = operations::unary::ScalarVariant;
+
+// An integer scalar has to stay an integer up to the kernel: one that went through float would lose every value
+// float32 cannot hold (2^24 + 1 arrives as 2^24, INT32_MAX as 2^31). Against a floating-point dtype it becomes a
+// float, as it always has.
+WhereScalar to_where_scalar(float scalar, DataType /*value_dtype*/) { return scalar; }
+
+WhereScalar to_where_scalar(std::int32_t scalar, DataType value_dtype) {
+    if (value_dtype == DataType::INT32) {
+        return static_cast<std::int32_t>(scalar);
+    }
+    if (value_dtype == DataType::UINT32) {
+        TT_FATAL(
+            scalar >= 0,
+            "ttnn.where with a {} tensor cannot represent the scalar {}: only an integer within the range of {} is "
+            "accepted.",
+            value_dtype,
+            scalar,
+            value_dtype);
+        return static_cast<std::uint32_t>(scalar);
+    }
+    return static_cast<float>(scalar);
+}
+
+WhereScalar to_where_scalar(std::uint32_t scalar, DataType value_dtype) {
+    if (value_dtype == DataType::UINT32) {
+        return scalar;
+    }
+    if (value_dtype == DataType::INT32) {
+        TT_FATAL(
+            scalar <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()),
+            "ttnn.where with a {} tensor cannot represent the scalar {}: only an integer within the range of {} is "
+            "accepted.",
+            value_dtype,
+            scalar,
+            value_dtype);
+        return static_cast<std::int32_t>(scalar);
+    }
+    return static_cast<float>(scalar);
+}
+
+const Tensor& to_where_scalar(const Tensor& tensor, DataType /*value_dtype*/) { return tensor; }
+
+// The scalar as an integer of `dtype`, when it is an integer that dtype holds exactly.
+std::optional<WhereScalar> integer_scalar_for(const TensorScalarVariant& value, DataType dtype) {
+    if (const auto* scalar = std::get_if<std::int32_t>(&value)) {
+        if (dtype == DataType::INT32) {
+            return WhereScalar{*scalar};
+        }
+        if (dtype == DataType::UINT32 && *scalar >= 0) {
+            return WhereScalar{static_cast<std::uint32_t>(*scalar)};
+        }
+    } else if (const auto* scalar = std::get_if<std::uint32_t>(&value)) {
+        if (dtype == DataType::UINT32) {
+            return WhereScalar{*scalar};
+        }
+        if (dtype == DataType::INT32 &&
+            *scalar <= static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+            return WhereScalar{static_cast<std::int32_t>(*scalar)};
+        }
+    }
+    return std::nullopt;
+}
+
+WhereScalar float_scalar_of(const TensorScalarVariant& value) {
+    if (const auto* scalar = std::get_if<std::int32_t>(&value)) {
+        return static_cast<float>(*scalar);
+    }
+    if (const auto* scalar = std::get_if<std::uint32_t>(&value)) {
+        return static_cast<float>(*scalar);
+    }
+    return std::get<float>(value);
+}
+
+void validate_where_scalar_for_integer_tensor(const WhereScalar& scalar, DataType tensor_dtype) {
+    const float* float_scalar = std::get_if<float>(&scalar);
+    if (float_scalar == nullptr || (tensor_dtype != DataType::INT32 && tensor_dtype != DataType::UINT32)) {
         return;
     }
     TT_FATAL(
-        ttnn::operations::binary::utils::scalar_fits_integer_dtype(scalar, tensor_dtype),
+        ttnn::operations::binary::utils::scalar_fits_integer_dtype(*float_scalar, tensor_dtype),
         "ttnn.where with a {} tensor cannot represent the scalar {}: only a finite integer within the range of {} "
         "survives being packed as one, and this value would be changed silently. Typecast the tensor to a "
         "floating-point dtype first.",
         tensor_dtype,
-        scalar,
+        *float_scalar,
         tensor_dtype);
 }
 
@@ -181,7 +257,7 @@ template <operations::binary::BinaryOpType where_op>
 Tensor select_in_float32_then_cast(
     const Tensor& predicate,
     const Tensor& values,
-    float scalar,
+    const WhereScalar& scalar,
     const Tensor& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     const auto to_float32 = [&](const Tensor& tensor) {
@@ -240,7 +316,7 @@ Tensor invoke_impl(
 Tensor invoke_impl(
     const Tensor& predicate,
     const Tensor& t_true,
-    float scalar_false,
+    const WhereScalar& scalar_false,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -268,7 +344,7 @@ Tensor invoke_impl(
 // TST: tensor, scalar, tensor
 Tensor invoke_impl(
     const Tensor& predicate,
-    float scalar_true,
+    const WhereScalar& scalar_true,
     const Tensor& t_false,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
@@ -297,8 +373,8 @@ Tensor invoke_impl(
 // TSS: tensor, scalar, scalar
 Tensor invoke_impl(
     const Tensor& condition,
-    float t_true,
-    float t_false,
+    const WhereScalar& t_true,
+    const WhereScalar& t_false,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -404,9 +480,54 @@ Tensor where(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    const bool true_is_tensor = std::holds_alternative<Tensor>(value_true);
+    const bool false_is_tensor = std::holds_alternative<Tensor>(value_false);
+    if (!true_is_tensor && !false_is_tensor) {
+        // where_tss selects both scalars as one type and returns the predicate's dtype, so the integers are kept
+        // only when both fit that dtype and the output, if given, has it. Otherwise both are selected in float, as
+        // a float scalar always was, except a uint32 scalar above INT32_MAX against an INT32 predicate: it used to
+        // be selected as an int32 bit pattern, wrapping silently, so it is rejected until a typecast rule covers it.
+        const auto int_true = integer_scalar_for(value_true, predicate.dtype());
+        const auto int_false = integer_scalar_for(value_false, predicate.dtype());
+        const bool has_float_scalar =
+            std::holds_alternative<float>(value_true) || std::holds_alternative<float>(value_false);
+        const bool keeps_integers = !has_float_scalar && (!output.has_value() || output->dtype() == predicate.dtype());
+        if (keeps_integers && predicate.dtype() == DataType::INT32) {
+            const auto check_fits = [&](const TensorScalarVariant& value, const std::optional<WhereScalar>& as_int) {
+                const auto* uint_scalar = std::get_if<std::uint32_t>(&value);
+                TT_FATAL(
+                    as_int.has_value() || uint_scalar == nullptr,
+                    "ttnn.where: cannot represent the scalar {} for given dtype {}",
+                    uint_scalar != nullptr ? *uint_scalar : 0u,
+                    enchantum::to_string(predicate.dtype()));
+            };
+            check_fits(value_true, int_true);
+            check_fits(value_false, int_false);
+        }
+        if (keeps_integers && int_true && int_false) {
+            return invoke_impl(predicate, *int_true, *int_false, memory_config, output, sub_core_grids);
+        }
+        return invoke_impl(
+            predicate,
+            float_scalar_of(value_true),
+            float_scalar_of(value_false),
+            memory_config,
+            output,
+            sub_core_grids);
+    }
+
+    // A scalar is packed for the dtype of the tensor branch it is selected against.
+    const DataType value_dtype =
+        true_is_tensor ? std::get<Tensor>(value_true).dtype() : std::get<Tensor>(value_false).dtype();
     return std::visit(
         [&](const auto& true_val, const auto& false_val) {
-            return invoke_impl(predicate, true_val, false_val, memory_config, output, sub_core_grids);
+            return invoke_impl(
+                predicate,
+                to_where_scalar(true_val, value_dtype),
+                to_where_scalar(false_val, value_dtype),
+                memory_config,
+                output,
+                sub_core_grids);
         },
         value_true,
         value_false);
@@ -421,7 +542,13 @@ Tensor where(
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<Tensor>& output,
     const std::optional<CoreRangeSet>& sub_core_grids) {
-    return ttnn::where_tss(predicate, value_true, value_false, memory_config, output, sub_core_grids);
+    return ttnn::where(
+        predicate,
+        TensorScalarVariant{value_true},
+        TensorScalarVariant{value_false},
+        memory_config,
+        output,
+        sub_core_grids);
 }
 
 template Tensor where<std::int32_t>(
