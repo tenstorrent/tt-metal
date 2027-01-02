@@ -12,6 +12,9 @@
 #include "ckernel_sfpu_celu.h"
 #include "ckernel_sfpu_activations.h"
 #include "llk_math_eltwise_unary_sfpu_macros.h"
+#ifdef ARCH_BLACKHOLE
+#include "sfpu/macro/softshrink.h"
+#endif
 #endif
 
 namespace ckernel {
@@ -130,20 +133,30 @@ ALWI void celu_tile_init() { MATH(SFPU_UNARY_INIT(celu)); }
  */
  // clang-format on
 ALWI void softshrink_tile(uint32_t idst, uint32_t param0) {
-     MATH(SFPU_UNARY_CALL(
-         DST_SYNC_MODE,
-         DST_ACCUM_MODE,
-         calculate_softshrink,
-         (APPROX, 8 /* ITERATIONS */),
-         idst,
-         VectorMode::RC,
-         param0));
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Softshrink::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, idst, param0)));
+#else
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_softshrink,
+        (APPROX, 8 /* ITERATIONS */),
+        idst,
+        VectorMode::RC,
+        param0));
+#endif
 }
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void softshrink_tile_init() { MATH(SFPU_UNARY_INIT(softshrink)); }
+ALWI void softshrink_tile_init() {
+#ifdef ARCH_BLACKHOLE
+    MATH((llk::sfpu::Softshrink::init()));
+#else
+    MATH(SFPU_UNARY_INIT(softshrink));
+#endif
+}
 
 // clang-format off
 /**
