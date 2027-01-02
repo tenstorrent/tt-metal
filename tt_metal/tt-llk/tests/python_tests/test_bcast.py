@@ -59,6 +59,8 @@ supported_formats = [
     DataFormat.Float32,
     DataFormat.Float16_b,
     DataFormat.Bfp8_b,
+    DataFormat.Bfp4_b,
+    DataFormat.Bfp2_b,
 ]
 
 # Sweep tile dimensions from tiny ([1,32]..[16,32]) through full ([32,32]).
@@ -118,30 +120,23 @@ def get_valid_dest_acc_bcast(formats):
     return [DestAccumulation.Yes, DestAccumulation.No]
 
 
-def _bfp8_b_tile_filter(formats, tile_dimensions):
-    """Bfp8_b requires a minimum of 16 exponents per face (tile height >= 16)."""
-    if formats.input_format == DataFormat.Bfp8_b:
+def _bfp_tile_filter(formats, tile_dimensions):
+    """Block-float formats require a minimum of 16 exponents per face (tile height >= 16)."""
+    if formats.input_format in (
+        DataFormat.Bfp8_b,
+        DataFormat.Bfp4_b,
+        DataFormat.Bfp2_b,
+    ):
         return [dims for dims in tile_dimensions if dims[0] >= 16]
     return tile_dimensions
 
 
 def get_valid_tile_dimensions_bcast(formats):
-    return _bfp8_b_tile_filter(formats, BCAST_TILE_DIMENSIONS)
+    return _bfp_tile_filter(formats, BCAST_TILE_DIMENSIONS)
 
 
 def get_valid_perf_tile_dimensions_bcast(formats):
-    return _bfp8_b_tile_filter(formats, BCAST_PERF_TILE_DIMENSIONS)
-
-
-def _is_wh_row_dest_acc(dest_acc, broadcast_type):
-    """WH plain (MOVB2D) row broadcast with dest accumulation is a known issue:
-    https://github.com/tenstorrent/tt-llk/issues/1680
-    """
-    return (
-        get_chip_architecture() == ChipArchitecture.WORMHOLE
-        and broadcast_type == BroadcastType.Row
-        and dest_acc == DestAccumulation.Yes
-    )
+    return _bfp_tile_filter(formats, BCAST_PERF_TILE_DIMENSIONS)
 
 
 def get_valid_broadcast_types(formats, dest_acc, tile_dimensions):
@@ -158,11 +153,6 @@ def get_valid_broadcast_types(formats, dest_acc, tile_dimensions):
         if (
             broadcast_type == BroadcastType.Column
             and tile_dimensions != FULL_TILE_DIMENSIONS
-        ):
-            continue
-        if _is_wh_row_dest_acc(dest_acc, broadcast_type) and formats.input_format in (
-            DataFormat.Float16_b,
-            DataFormat.Bfp8_b,
         ):
             continue
         broadcast_types.append(broadcast_type)
@@ -183,14 +173,12 @@ def get_valid_exact_col_bcast(formats, dest_acc, broadcast_type):
 def get_valid_unpack_to_dest_bcast(formats, dest_acc, broadcast_type):
     """32-bit inputs at dest_acc=Yes unpack straight to Dest. A Float32 broadcast can also take
     the SrcB route, as Tf32 into 19-bit SrcB, then B2D into the 32-bit Dest. Int32 and UInt32
-    cannot pass through SrcB, the NONE datacopy keeps its SrcA route, and the WH row route is
-    the MOVB2D known issue in _is_wh_row_dest_acc."""
+    cannot pass through SrcB, and the NONE datacopy keeps its SrcA route."""
     default = unpacks_to_dest(formats.input_format, dest_acc)
     if (
         default
         and formats.input_format == DataFormat.Float32
         and broadcast_type != BroadcastType.None_
-        and not _is_wh_row_dest_acc(dest_acc, broadcast_type)
     ):
         return [True, False]
     return [default]
@@ -528,28 +516,12 @@ def get_valid_acc_tile_dimensions(formats, broadcast_type):
     return get_valid_tile_dimensions_bcast(formats)
 
 
-def get_seed_broadcast_type(dest_acc, broadcast_type, tile_dimensions):
-    """The WH row case seeds with a column (32x32) or scalar broadcast, keeping the plain row broadcast out."""
-    if not _is_wh_row_dest_acc(dest_acc, broadcast_type):
-        return broadcast_type
-    if tile_dimensions == FULL_TILE_DIMENSIONS:
-        return BroadcastType.Column
-    return BroadcastType.Scalar
-
-
-def get_valid_acc_to_dest(dest_acc, broadcast_type):
-    # No acc_to_dest=False control here: it ends with the plain row broadcast excluded in get_valid_broadcast_types.
-    if _is_wh_row_dest_acc(dest_acc, broadcast_type):
-        return [True]
-    return [False, True]
-
-
 @parametrize(
     formats=BCAST_ACC_FORMATS,
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
     broadcast_type=BCAST_ACC_TYPES,
     tile_dimensions=get_valid_acc_tile_dimensions,
-    acc_to_dest=get_valid_acc_to_dest,
+    acc_to_dest=[False, True],
 )
 def test_unpack_bcast_acc_to_dest(
     formats,
@@ -570,7 +542,5 @@ def test_unpack_bcast_acc_to_dest(
         broadcast_type,
         BCAST_ACC_INPUT_DIMENSIONS,
         acc_to_dest=acc_to_dest,
-        seed_broadcast_type=get_seed_broadcast_type(
-            dest_acc, broadcast_type, tile_dimensions
-        ),
+        seed_broadcast_type=broadcast_type,
     )

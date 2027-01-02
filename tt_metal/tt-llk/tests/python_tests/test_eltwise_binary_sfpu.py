@@ -1063,7 +1063,8 @@ def test_eltwise_binary_sfpu_float(
         )
 
     if (
-        broadcast_type == LlkBroadcastType.Row
+        TestConfig.CHIP_ARCH != ChipArchitecture.WORMHOLE
+        and broadcast_type == LlkBroadcastType.Row
         and effective_dest_acc(formats.input_format, formats.output_format, dest_acc)
         == DestAccumulation.Yes
     ):
