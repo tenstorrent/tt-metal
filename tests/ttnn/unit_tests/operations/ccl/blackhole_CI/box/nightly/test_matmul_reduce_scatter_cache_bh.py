@@ -38,6 +38,10 @@ POISON = 1 << 20
     ids=["fp32_qwen36", "bf16_bias"],
 )
 def test_matmul_reduce_scatter_cache_hit(mesh_device, in_dtype, w_dtype, use_bias):
+    # The op runs as a ring, and a 1x4 mesh is a ring only on a 4-chip box: on a larger one (an 8-chip loudbox)
+    # it is a slice whose ends are not linked, so the first chip has no route to the last.
+    if ttnn.get_num_devices() != 4:
+        pytest.skip("the ring reduce-scatter needs a 4-chip box, whose 1x4 mesh is a ring")
     torch.manual_seed(0)
     nd = mesh_device.get_num_devices()
     M, K_local, N = 128, 1536, 5120
