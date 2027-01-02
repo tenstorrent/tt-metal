@@ -45,7 +45,8 @@ void NlpKVCacheLoadSliceDeviceOperation::validate_on_program_cache_miss(
             args.output_tensor_end[i]);
     }
 
-    Shape output_tensor_shape = compute_output_specs(args, tensor_args).padded_shape();
+    const auto expected_output_spec = compute_output_specs(args, tensor_args);
+    Shape output_tensor_shape = expected_output_spec.padded_shape();
     auto num_dims = input_tensor_a.padded_shape().rank();
     TT_FATAL(num_dims == 4, "Input tensor must be 4D");
     const auto& input_shape = input_tensor_a.padded_shape();
@@ -70,6 +71,52 @@ void NlpKVCacheLoadSliceDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(
         (output_tensor_shape[-1] % TILE_WIDTH == 0) && (args.output_tensor_start[-1] % TILE_WIDTH == 0),
         "Can only unpad tilized tensor with full tiles");
+
+    if (tensor_args.preallocated_output.has_value()) {
+        const auto& preallocated_output = *tensor_args.preallocated_output;
+        TT_FATAL(
+            preallocated_output.storage_type() == ttnn::StorageType::DEVICE,
+            "Preallocated output tensor must be on device!");
+        TT_FATAL(
+            preallocated_output.is_allocated(), "Preallocated output tensor must be allocated in a buffer on device!");
+        TT_FATAL(
+            preallocated_output.layout() == tt::tt_metal::Layout::TILE,
+            "Preallocated output tensor layout must be TILE, got {}",
+            preallocated_output.layout());
+        TT_FATAL(
+            preallocated_output.dtype() == input_tensor_a.dtype(),
+            "Preallocated output tensor dtype ({}) must match input tensor dtype ({})",
+            preallocated_output.dtype(),
+            input_tensor_a.dtype());
+        TT_FATAL(
+            preallocated_output.padded_shape() == expected_output_spec.padded_shape(),
+            "Preallocated output tensor padded shape ({}) must match expected output shape ({})",
+            preallocated_output.padded_shape(),
+            expected_output_spec.padded_shape());
+        TT_FATAL(
+            preallocated_output.memory_config().buffer_type() == tt::tt_metal::BufferType::L1,
+            "Preallocated output tensor must be in L1 memory, got {}",
+            preallocated_output.memory_config().buffer_type());
+        TT_FATAL(
+            preallocated_output.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
+            "Preallocated output tensor must be HEIGHT_SHARDED, got {}",
+            preallocated_output.memory_config().memory_layout());
+        TT_FATAL(preallocated_output.shard_spec().has_value(), "Preallocated output tensor must have a shard spec!");
+        const auto& out_shard_spec = preallocated_output.shard_spec().value();
+        const auto& expected_shard_shape = expected_output_spec.memory_config().shard_spec().value().shape;
+        TT_FATAL(
+            out_shard_spec.shape == expected_shard_shape,
+            "Preallocated output tensor shard shape ({}, {}) must match expected shard shape ({}, {})",
+            out_shard_spec.shape[0],
+            out_shard_spec.shape[1],
+            expected_shard_shape[0],
+            expected_shard_shape[1]);
+        TT_FATAL(
+            out_shard_spec.grid.num_cores() >= fused_batch_heads,
+            "Preallocated output tensor shard grid has {} cores, but at least {} (batch * heads) are required",
+            out_shard_spec.grid.num_cores(),
+            fused_batch_heads);
+    }
 }
 
 NlpKVCacheLoadSliceDeviceOperation::spec_return_value_t NlpKVCacheLoadSliceDeviceOperation::compute_output_specs(
