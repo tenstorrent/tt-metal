@@ -299,7 +299,28 @@ inline void _llk_packer_wait_for_math_done_()
 template <std::uint32_t WaitRes = p_stall::NOTHING>
 inline void _llk_packer_set_math_semaphore_()
 {
-    t6_semaphore_get<WaitRes>(semaphore::MATH_PACK); // Indicate that packer is done and header is written into L1
+    if constexpr (WaitRes != p_stall::NOTHING)
+    {
+        TTI_STALLWAIT(p_stall::STALL_SYNC, p_stall::NOTHING, p_stall::NOTHING, WaitRes);
+    }
+    TTI_SEMGET(0 /*sem_bank_sel*/, semaphore::t6_sem(semaphore::MATH_PACK)); // Indicate that packer is done and header is written into L1
+}
+
+/**
+ * @brief Releases one SyncHalf dest bank: clears it, signals math it can write again, and switches the packer to the other bank.
+ *
+ * @tparam PACK_SEL: Packer to configure, values = <p_pacr::PACK0/PACK1>
+ * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
+ * @tparam BANK1: True if the bank being released is bank 1; a constant, so the clear and bank switch issue as immediates.
+ */
+template <std::uint32_t PACK_SEL, bool EN_32BIT_DEST, bool BANK1>
+TT_ALWAYS_INLINE void _llk_pack_dest_semaphore_half_done_()
+{
+    TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, BANK1);
+    _llk_packer_set_math_semaphore_();
+    constexpr std::uint32_t dest_bank1_offset = EN_32BIT_DEST ? (ckernel::trisc::DEST_REGISTER_HALF_SIZE >> 1) : ckernel::trisc::DEST_REGISTER_HALF_SIZE;
+    dest_register_offset                      = static_cast<std::uint16_t>(BANK1 ? 0u : dest_bank1_offset);
+    _set_packer_dest_registers_synchalf_byte1_imm_<PACK_SEL, EN_32BIT_DEST, BANK1>();
 }
 
 /**
@@ -311,6 +332,8 @@ inline void _llk_packer_set_math_semaphore_()
  * @tparam DST: Destination register buffering mode, values = <DstSync::SyncHalf/DstSync::SyncFull>
  * @tparam EN_32BIT_DEST: True if the math destination register is set to 32-bit mode, values = <true/false>
  * @note Call @ref _llk_tile_regs_return_ first if this section is on loan.
+ * @note In SyncHalf only byte 1 of SRC_ADDR_OFFSET is rewritten (1 TTI_RMWCIB1); this relies on
+ *       @ref _llk_pack_dest_init_ having zeroed bytes 0 and 2.
  * @note Kept noinline to save TRISC2 .text space.
  */
 template <std::uint32_t PACK_SEL, DstSync DST, bool EN_32BIT_DEST>
@@ -321,21 +344,21 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     // ZEROACC with CLR_ALL or CLR_HALF ignores addr_mod so ADDR_MOD_0 is just a placeholder
     if constexpr (DST == DstSync::SyncFull)
     {
-        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+        TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0 /*clear_zero_flags*/, ADDR_MOD_0, 0 /*where*/);
+        _llk_packer_set_math_semaphore_();
     }
     else
     {
         static_assert(DST == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
-    }
-
-    // Tell math that it can write again
-    _llk_packer_set_math_semaphore_();
-
-    if constexpr (DST == DstSync::SyncHalf)
-    {
-        _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        // One branch per bank so ZEROACC and the byte-1 SRC_ADDR_OFFSET RMWCIB1 issue as immediates.
+        if (dest_register_offset != 0)
+        {
+            _llk_pack_dest_semaphore_half_done_<PACK_SEL, EN_32BIT_DEST, true /*BANK1*/>();
+        }
+        else
+        {
+            _llk_pack_dest_semaphore_half_done_<PACK_SEL, EN_32BIT_DEST, false /*BANK1*/>();
+        }
     }
 }
 
