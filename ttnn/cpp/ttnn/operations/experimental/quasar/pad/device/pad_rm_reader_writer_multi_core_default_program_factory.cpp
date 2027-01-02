@@ -22,8 +22,7 @@ using namespace tt::tt_metal;
 static const uint32_t max_read_size = 2048;  // max read size in bytes for reader and writer kernels
 
 namespace ttnn::prim::qsr {
-using ttnn::operations::data_movement::float_to_uint16;
-using ttnn::operations::data_movement::pack_two_uint16_into_uint32;
+using ttnn::operations::data_movement::pack_scalar_into_uint32;
 
 namespace {
 
@@ -121,14 +120,9 @@ ttnn::device_operation::ProgramArtifacts PadRmReaderWriterMultiCoreDefaultProgra
 
     TT_ASSERT(output.is_allocated(), "Output buffer should be allocated on device!");
 
-    uint32_t packed_pad_value;
-    if (a.dtype() == DataType::INT32 || a.dtype() == DataType::UINT32) {
-        packed_pad_value = pad_value;
-    } else if (a.dtype() == DataType::UINT16) {
-        packed_pad_value = pack_two_uint16_into_uint32({float_to_uint16(pad_value), float_to_uint16(pad_value)});
-    } else {
-        packed_pad_value = pack_two_bfloat16_into_uint32({bfloat16(pad_value), bfloat16(pad_value)});
-    }
+    // A FLOAT32 value packs as its own bits, not as two bfloat16 halves; a row-major pad takes only the dtypes this
+    // packs.
+    uint32_t packed_pad_value = pack_scalar_into_uint32(a.dtype(), pad_value);
 
     bool unaligned = stick_size_padded_aligned % props.dram_alignment() != 0;
     bool has_pad_align = (stick_size_padded_front != 0) || unaligned;
