@@ -129,9 +129,12 @@ def _expected_words(in_words: list[int], fmt: DataFormat, dest_acc) -> list[int]
     if fmt == DataFormat.Float32:
         operands = list(in_words)
     else:
-        # bf16 reaches the SFPU as the top half of an fp32; the unpack turns -0.0 and denormals
-        # into +0.
-        operands = [0 if (w >> 7) & 0xFF == 0 else w << 16 for w in in_words]
+        # bf16 reaches the SFPU as the top half of an fp32. The datacopy into a 16-bit Dest turns
+        # -0.0 and denormals into +0; into a 32-bit Dest it moves every word as it is.
+        flushes = dest_acc == DestAccumulation.No
+        operands = [
+            0 if flushes and (w >> 7) & 0xFF == 0 else w << 16 for w in in_words
+        ]
 
     products = [0] * ELEMENTS_PER_TILE
     for lane in LANE_ELEMENTS:

@@ -157,7 +157,7 @@ def padding_lanes(src: torch.Tensor, input_format: DataFormat) -> torch.Tensor:
 
 def golden_input(src: torch.Tensor, input_format: DataFormat, dest_acc) -> torch.Tensor:
     """*src* as the golden should see it: the walk's one data zero is -0.0, which the
-    unpack hands on as +0.0 except on the unpack-to-dest path (``signbit`` would
+    pipeline may hand on as +0.0, see `negative_zero_delivered` (``signbit`` would
     otherwise read 16129 steps on that one lane)."""
     if negative_zero_delivered(input_format, dest_acc):
         return src

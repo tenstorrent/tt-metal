@@ -39,11 +39,32 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
             IS_A_FORMAT(math::src_zero_flag_srca_fmt) == IS_A_FORMAT(dst_format));
 }
 
+// An A2D copy into an FP32 Dst moves with MOVA2D when SrcA holds an 8-bit-exponent float. With SrcA read as TF32
+// (ALU_FORMAT_SPEC_REG_SrcA_override, set around the copy) MOVA2D writes each datum to Dst32b bit for bit, so -0.0,
+// NaN and subnormals survive, which an ELWADD (0 + x) would turn into +0.0, inf and 0. FP16 keeps ELWADD: its 5-bit
+// exponent does not read as TF32.
+inline bool eltwise_unary_a2d_fp32_uses_mova2d(const std::uint32_t dst_format)
+{
+    if (dst_format == 255) // unset; it masks to Bfp2_b
+    {
+        return false;
+    }
+    const std::uint32_t fmt = masked_data_format(dst_format);
+    return fmt == to_underlying(DataFormat::Float16_b) || fmt == to_underlying(DataFormat::Tf32) || fmt == to_underlying(DataFormat::Float32) ||
+           fmt == to_underlying(DataFormat::Bfp8_b) || fmt == to_underlying(DataFormat::Bfp4_b) || fmt == to_underlying(DataFormat::Bfp2_b);
+}
+
+// Whether the A2D MOP last programmed by eltwise_unary_configure_mop moves with MOVA2D into an FP32 Dst. The copy
+// keys the SrcA TF32 override off this record, so it always matches the MOP that runs.
+static bool a2d_mop_is_fp32_mova2d = false;
+
 /**
  * @brief Copy a tile into the destination register, optionally broadcasting source B.
  *
  * For the unpack-to-dest path with 32-bit data, applies the hi16/lo16 broadcast workarounds (Issue #449);
- * otherwise runs the preconfigured datacopy MOP.
+ * otherwise runs the preconfigured datacopy MOP. When that MOP is the A2D MOVA2D into an FP32 Dst (see
+ * eltwise_unary_a2d_fp32_uses_mova2d), the copy reads SrcA as TF32 through ALU_FORMAT_SPEC_REG_SrcA_override: it
+ * drains MATH (STALLWAIT), sets the override, runs the MOP, drains again and restores the no-override baseline.
  *
  * @tparam type: Datacopy direction, values = <A2D/B2D>
  * @tparam Dst: Destination sync mode, values = <SyncHalf/SyncFull>
@@ -57,7 +78,8 @@ inline bool eltwise_unary_movb2d_srca_format_ok(const std::uint32_t dst_format)
  * @param tensor_shape: Tile geometry. Only validated, not otherwise used. @ref ckernel::DEFAULT_TENSOR_SHAPE is always
  *        valid.
  * @note Call @ref _llk_math_eltwise_unary_datacopy_init_ with matching template args before this function, and
- *       @ref _llk_math_eltwise_unary_datacopy_uninit_ after it to restore modified state.
+ *       @ref _llk_math_eltwise_unary_datacopy_uninit_ after it to restore modified state. dst_format must be the
+ *       format the init was given.
  * @note On the unpack thread, @ref _llk_unpack_A_ must feed the tile into SrcA/SrcB (or dest for unpack-to-dest),
  *       with the same acc_to_dest.
  */
@@ -248,7 +270,27 @@ inline void _llk_math_eltwise_unary_datacopy_(
 
         if constexpr (type == DataCopyType::A2D)
         {
-            ckernel_template::run();
+            if (is_fp32_dest_acc_en && a2d_mop_is_fp32_mova2d)
+            {
+                LLK_ASSERT(eltwise_unary_a2d_fp32_uses_mova2d(dst_format), "A2D datacopy dst_format differs from the format its init programmed");
+                // MOVA2D flushes -0.0 and subnormals while the Src zero flag is enabled, so a format reconfig after the
+                // init must not leave the copy with a different flag than its init chose.
+                math::_configure_src_zero_flag_(math::copy_zero_flag_disable);
+                // The override is read when an FPU instruction enters the FPU: drain the instructions before the
+                // copy before setting it, and the copy before restoring the baseline (_llk_math_hw_configure_: no
+                // override, SrcA_val 0).
+                constexpr std::uint32_t srca_fmt_mask = ALU_FORMAT_SPEC_REG_SrcA_val_MASK | ALU_FORMAT_SPEC_REG_SrcA_override_MASK;
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(
+                    (to_underlying(DataFormat::Tf32) << ALU_FORMAT_SPEC_REG_SrcA_val_SHAMT) | (1u << ALU_FORMAT_SPEC_REG_SrcA_override_SHAMT));
+                ckernel_template::run();
+                TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH);
+                cfg_reg_rmw_tensix<ALU_FORMAT_SPEC_REG_SrcA_val_ADDR32, 0, srca_fmt_mask>(0);
+            }
+            else
+            {
+                ckernel_template::run();
+            }
         }
         else if constexpr (type == DataCopyType::B2D)
         {
@@ -395,7 +437,8 @@ inline void eltwise_unary_configure_addrmod(const std::uint32_t dst_format)
 /**
  * @brief Program the datacopy MOP, selecting the move instruction (MOVA2D/MOVB2D/ELWADD) per direction, format, and broadcast.
  *
- * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16, which stays on MOVA2D) or the datum is UInt8; B2D uses
+ * A2D normally uses MOVA2D but falls back to ELWADD when dest is FP32/INT (except UInt16 and the 8-bit-exponent floats of
+ * eltwise_unary_a2d_fp32_uses_mova2d, which stay on MOVA2D) or the datum is UInt8; B2D uses
  * MOVB2D (or ELWADD for column broadcast without exact_col_bcast, column/scalar broadcast into an FP32 dest, and every broadcast with
  * acc_to_dest) with loop counts derived from the broadcast type.
  *
@@ -430,7 +473,16 @@ inline void eltwise_unary_configure_mop(
         std::uint32_t innerloop = (rows_per_inst == p_mova2d::MOV_1_ROW) ? total_rows : (total_rows >> 3);
         std::uint32_t outerloop = num_faces;
 
-        if (((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
+        a2d_mop_is_fp32_mova2d = is_fp32_dest_acc_en && eltwise_unary_a2d_fp32_uses_mova2d(dst_format);
+        if (a2d_mop_is_fp32_mova2d)
+        {
+            // _llk_math_eltwise_unary_datacopy_ reads SrcA as TF32 around this MOP.
+            ckernel_template tmp(outerloop, innerloop, TT_OP_MOVA2D(p_mov::DEST_NORM, 0, ADDR_MOD_2, p_mova2d::MOV_8_ROWS, 0));
+            tmp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB));
+            tmp.program();
+        }
+        else if (
+            ((is_fp32_dest_acc_en || is_int_fpu_en) && !(dst_format == to_underlying(DataFormat::UInt16))) || (dst_format == to_underlying(DataFormat::UInt8)))
         {
             // use elwadd to handle unpacking data into src A as fp16, but dest is in fp32 mode OR to handle uint8 datums
             ckernel_template tmp(outerloop, innerloop, TT_OP_ELWADD(0, 0, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0));

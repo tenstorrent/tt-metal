@@ -1315,8 +1315,8 @@ def test_topk_stable_multicore_prealloc_signed_zero(largest, device):
 @pytest.mark.parametrize("largest", (True, False))
 def test_topk_stable_multicore_fused_signed_zero(largest, device):
     """bf16 +-0.0 tie class on the multicore FUSED-KEY engine (W=8192, default UINT16 indices): the
-    bf16 -> 32-bit-DEST widening datacopy folds -0.0 into +0.0 before the keys are fused, so both
-    zeros form ONE tie class broken by index, like torch. Zeros straddle the k cut for smallest."""
+    key fuse folds -0.0 into +0.0 (the widening datacopy keeps the sign), so both zeros form ONE
+    tie class broken by index, like torch. Zeros straddle the k cut for smallest."""
     torch.manual_seed(12)
     W, k = 8192, 32
     shape = [1, 1, 32, W]

@@ -29,17 +29,13 @@ bf16-out pass was measured during development and its result was, for every op
 and every input class, exactly the fp32 result narrowed to bf16 -- it added no
 information and is not carried.
 
-Two hardware behaviours the fp32 golden does not model, both measured identical
-on the pre-rewrite headers and therefore properties of this SFPU path rather
-than of any rewrite:
+One hardware behaviour the fp32 golden does not model, measured identical on the
+pre-rewrite headers and therefore a property of this SFPU path rather than of any
+rewrite:
 
-* **bf16 subnormals are flushed to zero** entering DEST. In fp32 they are
-  ordinary non-zero numbers, so `UnarySFPUGolden` would call them non-zero and
-  disagree with the kernel on all 254 of them for `sign` and `heaviside`. The
-  golden is fed subnormal-flushed inputs -- see `_flush_subnormals`.
 * **Non-finite inputs** are pinned by the explicit `_NONFINITE_EXPECTED` table
   rather than by the golden, which canonicalises NaN. Note what that table
-  records: NaN behaves exactly like `+inf` for all nine kernels, i.e. it reaches
+  records: NaN takes the same arm as `+inf` in all nine kernels, i.e. it reaches
   the SFPU with a *clear* sign bit, so the sign-bit dispatch these kernels rely
   on sends it down the positive arm.
 
@@ -132,19 +128,17 @@ _INT_FORMAT = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
 # bf16, which _nonfinite_want() does. Every row was captured on the pre-rewrite
 # headers as well and is unchanged by the rewrites.
 #
-# The "nan" column is the interesting one: it equals the "+inf" column for all
-# nine kernels. These kernels dispatch on the sign bit (SFPSETCC tests it), so
-# that says the NaN arrives with its sign bit clear and takes the positive arm --
-# which is why none of the sign-bit rewrites could disturb it.
-# Smallest normal bf16: exponent field 1, mantissa 0.
-_BF16_MIN_NORMAL = 2.0**-126
-
+# The "nan" column is the interesting one: hardshrink returns its input, so a NaN stays
+# a NaN, and for the other eight kernels it equals the "+inf" column. These kernels
+# dispatch on the sign bit (SFPSETCC tests it), so that says the NaN arrives with its
+# sign bit clear and takes the positive arm -- which is why none of the sign-bit
+# rewrites could disturb it.
 _INF = math.inf
 _NONFINITE_EXPECTED = {
     #              +inf,  -inf,   nan
     "sign": (1.0, -1.0, 1.0),
     "heaviside": (1.0, 0.0, 1.0),
-    "hardshrink": (_INF, -_INF, _INF),
+    "hardshrink": (_INF, -_INF, math.nan),
     "unary_eq": (0.0, 0.0, 0.0),
     "unary_ne": (1.0, 1.0, 1.0),
     "unary_gt": (1.0, 0.0, 1.0),
@@ -197,17 +191,6 @@ assert set(_SIGNED_ZERO_EXPECTED) == set(_FLOAT_OPS)
 # skips SrcA and the datacopy and keeps its sign bit. bf16 in / fp32 out would
 # pass vacuously.
 _SIGNED_ZERO_FORMAT = InputOutputFormat(DataFormat.Float32, DataFormat.Float32)
-
-
-def _flush_subnormals(t: torch.Tensor) -> torch.Tensor:
-    """Model the DEST flush-to-zero the golden's fp32 arithmetic does not have.
-
-    Flushed to +0.0 rather than to a signed zero: the kernels that branch on
-    zero write a literal +0.0 in that arm, so a negative subnormal comes out as
-    +0.0 and not -0.0. Verified against the device for all 254 subnormal
-    patterns; without this the golden calls them non-zero and disagrees.
-    """
-    return torch.where(t.abs() < _BF16_MIN_NORMAL, torch.zeros_like(t), t)
 
 
 def _nonfinite_patterns():
@@ -308,7 +291,7 @@ def _drive(mathop, formats, spec_A, num_tiles, dest_acc, want_golden=True):
         generate_golden = get_golden_generator(UnarySFPUGolden)
         golden_tensor = generate_golden(
             mathop,
-            _flush_subnormals(src_A),
+            src_A,
             formats.output_format,
             dest_acc,
             formats.input_format,
