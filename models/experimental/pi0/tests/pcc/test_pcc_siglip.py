@@ -18,6 +18,8 @@ import os
 import time
 from pathlib import Path
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 import ttnn
@@ -25,7 +27,7 @@ import ttnn
 sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent.parent))
 
 from models.experimental.pi0.reference.torch_siglip import SigLIPVisionTower as SigLIPVisionTowerTorch
-from models.experimental.pi0.tt.ttnn_siglip import SigLIPVisionTowerTTNN
+from models.experimental.pi0.tt.ttnn_siglip import SigLIPMLPTTNN, SigLIPVisionTowerTTNN
 from models.experimental.pi0.common.configs import SigLIPConfig
 from models.experimental.pi0.common.weight_loader import PI0WeightLoader
 
@@ -36,6 +38,24 @@ if not TT_METAL_HOME:
 CHECKPOINT_PATH = os.path.join(TT_METAL_HOME, "models/experimental/pi0/weights/pi0_base")
 SEED = 42
 PCC_THRESHOLD = 0.90
+
+
+def test_siglip_mlp_uses_tanh_gelu(monkeypatch):
+    activations = []
+
+    def linear(*args, activation=None, **kwargs):
+        activations.append(activation)
+        return object()
+
+    monkeypatch.setattr(ttnn, "linear", linear)
+    monkeypatch.setattr(ttnn, "deallocate", lambda tensor: None)
+    mlp = SimpleNamespace(
+        fc1_weight=object(), fc1_bias=None, fc2_weight=object(), fc2_bias=None, compute_kernel_config=None
+    )
+
+    SigLIPMLPTTNN.forward(mlp, object())
+
+    assert activations == ["gelu_tanh", None]
 
 
 def create_siglip_config() -> SigLIPConfig:
