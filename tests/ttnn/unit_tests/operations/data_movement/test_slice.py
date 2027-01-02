@@ -4,6 +4,7 @@
 
 import re
 
+import numpy as np
 import pytest
 
 import torch
@@ -2776,6 +2777,42 @@ def test_slice_rm_wide_row_after_l1_fills(device):
         assert torch.equal(ttnn.to_torch(output), torch_expected)
     finally:
         ttnn.deallocate(resident)
+
+
+_INT_PAD_CASES = [
+    (ttnn.int32, torch.int32, 7),
+    (ttnn.int32, torch.int32, 16777217),
+    (ttnn.int32, torch.int32, 2147483000),
+    (ttnn.int32, torch.int32, -2147483000),
+    (ttnn.uint32, torch.int32, 7),
+    (ttnn.uint32, torch.int32, 16777217),
+    (ttnn.uint32, torch.int32, 2147483000),
+]
+_INT_PAD_IDS = [f"{c[0].name.lower()}-{c[2]}" for c in _INT_PAD_CASES]
+
+
+@pytest.mark.parametrize("dtype,torch_dtype,value", _INT_PAD_CASES, ids=_INT_PAD_IDS)
+def test_slice_int_pad_value_exact(device, dtype, torch_dtype, value):
+    torch.manual_seed(0)
+    torch_input = torch.randint(0, 2**31, (1, 1, 64, 64), dtype=torch_dtype)
+    tt_input = ttnn.from_torch(torch_input, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, 40, 50], pad_value=value)
+    out = tt_out.cpu().to_torch_with_padded_shape().to(torch.int64)
+    expected = torch.full((1, 1, 64, 64), value, dtype=torch.int64)
+    expected[:, :, :40, :50] = torch_input[:, :, :40, :50].to(torch.int64)
+    assert torch.equal(out, expected)
+
+
+@pytest.mark.parametrize("value", [1.5, np.float32(1.5)], ids=["float", "np.float32"])
+def test_slice_bf16_float_pad_value_control(device, value):
+    torch.manual_seed(0)
+    torch_input = torch.rand((1, 1, 64, 64), dtype=torch.bfloat16)
+    tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_out = ttnn.slice(tt_input, [0, 0, 0, 0], [1, 1, 40, 50], pad_value=value)
+    out = tt_out.cpu().to_torch_with_padded_shape()
+    expected = torch.full((1, 1, 64, 64), 1.5, dtype=torch.bfloat16)
+    expected[:, :, :40, :50] = torch_input[:, :, :40, :50]
+    assert torch.equal(out, expected)
 
 
 def _docstring_unit_step_dtypes():
