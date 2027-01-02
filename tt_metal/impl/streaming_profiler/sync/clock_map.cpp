@@ -19,6 +19,10 @@
 
 #include <tt_stl/assert.hpp>
 
+#if defined(TRACY_ENABLE)
+#include <client/TracyProfiler.hpp>
+#endif
+
 namespace tt::tt_metal::streaming_profiler {
 
 namespace {
@@ -233,17 +237,21 @@ int64_t ClockMap::place_slow(Reader& reader, uint32_t dev, int64_t wall) const {
     return *tsc;
 }
 
-// CLOCK_MONOTONIC is slewed but never stepped, so the series is just these pairs, joined by straight lines.
 void SteadyClock::sample() {
-    int64_t best_gap = std::numeric_limits<int64_t>::max(), best_tsc = 0, best_mono = 0;
+    sample([] { return clock_ns(CLOCK_MONOTONIC); });
+}
+
+// Join the closest pairs of reads from the two counters with straight lines.
+void SteadyClock::sample(int64_t (*read_ns)()) {
+    int64_t best_gap = std::numeric_limits<int64_t>::max(), best_tsc = 0, best_ns = 0;
     for (int i = 0; i < kSteadyBrackets; i++) {
         const int64_t before = tsc_now();
-        const int64_t mono = clock_ns(CLOCK_MONOTONIC);
+        const int64_t ns = read_ns();
         const int64_t after = tsc_now();
         if (after - before < best_gap) {
             best_gap = after - before;
             best_tsc = std::midpoint(before, after);
-            best_mono = mono;
+            best_ns = ns;
         }
     }
     std::lock_guard<std::mutex> lock(append_mu_);
@@ -253,9 +261,9 @@ void SteadyClock::sample() {
     }
     const bool first = !base_ns_;
     if (first) {
-        base_ns_ = best_mono;
+        base_ns_ = best_ns;
     }
-    const double value = static_cast<double>(best_mono - *base_ns_);
+    const double value = static_cast<double>(best_ns - *base_ns_);
     const double ns_per_tick =
         first ? ns_per_tsc_tick() : (value - last.value) / static_cast<double>(best_tsc - last.at);
     steady_.append(ClockSeries<int64_t>::Node{.at = best_tsc, .value = value, .tangent = ns_per_tick});
@@ -270,5 +278,42 @@ std::optional<Segment<int64_t>> SteadyClock::segment_at(int64_t tsc) const noexc
 }
 
 int64_t SteadyClock::base_ns() const noexcept { return *base_ns_; }
+
+#if defined(TRACY_ENABLE)
+TracyClock::TracyClock() {
+#if defined(__x86_64__)
+    // With the hardware timer, Tracy and the streaming profiler both read the TSC. On other Linux
+    // architectures both use CLOCK_MONOTONIC_RAW.
+    if (!tracy::HardwareSupportsInvariantTSC()) {
+        clock_.reset(new SteadyClock);
+        sample();
+    }
+#endif
+}
+
+void TracyClock::sample() {
+    if (clock_) {
+        clock_->sample([] { return tracy::Profiler::GetTime(); });
+    }
+}
+
+int64_t TracyClock::to_tracy_time(int64_t tsc) const noexcept {
+    if (!clock_) {
+        return tsc;
+    }
+    thread_local Segment<int64_t> segment;
+    return clock_->base_ns() + round_nearest(*lookup(clock_->steady_, segment, tsc));
+}
+
+int64_t TracyClock::timeline_ns(int64_t tsc, int64_t anchor_tracy) const noexcept {
+    const int64_t elapsed = std::max<int64_t>(0, to_tracy_time(tsc) - anchor_tracy);
+    return static_cast<int64_t>(static_cast<double>(elapsed) * tracy::Profiler::GetTimerMul());
+}
+
+TracyClock& tracy_clock() {
+    static TracyClock clock;
+    return clock;
+}
+#endif
 
 }  // namespace tt::tt_metal::streaming_profiler

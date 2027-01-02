@@ -21,6 +21,11 @@ endif()
 # Avoid hard failures on hosts without invariant TSC.
 set(TRACY_TIMER_FALLBACK ON)
 
+# On x86 Linux, use Tracy's monotonic clock to avoid calibrating the TSC at library load.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64")
+    option(TRACY_DISALLOW_HW_TIMER "Use the OS monotonic clock for Tracy" ON)
+endif()
+
 add_subdirectory(tracy)
 
 # TracyClient is linked unconditionally by libtt_metal and several installed tools. With

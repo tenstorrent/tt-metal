@@ -48,7 +48,6 @@ private:
         const tracy::SourceLocationData* srcloc = nullptr;
     };
 
-    int64_t timeline_ns(int64_t tsc) const;
     Lane lane(const Core& core);
     const tracy::SourceLocationData* srcloc(std::string_view name, uint32_t processor);
     const tracy::SourceLocationData* srcloc_slow(std::string_view name, uint32_t processor);

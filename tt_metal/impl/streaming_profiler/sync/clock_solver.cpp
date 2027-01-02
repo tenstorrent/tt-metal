@@ -135,6 +135,9 @@ ClockSolver::ClockSolver(const CaptureContext& ctx, const ClockBases& bases) :
 ClockSolver::~ClockSolver() = default;
 
 bool ClockSolver::on_refclk_burst(const RefclkBurst& burst) {
+#if defined(TRACY_ENABLE)
+    tracy_clock().sample();
+#endif
     std::array<int64_t, kRefclkBurstReads> rtts;
     std::ranges::transform(burst, rtts.begin(), &RefclkRead::rtt);
     std::ranges::nth_element(rtts, rtts.begin() + rtts.size() / 2);
@@ -478,7 +481,7 @@ void ClockSolver::plot([[maybe_unused]] const char* name, [[maybe_unused]] std::
 #if defined(TRACY_ENABLE)
     for (const PlotPoint& point : series) {
         if (const std::optional<int64_t> tsc = map_.place_tsc(reader_, point.root)) {
-            tracy::Profiler::PlotDataAt(name, point.value, *tsc);
+            tracy::Profiler::PlotDataAt(name, point.value, tracy_clock().to_tracy_time(*tsc));
         }
     }
 #endif
