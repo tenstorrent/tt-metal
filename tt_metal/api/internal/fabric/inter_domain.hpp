@@ -61,9 +61,11 @@ uint64_t get_inter_domain_port_asic(const InterDomainPort& port);
 
 InterDomainMetadata get_inter_domain_metadata(const InterDomainPort& port, uint32_t domain_id);
 
-InterDomainState get_inter_domain_state(const InterDomainPort& port);
+// Reads the control block in one L1 transfer. Fields can change during the read. During CONNECT, peer_domain_id
+// identifies the attempted peer. Throws std::runtime_error if inter-domain fabric is disabled.
+InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 
-// The packets too large for the peer's slots the router dropped since its last connect.
+// Packets the sender could not split to fit the peer's slots since its last connect attempt.
 uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 
 // Both sides must connect. Throws on a failed connect, leaving the router in DRAIN: among others, when the peer's

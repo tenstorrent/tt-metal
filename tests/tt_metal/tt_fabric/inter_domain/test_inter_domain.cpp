@@ -76,6 +76,8 @@ constexpr uint32_t kDstOffset = 4096;  // on kCore, a slot per sending chip
 const CoreCoord kCore{0, 0};           // receives; the senders are on the cores after it
 
 enum class Mode { Sanity, AllPairs, Routes };
+enum class PacketFault { None, ChipPastMesh, UnknownMesh, SendType, ScatterSize };
+constexpr uint32_t kRejectedPackets = 64;
 
 std::optional<uint32_t> env_u32(const char* name) {
     const char* v = std::getenv(name);
@@ -151,6 +153,7 @@ struct SendSpec {
     uint64_t from = 0;
     const Cable* cable = nullptr;
     std::vector<uint64_t> to;
+    PacketFault fault = PacketFault::None;
 };
 
 using ChannelTelemetryMap = std::map<std::pair<FabricNodeId, chan_id_t>, uint64_t>;
@@ -365,7 +368,7 @@ void log_router(const InterDomainPort& port) {
         int(port.eth_chan),
         port.plane,
         port.link_trained ? "live" : "relaying",
-        enchantum::to_string(get_inter_domain_state(port)),
+        enchantum::to_string(get_inter_domain_control(port).state),
         status,
         semaphores);
 }
@@ -374,7 +377,8 @@ void log_router(const InterDomainPort& port) {
 bool wait_settled(const std::vector<InterDomainPort>& ports) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     auto settled = [](const InterDomainPort& p) {
-        return get_inter_domain_state(p) == (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
+        return get_inter_domain_control(p).state ==
+               (p.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY);
     };
     while (!std::all_of(ports.begin(), ports.end(), settled)) {
         if (std::chrono::steady_clock::now() > deadline) {
@@ -627,9 +631,17 @@ protected:
     uint32_t sem_offset(size_t senders, uint32_t slot) const {
         return static_cast<uint32_t>(senders) * slot_bytes() + slot * kSemBytes;
     }
+    // An invalid packet's payload, no larger than either domain's: a larger one that cannot be split is dropped by the
+    // sending router (oversized_drops) before the receiver's checks see it.
+    uint32_t rejected_payload() const { return std::min(payload_, peer_payload_); }
+    // The region invalid packets target: after the receiver's `senders` slots and their semaphores.
+    uint32_t rejected_offset(size_t senders) const { return sem_offset(senders, static_cast<uint32_t>(senders)); }
 
     // Both domains reconnect once per round without reopening either mesh.
-    void run(Mode mode, uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2)) {
+    void run(
+        Mode mode,
+        uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2),
+        std::initializer_list<PacketFault> faults = {}) {
         if (mode == Mode::Routes) {
             // the routers count packets only when built with telemetry on, which TT_METAL_FABRIC_TELEMETRY sets
             const auto& rto = MetalContext::instance().rtoptions();
@@ -646,13 +658,13 @@ protected:
             if (round == 0) {
                 protocol_.announce(Lifecycle::Up);
             }
-            serve_traffic(mode, round);
+            serve_traffic(mode, round, faults);
             disconnect_peer_domain(round);
         }
     }
 
     // Both domains refresh metadata, connect, check one round and drain. The caller owns the disconnect.
-    void serve_traffic(Mode mode, uint32_t round) {
+    void serve_traffic(Mode mode, uint32_t round, std::initializer_list<PacketFault> faults = {}) {
         exchange_with_peer();
         const auto sends = plan_sends(mode);
         std::vector<SentRecord> planned;
@@ -673,10 +685,26 @@ protected:
             protocol_.sequence,
             protocol_.epoch,
             protocol_.peer_epoch);
-        clear_local_rx_buffers();
+        clear_local_rx_buffers(faults.size() != 0);
         const ChannelTelemetryMap before =
             (mode == Mode::Routes) ? packets_sent(*mesh_, chips_) : ChannelTelemetryMap{};
+        uint32_t expected_refusals = 0;
+        uint32_t packets_per_fault = 0;
+        if (faults.size() != 0) {
+            std::set<uint32_t> meshes;
+            for (const auto& [_, rx] : local_rx_) {
+                meshes.insert(rx.mesh);
+            }
+            packets_per_fault = static_cast<uint32_t>(kRejectedPackets * cables_.size() * meshes.size());
+            expected_refusals = refused_packets();
+        }
         ASSERT_NO_FATAL_FAILURE(connect_peer_domain(round));
+        for (const auto fault : faults) {
+            send_invalid_packets(round, fault);
+            expected_refusals += packets_per_fault;
+            protocol_.world->barrier();
+            EXPECT_EQ(refused_packets(expected_refusals), expected_refusals) << "fault " << static_cast<int>(fault);
+        }
         const auto my_sent = enqueue_sends(mode, round, sends);
         stop_new_requests(round, my_sent, expected);
         verify_received_sends(mode, round, expected, protocol_.timeout);
@@ -687,6 +715,63 @@ protected:
         distributed::Finish(mesh_->mesh_command_queue(0));
         protocol_.announce(Lifecycle::Finished);
         ASSERT_NO_FATAL_FAILURE(wait_outstanding(round, idle_.value(), protocol_.timeout));
+        if (faults.size() != 0) {
+            EXPECT_EQ(refused_packets(), expected_refusals) << "valid traffic changed the refusal count";
+            const uint32_t offset = rejected_offset(peer_rx_.size());
+            for (const auto& [asic, chip] : chips_) {
+                const auto got = read_worker_l1(
+                    chip.id, kCore, local_rx_.at(asic).addr + offset, kRejectedPackets * rejected_payload());
+                EXPECT_TRUE(std::all_of(got.begin(), got.end(), [](uint32_t w) { return w == 0; }))
+                    << "round " << round << ": a rejected packet landed on " << chip.node;
+            }
+        }
+    }
+
+    // Collective on the receiving domain. Splits and relays can move a refusal to another cable.
+    // With a target, poll until it is reached or any rank times out. Counts wrap modulo 2^32.
+    uint32_t refused_packets(std::optional<uint32_t> target = std::nullopt) const {
+        const auto deadline = std::chrono::steady_clock::now() + protocol_.timeout;
+        while (true) {
+            uint32_t local = 0;
+            for (const auto& [_, cable] : cables_) {
+                if (cable.port) {
+                    local += get_inter_domain_control(*cable.port).refused_packets;
+                }
+            }
+            std::array<uint32_t, 2> sample{local, std::chrono::steady_clock::now() >= deadline};
+            std::array<uint32_t, 2> total{};
+            protocol_.local->all_reduce<uint32_t>(sample, total, distributed::multihost::ReduceOp::SUM);
+            if (!target || total[0] == *target || total[1] != 0) {
+                return total[0];
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+
+    // Wait for one invalid batch per cable and peer mesh. The valid traffic uses the same links.
+    void send_invalid_packets(uint32_t round, PacketFault fault) {
+        std::map<uint32_t, uint64_t> chip_of_mesh;
+        for (const auto& [asic, rx] : peer_rx_) {
+            chip_of_mesh.try_emplace(rx.mesh, asic);
+        }
+        std::vector<SendSpec> sends;
+        for (const auto& [_, cable] : cables_) {
+            if (!cable.port) {
+                continue;
+            }
+            for (const auto& [mesh, asic] : chip_of_mesh) {
+                sends.push_back({cable.exit.asic, &cable, {asic}, fault});
+            }
+        }
+        const auto sent = enqueue_sends(Mode::Sanity, round, sends);
+        uint32_t submitted = static_cast<uint32_t>(sent.size());
+        uint32_t total = 0;
+        protocol_.local->all_reduce<uint32_t>({&submitted, 1}, {&total, 1}, distributed::multihost::ReduceOp::SUM);
+        ASSERT_EQ(total, cables_.size() * chip_of_mesh.size()) << "domain " << domain_ << " invalid batches";
+        for (const auto& send : sends) {
+            EXPECT_EQ(get_inter_domain_control(*send.cable->port).state, InterDomainState::SERVICE_TRAFFIC)
+                << send.cable->exit.asic;
+        }
     }
 
     // Collective on the live domain. The receiver verifies the session payload before the peer may reopen.
@@ -927,7 +1012,8 @@ protected:
                 .split_owner = port.split_owner_chan ? static_cast<int32_t>(*port.split_owner_chan) : -1,
                 .md = get_inter_domain_metadata(port, domain_)});
             EXPECT_EQ(
-                get_inter_domain_state(port), port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
+                get_inter_domain_control(port).state,
+                port.link_trained ? InterDomainState::DRAIN : InterDomainState::RELAY)
                 << port.node << " chan " << int(port.eth_chan);
             relaying += !port.link_trained;
         }
@@ -1344,7 +1430,7 @@ protected:
             step("ready");
             for (const auto& [port, q] : cables) {
                 connect_inter_domain(port, domain_, q.md);
-                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::SERVICE_TRAFFIC);
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
             }
             step("connected");
 
@@ -1586,11 +1672,11 @@ protected:
 
             for (const auto& [port, q] : cables) {
                 disconnect_inter_domain(port);
-                EXPECT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
             }
             for (const auto& port : ports) {
                 if (!port.link_trained) {
-                    EXPECT_EQ(get_inter_domain_state(port), InterDomainState::RELAY);
+                    EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::RELAY);
                 }
             }
             step("done");
@@ -1939,7 +2025,7 @@ private:
                 .chip = port.node.chip_id,
                 .plane = port.plane,
                 .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
-            ASSERT_EQ(get_inter_domain_state(port), InterDomainState::DRAIN);
+            ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
         }
 
         log_info(
@@ -2033,7 +2119,7 @@ private:
                 connected = false;
                 break;
             }
-            const auto state = get_inter_domain_state(*cable.port);
+            const auto state = get_inter_domain_control(*cable.port).state;
             if (state != InterDomainState::SERVICE_TRAFFIC) {
                 log_error(
                     tt::LogTest,
@@ -2065,7 +2151,7 @@ private:
                 EXPECT_EQ(get_inter_domain_oversized_drops(*cable.port), 0u)
                     << "cable " << cable.port->node << " chan " << int(cable.port->eth_chan);
                 disconnect_inter_domain(*cable.port);
-                ASSERT_EQ(get_inter_domain_state(*cable.port), InterDomainState::DRAIN);
+                ASSERT_EQ(get_inter_domain_control(*cable.port).state, InterDomainState::DRAIN);
             }
         }
         protocol_.announce(Lifecycle::Disconnected);
@@ -2149,11 +2235,16 @@ private:
         protocol_.announce(Lifecycle::Drained);
     }
 
-    // its slots and their semaphores
-    void clear_local_rx_buffers() const {
-        std::vector<uint32_t> zeros(peer_rx_.size() * (slot_bytes() + kSemBytes) / sizeof(uint32_t), 0);
+    // its slots and their semaphores; invalid packets target a separate region after them
+    void clear_local_rx_buffers(bool check_drops) const {
+        const size_t bytes =
+            rejected_offset(peer_rx_.size()) + (check_drops ? kRejectedPackets * rejected_payload() : 0);
+        ASSERT_LE(bytes, mesh_->l1_size_per_core()) << "receive buffer size";
+        const std::vector<uint32_t> zeros(bytes / sizeof(uint32_t), 0);
         for (const auto& [asic, chip] : chips_) {
-            write_worker_l1(chip.id, kCore, local_rx_.at(asic).addr, zeros);
+            const auto addr = local_rx_.at(asic).addr;
+            ASSERT_LE(addr + bytes, mesh_->l1_size_per_core()) << "receive buffer on " << chip.node;
+            write_worker_l1(chip.id, kCore, addr, zeros);
         }
     }
 
@@ -2214,6 +2305,8 @@ private:
         return sends;
     }
 
+    // Append one worker's routes and payloads to the caller's program. Faults use the reserved receive
+    // region and a batch long enough to exercise credit return. Returns the sender's route mode.
     uint32_t add_sender_worker(
         Program& program, uint32_t slot, uint32_t round, const SendSpec& send, std::vector<SentRecord>& my_sent) const {
         const auto& from_chip = chips_.at(send.from);
@@ -2222,7 +2315,11 @@ private:
         const CoreCoord core{k % grid.x, k / grid.x};
         const uint32_t base = mesh_->allocator()->get_base_allocator_addr(HalMemType::L1);
 
-        const uint32_t words = bytes() / sizeof(uint32_t);
+        const auto fault = send.fault;
+        const bool invalid = fault != PacketFault::None;
+        const uint32_t packets = invalid ? kRejectedPackets : kNumPackets;
+        const uint32_t packet_payload = invalid ? rejected_payload() : payload_;
+        const uint32_t words = packets * packet_payload / sizeof(uint32_t);
         std::vector<uint32_t> data;
         data.reserve(send.to.size() * words);
         for (uint64_t to : send.to) {
@@ -2232,6 +2329,12 @@ private:
         }
         write_worker_l1(from_chip.id, core, base + kSrcOffset, data);
 
+        const char* malformed = "0";
+        if (fault == PacketFault::SendType) {
+            malformed = "1";
+        } else if (fault == PacketFault::ScatterSize) {
+            malformed = "2";
+        }
         const auto kernel = CreateKernel(
             program,
             "tests/tt_metal/tt_fabric/inter_domain/kernels/inter_domain_sender.cpp",
@@ -2239,7 +2342,7 @@ private:
             DataMovementConfig{
                 .processor = DataMovementProcessor::RISCV_0,
                 .noc = NOC::RISCV_0_default,
-                .defines = {{"FABRIC_2D", "1"}}});
+                .defines = {{"FABRIC_2D", "1"}, {"MALFORMED", malformed}}});
 
         const auto& exit = send.cable->exit;
         // 0: onto the cable here; 1: to the exit chip on this mesh; 2: toward the exit's mesh.
@@ -2250,8 +2353,8 @@ private:
         std::vector<uint32_t> args = {
             base + kSrcOffset,
             base + kHeaderOffset,
-            kNumPackets,
-            payload_,
+            packets,
+            packet_payload,
             static_cast<uint32_t>(fused_),
             route,
             exit.chip,
@@ -2261,14 +2364,16 @@ private:
         const uint32_t rx_slot = slot_of(local_rx_, send.from);
         for (uint64_t to : send.to) {
             const auto& rx = peer_rx_.at(to);
-            args.insert(
-                args.end(),
-                {rx.x,
-                 rx.y,
-                 rx.addr + rx_slot * slot_bytes(),
-                 rx.mesh,
-                 rx.chip,
-                 rx.addr + sem_offset(local_rx_.size(), rx_slot)});
+            uint32_t chip = rx.chip;
+            if (fault == PacketFault::ChipPastMesh) {
+                chip = static_cast<uint32_t>(std::count_if(
+                    peer_rx_.begin(), peer_rx_.end(), [&](const auto& p) { return p.second.mesh == rx.mesh; }));
+            }
+            const uint32_t mesh = fault == PacketFault::UnknownMesh ? 0xFFFFu : rx.mesh;
+            // an invalid packet's write and semaphore both target the reserved region
+            const uint32_t dst = rx.addr + (invalid ? rejected_offset(local_rx_.size()) : rx_slot * slot_bytes());
+            const uint32_t sem = invalid ? dst : rx.addr + sem_offset(local_rx_.size(), rx_slot);
+            args.insert(args.end(), {rx.x, rx.y, dst, mesh, chip, sem});
             my_sent.push_back(SentRecord{send.from, send.cable->peer.asic, to});
         }
         if (route == 0) {
@@ -2530,6 +2635,14 @@ TEST_F(InterDomain, PermanentLeaveReverse) { run_peer_restart({1}, true); }
 TEST_F(InterDomain, AllPairs) { run(Mode::AllPairs); }
 
 TEST_F(InterDomain, AllAtOnce) { run(Mode::Routes); }
+
+TEST_F(InterDomain, PeerDropsAChipPastItsMesh) { run(Mode::AllPairs, 1, {PacketFault::ChipPastMesh}); }
+
+TEST_F(InterDomain, PeerDropsALandingOutsideTheDomain) { run(Mode::AllPairs, 1, {PacketFault::UnknownMesh}); }
+
+TEST_F(InterDomain, PeerDropsAMalformedPacket) {
+    run(Mode::AllPairs, 1, {PacketFault::SendType, PacketFault::ScatterSize});
+}
 
 TEST_F(InterDomain, RelayingPlanes) { run_relaying_planes(); }
 

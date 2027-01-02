@@ -117,6 +117,7 @@ __attribute__((noinline, cold)) bool connect() {
     using namespace erisc::datamover::handshake;
     auto* c = inter_domain_control();
     c->peer_marker = 0;
+    c->oversized_drops = 0;
     // every VC sends into the peer's VC2 receiver channel, wherever its layout put it. Its slots may be smaller than
     // this router's (a packet too large for one goes as pieces, as many slots as it takes) or larger.
     const uint32_t first = c->peer_vc2_receiver_addr;
