@@ -984,17 +984,20 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     constexpr std::uint32_t POLYGAMMA_N_BITS     = 0x3f800000u; // n = 1.0f
     constexpr std::uint32_t POLYGAMMA_SCALE_BITS = 0x3f800000u; // scale = 1.0f
 #endif
-    // Integer threshold for relu_min's vInt branch, as a two's-complement uint32 (_relu_min_
-    // declares the parameter std::uint32_t and immediately static_casts it to int). Overridable
-    // via the SFPU_RELU_MIN_INT_THRESHOLD template parameter, on the same #ifdef arrangement as
-    // SHIFT_AMOUNT, so the int32 sweep can drive a *negative* threshold -- the only way to reach
-    // the sign+magnitude re-encoding branch in _relu_min_, which no production caller triggers.
-    // A test that does not set it keeps the fixed 5. The golden reads the same value through
-    // UnarySFPUGolden's relu_min_int_threshold argument, so the two sides move together.
+    // relu_min's and relu_max's thresholds on an integer format, as the uint32 bits the tile APIs take.
+    // Overridable via the SFPU_RELU_MIN_INT_THRESHOLD and SFPU_RELU_MAX_INT_THRESHOLD template
+    // parameters, on the same #ifdef arrangement as SHIFT_AMOUNT. A test that does not set them keeps
+    // the fixed 5. The golden reads the same values through UnarySFPUGolden's relu_min_int_threshold
+    // and relu_max_int_threshold arguments, so the two sides move together.
 #ifdef SFPU_RELU_MIN_INT_THRESHOLD
     constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = SFPU_RELU_MIN_INT_THRESHOLD;
 #else
     constexpr std::uint32_t RELU_MIN_INT_THRESHOLD = 5u;
+#endif
+#ifdef SFPU_RELU_MAX_INT_THRESHOLD
+    constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = SFPU_RELU_MAX_INT_THRESHOLD;
+#else
+    constexpr std::uint32_t RELU_MAX_INT_THRESHOLD = 5u;
 #endif
     // Integer scalar that unary_eq/unary_ne (Int32) compare against via metal
     // calculate_comp_unary_int. Shared with the golden (golden_generators.py:
@@ -1444,26 +1447,99 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
 #else
         constexpr std::uint32_t RELU_MAX_THRESHOLD_BITS = 0x40A00000u; // 5.0f
 #endif
-        with_op_class_shape<ITERATIONS>(
-            vector_mode,
-            [&](auto shape) __attribute__((always_inline))
-            {
-                llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Max, DST_SYNC_MODE, decltype(shape)::value>(
-                    dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MAX_THRESHOLD_BITS);
-            });
-    }
-    else if constexpr (OPERATION == SfpuType::relu_min)
-    {
         if (math_format == ckernel::to_underlying(DataFormat::Int32))
         {
             SFPU_UNARY_CALL(
                 DST_SYNC_MODE,
                 DST_ACCUM_MODE,
-                _relu_min_,
-                (sfpi::vInt, APPROX_MODE, ITERATIONS, std::uint32_t),
+                relu_clamp_int,
+                (APPROX_MODE, false /* IS_LOWER_BOUND */, ITERATIONS),
                 dst_index,
                 vector_mode,
-                RELU_MIN_INT_THRESHOLD /* threshold */);
+                RELU_MAX_INT_THRESHOLD);
+        }
+        else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                relu_clamp_uint,
+                (APPROX_MODE, false /* IS_LOWER_BOUND */, DataFormat::UInt32, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MAX_INT_THRESHOLD);
+        }
+        else if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                relu_clamp_uint,
+                (APPROX_MODE, false /* IS_LOWER_BOUND */, DataFormat::UInt16, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MAX_INT_THRESHOLD);
+        }
+        else
+        {
+            with_op_class_shape<ITERATIONS>(
+                vector_mode,
+                [&](auto shape) __attribute__((always_inline))
+                {
+                    llk::sfpu::Relu::execute<llk::sfpu::ReluMode::Max, DST_SYNC_MODE, decltype(shape)::value>(
+                        dst_index, dst_index + SFPU_INPUT_OFFSET, RELU_MAX_THRESHOLD_BITS);
+                });
+        }
+    }
+    else if constexpr (OPERATION == SfpuType::relu_min)
+    {
+        if (math_format == ckernel::to_underlying(DataFormat::Int32))
+        {
+            // A zero threshold is relu_tile_int32, which has a kernel of its own.
+            if constexpr (RELU_MIN_INT_THRESHOLD == 0)
+            {
+                SFPU_UNARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    _relu_min_,
+                    (sfpi::vInt, APPROX_MODE, ITERATIONS, std::uint32_t),
+                    dst_index,
+                    vector_mode,
+                    RELU_MIN_INT_THRESHOLD);
+            }
+            else
+            {
+                SFPU_UNARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    relu_clamp_int,
+                    (APPROX_MODE, true /* IS_LOWER_BOUND */, ITERATIONS),
+                    dst_index,
+                    vector_mode,
+                    RELU_MIN_INT_THRESHOLD);
+            }
+        }
+        else if (math_format == ckernel::to_underlying(DataFormat::UInt32))
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                relu_clamp_uint,
+                (APPROX_MODE, true /* IS_LOWER_BOUND */, DataFormat::UInt32, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MIN_INT_THRESHOLD);
+        }
+        else if (math_format == ckernel::to_underlying(DataFormat::UInt16))
+        {
+            SFPU_UNARY_CALL(
+                DST_SYNC_MODE,
+                DST_ACCUM_MODE,
+                relu_clamp_uint,
+                (APPROX_MODE, true /* IS_LOWER_BOUND */, DataFormat::UInt16, ITERATIONS),
+                dst_index,
+                vector_mode,
+                RELU_MIN_INT_THRESHOLD);
         }
         else
         {

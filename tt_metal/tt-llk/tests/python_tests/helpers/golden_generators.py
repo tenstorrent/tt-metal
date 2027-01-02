@@ -2579,10 +2579,10 @@ class UnarySFPUGolden:
             MathOperation.AbsInt32,
             # identity also runs on floats; an integer input takes the bit-exact vUInt copy.
             MathOperation.Identity,
-            # relu_min is the one op here that is not integer-*only*: sfpu_operations.h
-            # picks the vInt branch of _relu_min_ at runtime on math_format == Int32 and
-            # the vFloat branch otherwise, so the same MathOperation needs an exact
-            # integer golden as well as the float one. See _relu_min.
+            # relu_min and relu_max also run on floats: sfpu_operations.h picks the kernel at
+            # runtime on math_format, so the same MathOperation needs an exact integer golden
+            # as well as the float one. See _relu_min and _relu_max.
+            MathOperation.ReluMax,
             MathOperation.ReluMin,
             # signbit on Int32 runs calculate_signbit_int32, which writes bit 31 as the integer
             # 0 or 1 rather than the float 0.0 or 1.0. See _signbit.
@@ -2597,6 +2597,8 @@ class UnarySFPUGolden:
         # relu_min's integer threshold, matching the kernel's RELU_MIN_INT_THRESHOLD default.
         # Signed: the kernel carries it as a two's-complement uint32 and static_casts to int.
         self._relu_min_int_threshold = int(RELU_MIN_THRESHOLD)
+        # relu_max's, as RELU_MAX_INT_THRESHOLD.
+        self._relu_max_int_threshold = int(RELU_MAX_THRESHOLD)
         # polygamma's order, matching the kernel's default when SFPU_POLYGAMMA_ORDER is unset.
         self._polygamma_order = 1
         self.data_format = None
@@ -2698,6 +2700,7 @@ class UnarySFPUGolden:
         unpack_to_srcs: bool = False,
         shift_amount: int = 3,
         relu_min_int_threshold: int = int(RELU_MIN_THRESHOLD),
+        relu_max_int_threshold: int = int(RELU_MAX_THRESHOLD),
         relu_max_threshold: float = RELU_MAX_THRESHOLD,
         relu_min_threshold: float = RELU_MIN_THRESHOLD,
         max_min_scalar=None,
@@ -2721,6 +2724,8 @@ class UnarySFPUGolden:
         # Mirrors the SFPU_RELU_MIN_INT_THRESHOLD template parameter; only relu_min on an
         # integer format reads it. Signed here, two's-complement uint32 on the kernel side.
         self._relu_min_int_threshold = relu_min_int_threshold
+        # As above, for SFPU_RELU_MAX_INT_THRESHOLD and relu_max.
+        self._relu_max_int_threshold = relu_max_int_threshold
         # Mirrors the SFPU_RELU_MAX_THRESHOLD template parameter; only relu_max reads it.
         self._relu_max_threshold = relu_max_threshold
         # Mirrors the SFPU_RELU_MIN_THRESHOLD template parameter; only relu_min on a float format reads it.
@@ -3746,6 +3751,9 @@ class UnarySFPUGolden:
         )
 
     def _relu_max(self, x):
+        if isinstance(x, int):
+            # Integer dst: exact, as _relu_min's. Unsigned operands never reach the 0 clamp.
+            return max(min(x, int(self._relu_max_int_threshold)), 0)
         # Threshold first, then the relu clamp: that order turns a NaN into the threshold,
         # where relu-then-threshold would keep it. The threshold comes from
         # _relu_max_threshold because the threshold sweep drives relu6's 6.0, a zero and a

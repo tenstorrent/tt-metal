@@ -710,17 +710,15 @@ class RAND_NO_INIT(TemplateParameter):
 
 @dataclass
 class SFPU_RELU_MIN_INT_THRESHOLD(TemplateParameter):
-    """Integer threshold for relu_min's vInt branch, as a two's-complement uint32.
+    """relu_min's threshold on an integer format, as its uint32 bits.
 
     Emitted as a macro rather than a constexpr for the same reason as
     :class:`SFPU_SHIFT_AMOUNT`: sfpu_operations.h selects on ``#ifdef``, the header is
-    shared by every unary test, and only the int32 relu_min sweep sets this, so the rest
+    shared by every unary test, and only the integer relu sweep sets this, so the rest
     have to keep compiling without it. Unset means the kernel's fixed 5.
 
-    Takes a *signed* Python int and emits its two's-complement pattern, because
-    ``_relu_min_`` declares the parameter ``std::uint32_t`` and immediately
-    ``static_cast<int>``s it. A negative value is the only way to reach the sign+magnitude
-    re-encoding branch inside that wrapper.
+    Takes a signed or unsigned Python int and emits its two's-complement pattern, which is
+    how relu_min_tile_int32 takes the threshold.
     """
 
     threshold: int = 5
@@ -772,7 +770,7 @@ class SFPU_RELU_MIN_THRESHOLD(TemplateParameter):
 
 @dataclass
 class SFPU_RELU_MAX_INT_THRESHOLD(TemplateParameter):
-    """Integer threshold for relu_max on Int32, emitted as its two's-complement uint32.
+    """relu_max's threshold on an integer format, as its uint32 bits.
 
     A macro for the same reason as :class:`SFPU_RELU_MIN_INT_THRESHOLD`; unset keeps the
     dispatcher's 5. The field name is unique across classes (test_perf_header_gate.py).

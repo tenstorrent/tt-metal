@@ -93,6 +93,7 @@ from helpers.test_variant_parameters import (
     SFPU_CUMSUM_COMPENSATED,
     SFPU_INPUT_OFFSET,
     SFPU_POLYGAMMA_ORDER,
+    SFPU_RELU_MAX_INT_THRESHOLD,
     SFPU_RELU_MAX_THRESHOLD,
     SFPU_RELU_MIN_INT_THRESHOLD,
     SFPU_RELU_MIN_THRESHOLD,
@@ -956,11 +957,8 @@ _INT_UNARY_OPS = [
     MathOperation.UnaryMinInt32,
     MathOperation.UnaryMaxUint32,
     MathOperation.UnaryMinUint32,
-    # relu_min is the only entry that is not an integer-only op. sfpu_operations.h selects
-    # the vInt branch of _relu_min_ at runtime on math_format == Int32, and nothing else
-    # drives that branch -- the float sweeps all take the vFloat one -- so without this the
-    # integer half of the kernel, including its 2's-complement to sign+magnitude threshold
-    # conversion, has no coverage at all.
+    # relu_min is the only entry that is not an integer-only op: sfpu_operations.h selects its
+    # kernel at runtime on math_format. The threshold sweep below covers the rest of its range.
     MathOperation.ReluMin,
 ]
 
@@ -1044,60 +1042,64 @@ def test_eltwise_unary_sfpu_int(
 _INT32_MAX = 2**31 - 1
 _INT32_MIN = -(2**31)
 
-# Both signs are swept. Every threshold reaches the vInt branch; what the negative half alone
-# reaches is the overflow-safe compare it is split on, and Wormhole's hand-built threshold
-# encoding. The negative extreme stops short of INT_MIN: CustomStrategy clamps stimuli at
-# info.min + 1, so no input could straddle it.
-_RELU_MIN_INT_THRESHOLDS = [-(_INT32_MAX - 1), -1000, -5, -1, 0, 5, 1000, _INT32_MAX]
+# The thresholds the kernels branch on: the sign of a signed one, bit 31 of an unsigned one. Zero is
+# relu_tile_int32.
+_RELU_INT_THRESHOLDS = {
+    DataFormat.Int32: [_INT32_MIN, _INT32_MIN + 1, -1000, -1, 0, 5, 1000, _INT32_MAX],
+    DataFormat.UInt32: [0, 5, _INT32_MAX, _INT32_MAX + 1, 2**32 - 6, 2**32 - 1],
+    DataFormat.UInt16: [0, 5, 0x7FFF, 0x8000, 0xFFFF],
+}
 
 
-def _relu_min_int_stimuli_spec(threshold: int) -> StimuliSpec:
-    """Values straddling *threshold*, plus both ends of int32.
+def _relu_int_stimuli(int_format: DataFormat, threshold: int, count: int):
+    """*count* lanes straddling *threshold*, zero, 2^31 and both ends of the format.
 
-    Built around the threshold rather than a fixed span, so the clamp actually fires for a
-    negative threshold. The range ends exercise the compare between far-apart operands.
+    Built as a tensor: a StimuliSpec cannot hold INT_MIN, where a subtracting compare overflows.
     """
-    # Straddling the boundary, then a decade either side of it. Offsets that leave the
-    # stimuli range are dropped rather than folded onto its ends, which is what the thresholds
-    # at the extremes would otherwise turn most of them into.
+    dtype = format_dict[int_format]
+    low, high = {
+        DataFormat.Int32: (_INT32_MIN, _INT32_MAX),
+        DataFormat.UInt32: (0, 2**32 - 1),
+        DataFormat.UInt16: (0, 2**16 - 1),
+    }[int_format]
     offsets = (-1000, -100, -10, -2, -1, 0, 1, 2, 10, 100, 1000)
-    candidates = [threshold + d for d in offsets] + [-_INT32_MAX, _INT32_MAX]
-    values = sorted({v for v in candidates if -_INT32_MAX <= v <= _INT32_MAX})
-    return StimuliSpec.custom(values=[float(v) for v in values], seed=0)
+    centres = (threshold, 0, 2**31, low, high)
+    values = sorted({c + d for c in centres for d in offsets if low <= c + d <= high})
+    return torch.tensor(values * (count // len(values) + 1), dtype=dtype)[:count]
 
 
 @parametrize(
-    threshold=_RELU_MIN_INT_THRESHOLDS,
-    dest_acc=[DestAccumulation.Yes],
+    int_format=[DataFormat.Int32, DataFormat.UInt32, DataFormat.UInt16],
+    mathop=[MathOperation.ReluMin, MathOperation.ReluMax],
+    threshold=lambda int_format: _RELU_INT_THRESHOLDS[int_format],
     input_dimensions=[[64, 64]],
 )
-def test_eltwise_unary_sfpu_relu_min_int_threshold(
+def test_eltwise_unary_sfpu_relu_int_threshold(
+    int_format: DataFormat,
+    mathop: MathOperation,
     threshold: int,
-    dest_acc: DestAccumulation,
     input_dimensions: list[int],
 ):
-    """relu_min on Int32 against both signs of threshold.
-
-    The negative half is the point, and the golden is an exact integer max, so a wrong
-    threshold shows up as a wrong clamp value rather than a tolerance miss.
+    """The integer relu_min and relu_max, against an exact integer golden.
 
     Int32 stimuli are two's complement, which is how ttnn feeds the device -- see
     use_int32_twos_complement in test_sfpu_reduce.py. Under this file's sign-magnitude
     default a kernel that reads Dst in the other encoding would pass instead.
     """
-    formats = InputOutputFormat(DataFormat.Int32, DataFormat.Int32)
-
+    name = "min" if mathop == MathOperation.ReluMin else "max"
     eltwise_unary_sfpu(
         "sources/eltwise_unary_sfpu_test.cpp",
-        formats,
-        dest_acc,
+        InputOutputFormat(int_format, int_format),
+        dest_acc_for(int_format),
         ApproximationMode.No,
-        MathOperation.ReluMin,
+        mathop,
         FastMode.No,
         input_dimensions,
-        spec_A=_relu_min_int_stimuli_spec(threshold),
-        relu_min_int_threshold=threshold,
+        src_A=_relu_int_stimuli(
+            int_format, threshold, input_dimensions[0] * input_dimensions[1]
+        ),
         twos_complement=True,
+        **{f"relu_{name}_int_threshold": threshold},
     )
 
 
@@ -2464,6 +2466,7 @@ def eltwise_unary_sfpu(
     spec_A=None,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_max_int_threshold=None,
     relu_max_threshold=None,
     relu_min_threshold=None,
     polygamma_order=None,
@@ -2589,6 +2592,11 @@ def eltwise_unary_sfpu(
             ),
             **(
                 {}
+                if relu_max_int_threshold is None
+                else {"relu_max_int_threshold": relu_max_int_threshold}
+            ),
+            **(
+                {}
                 if relu_max_threshold is None
                 else {"relu_max_threshold": relu_max_threshold}
             ),
@@ -2639,6 +2647,7 @@ def eltwise_unary_sfpu(
         dest_sync=dest_sync,
         shift_amount=shift_amount,
         relu_min_int_threshold=relu_min_int_threshold,
+        relu_max_int_threshold=relu_max_int_threshold,
         relu_max_threshold=relu_max_threshold,
         relu_min_threshold=relu_min_threshold,
         polygamma_order=polygamma_order,
@@ -2738,6 +2747,7 @@ def build_eltwise_unary_sfpu_config(
     dest_sync=DestSync.Half,
     shift_amount=None,
     relu_min_int_threshold=None,
+    relu_max_int_threshold=None,
     relu_max_threshold=None,
     relu_min_threshold=None,
     polygamma_order=None,
@@ -2799,6 +2809,11 @@ def build_eltwise_unary_sfpu_config(
                 []
                 if relu_min_int_threshold is None
                 else [SFPU_RELU_MIN_INT_THRESHOLD(relu_min_int_threshold)]
+            ),
+            *(
+                []
+                if relu_max_int_threshold is None
+                else [SFPU_RELU_MAX_INT_THRESHOLD(relu_max_int_threshold)]
             ),
             *(
                 []
