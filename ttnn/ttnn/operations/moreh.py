@@ -159,6 +159,9 @@ ttnn.attach_golden_function(ttnn.moreh_mean, golden_function=_golden_mean)
 def _golden_norm(input, p, dim=None, *_, keepdim=False, **__):
     import torch
 
+    if input.dtype == torch.int32:
+        # The device converts an INT32 input to BFLOAT16 by value before computing the norm.
+        input = input.to(torch.bfloat16)
     dims, output_shape = _moreh_reduced_dims_and_shape(input.shape, dim, keepdim)
     output = torch.linalg.vector_norm(input, ord=p, dim=dims, keepdim=True).reshape(output_shape)
     # A norm already reduces absolute values, so its own magnitude is the accumulated magnitude.
