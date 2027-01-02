@@ -27,6 +27,14 @@ struct RepeatDeviceOperation {
     static void validate_on_program_cache_miss(
         const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args);
 
+    // A zero-volume output has nothing to write, and a program for it never completes.
+    static bool skip_launch(
+        const operation_attributes_t& /*operation_attributes*/,
+        const tensor_args_t& /*tensor_args*/,
+        const tensor_return_value_t& output) {
+        return output.logical_shape().volume() == 0;
+    }
+
     static spec_return_value_t compute_output_specs(
         const operation_attributes_t& operation_attributes, const tensor_args_t& input_tensors);
     static tensor_return_value_t create_output_tensors(
