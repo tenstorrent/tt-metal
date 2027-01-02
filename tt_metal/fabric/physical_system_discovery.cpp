@@ -31,6 +31,7 @@
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include "tt_metal/llrt/tunnels_from_mmio_device.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include "tt_metal/llrt/mock_board_snapshot.hpp"
 #include "tt_metal/fabric/serialization/physical_system_descriptor_serialization.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
 #include "tt_metal/fabric/port_lookup.hpp"
@@ -181,7 +182,7 @@ TrayID get_tray_id_for_chip(
 std::pair<TrayID, ASICLocation> get_asic_position(
     tt::umd::ClusterDescriptor& cluster_desc,
     ChipId chip_id,
-    bool using_mock_cluster_desc,
+    tt::TargetDevice target_device_type,
     std::unordered_map<uint32_t, std::unordered_set<uint32_t>>& pcie_devices_per_tray,
     std::unordered_map<uint32_t, ASICLocation>& pcie_id_to_asic_location) {
     if (cluster_desc.get_board_type(chip_id) == BoardType::UBB_WORMHOLE ||
@@ -192,7 +193,14 @@ std::pair<TrayID, ASICLocation> get_asic_position(
         pcie_id_to_asic_location[pcie_id] = ASICLocation{ubb_id.asic_id};
         return {TrayID{ubb_id.tray_id}, ASICLocation{ubb_id.asic_id}};
     }
-    auto tray_id = get_tray_id_for_chip(cluster_desc, chip_id, get_mobo_name(), using_mock_cluster_desc);
+    // Only a mock uses the captured board's motherboard rule. Simulator and Emule keep descriptor-based ordering.
+    const auto captured_mobo_name =
+        target_device_type == TargetDevice::Mock ? tt::llrt::mock_board_snapshot::board_name() : std::nullopt;
+    auto tray_id = get_tray_id_for_chip(
+        cluster_desc,
+        chip_id,
+        captured_mobo_name.value_or(get_mobo_name()),
+        target_device_type != TargetDevice::Silicon && !captured_mobo_name.has_value());
     ASICLocation asic_location;
     tt::ARCH arch = cluster_desc.get_arch(chip_id);
     if (arch == tt::ARCH::WORMHOLE_B0) {
@@ -730,7 +738,7 @@ PhysicalSystemDescriptor run_local_discovery(
         auto [tray_id, asic_location] = get_asic_position(
             cluster_desc,
             src_chip_id,
-            target_device_type != TargetDevice::Silicon,
+            target_device_type,
             psd.get_pcie_devices_per_tray()[hostname_key],
             psd.get_pcie_id_to_asic_location()[hostname_key]);
         psd.add_asic_descriptor(
