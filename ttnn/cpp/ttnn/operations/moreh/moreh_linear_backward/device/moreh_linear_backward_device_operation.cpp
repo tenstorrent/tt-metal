@@ -16,25 +16,32 @@ namespace ttnn::operations::moreh::moreh_linear_backward {
 
 void MorehBiasAddBackwardOperation::validate_inputs(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
-    const auto& bias_grad = tensor_args.bias_grad;
-
-    if (bias_grad.has_value()) {
-        auto bias_grad_tensor = bias_grad.value();
+    const bool has_output = tensor_args.bias_grad.has_value();
+    TT_FATAL(has_output || tensor_args.bias.has_value(), "bias_grad or bias must be supplied");
+    const auto& output_template = has_output ? *tensor_args.bias_grad : *tensor_args.bias;
+    const auto* name = has_output ? "bias_grad" : "bias";
+    TT_FATAL(is_scalar(output_template) || is_1d_tensor(output_template), "{} tensor should be 1d or scalar", name);
+    TT_FATAL(
+        output_template.dtype() == tensor_args.output_grad.dtype(),
+        "{} dtype {} must match the output_grad dtype {}",
+        name,
+        output_template.dtype(),
+        tensor_args.output_grad.dtype());
+    // The non-scalar output has one tile per output_grad width tile, including when allocated from bias.
+    if (!is_scalar(output_template)) {
         TT_FATAL(
-            is_scalar(bias_grad_tensor) || is_1d_tensor(bias_grad_tensor), "bias_grad tensor should be 1d or scalar");
-        // The program sizes and formats its buffers from output_grad.
-        TT_FATAL(
-            bias_grad_tensor.dtype() == tensor_args.output_grad.dtype(),
-            "bias_grad dtype {} must match the output_grad dtype {}",
-            bias_grad_tensor.dtype(),
-            tensor_args.output_grad.dtype());
+            output_template.logical_shape()[-1] == tensor_args.output_grad.logical_shape()[-1],
+            "{} last dimension {} must match the output_grad last dimension {}",
+            name,
+            output_template.logical_shape()[-1],
+            tensor_args.output_grad.logical_shape()[-1]);
     }
 }
 
 MorehBiasAddBackwardOperation::program_factory_t MorehBiasAddBackwardOperation::select_program_factory(
     const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
-    const auto& bias_grad = tensor_args.bias_grad.value();
-    if (is_scalar(bias_grad)) {
+    const auto& output_template = tensor_args.bias_grad.has_value() ? *tensor_args.bias_grad : tensor_args.bias.value();
+    if (is_scalar(output_template)) {
         return SingleCoreProgramFactory();
     }
     return MultiCoreProgramFactory();
