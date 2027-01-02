@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <tt-logger/tt-logger.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -137,13 +138,14 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
     SliceWriteRuntimeArgs ret_val(num_cores_total);
 
     uint32_t start_offset = ttnn::operations::data_movement::get_rm_start_offset(output_tensor, output_tensor_start);
+    const auto grid_origin = input_cores.bounding_box().start_coord;
     uint32_t core_index = 0;
     for (const auto& core : cores) {
         uint32_t core_w_index = 0;
         uint32_t core_h_index = core_index;
         if (is_block_sharded) {
-            core_w_index = rm_orientation ? core.x : core.y;
-            core_h_index = rm_orientation ? core.y : core.x;
+            core_w_index = rm_orientation ? (core.x - grid_origin.x) : (core.y - grid_origin.y);
+            core_h_index = rm_orientation ? (core.y - grid_origin.y) : (core.x - grid_origin.x);
         }
         const uint32_t num_sticks_read = core_h_index * num_sticks_per_core;
         const uint32_t width_offset = core_w_index * input_row_size_bytes;
@@ -164,7 +166,9 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
             max_num_sticks_this_core += size_till_end[j] * accumulated_input_total_per_dim[j - 1];
         }
 
-        uint32_t this_input_row_size_bytes = std::min(input_row_size_bytes, output_row_size_bytes - width_offset);
+        uint32_t this_input_row_size_bytes = width_offset < output_row_size_bytes
+                                                 ? std::min(input_row_size_bytes, output_row_size_bytes - width_offset)
+                                                 : 0;
         WriterKernelArgs writer_kernel_args = common_writer_kernel_args;
         // A block-sharded core writes its own column range of each output row. The offset goes in its own RTA so
         // the accessor's base stays the output buffer's base (the sharded factories hash the full slice and specs,
@@ -174,7 +178,9 @@ SliceWriteRuntimeArgs get_slice_write_runtime_args_rm_sharded_input(
         writer_kernel_args[2] = this_input_row_size_bytes;
 
         uint32_t num_sticks_this_core =
-            std::min<uint32_t>(num_sticks_per_core, std::max<int>(max_num_sticks_this_core + 1, 0));
+            this_input_row_size_bytes == 0
+                ? 0
+                : std::min<uint32_t>(num_sticks_per_core, std::max<int>(max_num_sticks_this_core + 1, 0));
 
         log_trace(
             tt::LogOp,
@@ -268,10 +274,27 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
         output_data_format);
 
     const DFBSpecName IN_DFB{"in"};
+    const ScratchpadSpecName SCRATCH{"sharded_rm_scratch"};
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
+
+    const auto iter_cores = corerange_to_cores(input_cores, std::nullopt, rm_orientation);
+
+    auto all_runtime_args = get_slice_write_runtime_args_rm_sharded_input(
+        input, output, output_tensor_start, output_tensor_end, iter_cores, max_read_size);
+
+    const uint32_t l1_alignment =
+        tt::tt_metal::experimental::get_device_properties(*input.device()).node_local_mem_alignment();
+    bool needs_scratch = false;
+    for (const auto& [_, writer_args] : all_runtime_args) {
+        if (writer_args[2] > 0 && writer_args[6] > 0 &&
+            (writer_args[kSliceWriteRmShardedWriterPageOffsetArgIdx] & (l1_alignment - 1)) != 0) {
+            needs_scratch = true;
+            break;
+        }
+    }
 
     // The input shard's own L1 buffer backs the DFB (borrowed memory), so the rows are already resident: the
     // reader only marks them ready and the writer drains them to the output. Each entry is one shard row, padded
@@ -326,10 +349,18 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
         .hw_config = ttnn::create_writer_datamovement_config(),
     };
 
-    const auto iter_cores = corerange_to_cores(input_cores, std::nullopt, rm_orientation);
-
-    auto all_runtime_args = get_slice_write_runtime_args_rm_sharded_input(
-        input, output, output_tensor_start, output_tensor_end, iter_cores, max_read_size);
+    Group<ScratchpadSpec> scratchpads;
+    if (needs_scratch) {
+        const uint32_t scratch_page_size = tt::round_up(input_row_size_bytes, l1_alignment) + l1_alignment;
+        scratchpads.push_back(ScratchpadSpec{
+            .unique_id = SCRATCH,
+            .size_per_node = scratch_page_size * 2,
+        });
+        writer_kernel.scratchpad_bindings.push_back(
+            ScratchpadBinding{.scratchpad_spec_name = SCRATCH, .accessor_name = "sharded_rm_scratch"});
+        writer_kernel.compiler_options.defines["SHARDED_RM_SCRATCH"] = "1";
+        writer_kernel.compile_time_args["sharded_rm_scratch_page_size"] = scratch_page_size;
+    }
 
     // The helper lays each writer vector out by slot: 0 unused, 1-9 the named fields below, then the per-dim block.
     KernelRunArgs reader_run_args{.kernel = READER};
@@ -364,6 +395,7 @@ ttnn::device_operation::ProgramArtifacts SliceWriteRMShardedInputProgramFactory:
         .name = "slice_write_rm_sharded_input",
         .kernels = std::move(kernels),
         .dataflow_buffers = std::move(dataflow_buffers),
+        .scratchpads = std::move(scratchpads),
         .tensor_parameters =
             {
                 TensorParameter{.unique_id = INPUT, .spec = input.tensor_spec()},

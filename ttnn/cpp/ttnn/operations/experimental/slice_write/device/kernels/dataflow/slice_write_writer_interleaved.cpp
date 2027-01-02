@@ -6,6 +6,10 @@
 #include <algorithm>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#ifdef SHARDED_RM_SCRATCH
+#include "api/scratchpad.h"
+#include "ttnn/operations/data_movement/common/kernels/common.hpp"
+#endif
 #include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 #include "experimental/kernel_args.h"
 
@@ -59,6 +63,13 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer dfb_out0(dfb::out0);
+#ifdef SHARDED_RM_SCRATCH
+    Scratchpad<uint8_t> scratch_buf(scratch::sharded_rm_scratch);
+    constexpr uint32_t dst_write_alignment =
+        decltype(s0)::is_dram ? NOC_DRAM_WRITE_ALIGNMENT_BYTES : NOC_L1_WRITE_ALIGNMENT_BYTES;
+    const uint32_t dst_misalignment = dst_page_offset & (dst_write_alignment - 1);
+    constexpr uint32_t scratch_page_size = get_arg(args::sharded_rm_scratch_page_size);
+#endif
 
     uint32_t dst_stick_id = start_id;
     uint32_t sticks_read = 0;
@@ -67,11 +78,14 @@ void kernel_main() {
         // The read pointer is taken once per batch; reading it through the DFB per stick costs ~1% on sharded inputs.
         const CoreLocalMem<uint8_t> batch_src(dfb_out0.get_read_ptr());
         uint32_t src_offset = 0;
+#ifdef SHARDED_RM_SCRATCH
+        uint32_t scratch_slot = 0;
+#endif
 
         for (uint32_t i = 0; i < num_read_per_barrier and sticks_read < num_sticks_per_core; ++i) {
             sticks_read++;
 #ifdef UNPAD_INPUT_WIDTH
-            if ((id_per_dim[0] + padding_width_ntiles + 1) <= num_unpadded_sticks[0]) {
+            if ((id_per_dim[0] + padding_width_ntiles + 1) <= num_unpadded_sticks[0] && noc_write_size > 0) {
                 noc.async_write(
                     batch_src,
                     s0,
@@ -79,13 +93,43 @@ void kernel_main() {
                     {.offset_bytes = src_offset},
                     {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
             }
+#elif defined(SHARDED_RM_SCRATCH)
+            if (noc_write_size > 0) {
+                if (dst_misalignment == 0) {
+                    noc.async_write(
+                        batch_src,
+                        s0,
+                        noc_write_size,
+                        {.offset_bytes = src_offset + page_offset},
+                        {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
+                } else {
+                    const uint32_t scratch_offset = scratch_slot * scratch_page_size + dst_misalignment;
+                    tt::data_movement::common::tt_memmove<false, false, false, 0>(
+                        noc,
+                        scratch_buf.local_mem() + scratch_offset,
+                        batch_src + (src_offset + page_offset),
+                        noc_write_size);
+                    noc.async_write(
+                        scratch_buf,
+                        s0,
+                        noc_write_size,
+                        {.offset_bytes = scratch_offset},
+                        {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
+                    if (scratch_slot == 1) {
+                        noc.async_write_barrier();
+                    }
+                    scratch_slot ^= 1;
+                }
+            }
 #else
-            noc.async_write(
-                batch_src,
-                s0,
-                noc_write_size,
-                {.offset_bytes = src_offset + page_offset},
-                {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
+            if (noc_write_size > 0) {
+                noc.async_write(
+                    batch_src,
+                    s0,
+                    noc_write_size,
+                    {.offset_bytes = src_offset + page_offset},
+                    {.page_id = dst_stick_id, .offset_bytes = dst_page_offset});
+            }
 #endif
 #ifdef DEBUG
             DPRINT(
