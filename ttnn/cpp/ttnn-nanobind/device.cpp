@@ -605,27 +605,32 @@ void device_module(nb::module_& m_device) {
 
     constexpr std::string_view get_memory_view_doc = R"doc(
         Populates MemoryView for BufferType [dram, l1, l1 small, trace]. Used when storing to disk is not an option.
+        ``include_block_table=False`` leaves ``block_table`` empty: the table lists every block, so its cost grows with
+        the number of buffers on the device.
 
-        +------------------+----------------------------------+-----------------------+-------------+----------+
-        | Argument         | Description                      | Data type             | Valid range | Required |
-        +==================+==================================+=======================+=============+==========+
-        | device           | Device to dump memory state for  | ttnn.Device           |             | Yes      |
-        | buffer_type      | Type of buffer for memory view   | ttnn.BufferType       |             | Yes      |
-        +------------------+----------------------------------+-----------------------+-------------+----------+
+        +---------------------+----------------------------------+-----------------------+-------------+----------+
+        | Argument            | Description                      | Data type             | Valid range | Required |
+        +=====================+==================================+=======================+=============+==========+
+        | device              | Device to dump memory state for  | ttnn.Device           |             | Yes      |
+        | buffer_type         | Type of buffer for memory view   | ttnn.BufferType       |             | Yes      |
+        | include_block_table | Fill ``block_table``             | bool (default True)   |             | No       |
+        +---------------------+----------------------------------+-----------------------+-------------+----------+
     )doc";
     m_device.def(
         "GetMemoryView",
         &tt::tt_metal::detail::GetMemoryView,
         nb::arg("device").noconvert(),
         nb::arg("buffer_type").noconvert(),
+        nb::arg("include_block_table") = true,
         get_memory_view_doc.data());
     m_device.def(
         "GetMemoryView",
-        [](MeshDevice* device, const BufferType& buffer_type) {
-            return tt::tt_metal::detail::GetMemoryView(device, buffer_type);
+        [](MeshDevice* device, const BufferType& buffer_type, bool include_block_table) {
+            return tt::tt_metal::detail::GetMemoryView(device, buffer_type, include_block_table);
         },
         nb::arg("device").noconvert(),
         nb::arg("buffer_type").noconvert(),
+        nb::arg("include_block_table") = true,
         get_memory_view_doc.data());
 
     constexpr std::string_view get_allocator_base_address_doc = R"doc(

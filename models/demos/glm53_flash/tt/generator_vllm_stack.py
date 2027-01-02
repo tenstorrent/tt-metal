@@ -3664,10 +3664,14 @@ class DeviceVisionEncoder:
         backend.pre_capture_hooks.append(self.attach)
 
     def _mem(self) -> tuple:
-        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank)"""
+        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank), read on every call: no block table,
+        because its cost grows with the number of allocations"""
         import ttnn
 
-        views = [ttnn.get_memory_view(self.mesh, bt) for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)]
+        views = [
+            ttnn.get_memory_view(self.mesh, bt, include_block_table=False)
+            for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+        ]
         return tuple(int(v.total_bytes_allocated_per_bank) for v in views) + tuple(
             int(v.largest_contiguous_bytes_free_per_bank) for v in views
         )

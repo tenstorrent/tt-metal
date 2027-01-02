@@ -236,8 +236,13 @@ def dump_device_memory_state(device, prefix=""):
     ttnn._ttnn.device.DumpDeviceMemoryState(device, prefix)
 
 
-def get_memory_view(device, buffer_type):
-    return ttnn._ttnn.device.GetMemoryView(device, buffer_type)
+def get_memory_view(device, buffer_type, include_block_table=True):
+    """Return the per-bank memory totals of ``buffer_type`` and, in ``block_table``, a list of every block.
+
+    ``include_block_table=False`` leaves ``block_table`` empty, so the call stays cheap when the device holds many
+    buffers.
+    """
+    return ttnn._ttnn.device.GetMemoryView(device, buffer_type, include_block_table)
 
 
 def get_allocator_base_address(device, buffer_type):

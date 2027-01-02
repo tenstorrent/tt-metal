@@ -169,7 +169,8 @@ void DumpDeviceMemoryState(const IDevice* device, const std::string& prefix) {
     MemoryReporter::inst().dump_memory_usage_state(device, prefix);
 }
 
-MemoryView MemoryReporter::get_memory_view(const IDevice* device, const BufferType& buffer_type) const {
+MemoryView MemoryReporter::get_memory_view(
+    const IDevice* device, const BufferType& buffer_type, bool include_block_table) const {
     auto stats = device->allocator()->get_statistics(buffer_type);
     auto num_banks_ = device->allocator()->get_num_banks(buffer_type);
 
@@ -179,11 +180,12 @@ MemoryView MemoryReporter::get_memory_view(const IDevice* device, const BufferTy
         .total_bytes_allocated_per_bank = stats.total_allocated_bytes,
         .total_bytes_free_per_bank = stats.total_free_bytes,
         .largest_contiguous_bytes_free_per_bank = stats.largest_free_block_bytes,
-        .block_table = device->allocator_impl()->get_memory_block_table(buffer_type)};
+        .block_table =
+            include_block_table ? device->allocator_impl()->get_memory_block_table(buffer_type) : MemoryBlockTable{}};
 }
 
-MemoryView GetMemoryView(const IDevice* device, const BufferType& buffer_type) {
-    return MemoryReporter::inst().get_memory_view(device, buffer_type);
+MemoryView GetMemoryView(const IDevice* device, const BufferType& buffer_type, bool include_block_table) {
+    return MemoryReporter::inst().get_memory_view(device, buffer_type, include_block_table);
 }
 
 bool MemoryReporter::enabled() { return is_enabled_; }
