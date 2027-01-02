@@ -130,6 +130,97 @@ def test_generate_reports_writes_sub_device_id_column(tmp_path):
         assert "SUB DEVICE MANAGER ID" not in reader.fieldnames
 
 
+def _write_device_log(log_folder, arch, op_ids):
+    """Write a device log in which one core runs each op once."""
+    rows = []
+    for index, op_id in enumerate(op_ids):
+        start = 1000 + 5000 * index
+        for risc, offset, zone, zone_type in (
+            ("BRISC", 0, "BRISC-FW", "ZONE_START"),
+            ("BRISC", 100, "BRISC-KERNEL", "ZONE_START"),
+            ("BRISC", 900, "BRISC-KERNEL", "ZONE_END"),
+            ("BRISC", 1000, "BRISC-FW", "ZONE_END"),
+        ):
+            rows.append(f"0,0,0,{risc},1,{start + offset},0,{op_id},,,{zone},{zone_type},1,k.cpp,")
+
+    log_folder.mkdir(parents=True, exist_ok=True)
+    (log_folder / "profile_log_device.csv").write_text(
+        "\n".join(
+            [
+                f"ARCH: {arch}, CHIP_FREQ[MHz]: 1000, Max Compute Cores: 64",
+                "PCIe slot,core_x,core_y,RISC processor type,timer_id,time[cycles since reset],data,run host ID,trace id,trace id counter,zone name,type,source line,source file,meta data",
+                *rows,
+            ]
+        )
+        + "\n"
+    )
+
+
+def _read_ops_report(report_folder):
+    with (Path(report_folder) / "ops_perf_results.csv").open("r", newline="") as csv_file:
+        return list(csv.DictReader(csv_file))
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_device_log_path_writes_device_arch(tmp_path, arch):
+    log_folder = tmp_path / "logs"
+    report_folder = tmp_path / "reports"
+    _write_device_log(log_folder, arch, [7, 8])
+
+    ops = {
+        op_id: {
+            "global_call_count": op_id,
+            "device_id": 0,
+            "host_time": {"ns_since_start": op_id, "exec_time_ns": 20},
+            "metal_trace_id": None,
+            "input_tensors": [],
+            "output_tensors": [],
+        }
+        for op_id in (7, 8)
+    }
+    # An op that only ran on the host has no device data, so its architecture stays empty.
+    ops[9] = {
+        "global_call_count": 9,
+        "host_time": {"ns_since_start": 9, "exec_time_ns": 20},
+        "metal_trace_id": None,
+        "input_tensors": [],
+        "output_tensors": [],
+    }
+
+    device_ops, trace_ops = process_ops_logs.append_device_data(
+        ops=ops,
+        traceReplays=None,
+        logFolder=log_folder,
+        analyze_noc_traces=False,
+        device_analysis_types=[],
+        force_legacy_device_logs=True,
+    )
+    process_ops_logs.generate_reports(
+        ops=ops,
+        deviceOps=device_ops,
+        traceOps=trace_ops,
+        signposts={},
+        logFolder=log_folder,
+        outputFolder=report_folder,
+        date=False,
+        nameAppend=None,
+    )
+
+    arch_by_op = {row["GLOBAL CALL COUNT"]: row["DEVICE ARCH"] for row in _read_ops_report(report_folder)}
+    assert arch_by_op == {"7": arch, "8": arch, "9": ""}
+
+
+@pytest.mark.parametrize("arch", ["wormhole_b0", "blackhole"])
+def test_device_only_report_writes_device_arch(tmp_path, arch):
+    log_folder = tmp_path / "logs"
+    report_folder = tmp_path / "reports"
+    _write_device_log(log_folder, arch, [7, 8])
+
+    process_ops_logs.get_device_data_generate_report(log_folder, report_folder, False, None)
+
+    assert [row.get("DEVICE ARCH") for row in _read_ops_report(report_folder)] == [arch, arch]
+
+
 def test_get_op_sub_device_lookup_key_prefers_device_perf_row():
     op = {
         "global_call_count": 1,

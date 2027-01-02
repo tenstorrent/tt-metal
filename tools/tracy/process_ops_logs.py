@@ -944,6 +944,7 @@ def _enrich_ops_from_device_logs(
             trace_id_counter = device_op.get("metal_trace_replay_session_id", -1)
             global_call_count = device_op["global_call_count"]
             device_op["freq"] = freq
+            device_op["device_arch"] = device_data["deviceInfo"]["arch"]
 
             if perf_metrics is not None:
                 per_op_stats = perf_metrics["per_op_stats"]
@@ -1166,7 +1167,10 @@ def get_device_data_generate_report(
                         sample["duration_ns"] = sample["duration_cycles"] * 1000 / freq
                 deviceOps[device].append(deviceOp)
 
-                rowDict = {csv_header_format("global_call_count"): deviceOp["global_call_count"]}
+                rowDict = {
+                    csv_header_format("global_call_count"): deviceOp["global_call_count"],
+                    "DEVICE ARCH": deviceData["deviceInfo"]["arch"],
+                }
                 sub_device_lookup_key = (
                     int(device),
                     int(deviceOp["global_call_count"]),
