@@ -277,7 +277,7 @@ class TTSampling(LightweightModule):
         self.mesh_device = mesh_device
         # Use the fast unstable top-k; _adjust_values_for_tiebreak guarantees the correctness
         # host-side. stable=True (lowest-index tie-break) is only cheap where the
-        # multi-core factory can pack [bf16 value | u16 index] fused keys: otherwise a multi-step
+        # W-split factory can pack [bf16 value | u16 index] fused keys: otherwise a multi-step
         # path costs ~2.5-3x more, and additionally the BH topk_large_indices route currently
         # has no stable mode at all.
         self._topk_stable = False
@@ -1099,7 +1099,7 @@ class TTSampling(LightweightModule):
         sampling is byte-for-byte unchanged. All ops honor self.sub_core_grids.
 
         Stable top-k (`stable=True`) on EVERY local top-k call would make this pass redundant, but
-        stable is not uniformly cheap: multicore-eligible bf16 calls take the fused-key engine
+        stable is not uniformly cheap: W-split-eligible bf16 calls take the fused-key engine
         (packed [bf16 value | u16 index] words on the plain unstable network, where otherwise costs
         ~2.5-3x on the SFPU sort stage and the BH topk_large_indices route has no stable mode at
         all. Sampling keeps the host-side pass as the stable-sort guarantee instead. Removing this
@@ -1427,7 +1427,7 @@ class TTSampling(LightweightModule):
             # ttnn.topk will take the Blackhole topk_large_indices composite for
             # these halves once the custom arguments are absent.
             # Sampling opts out of stable topk for decode perf (_topk_stable is
-            # False): these chunks route to the single-core factory,
+            # False): these chunks route to the H-split factory,
             # where stable pays ~2-3x on the SFPU sort stage.
             # _adjust_values_for_tiebreak is what guarantees the greedy
             # pick after the gather, regardless of per-device tie order. Calls
@@ -1440,7 +1440,7 @@ class TTSampling(LightweightModule):
             for i in range(len(x_bf16_list)):
                 # Chunks are not padded to a power of two here: an A/B on this path
                 # (PR #53167) measured no end-to-end decode benefit from steering
-                # ttnn.topk to the multi-core factory, so single-core chunks stay.
+                # ttnn.topk to the W-split factory, so H-split chunks stay.
                 topk_values, topk_indices = ttnn.topk(
                     x_bf16_list[i],
                     k=self.max_top_k,
@@ -1479,7 +1479,7 @@ class TTSampling(LightweightModule):
             # Perform local top-k on each device. Drop stable=True ONLY when the
             # authoritative C++ route query says the relaxed call will take the
             # Blackhole topk_large_indices composite -- sampling keeps every call
-            # unstable (_topk_stable is False): this multicore-eligible call would
+            # unstable (_topk_stable is False): this W-split-eligible call would
             # usually get the ~free fused-key stable engine, but the greedy
             # guarantee must hold on ALL routes (see _topk_stable), and
             # _adjust_values_for_tiebreak already provides it host-side.

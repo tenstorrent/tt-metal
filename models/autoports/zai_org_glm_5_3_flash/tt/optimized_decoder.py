@@ -179,7 +179,7 @@ class OptimizedDecoderConfig(FusedDecoderConfig):
     # outputs are put back in token order. 0 = off; else from this many rows.
     moe_prefill_reorder_min_rows: int = 512
     # router decode selection: top-k over the choice row padded with -1e9 to this width (a power of two >= 1024 takes
-    # ttnn.topk's multi-core bitonic path; 0 = the fused router's router_topk_width on one core)
+    # ttnn.topk's W-split bitonic path; 0 = the fused router's router_topk_width on one core)
     router_topk_pad: int = 0
     # KDA decode: inactive-row zeroing / conv-history keep with a pre-broadcast full-width mask instead of a [B,1]
     # broadcast condition

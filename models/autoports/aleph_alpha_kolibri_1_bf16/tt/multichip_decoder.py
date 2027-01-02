@@ -33,7 +33,7 @@ def _env_grid(name):
 
 
 # Experiment knobs for the grouped decode path: fused-SwiGLU core grid (x,y) and a padded
-# top-k width (>384 enables the multicore top-k kernel, as the B1 path already does).
+# top-k width (>384 enables the W-split top-k kernel, as the B1 path already does).
 GROUPED_DECODE_GRID = _env_grid("KOLIBRI_GROUPED_DECODE_GRID")
 DECODE_TOPK_WIDTH = int(os.environ.get("KOLIBRI_DECODE_TOPK_WIDTH", "0"))
 GROUPED_DECODE_REDUCE = os.environ.get("KOLIBRI_GROUPED_DECODE_REDUCE", "fused")
@@ -605,7 +605,7 @@ class MultichipDecoder(OptimizedDecoder):
             topk_width = DECODE_TOPK_WIDTH
         if topk_width > choice.shape[-1]:
             # Negative-infinity columns cannot select nonexistent experts. This
-            # enables the multicore top-k kernel without adding logical users.
+            # enables the W-split top-k kernel without adding logical users.
             choice = ttnn.pad(choice, ((0, 0), (0, 0), (0, 0), (0, topk_width - choice.shape[-1])), float("-inf"))
         _, ids = ttnn.topk(choice, k=6, dim=-1)
         if self.policy.indexed_experts and tokens == 1:

@@ -215,15 +215,15 @@ def test_integer_reduce_returns_result_or_raises(device, op_name, ttnn_op, torch
 
 @pytest.mark.xfail(
     reason=(
-        "TopK multi-core eligibility still requires a power-of-two width; "
-        "W=4224 selects TopKSingleCoreProgramFactory. Remove this xfail when "
-        "non-pow2 widths use TopKMultiCoreProgramFactory."
+        "TopK W-split eligibility still requires a power-of-two width; "
+        "W=4224 selects TopKHSplitProgramFactory. Remove this xfail when "
+        "non-pow2 widths use TopKWSplitProgramFactory."
     ),
     strict=True,
 )
-def test_topk_non_power_of_two_width_uses_multicore_factory(device):
-    """Non-power-of-two width must pick the multi-core factory, not a single-core fallback."""
-    # 4224 = 33 tiles: tile-aligned, not a power of two, k=32 stays in the multi-core k<=64 band.
+def test_topk_non_power_of_two_width_uses_w_split_factory(device):
+    """Non-power-of-two width must pick the W-split factory, not an H-split fallback."""
+    # 4224 = 33 tiles: tile-aligned, not a power of two, k=32 stays in the W-split k<=64 band.
     width = 4224
     torch_input = torch.randn(1, 1, 32, width, dtype=torch.bfloat16)
     tt_input = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
@@ -232,8 +232,8 @@ def test_topk_non_power_of_two_width_uses_multicore_factory(device):
     )
     assert factories, f"no program factory recorded for topk W={width}"
     assert _factory_names_contain(
-        factories, "TopKMultiCore"
-    ), f"expected TopKMultiCore for non-pow2 W={width}, got {factories}"
+        factories, "TopKWSplit"
+    ), f"expected TopKWSplit for non-pow2 W={width}, got {factories}"
 
 
 def test_row_major_mean_uses_multicore_factory(device):

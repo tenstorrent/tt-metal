@@ -15,17 +15,17 @@
 #include "topk_common_funcs.hpp"
 
 /**
- * TopK Multicore Compute Kernel Implementation - Local Processing Phase
+ * TopK W-Split Compute Kernel Implementation - Local Processing Phase
  *
- * This kernel implements the first stage of a two-stage multicore TopK algorithm that uses
+ * This kernel implements the first stage of a two-stage W-split TopK algorithm that uses
  * width-based parallelization with bitonic sorting for optimal hardware utilization.
  *
  * ================================================================================================
- * MULTICORE TOPK ALGORITHM IMPLEMENTATION - DIVIDE-AND-CONQUER WITH BITONIC SORTING
+ * W-SPLIT TOPK ALGORITHM IMPLEMENTATION - DIVIDE-AND-CONQUER WITH BITONIC SORTING
  * ================================================================================================
  *
  * OVERVIEW:
- * The multicore TopK implementation splits the workload across multiple cores by dividing
+ * The W-split TopK implementation splits the workload across multiple cores by dividing
  * the input tensor along the width dimension. Each core processes its assigned width chunk
  * independently using bitonic sorting, then sends results to a final aggregation core.
  *

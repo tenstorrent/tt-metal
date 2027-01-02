@@ -1508,7 +1508,7 @@ inline void _bitonic_topk_rebuild(
     const bool idir, const int m_iter, const int k, const int logk, const int skip_second) {
     // The alternate stores advance dest through ADDR_MOD_6 by 32 rows.
     addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 32}}.set(ADDR_MOD_6);
-    // NOTE (stable sort): tie-break polarity comes from TIE_ORDER, NOT from idir. The multi-core topk deliberately
+    // NOTE (stable sort): tie-break polarity comes from TIE_ORDER, NOT from idir. The W-split topk deliberately
     // rebuilds with an alternating per-core idir so adjacent cores emit opposite-sorted sequences;
     // deriving the tie polarity from idir here would make those flipped cores emit ties in
     // (index-ascending) order instead of the mirror (index-descending) order the global bitonic
