@@ -10,6 +10,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/workload/mesh_workload.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
 
@@ -21,23 +22,31 @@ bool should_skip_test() { return tt::get_arch_from_string(tt::test_utils::get_um
 
 // All four addrgen kernels declare the same three named CTAs. The interleaved kernel
 // only consumes `num_of_addresses`; the two stride-enable bindings are dead in that path.
+// The kernel runs `num_threads` threads; only thread `target_thread` (on DM2 + target_thread) works.
 bool run_addrgen_test(
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
     const std::string& kernel_path,
     uint32_t src_stride_en,
     uint32_t dst_stride_en,
-    uint32_t num_of_addresses) {
+    uint32_t num_of_addresses,
+    uint32_t num_threads = 1,
+    uint32_t target_thread = 0) {
     const KernelSpecName DM_KERNEL{"addrgen"};
     const NodeCoord node{0, 0};
+    // The running DM writes its index to the first unreserved L1 word; these kernels write no other L1.
+    const auto marker_addr = static_cast<uint32_t>(get_l1_address_and_size(*mesh_device).base_address);
+    std::vector<uint32_t> marker_init = {0xFFFFFFFF};
+    slow_dispatch::WriteToL1(*mesh_device, node, marker_addr, marker_init);
 
     KernelSpec dm_kernel_spec{
         .unique_id = DM_KERNEL,
         .source = kernel_path,
-        .num_threads = 1,
+        .num_threads = num_threads,
         .compile_time_args =
             {{"src_stride_en", src_stride_en},
              {"dst_stride_en", dst_stride_en},
              {"num_of_addresses", num_of_addresses}},
+        .runtime_arg_schema = {.runtime_arg_names = {"target_thread_id", "marker_addr"}},
         .hw_config = DataMovementHardwareConfig{},
     };
 
@@ -55,7 +64,11 @@ bool run_addrgen_test(
     Program program(*mesh_device, spec);
 
     ProgramRunArgs params;
-    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{.kernel = DM_KERNEL}};
+    params.kernel_run_args = {ProgramRunArgs::KernelRunArgs{
+        .kernel = DM_KERNEL,
+        .runtime_arg_values =
+            MakeRuntimeArgsForSingleNode(node, {{"target_thread_id", target_thread}, {"marker_addr", marker_addr}}),
+    }};
     program.set_program_run_args(params);
 
     distributed::MeshWorkload workload;
@@ -64,6 +77,7 @@ bool run_addrgen_test(
 
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     distributed::EnqueueMeshWorkload(cq, workload, true);
+    expect_kernel_ran_on_dm(*mesh_device, node, marker_addr, kFirstUserDm + target_thread);
 
     return true;
 }
@@ -163,6 +177,23 @@ TEST_F(QuasarAddrgenOps, Interleaved_Banking) {
     // 4 banks x 10 inner steps = 40 total addresses
     EXPECT_TRUE(unit_tests::dm::quasar_addrgen::run_addrgen_test(
         devices_[0], unit_tests::dm::quasar_addrgen::kInterleaved, 0, 0, 40));
+}
+
+// The four *_Both / banking cases on each user DM in turn.
+TEST_F(QuasarAddrgenOps, EveryDm) {
+    using namespace unit_tests::dm;
+    using namespace unit_tests::dm::quasar_addrgen;
+    if (should_skip_test()) {
+        GTEST_SKIP() << "Test requires Quasar";
+    }
+    for (uint32_t dm = kFirstUserDm; dm < kFirstUserDm + kNumUserDms; dm++) {
+        SCOPED_TRACE("DM" + std::to_string(dm));
+        const uint32_t target = dm - kFirstUserDm;
+        EXPECT_TRUE(run_addrgen_test(devices_[0], k1D, 1, 1, 10, kNumUserDms, target));
+        EXPECT_TRUE(run_addrgen_test(devices_[0], k2D, 1, 1, 16, kNumUserDms, target));
+        EXPECT_TRUE(run_addrgen_test(devices_[0], kFace, 1, 1, 32, kNumUserDms, target));
+        EXPECT_TRUE(run_addrgen_test(devices_[0], kInterleaved, 0, 0, 40, kNumUserDms, target));
+    }
 }
 
 }  // namespace tt::tt_metal

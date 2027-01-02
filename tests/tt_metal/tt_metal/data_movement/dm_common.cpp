@@ -11,6 +11,9 @@
 #include "llrt/tt_cluster.hpp"
 #include "impl/emulation/emule_live_ranges.hpp"
 #include "impl/emulation/host_sanitizers.hpp"
+#include "tt_metal/impl/dispatch/slow_dispatch.hpp"
+#include <gtest/gtest.h>
+#include <vector>
 
 namespace tt::tt_metal::unit_tests::dm {
 
@@ -83,6 +86,17 @@ CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, C
 CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size) {
     const CoreCoord grid = mesh_device.compute_with_storage_grid_size();
     return {std::min(start.x, grid.x - size.x), std::min(start.y, grid.y - size.y)};
+}
+
+void expect_kernel_ran_on_dm(
+    distributed::MeshDevice& mesh_device, const CoreCoord& core, uint32_t marker_addr, uint32_t dm) {
+    std::vector<uint32_t> marker;
+    slow_dispatch::ReadFromL1(mesh_device, core, marker_addr, sizeof(uint32_t), marker);
+    if (marker.at(0) == 0xFFFFFFFF) {
+        ADD_FAILURE() << "kernel never ran, expected DM" << dm;
+    } else {
+        EXPECT_EQ(marker.at(0), dm) << "kernel ran on DM" << marker.at(0) << ", expected DM" << dm;
+    }
 }
 
 }  // namespace tt::tt_metal::unit_tests::dm

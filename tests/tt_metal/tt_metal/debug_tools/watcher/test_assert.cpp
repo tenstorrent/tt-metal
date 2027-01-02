@@ -495,7 +495,12 @@ INSTANTIATE_TEST_SUITE_P(
         WatcherTestParams{"Erisc", {ACTIVE_ETH, DM, 0}},
         WatcherTestParams{"IErisc", {IDLE_ETH, DM, 0}},
         WatcherTestParams{"Drisc", {DRAM, DM, 0}},
-        WatcherTestParams{"DispatchDM2", {DISPATCH, DM, 2}}),
+        WatcherTestParams{"DispatchDM2", {DISPATCH, DM, 2}},
+        WatcherTestParams{"DispatchDM3", {DISPATCH, DM, 3}},
+        WatcherTestParams{"DispatchDM4", {DISPATCH, DM, 4}},
+        WatcherTestParams{"DispatchDM5", {DISPATCH, DM, 5}},
+        WatcherTestParams{"DispatchDM6", {DISPATCH, DM, 6}},
+        WatcherTestParams{"DispatchDM7", {DISPATCH, DM, 7}}),
     [](const ::testing::TestParamInfo<WatcherTestParams>& info) { return info.param.test_name; });
 
 INSTANTIATE_TEST_SUITE_P(

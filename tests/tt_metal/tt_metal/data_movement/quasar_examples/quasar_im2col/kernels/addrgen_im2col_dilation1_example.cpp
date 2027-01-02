@@ -60,6 +60,13 @@ constexpr uint32_t matrix_size = H * W;                      // 20
 constexpr uint32_t total_addresses = matrix_size * kH * kW;  // 180
 
 void kernel_main() {
+    // Only the thread the host picked runs, and it records which DM it is. Both are runtime args, so one build
+    // serves every target.
+    if (get_my_thread_id() != get_arg(args::target_thread_id)) {
+        return;
+    }
+    *reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + get_arg(args::marker_addr)) =
+        internal_::get_hw_thread_idx();
     constexpr uint32_t num_of_addresses = get_arg(args::num_of_addresses);
 
     reset_addrgen_0();

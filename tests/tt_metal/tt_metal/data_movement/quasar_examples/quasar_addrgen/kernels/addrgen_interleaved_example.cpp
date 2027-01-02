@@ -38,6 +38,13 @@ constexpr uint32_t src_base = 0x10000;
 constexpr uint32_t dst_base = 0x200000;
 
 void kernel_main() {
+    // Only the thread the host picked runs, and it records which DM it is. Both are runtime args, so one build
+    // serves every target.
+    if (get_my_thread_id() != get_arg(args::target_thread_id)) {
+        return;
+    }
+    *reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + get_arg(args::marker_addr)) =
+        internal_::get_hw_thread_idx();
     // src_stride_en and dst_stride_en are bound by the harness but unused here.
     (void)get_arg(args::src_stride_en);
     (void)get_arg(args::dst_stride_en);

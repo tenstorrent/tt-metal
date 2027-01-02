@@ -24,6 +24,13 @@ constexpr uint32_t elem_size = 8;
 constexpr uint32_t total_bytes = num_elements * elem_size;  // 128
 
 void kernel_main() {
+    // Only the thread the host picked runs, and it records which DM it is. Both are runtime args, so one build
+    // serves every target.
+    if (get_my_thread_id() != get_arg(args::target_thread_id)) {
+        return;
+    }
+    *reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + get_arg(args::marker_addr)) =
+        internal_::get_hw_thread_idx();
     constexpr uint32_t src_addr = get_arg(args::src_addr);
     constexpr uint32_t dst_addr = get_arg(args::dst_addr);
 
