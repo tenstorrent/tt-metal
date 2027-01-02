@@ -488,6 +488,20 @@ class LlavaModel(LightweightModule):
         logger.info(f"  Device opened (shape: {mesh_shape})")
         return new_device
 
+    def _stop_token_ids(self) -> set:
+        """Token ids that end an answer: the tokenizer's EOS and the eos ids of the LLM's generation config.
+
+        No literal ids: 2 ends a turn for LLaVA/Vicuna/Mistral tokenizers, but it is ordinary text
+        for Qwen and LLaMA 3.1.
+        """
+        # The Qwen embedding shim has no generation config; its only stop id is the tokenizer's EOS.
+        generation_config = getattr(self._cpu_embed_model, "generation_config", None)
+        stop_ids = set()
+        for eos in (self.tokenizer.eos_token_id, getattr(generation_config, "eos_token_id", None)):
+            if eos is not None:
+                stop_ids.update(eos if isinstance(eos, (list, tuple)) else [eos])
+        return stop_ids
+
     def _run_llm(self, input_embeds: torch.Tensor, total_len: int, seq_len: int, max_new_tokens: int) -> str:
         """
         Phase 3: Run the LLM on device (tensor-parallel; MoE adds expert-parallel FFN).
@@ -624,6 +638,7 @@ class LlavaModel(LightweightModule):
         logger.info("\n  --- Decode ---")
         generated_tokens = [next_token.item()]
         current_pos = torch.tensor([total_len], dtype=torch.int32)
+        stop_ids = self._stop_token_ids()
 
         for i in range(max_new_tokens - 1):
             # Prepare decode inputs (handles embedding lookup, RoPE, page table)
@@ -647,7 +662,7 @@ class LlavaModel(LightweightModule):
             next_token = torch.argmax(decode_logits[:, -1, :], dim=-1)
             generated_tokens.append(next_token.item())
 
-            if next_token.item() in [self.tokenizer.eos_token_id, 2]:
+            if next_token.item() in stop_ids:
                 break
 
             current_pos += 1
