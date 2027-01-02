@@ -20,6 +20,63 @@ _ACTIVATIONS = {
 }
 
 
+def _largest_divisor(value: int, cap: int) -> int:
+    """The largest divisor of `value` no larger than `cap` (1 if none divides it below `cap`)."""
+    for divisor in range(min(value, cap), 0, -1):
+        if value % divisor == 0:
+            return divisor
+    return 1
+
+
+def _fit_2d_blocks(
+    blocks: Matmul2DBlocks,
+    device_grid_x: int,
+    device_grid_y: int,
+    row_tiles: int,
+    out_features_tiles: int,
+    in_features_tiles: int,
+) -> Matmul2DBlocks:
+    """`blocks` fit to a device's worker grid: the grid is capped to the device, and each per-core
+    block size shrinks to the largest value that still divides it. A grid at least as large as the
+    tuned one returns the tuned blocks unchanged."""
+    grid_x = min(blocks.grid_x, device_grid_x)
+    grid_y = min(blocks.grid_y, device_grid_y)
+    per_core_rows = -(-row_tiles // grid_y)
+    per_core_columns = -(-out_features_tiles // grid_x)
+    out_block_h = _largest_divisor(per_core_rows, blocks.out_block_h)
+    out_block_w = _largest_divisor(per_core_columns, blocks.out_block_w)
+    in0_block_w = _largest_divisor(in_features_tiles, blocks.in0_block_w)
+    subblock_h = _largest_divisor(out_block_h, blocks.subblock_h)
+    subblock_w = _largest_divisor(out_block_w, blocks.subblock_w)
+    # fp32 accumulation holds at most 4 subblock tiles in the destination register.
+    while subblock_h * subblock_w > 4 and (subblock_h > 1 or subblock_w > 1):
+        if subblock_w >= subblock_h and subblock_w > 1:
+            subblock_w = _largest_divisor(out_block_w, subblock_w - 1)
+        else:
+            subblock_h = _largest_divisor(out_block_h, subblock_h - 1)
+    return Matmul2DBlocks(
+        grid_x=grid_x,
+        grid_y=grid_y,
+        in0_block_w=in0_block_w,
+        subblock_h=subblock_h,
+        subblock_w=subblock_w,
+        out_block_h=out_block_h,
+        out_block_w=out_block_w,
+    )
+
+
+# The model swept the `MatmulBlocks` on a 12x10 worker grid.
+_TUNED_CORES = 12 * 10
+
+
+def _fit_l1_output_blocks(blocks: MatmulBlocks, device_cores: int) -> MatmulBlocks:
+    """`blocks` for an L1 output on a device with `device_cores` workers. Fewer cores than the tuned grid
+    leave a larger share of the output on each core and less L1 for the matmul's circular buffers, so the
+    row block shrinks with the core count, in whole subblocks. The tuned grid keeps the tuned blocks."""
+    m = blocks.m * min(device_cores, _TUNED_CORES) // _TUNED_CORES
+    return blocks._replace(m=max(m // blocks.subblock_h, 1) * blocks.subblock_h)
+
+
 class Linear(Module):
     """`y = x @ W.T`, weight stored transposed as [in, out]; loads a torch `nn.Linear` state.
 
@@ -77,6 +134,8 @@ class Linear(Module):
     def _minimal_matmul_config(self, blocks: MatmulBlocks) -> ttnn.MinimalMatmulConfig:
         """`blocks` as the config of `minimal_matmul` or `minimal_matmul_split`, on the device's whole worker grid."""
         grid = self.mesh_device.compute_with_storage_grid_size()
+        if self.memory_config.buffer_type == ttnn.BufferType.L1:
+            blocks = _fit_l1_output_blocks(blocks, grid.x * grid.y)
         return ttnn.MinimalMatmulConfig(
             M_block_size=blocks.m,
             K_block_size=blocks.k,
@@ -89,18 +148,20 @@ class Linear(Module):
     def _linear_program_config(
         self, x: ttnn.Tensor, blocks: Matmul2DBlocks
     ) -> ttnn.MatmulMultiCoreReuseMultiCastProgramConfig:
-        """`blocks` as `ttnn.linear`'s 2D program config, for the row count of `x`."""
+        """Fit the bucket's 2D matmul blocks to the input rows and the device grid."""
+        grid = self.mesh_device.compute_with_storage_grid_size()
         row_tiles = x.padded_shape[-2] // ttnn.TILE_SIZE
+        out_features_tiles = -(-self.out_features // ttnn.TILE_SIZE)
+        in_features_tiles = -(-self.in_features // ttnn.TILE_SIZE)
+        blocks = _fit_2d_blocks(blocks, grid.x, grid.y, row_tiles, out_features_tiles, in_features_tiles)
         per_core_rows = -(-row_tiles // blocks.grid_y)
-        per_core_columns = -(-self.out_features // ttnn.TILE_SIZE // blocks.grid_x)
-        # The output block must divide the per-core rows: the largest divisor no larger than `blocks`'.
-        out_block_h = max(h for h in range(1, blocks.out_block_h + 1) if per_core_rows % h == 0)
+        per_core_columns = -(-out_features_tiles // blocks.grid_x)
         return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
             compute_with_storage_grid_size=(blocks.grid_x, blocks.grid_y),
             in0_block_w=blocks.in0_block_w,
             out_subblock_h=blocks.subblock_h,
             out_subblock_w=blocks.subblock_w,
-            out_block_h=out_block_h,
+            out_block_h=blocks.out_block_h,
             out_block_w=blocks.out_block_w,
             per_core_M=per_core_rows,
             per_core_N=per_core_columns,
