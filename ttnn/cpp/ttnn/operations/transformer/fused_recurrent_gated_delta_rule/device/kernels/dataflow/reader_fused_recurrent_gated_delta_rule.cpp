@@ -1,13 +1,15 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Reader: initial state S [K,V] once (from s0, the ring, or zeros built in-kernel), then per token the tiny-tile
-// operands of the two-pass recurrence (see ../fused_recurrent_gdn_cb.hpp for the plan). All CB tiles are fp32.
-// Device 2.0 API.
+// Reader: per unit, the initial state S [K,V] once (from s0, the ring, or zeros built in-kernel), then per token the
+// tiny-tile operands of the two-pass recurrence (see ../fused_recurrent_gdn_cb.hpp for the plan). All CB tiles are
+// fp32. Device 2.0 API.
 //
-// The core runs one unit: V-slice s of head (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt
-// (../fused_recurrent_gdn_units.hpp). It reads the head's whole q and k rows, the slice's part of the v row, g, beta,
-// and the slice's columns of the state.
+// The core runs its units one after the other (../fused_recurrent_gdn_units.hpp). A unit is V-slice s of head
+// (b, hv), the V tile columns [s*Vs, s*Vs + Vs) of the head's Vt. For a unit the reader reads the head's whole q and
+// k rows, the slice's part of the v row, g, beta, and the slice's columns of the state. When a core runs several
+// units, the S CB holds two states and the token CBs two tokens, so the reader lands the next unit's state and first
+// token while the compute runs this unit.
 //
 // Source layout: the layer's own tensors, TILE, interleaved, 32x32 tiles of bf16 or fp32.
 //   q, k [B, T, H, K]: head kh's row of token (b, t) is row kh % 32 of tile row kh / 32; the page of its ki-th K
@@ -20,8 +22,8 @@
 // scratch and are widened (bf16 bits << 16) into the fp32 tiles by the RISC. The column tiles (kT16, qcol32, gcol32,
 // bcol16) are built by a RISC loop from the landed rows. The zero paddings of every token CB are written once at
 // kernel start (during token 0's DRAM reads when every input is bf16): the CBs hold token_cb_nbuf slot sets that
-// the per-token reserve/push walks in a fixed order, so a padding is never overwritten (at T = 1 only the first slot
-// set is used and zeroed).
+// the per-token reserve/push walks in a fixed order, so a padding is never overwritten (a core with one unit at T = 1
+// uses and zeroes only the first slot set).
 //
 // Per token this is 4*Kt + 2*Vs + 2 NoC reads of 64 bytes (26 at Kt = Vs = 4) under one barrier. Token 0's rows go
 // out before the state's tiles, each group under its own NoC transaction id, so the token's column build and the
@@ -97,9 +99,6 @@ void kernel_main() {
     const uint32_t core = get_absolute_logical_x() * grid_y + get_absolute_logical_y();
     const auto units =
         gdn_decode_units::core_units(get_common_arg_val<uint32_t>(11), get_common_arg_val<uint32_t>(12), core);
-    const auto unit = gdn_decode_units::unit_at(units.first, HV, NV);  // one unit per core in this build
-    const uint32_t h = unit.b * HV + unit.hv;
-    const uint32_t v_col0 = unit.s * Vs;  // the slice's first V tile column
 
     // Source tiles are 32x32 of the tensor's dtype; the state's are fp32. The CB tiles are the tiny ones of the plan.
     constexpr uint32_t in_e = in_bf16 ? 2u : 4u;
@@ -120,16 +119,26 @@ void kernel_main() {
     constexpr uint32_t tb32 = cb::tile_bytes(cb::tile_32x32);  // 4096
     constexpr uint32_t chunk = 64;                             // one DRAM-aligned read: a 16-element fp32 face row
 
-    // The head's coordinates in the layer tensors: it is (b, hv) and reads key head kh.
-    const uint32_t b = unit.b;
-    const uint32_t hv = unit.hv;
-    const uint32_t kh = hv / G;
+    // The current unit's coordinates in the layer tensors: head (b, hv) = h, which reads key head kh, and the
+    // slice's first V tile column. set_unit fills them for each unit of the core.
     constexpr uint32_t H_t = (H + 31u) / 32u;
     constexpr uint32_t HV_t = (HV + 31u) / 32u;
     const uint32_t T_t = (T + 31u) / 32u;
-    const uint32_t kr = kh % 32u, kpr = kh / 32u;  // row within the tile, tile row
-    const uint32_t vr = hv % 32u, vpr = hv / 32u;
-    const uint32_t gr = hv % 32u, gpr = hv / 32u;  // g, beta: the column of (t, hv)
+    uint32_t h = 0, b = 0, v_col0 = 0;
+    uint32_t kr = 0, kpr = 0;  // q, k: row within the tile, tile row
+    uint32_t vr = 0, vpr = 0;  // v
+    uint32_t gr = 0, gpr = 0;  // g, beta: the column of (t, hv)
+    auto set_unit = [&](uint32_t u) {
+        const auto unit = gdn_decode_units::unit_at(u, HV, NV);
+        const uint32_t hv = unit.hv;
+        const uint32_t kh = hv / G;
+        b = unit.b;
+        h = b * HV + hv;
+        v_col0 = unit.s * Vs;
+        kr = kh % 32u, kpr = kh / 32u;
+        vr = hv % 32u, vpr = hv / 32u;
+        gr = hv % 32u, gpr = hv / 32u;
+    };
 
     Noc noc;
     CircularBuffer cb_qk(cb::qk16), cb_kT(cb::kT16), cb_qc(cb::qcol32), cb_v(cb::v16);
@@ -157,11 +166,21 @@ void kernel_main() {
     noc.write_zeros_l1_barrier();
     const uint64_t zero_src = get_noc_addr(cb_zero.get_write_ptr());
     constexpr uint32_t tok_trid = 15, fill_trid = 14;  // the state columns take ids 1..13
+    // A group's reads go out under its id through the plain read calls. Those do not hold back at the id's count of
+    // requests in flight as the id-taking calls do, and Blackhole keeps that count in 8 bits: more than
+    // NOC_MAX_TRANSACTION_ID_COUNT reads of one id in flight would wrap it, and the id's barrier could return before
+    // they land. A unit that fits a Blackhole core's L1 stays below (171 at most: the padding copies at K 1280, with
+    // the largest L1 a device can be opened with); these keep it so.
+    static_assert(4 * Kt + 2 * Vs + 2 <= NOC_MAX_TRANSACTION_ID_COUNT, "token 0's rows under one transaction id");
+    static_assert(4 * Kt + Vs + 10 <= NOC_MAX_TRANSACTION_ID_COUNT, "the padding copies under one transaction id");
+    static_assert(
+        (has_state ? Kt * ((Vs + 12) / 13) : Kt * Vs) <= NOC_MAX_TRANSACTION_ID_COUNT,
+        "the state tiles under one transaction id");
     constexpr bool fill_overlaps = in_bf16 && g_bf16 && b_bf16;
     auto fill_paddings = [&]() {
         noc_async_read_set_trid(fill_trid);
         constexpr uint32_t nb = cb::token_cb_nbuf;
-        const uint32_t nb_used = T > 1 ? nb : 1u;  // slot sets the token loop will touch
+        const uint32_t nb_used = (T > 1 || units.count > 1) ? nb : 1u;  // slot sets the token loop will touch
         auto zero_fill = [&](CircularBuffer& c, uint32_t capacity_tiles, uint32_t bytes) {
             c.reserve_back(capacity_tiles);
             const uint32_t dst = c.get_write_ptr();
@@ -398,7 +417,7 @@ void kernel_main() {
         cb_kT.push_back(Kt);
     };
 
-    // ---- initial state S (once) and token 0 ---------------------------------------------------------------------
+    // ---- per unit: the initial state S and token 0, then tokens 1.. ----------------------------------------------
     // Token 0's rows go out first, then the unit's kvs state tiles in column order (tile (i, j) of the slice at CB slot
     // i*Vs + j, read from the head's tile (i, v_col0 + j)), each
     // group under its own NoC transaction id: on Blackhole the id register of the read command buffer is sticky, so
@@ -407,25 +426,35 @@ void kernel_main() {
     // pushed (Kt tiles) as soon as it lands, so the compute runs its constants pass and then column 0 of the read pass
     // while the rest of the state is in flight (read_vector_pass waits for the state column by column). The state is
     // the caller's (block h, or ring block idx[h]: caller contract in the Python binding) or zeros replicated from
-    // zero32 when the caller gave none.
-    {
+    // zero32 when the caller gave none. A core with several units does this per unit: reserving S waits until the
+    // compute has popped the state before the last one, so the reader is at most one unit ahead.
+    // Ring mode: the block-index page, read once per core.
+    [[maybe_unused]] uint32_t idx_base = 0;
+    if constexpr (has_state && use_blk_idx) {
+        const uint32_t idx_addr = get_common_arg_val<uint32_t>(7);
+        const uint32_t idx_page_bytes = get_common_arg_val<uint32_t>(8);
+        CircularBuffer cb_idx(cb::blkidx);
+        idx_base = cb_idx.get_write_ptr();
+        const auto idx_acc = TensorAccessor(idx_a, idx_addr, idx_page_bytes);
+        noc.async_read(idx_acc, cb_idx, idx_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
+        noc.async_read_barrier();
+    }
+    for (uint32_t ui = 0; ui < units.count; ui++) {
+        set_unit(units.first + ui);
+        const bool first_unit = ui == 0;
         // ids repeat past 13 columns, so the barrier for column j also waits for column j + 13
         auto col_trid = [](uint32_t j) { return 1u + (j % 13u); };
         if constexpr (!fill_overlaps) {
-            fill_paddings();
+            if (first_unit) {
+                fill_paddings();
+            }
         }
         cb_S.reserve_back(kvs);
         [[maybe_unused]] const uint32_t s_dst = cb_S.get_write_ptr();  // the zero state's landing
         [[maybe_unused]] uint32_t s0_block = h;
         if constexpr (has_state && use_blk_idx) {
-            const uint32_t idx_addr = get_common_arg_val<uint32_t>(7);
-            const uint32_t idx_page_bytes = get_common_arg_val<uint32_t>(8);
             [[maybe_unused]] const uint32_t BH = get_common_arg_val<uint32_t>(9);
-            CircularBuffer cb_idx(cb::blkidx);
-            const CoreLocalMem<volatile uint32_t> idx(cb_idx.get_write_ptr());
-            const auto idx_acc = TensorAccessor(idx_a, idx_addr, idx_page_bytes);
-            noc.async_read(idx_acc, cb_idx, idx_page_bytes, {.page_id = 0}, {.offset_bytes = 0});
-            noc.async_read_barrier();
+            const CoreLocalMem<volatile uint32_t> idx(idx_base);
             s0_block = idx[h];
             // Watcher-checked caller contract: the block belongs to head h and lies inside the ring.
             ASSERT(s0_block % BH == h && s0_block < T * BH);
@@ -451,7 +480,9 @@ void kernel_main() {
             }
         }
         if constexpr (fill_overlaps) {
-            fill_paddings();  // the local copies land during the DRAM reads' latency
+            if (first_unit) {
+                fill_paddings();  // the local copies land during the DRAM reads' latency
+            }
         }
         noc_async_read_set_trid(0);  // the later tokens' reads carry the default id and use the plain barrier
         noc.async_read_barrier<NocOptions::TXN_ID>({.trid = tok_trid});
@@ -465,14 +496,12 @@ void kernel_main() {
             noc.async_read_barrier<NocOptions::TXN_ID>({.trid = col_trid(0)});
             cb_S.push_back(kvs);
         }
-    }
 
-    // ---- tokens 1.. --------------------------------------------------------------------------------------------
-    for (uint32_t t = 1; t < T; t++) {
-        {
+        // tokens 1..
+        for (uint32_t t = 1; t < T; t++) {
             issue_token_reads(t);
             noc.async_read_barrier();
+            finish_token(t);
         }
-        finish_token(t);
     }
 }

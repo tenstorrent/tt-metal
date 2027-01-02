@@ -3,8 +3,9 @@
 //
 // Types for the standalone fused_recurrent_gated_delta_rule ttnn op.
 // Algorithm: flash-linear-attention `naive_recurrent_gated_delta_rule` (the recurrent form the
-// vLLM `fused_sigmoid_gating_delta_rule_update` implements). One Tensix core per unit (a V-slice of a head) walks
-// the T token axis sequentially, holding its slice of the recurrent state S [K,V] on-core.
+// vLLM `fused_sigmoid_gating_delta_rule_update` implements). A Tensix core runs its units (V-slices of heads) one
+// after the other; for each it walks the T token axis sequentially, holding the slice of the recurrent state S [K,V]
+// on-core.
 //
 // Per token t (S = state, g_t log-decay, beta_t gate, q pre-scaled + L2-normed, k L2-normed):
 //   S      <- exp(g_t) * S                 (scalar decay)
@@ -59,11 +60,10 @@ struct FusedRecurrentGatedDeltaRuleParams {
 // "Ring" mode (initial_state_block_idx present): initial_state is the [BH*T, K, V] ring and also the state output;
 // see the Python binding for the contract.
 //
-// Outputs (fp32, TILE layout, interleaved):
-//   o     : [BH*T, 1, V], head-major. Only the first 2048 B (faces 0 and 1, rows 0-15) of each 32x32 tile page is
-//           written: row 0 holds o, rows 1-15 are exactly zero, and rows 16-31 are UNDEFINED.
-//           Consumers should read only logical row 0.
-//   state : per-token [BH*T, K, V] (token-major: slab t*BH + h), else final [BH, K, V]; full tiles are written.
+// What the writer writes (TILE layout, interleaved):
+//   o     : row hv % 32 of the tiles of (b, t): the HV live rows only, 64 B (fp32) or 32 B (bf16) a face row. The
+//           padding rows of a tile (HV % 32 != 0) are not written and keep what the buffer held.
+//   state : fp32, full tiles: slab (b*T + t)*HV + hv per token, t*BH + h in the ring, h for the final state.
 struct FusedRecurrentGatedDeltaRuleInputs {
     Tensor q;
     Tensor k;

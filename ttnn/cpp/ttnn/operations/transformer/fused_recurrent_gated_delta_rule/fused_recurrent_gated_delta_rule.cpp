@@ -19,9 +19,11 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "device/fused_recurrent_gated_delta_rule_device_operation.hpp"
+#include "device/kernels/fused_recurrent_gdn_cb.hpp"
 #include "device/kernels/fused_recurrent_gdn_units.hpp"
 
 #include "ttnn/device.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
 
 using namespace tt::tt_metal;
 
@@ -31,19 +33,34 @@ namespace {
 
 constexpr const char* kOp = "fused_recurrent_gated_delta_rule";
 
-// The op's pick of NV when the program config leaves it out, one unit per core. Splitting a head shortens a core's
-// compute, but the head's state bytes stay, and every extra core adds DRAM and NoC traffic. Measured on a P100 at
-// T = 1 and T = 4, fp32 and bf16 inputs, 6 to 96 heads: four slices won up to 72 cores and lost to two slices at 96;
-// two slices won wherever they fit the grid.
-constexpr uint32_t kMaxCoresFourSlices = 72;
-uint32_t default_num_slices(uint32_t heads, uint32_t Vt, uint32_t grid_cores) {
-    if (Vt % 4 == 0 && heads * 4 <= std::min(grid_cores, kMaxCoresFourSlices)) {
-        return 4;
-    }
-    if (Vt % 2 == 0 && heads * 2 <= grid_cores) {
-        return 2;
-    }
-    return 1;
+// The cost model: the program's device time in ns for `heads` heads of Kt x Vt state tiles, T tokens, NV slices per
+// head on C cores, U units on the busiest core. Integer arithmetic, so the Python mirror gives the same number.
+// Fitted on a P100 (fp32 inputs, the state in DRAM, 6 to 384 heads, one to twelve units per core, Vs 1 to 4); outside
+// that range it is a guess:
+//   a core's first unit and token      4000 + 3150 Vs - 100 Vs^2   Vs = Vt / NV, the unit's V tile columns
+//   each later token                   2950 + 1420 Vs
+//   each later unit's first token      3000 + 1100 Vs
+//   the call's state, read and written 12.5 per state tile         the part the compute does not hide
+//   each core                          75                          DRAM and NoC traffic of one more core
+// and, when the state traffic is the bound (large batches): 2000 + 25 per state tile.
+// Splitting a head shortens a core's compute, but the head's state bytes stay and every core adds traffic, so the
+// largest NV is not always the fastest: at one token four slices win up to 72 cores, and two wherever they fit.
+uint64_t predicted_time_ns(uint64_t heads, uint64_t Kt, uint64_t Vt, uint64_t T, uint64_t NV, uint64_t C, uint64_t U) {
+    // 128-bit, as the mirror's ints: the inputs fit 32 bits, so nothing here overflows. Saturates at uint64's max.
+    using i128 = __int128;
+    const i128 Vs = static_cast<i128>(Vt / NV);
+    const i128 first = 4000 + 3150 * Vs - 100 * Vs * Vs;
+    const i128 later_token = 2950 + 1420 * Vs;
+    const i128 later_unit = 3000 + 1100 * Vs;
+    const i128 state_tiles = static_cast<i128>(heads) * Kt * Vt;
+    const i128 t = T;
+    const i128 u = U;
+    const i128 core = first + (t - 1) * later_token + (u - 1) * (later_unit + (t - 1) * later_token) +
+                      state_tiles * 25 / 2 + 75 * static_cast<i128>(C);
+    const i128 dram = 2000 + state_tiles * 25;
+    constexpr uint64_t max64 = std::numeric_limits<uint64_t>::max();
+    const i128 ns = std::max(core, dram);
+    return ns > static_cast<i128>(max64) ? max64 : static_cast<uint64_t>(ns);
 }
 
 }  // namespace
@@ -63,11 +80,13 @@ std::tuple<uint32_t, uint32_t, uint32_t> FusedRecurrentGdnGeometry::unit(uint32_
 FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
     uint32_t batch_size,
     uint32_t num_value_heads,
+    uint32_t key_dim,
     uint32_t value_dim,
     uint32_t num_tokens,
     uint64_t grid_x,
     uint64_t grid_y,
-    const std::optional<FusedRecurrentGdnProgramConfig>& program_config) {
+    const std::optional<FusedRecurrentGdnProgramConfig>& program_config,
+    std::optional<uint64_t> l1_bytes) {
     TT_FATAL(
         batch_size >= 1 && num_value_heads >= 1 && num_tokens >= 1 && grid_x >= 1 && grid_y >= 1,
         "{}: the batch, the value heads, the tokens and the grid must be at least 1, got B {} HV {} T {} grid {}x{}",
@@ -88,6 +107,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         num_value_heads,
         grid_x,
         grid_y);
+    TT_FATAL(key_dim >= 32 && key_dim % 32 == 0, "{}: K must be a non-zero multiple of 32, got {}", kOp, key_dim);
+    const uint32_t Kt = key_dim / 32;
     const uint32_t Vt = value_dim / 32;
     const uint32_t grid_cores = static_cast<uint32_t>(grid_x * grid_y);
     const uint32_t heads = batch_size * num_value_heads;
@@ -107,9 +128,45 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         "{}: program_config.units_per_core must be at least 1, got {}",
         kOp,
         units_per_core.value_or(0));
-    const uint32_t NV = num_slices ? *num_slices : default_num_slices(heads, Vt, grid_cores);
+    // The cores of a slice count: as many as the units_per_core cap asks for, else the units spread over the grid.
+    const auto cores_of = [&](uint32_t nv) {
+        const uint32_t n = heads * nv;
+        return units_per_core ? gdn_decode_units::cores_for(n, *units_per_core) : std::min(n, grid_cores);
+    };
+    const auto time_of = [&](uint32_t nv, uint32_t tokens) {
+        const uint32_t n = heads * nv;
+        const uint32_t c = cores_of(nv);
+        return predicted_time_ns(heads, Kt, Vt, tokens, nv, c, gdn_decode_units::busiest_core_units(n, c));
+    };
+    // A unit's buffers at NV slices, the largest the call can take: a bf16 input and output, and the ring's index page
+    // (B * HV int32, DRAM-aligned).
+    const auto fits_l1 = [&](uint32_t nv) {
+        const uint32_t n = heads * nv;
+        const uint32_t s_nbuf =
+            gdn_decode_units::busiest_core_units(n, cores_of(nv)) > 1 ? gdn_decode_cb::state_S_nbuf : 1u;
+        const uint64_t blk_page_bytes = (uint64_t{heads} * 4 + 63) / 64 * 64;
+        return !l1_bytes || gdn_decode_cb::unit_l1_bytes(Kt, Vt / nv, s_nbuf, true, true, blk_page_bytes) <= *l1_bytes;
+    };
+    // The op's pick of NV: the lowest estimate at one token among the slice counts that fit the grid and L1; a tie goes
+    // to the smaller NV. The estimate is fitted at one token, and the measured picks at more tokens are the same. When
+    // no count fits L1, the most slices that fit the grid (the smallest buffers), and the factory reports the size.
+    uint32_t NV = num_slices.value_or(1);
+    if (!num_slices) {
+        std::optional<uint32_t> best;
+        std::optional<uint32_t> most_slices;
+        for (const uint32_t nv : {1u, 2u, 4u}) {
+            if (Vt % nv != 0 || cores_of(nv) > grid_cores) {
+                continue;
+            }
+            most_slices = nv;
+            if (fits_l1(nv) && (!best || time_of(nv, 1) < time_of(*best, 1))) {
+                best = nv;
+            }
+        }
+        NV = best.value_or(most_slices.value_or(1));
+    }
     const uint32_t N = heads * NV;
-    const uint32_t C = units_per_core ? gdn_decode_units::cores_for(N, *units_per_core) : std::min(N, grid_cores);
+    const uint32_t C = cores_of(NV);
     TT_FATAL(
         C <= grid_cores,
         "{}: program_config.units_per_core ({}) puts {} units on {} cores, and the grid has {}",
@@ -124,7 +181,8 @@ FusedRecurrentGdnGeometry resolve_fused_recurrent_gdn_geometry(
         .num_cores = C,
         .num_units = N,
         .grid_y = static_cast<uint32_t>(grid_y),
-        .num_value_heads = num_value_heads};
+        .num_value_heads = num_value_heads,
+        .predicted_time_ns = time_of(NV, num_tokens)};
 }
 
 namespace {
@@ -145,6 +203,16 @@ void require_on_device(const ttnn::Tensor& t, const char* name, const ttnn::Tens
         kOp,
         name);
     TT_FATAL(t.device() == q.device(), "{}: {} must be on the same device as q", kOp, name);
+}
+
+// A view has its own Buffer at its owner's address: compare the allocations that own the memory.
+bool same_allocation(const ttnn::Tensor& a, const ttnn::Tensor& b) {
+    const auto& sa = a.device_storage();
+    const auto& sb = b.device_storage();
+    if (!sa.is_root_allocated() || !sb.is_root_allocated()) {
+        return a.buffer() == b.buffer();
+    }
+    return sa.get_root_mesh_buffer().unique_id() == sb.get_root_mesh_buffer().unique_id();
 }
 
 // The kernels find pages from the logical shape. Checked on every call: the program hash ignores tile transposes.
@@ -282,6 +350,11 @@ uint32_t check_rules(
             output_tensor->dtype(),
             os);
         require_plain_tiles(*output_tensor, "output_tensor");
+        // o's shape can be the state's (T = HV = K): its rows would land in state tiles other units still read.
+        TT_FATAL(
+            !initial_state.has_value() || !same_allocation(*output_tensor, *initial_state),
+            "{}: output_tensor must not share initial_state's buffer",
+            kOp);
     }
     TT_FATAL(!ring || output_per_token_state, "{}: initial_state_block_idx requires output_per_token_state", kOp);
     return Bs;
@@ -309,6 +382,18 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     const Dims d = check_shapes(q_in, k_in, v_in, g_in, beta_in);
     const uint32_t Bs = check_rules(
         d, initial_state, inplace_final_state, output_per_token_state, output_tensor, initial_state_block_idx, q_in);
+    // The state is written in place while other units still read the token inputs.
+    if (inplace_final_state) {
+        const std::pair<const ttnn::Tensor*, const char*> inputs[] = {
+            {&q_in, "q"}, {&k_in, "k"}, {&v_in, "v"}, {&g_in, "g"}, {&beta_in, "beta"}};
+        for (const auto& [t, name] : inputs) {
+            TT_FATAL(
+                !same_allocation(*initial_state, *t),
+                "{}: with inplace_final_state, initial_state must not share {}'s buffer",
+                kOp,
+                name);
+        }
+    }
 
     auto* dev = q_in.device();
     const uint32_t B = d.B;
@@ -320,8 +405,7 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     (void)Bs;
     // o in q's or k's buffer: a slice could read rows another slice of the head has overwritten, so heads stay whole.
     auto config = program_config;
-    if (output_tensor.has_value() &&
-        (output_tensor->buffer() == q_in.buffer() || output_tensor->buffer() == k_in.buffer())) {
+    if (output_tensor.has_value() && (same_allocation(*output_tensor, q_in) || same_allocation(*output_tensor, k_in))) {
         const uint32_t asked_num_slices = config ? config->num_slices.value_or(1u) : 1u;
         TT_FATAL(
             asked_num_slices == 1,
@@ -332,25 +416,33 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
         config = config.value_or(FusedRecurrentGdnProgramConfig{});
         config->num_slices = 1;
     }
-    // The geometry: the program config's rules, then what this build serves.
+    // The geometry, with the program config's rules. The pick's L1 is what this device has for CBs at this call: from
+    // the CB base up to the lowest allocated L1 buffer, within the L1 bank (the device's worker_l1_size and
+    // l1_small_size move it). The largest L1 a device can be opened with is more than that, and a unit sized by it
+    // would pass here and fail when the program's CBs are placed.
+    const bool ring = initial_state_block_idx.has_value();
+    const auto out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
+    TT_FATAL(!out_mem.is_sharded(), "{}: memory_config must be interleaved, not sharded", kOp);
+    // Outputs the op allocates in L1 come before the CBs: leave their share of a bank out of the pick's L1.
+    uint64_t l1_for_cbs = ttnn::operations::core::available_program_l1_capacity(dev);
+    if (out_mem.buffer_type() == BufferType::L1) {
+        const auto& alloc = dev->allocator();
+        const auto per_bank = [&](const ttnn::Shape& shape, DataType dtype) -> uint64_t {
+            return tt::tt_metal::TensorSpec(shape, tt::tt_metal::TensorLayout(dtype, PageConfig(Layout::TILE), out_mem))
+                .compute_consumed_memory_bytes_per_bank(
+                    alloc->get_alignment(BufferType::L1), alloc->get_num_banks(BufferType::L1));
+        };
+        uint64_t outputs = output_tensor.has_value() ? 0 : per_bank(ttnn::Shape({B, T, HV, d.V}), q_in.dtype());
+        if (!ring && !inplace_final_state) {
+            outputs += per_bank(
+                output_per_token_state ? ttnn::Shape({B, T, HV, K, d.V}) : ttnn::Shape({B, HV, K, d.V}),
+                DataType::FLOAT32);
+        }
+        l1_for_cbs = l1_for_cbs > outputs ? l1_for_cbs - outputs : 0;
+    }
     const auto grid = dev->compute_with_storage_grid_size();
-    const FusedRecurrentGdnGeometry geo = resolve_fused_recurrent_gdn_geometry(B, HV, d.V, T, grid.x, grid.y, config);
-    const uint32_t asked_units_per_core = program_config ? program_config->units_per_core.value_or(1u) : 1u;
-    TT_FATAL(
-        asked_units_per_core == 1,
-        "{}: this build runs one unit per core: program_config.units_per_core must be 1, got {}",
-        kOp,
-        asked_units_per_core);
-    TT_FATAL(
-        geo.units_per_core == 1,
-        "{}: {} units (B * HV * num_slices = {} * {} * {}) exceed the {} compute cores: this build runs one unit per "
-        "core",
-        kOp,
-        geo.num_units,
-        B,
-        HV,
-        geo.num_slices,
-        grid.x * grid.y);
+    const FusedRecurrentGdnGeometry geo =
+        resolve_fused_recurrent_gdn_geometry(B, HV, K, d.V, T, grid.x, grid.y, config, l1_for_cbs);
     const auto kernel_cfg = init_device_compute_kernel_config(
         dev->arch(),
         compute_kernel_config,
@@ -365,8 +457,6 @@ std::tuple<ttnn::Tensor, std::optional<ttnn::Tensor>> fused_recurrent_gated_delt
     // caller's state itself (inplace_final_state). The state is read as the caller holds it: [Bs,HV,K,V] fp32 with
     // Bs >= B (rows [0:B] are the batch; head h's tiles are its pages h*kv..), the [T*BH,K,V] ring in ring mode, or
     // absent, in which case the reader builds a zero state.
-    const bool ring = initial_state_block_idx.has_value();
-    const auto out_mem = memory_config.value_or(ttnn::DRAM_MEMORY_CONFIG);
     const bool want_state = output_final_state || output_per_token_state || inplace_final_state;
     auto res = ttnn::prim::fused_recurrent_gated_delta_rule(
         q_in,

@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 //
-// Compute kernel: the sequential-over-token recurrence for one unit, a V-slice of one head (Vs of the head's V tile
-// columns; the whole head at NV = 1). Carries the unit's slice of the recurrent state S [K, V / NV] on-core across T
-// tokens. A slice's bits are the same columns' bits of the whole head: every V tile column is read, combined with v
-// and updated on its own, and the per-token constants depend only on q, k, g and beta. Derived from
-// flash-linear-attention `naive_recurrent_gated_delta_rule`; the vLLM `fused_sigmoid_gating_delta_rule_update` is this
-// same recurrence over the K+1 speculative tokens.
+// Compute kernel: the sequential-over-token recurrence for the core's units, one after the other. A unit is a
+// V-slice of one head (Vs of the head's V tile columns; the whole head at NV = 1). Carries the unit's slice of the
+// recurrent state S [K, V / NV] on-core across T tokens. A slice's bits are the same columns' bits of the whole head:
+// every V tile column is read, combined with v and updated on its own, and the per-token constants depend only on q, k,
+// g and beta. Derived from flash-linear-attention `naive_recurrent_gated_delta_rule`; the vLLM
+// `fused_sigmoid_gating_delta_rule_update` is this same recurrence over the K+1 speculative tokens.
 //
 // Per token (q, k raw with the in-kernel norm, else L2-normed by the caller; the scale is always folded in here; g is
 // the log decay):
@@ -29,6 +29,7 @@
 #include "api/dataflow/circular_buffer.h"
 
 #include "../fused_recurrent_gdn_cb.hpp"
+#include "../fused_recurrent_gdn_units.hpp"
 #include "fused_recurrent_gdn_math.hpp"
 
 namespace cb = gdn_decode_cb;
@@ -40,6 +41,10 @@ void kernel_main() {
     constexpr bool norm = get_compile_time_arg_val(3) != 0;       // the in-kernel L2 norm of q and k
     const uint32_t T = get_common_arg_val<uint32_t>(0);           // every runtime argument is common to the cores
     const uint32_t scale_bits = get_common_arg_val<uint32_t>(1);  // the query scale, fp32 bits
+    // The core's unit count, from the unit map: N (2), C (3) and the grid stride (4).
+    const uint32_t core = get_absolute_logical_x() * get_common_arg_val<uint32_t>(4) + get_absolute_logical_y();
+    const uint32_t units =
+        gdn_decode_units::core_units(get_common_arg_val<uint32_t>(2), get_common_arg_val<uint32_t>(3), core).count;
 
     // Every CB is fp32 (see the program factory). Matmul operand order: in0 (qk16) -> SrcB, in1 (S) -> SrcA; the
     // passes re-initialise the unpacker / packer per CB tile shape as they go.
@@ -66,20 +71,28 @@ void kernel_main() {
         .qk16_utd = cb::qk16_utd,
         .ncol16 = cb::ncol16,
     };
-    for (uint32_t t = 0; t < T; t++) {
-        const bool last = (t == T - 1);
-        // decode_token pops the token's inputs and S_cur (pop_inputs = true); S_next is intentionally left in its
-        // CB: the next iteration reads it as S_cur. The ring (S, then s2 / s3 alternating) is the CB header's.
-        // The update pass runs four state tiles per acquire, and one K row per acquire on the last token, so the
-        // writer starts on the final state a row earlier.
-        gdn_decode::decode_token<Kt, Vs, /*FuseReadVector=*/true, norm>(
-            tcb,
-            cb::state_cur(t),
-            cb::state_next(t),
-            per_token || last,
-            scale_bits,
-            /*pop_inputs=*/true,
-            gdn_decode::NoHook{},
-            last ? gdn_decode::update_run_row(Vs) : gdn_decode::kUpdateGroup);
+    for (uint32_t u = 0; u < units; u++) {
+        for (uint32_t t = 0; t < T; t++) {
+            const bool last = (t == T - 1);
+            // decode_token pops the token's inputs and S_cur (pop_inputs = true); S_next is intentionally left in its
+            // CB: the next iteration reads it as S_cur. The ring (S, then s2 / s3 alternating) is the CB header's.
+            // The update pass runs four state tiles per acquire, and one K row per acquire on the last token, so the
+            // writer starts on the final state a row earlier. S can hold two states, so its matmul view is synced.
+            gdn_decode::decode_token<Kt, Vs, /*FuseReadVector=*/true, norm>(
+                tcb,
+                cb::state_cur(t),
+                cb::state_next(t),
+                per_token || last,
+                scale_bits,
+                /*pop_inputs=*/true,
+                gdn_decode::NoHook{},
+                last ? gdn_decode::update_run_row(Vs) : gdn_decode::kUpdateGroup,
+                /*sync_s_cur_view=*/t == 0);
+        }
+        // The unit's last state stays in its ring CB for a next token. The next unit starts from S again. The pop is
+        // not preceded by a wait, so the unpack thread may count these tiles off before the pack thread has pushed
+        // them. Nothing reads the count in between: the next wait on this CB comes after the next token's constants
+        // pass, which waits for tiles the pack thread pushes after these.
+        CircularBuffer(cb::state_next(T - 1).utd).pop_front(Kt * Vs);
     }
 }

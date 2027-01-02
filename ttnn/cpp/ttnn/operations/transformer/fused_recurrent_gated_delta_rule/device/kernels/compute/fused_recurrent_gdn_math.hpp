@@ -32,6 +32,10 @@
 // (pack_init) whenever the output tile shape changes, the unpacker MOPs by copy_init / matmul_init per acquire, and the
 // unpacker's per-source tile geometry (which only compute_kernel_hw_startup and reconfig_full_operand program, not
 // matmul_init: #49266) by reconfig_full_operand before every FPU op whose operand shapes differ from the previous one.
+// Unpacker A holds one format and one tile geometry at a time, and neither copy_init nor matmul_init sets them: a copy
+// from a utd CB (Float32) after an FPU op on a Tf32 operand, or the FPU op after the copy, is preceded by
+// reconfig_full_operand_srca to the CB it reads (the copies would otherwise unpack through the FPU operand's format;
+// LLK asserts check this).
 // Every pass waits for its inputs and never pops them; decode_token pops the CBs internal to the token (ecol32,
 // ebc16, r16, u16) and, with pop_inputs, the per-token inputs and S_cur (never ones32).
 //
@@ -88,17 +92,17 @@ struct TokenCbs {
 // the flow control) and `mm` (the read-pass matmul's format view, never pushed or popped): gdn_decode_cb::StateCb.
 using StateCb = gdn_decode_cb::StateCb;
 
-// The invariant the mm view rests on, checked under LLK asserts on the unpack thread before each read pass: the view's
-// read pointer equals the utd id's (both start at the CB base, and the CB holds exactly one state that is produced and
-// consumed whole, so they stay equal). A no-op in release builds.
 // Points the read pointer of a format view (a second id over a CB's allocation that is never pushed or popped) at the
-// CB's current read position, on the unpack thread, so copy_tile through the view reads the tiles the CB's wait_front
-// made visible. Needed for a CB that holds more than one set of its data (the double-buffered token CBs); the state
-// CBs hold exactly one and need no sync.
+// CB's current read position, on the unpack thread, so a read through the view reads the tiles the CB's wait_front
+// made visible. Needed for a CB that holds more than one set of its data: the double-buffered token CBs, and S, which
+// holds two states when a core runs several units. The ring CBs s2 and s3 hold exactly one and need no sync.
 inline void sync_cb_view(uint32_t view, uint32_t cb) {
     UNPACK((get_local_cb_interface(view).fifo_rd_ptr = get_local_cb_interface(cb).fifo_rd_ptr));
 }
 
+// The invariant the mm view rests on, checked under LLK asserts on the unpack thread before each read pass: the view's
+// read pointer equals the utd id's (both start at the CB base, and the CB holds exactly one state that is produced and
+// consumed whole, so they stay equal). A no-op in release builds.
 inline void check_state_views(StateCb s) {
     // A statement, not an expression: with asserts on, LLK_ASSERT expands to a do / while block.
     UNPACK(LLK_ASSERT(
@@ -141,6 +145,7 @@ void constants_pass(
     // 1. e = exp(g), exact, on column 0.
     ecol.reserve_back(1);
     tile_regs_acquire();
+    reconfig_full_operand_srca(cb_gcol32);  // after the startup's S or the last token's update matmul
     copy_init(cb_gcol32);
     copy_tile(cb_gcol32, 0, 0);
     ckernel::exp_tile_init<false>();
@@ -166,6 +171,7 @@ void constants_pass(
     }
     if constexpr (Norm) {
         sync_cb_view(cb_qk16_utd, cb_qk16);
+        reconfig_full_operand_srca(cb_qcol32, cb_qk16_utd);
         copy_init(cb_qk16_utd);  // 16x32 utd
         for (uint32_t ki = 0; ki < Kt; ki++) {
             copy_tile(cb_qk16_utd, ki, 1);
@@ -200,8 +206,10 @@ void constants_pass(
     reconfig_full_operand(cb_ones32, cb_craw16);
     mul_bcast_scalar_init(cb_ones32, cb_craw16);
     mul_tiles_bcast_scalar(cb_ones32, cb_craw16, 0, 0, 0);
+    reconfig_full_operand_srca(cb_ones32, cb_ecol32);
     copy_init(cb_ecol32);  // 32x32
     copy_tile(cb_ecol32, 0, 1);
+    reconfig_full_operand_srca(cb_ecol32, cb_bcol16);  // 32x32 -> 16x32; ncol16 is bcol16's shape and format
     copy_init(cb_bcol16);  // 16x32
     copy_tile(cb_bcol16, 0, 2);
     copy_init(cb_ncol16);  // 16x32
@@ -220,12 +228,16 @@ void constants_pass(
 // Read pass: r16[j] <- sum_ki qk16[ki] x S_cur[ki*Vt + j], up to kDstTiles output tiles per acquire. Waits on the
 // state's utd id and unpacks it through its mm view. Waits qk16 (Kt) and S_cur (Kt*Vt); pushes r16 (Vt).
 template <uint32_t Kt, uint32_t Vt>
-void read_pass(uint32_t cb_qk16, StateCb s_cur, uint32_t cb_r16) {
+void read_pass(uint32_t cb_qk16, StateCb s_cur, uint32_t cb_r16, bool sync_view = false) {
     const uint32_t cb_s_cur = s_cur.mm;
     CircularBuffer qk(cb_qk16), s(s_cur.utd), r(cb_r16);
     qk.wait_front(Kt);
     s.wait_front(Kt * Vt);
-    check_state_views(s_cur);
+    if (sync_view) {
+        sync_cb_view(s_cur.mm, s_cur.utd);
+    } else {
+        check_state_views(s_cur);
+    }
     r.reserve_back(Vt);
     reconfig_full_operand<SrcOrder::Reverse>(cb_qk16, cb_s_cur);
     matmul_init(cb_qk16, cb_s_cur, 0);
@@ -268,6 +280,7 @@ void vector_pass(uint32_t cb_r16, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t c
     ebc.wait_front(1);
     u.reserve_back(Vt);
     out.reserve_back(Vt);
+    reconfig_full_operand_srca(cb_r16);  // after the read pass's matmul; r16, v16 and ebc16 share shape and format
     for (uint32_t j = 0; j < Vt; j++) {
         tile_regs_acquire();
         copy_init(cb_r16);  // 16x32 tiles throughout
@@ -302,15 +315,26 @@ void vector_pass(uint32_t cb_r16, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t c
 // copy), so the bits are identical to read_pass + vector_pass. Waits on the state's utd id and unpacks it through its
 // mm view, column by column: (j + 1) * Kt tiles before column j, since the reader pushes the t = 0 state in column
 // groups of Kt as the columns land (its tiles sit at slot i*Vt + j throughout; the count is the number of landed
-// columns times Kt) and every other producer has pushed the whole state before the pass starts. Waits qk16 (Kt), S_cur
-// (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
+// columns times Kt) and every other producer has pushed the whole state before the pass starts. With sync_view the mm
+// view's read pointer is first set to the utd id's (S, which can hold two states); otherwise the two are asserted
+// equal. Waits qk16 (Kt), S_cur (as above), v16 (Vt), ebc16 (1); pushes u16 (Vt) and out16 (Vt).
 template <uint32_t Kt, uint32_t Vt>
 void read_vector_pass(
-    uint32_t cb_qk16, StateCb s_cur, uint32_t cb_v16, uint32_t cb_ebc16, uint32_t cb_u16, uint32_t cb_out16) {
+    uint32_t cb_qk16,
+    StateCb s_cur,
+    uint32_t cb_v16,
+    uint32_t cb_ebc16,
+    uint32_t cb_u16,
+    uint32_t cb_out16,
+    bool sync_view = false) {
     const uint32_t cb_s_cur = s_cur.mm;
     CircularBuffer qk(cb_qk16), s(s_cur.utd), v(cb_v16), ebc(cb_ebc16), u(cb_u16), out(cb_out16);
     qk.wait_front(Kt);
-    check_state_views(s_cur);
+    if (sync_view) {
+        sync_cb_view(s_cur.mm, s_cur.utd);
+    } else {
+        check_state_views(s_cur);
+    }
     v.wait_front(Vt);
     ebc.wait_front(1);
     u.reserve_back(Vt);
@@ -319,10 +343,14 @@ void read_vector_pass(
     for (uint32_t j = 0; j < Vt; j++) {
         s.wait_front((j + 1) * Kt);  // column j of the state has landed
         tile_regs_acquire();
+        if (j > 0) {
+            reconfig_full_operand_srca(cb_v16, cb_s_cur);
+        }
         matmul_init(cb_qk16, cb_s_cur, 0);
         for (uint32_t ki = 0; ki < Kt; ki++) {
             matmul_tiles(cb_qk16, cb_s_cur, ki, ki * Vt + j, 0);
         }
+        reconfig_full_operand_srca(cb_s_cur, cb_v16);  // v16 and ebc16 share shape and format
         copy_init(cb_v16);  // 16x32 tiles
         copy_tile(cb_v16, j, 1);
         copy_tile(cb_ebc16, 0, 2);
@@ -379,14 +407,17 @@ void update_pass(
     u.wait_front(Vt);
     s.wait_front(kv);
     ecol.wait_front(1);
-    // Source geometry for the rank-1 matmul (32x16 x 16x32); the copies in the loop only change formats.
+    // Source geometry for the rank-1 matmul (32x16 x 16x32). The seed copies switch unpacker A to S_cur and the matmul
+    // back to u16, per acquire group.
     reconfig_full_operand<SrcOrder::Reverse>(cb_kT16, cb_u16);
     // e is one scalar for the whole token, and the parked value outlives the acquire group it was loaded in, so the
     // copy of ecol32 and the load run once here rather than once per group. The loop keeps it parked: its copy, matmul
-    // and pack inits leave LREG14 and the ADDR_MOD_7 that sfpu_bcast_scalar_init programs alone. An init that programs
-    // LREG12..14 (exp_tile_init and the like) added to the loop would need the init and the load again after it.
+    // and pack inits and its reconfigs leave LREG14 alone, and ADDR_MOD_7, which the scalar's loads and stores address
+    // DEST through, keeps the zero advance the hardware startup gave it. An init that programs LREG12..14
+    // (exp_tile_init and the like) added to the loop would need the init and the load again after it.
     tile_regs_acquire();
-    copy_init(cb_s_cur);  // 32x32 utd tiles: ecol32 and S_cur alike
+    reconfig_full_operand_srca(cb_u16, cb_s_cur);  // 32x32 utd tiles: ecol32 and S_cur alike
+    copy_init(cb_s_cur);
     copy_tile(cb_ecol32, 0, 0);
     ckernel::sfpu_bcast_scalar_init();
     ckernel::sfpu_bcast_scalar_load(0);
@@ -400,6 +431,9 @@ void update_pass(
             st.reserve_back(nn);
         }
         tile_regs_acquire();
+        if (p0 > 0) {
+            reconfig_full_operand_srca(cb_u16, cb_s_cur);
+        }
         copy_init(cb_s_cur);
         for (uint32_t jj = 0; jj < nn; jj++) {
             copy_tile(cb_s_cur, p0 + jj, jj);
@@ -407,6 +441,7 @@ void update_pass(
         for (uint32_t jj = 0; jj < nn; jj++) {
             ckernel::sfpu_mul_bcast_scalar(jj);  // the decay, bit-identical to a uniform column broadcast
         }
+        reconfig_full_operand_srca(cb_s_cur, cb_u16);
         matmul_init(cb_kT16, cb_u16, 0);
         for (uint32_t jj = 0; jj < nn; jj++) {
             const uint32_t p = p0 + jj;  // tile (i, j) = (p / Vt, p % Vt)
@@ -443,7 +478,8 @@ struct NoHook {
 // (one acquire per V tile for the products and the vector chain; r16 unused) instead of read_pass + vector_pass; the
 // bits are the same. `hook(p)` is called after pass p (0 constants, 1 read, 2 vector, 3 update; fused: 1 after the
 // fused pass and no 2); the gtest stamps the MATH clock there, the op passes nothing. update_run is the update pass's
-// run: kUpdateGroup, or update_run_row(Vt) for a call's last token.
+// run: kUpdateGroup, or update_run_row(Vt) for a call's last token. sync_s_cur_view: s_cur holds more than one state
+// (S), so its mm view is synced before the read.
 template <uint32_t Kt, uint32_t Vt, bool FuseReadVector = false, bool Norm = false, typename Hook = NoHook>
 void decode_token(
     const TokenCbs& cb,
@@ -453,7 +489,8 @@ void decode_token(
     uint32_t scale_bits,
     bool pop_inputs = true,
     Hook&& hook = Hook{},
-    uint32_t update_run = kUpdateGroup) {
+    uint32_t update_run = kUpdateGroup,
+    bool sync_s_cur_view = false) {
     constexpr uint32_t kv = Kt * Vt;
     constants_pass<Kt, Norm>(
         cb.gcol32,
@@ -469,10 +506,10 @@ void decode_token(
         scale_bits);
     hook(0);
     if constexpr (FuseReadVector) {
-        read_vector_pass<Kt, Vt>(cb.qk16, s_cur, cb.v16, cb.ebc16, cb.u16, cb.out16);
+        read_vector_pass<Kt, Vt>(cb.qk16, s_cur, cb.v16, cb.ebc16, cb.u16, cb.out16, sync_s_cur_view);
         hook(1);
     } else {
-        read_pass<Kt, Vt>(cb.qk16, s_cur, cb.r16);
+        read_pass<Kt, Vt>(cb.qk16, s_cur, cb.r16, sync_s_cur_view);
         hook(1);
         vector_pass<Vt>(cb.r16, cb.v16, cb.ebc16, cb.u16, cb.out16);
         hook(2);

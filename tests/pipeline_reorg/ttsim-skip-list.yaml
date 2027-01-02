@@ -118,6 +118,8 @@ blackhole:
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[inplace-
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[ring-
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_slices_equal_whole_head[zero-
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_units_looped_per_core[inplace-bf16-norm-nv4]
+  - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gated_delta_rule.py::test_units_looped_per_core[ring-fp32-norm-nv2]
   - tests/ttnn/unit_tests/operations/transformers/test_fused_recurrent_gdn_mesh.py::test_every_device_runs_its_own_rows
 
 quasar:
