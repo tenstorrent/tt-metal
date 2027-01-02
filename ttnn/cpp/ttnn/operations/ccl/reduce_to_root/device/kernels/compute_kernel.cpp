@@ -1,211 +1,243 @@
 // SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
+// Reduces (l1, s1, m1) and (l2, s2, m2) to
+//   m = max(m1, m2), p1 = exp((m1 - m) * scale), p2 = exp((m2 - m) * scale), s = s1 * p1 + s2 * p2,
+//   l = l1 * p1 + l2 * p2
+// The root (HAS_ROUND2) reduces the result with a second (l1, s1, m1) and divides the final l by s.
+
 #include <cstdint>
 
-#define REDUCE_OP (PoolType::MAX)
-#define REDUCE_DIM (ReduceDim::REDUCE_ROW)
 #define EXP_APPROX_MODE false
 
 #include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/bcast.h"
+#include "api/compute/binary_max_min.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/eltwise_unary/recip.h"
-#include "api/compute/bcast.h"
 #include "api/compute/tile_move_copy.h"
-#include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/reduce.h"
-#include "ttnn/operations/transformer/sdpa_decode/device/kernels/rt_args_common.hpp"
-#include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
+#if defined(TRISC_MATH) || defined(TRISC_PACK)
+#include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
+#endif
 
-struct OutputCBs {
-    uint32_t l_cb;
-    uint32_t s_cb;
-    uint32_t m_cb;
-};
+constexpr uint32_t num_l_tiles = get_arg(args::num_l_tiles);
+constexpr uint32_t scale_fp32 = get_arg(args::scale_fp32);
 
-template <uint32_t scale_fp32, uint32_t Sq_chunk_t, uint32_t vDHt>
-inline OutputCBs reduce_fct(
-    uint32_t cb_out_o,
-    uint32_t cb_out_accumulate_im_2,
-    uint32_t cb_out_accumulate_im,
-    uint32_t cb_prev_sum_2,
-    uint32_t cb_m_in,
-    uint32_t cb_prev_max,
-    uint32_t cb_cur_max,
-    uint32_t cb_exp_max_diff_2,
-    uint32_t cb_prev_sum,
-    uint32_t cb_exp_max_diff,
-    uint32_t cb_cur_sum,
-    uint32_t cb_m_temp,
-    uint32_t cb_s_temp,
-    uint32_t cb_s1_temp,
-    uint32_t cb_s2_temp,
-    uint32_t cb_l1_temp,
-    uint32_t cb_l2_temp,
-    uint32_t loop_size) {
-    constexpr VectorMode mode = VectorMode::R;
-    const uint32_t out_tiles = Sq_chunk_t * vDHt;
-
-    // Wait for all inputs to be available
-    cb_wait_front(cb_m_in, Sq_chunk_t);
-    cb_wait_front(cb_prev_max, Sq_chunk_t);
-    cb_wait_front(cb_prev_sum, Sq_chunk_t);
-    cb_wait_front(cb_prev_sum_2, Sq_chunk_t);
-    cb_wait_front(cb_out_accumulate_im, out_tiles);
-    cb_wait_front(cb_out_accumulate_im_2, out_tiles);
-
-    // move sum to temp cbs
-    move_block<false>(cb_prev_sum, cb_s1_temp, Sq_chunk_t);
-    move_block<false>(cb_prev_sum_2, cb_s2_temp, Sq_chunk_t);
-
-    // Compute max(m1, m2) directly from source CBs
-    max_block<mode>(cb_m_in, cb_prev_max, cb_m_temp, Sq_chunk_t);
-
-    // P1 = exp((m1 - m_new) * scale) - store in cb_exp_max_diff_2
-    sub_exp_block<scale_fp32>(cb_m_in, cb_m_temp, cb_exp_max_diff_2, Sq_chunk_t);
-
-    // P2 = exp((m2 - m_new) * scale) - store in cb_exp_max_diff
-    sub_exp_block<scale_fp32>(cb_prev_max, cb_m_temp, cb_exp_max_diff, Sq_chunk_t);
-
-    // s1 * P1 (element-wise)
-    mul_block_inplace(cb_s1_temp, cb_exp_max_diff_2, Sq_chunk_t);
-
-    // s2 * P2 (element-wise)
-    mul_block_inplace(cb_s2_temp, cb_exp_max_diff, Sq_chunk_t);
-
-    // s_new = s1 * P1 + s2 * P2
-    add_block_inplace<true>(cb_s1_temp, cb_s2_temp, Sq_chunk_t);
-
-    //  l1 * P1 -> cb_l1_temp (broadcast column 0 of P1)
-    mul_block_bcast_cols<Sq_chunk_t, vDHt, true, false>(cb_out_accumulate_im, cb_exp_max_diff_2, cb_l1_temp);
-
-    //  l2 * P2 -> cb_l2_temp (broadcast column 0 of P2)
-    mul_block_bcast_cols<Sq_chunk_t, vDHt, true, false>(cb_out_accumulate_im_2, cb_exp_max_diff, cb_l2_temp);
-
-    //  l_new = l1 * P1 + l2 * P2
-    add_block_inplace<true>(cb_l1_temp, cb_l2_temp, out_tiles);
-
-    return {cb_l1_temp, cb_s1_temp, cb_m_temp};
+// out = in
+template <bool pop_in>
+void move_block(DataflowBuffer& in, DataflowBuffer& out, uint32_t num_tiles) {
+    copy_init(in.get_id());
+    in.wait_front(num_tiles);
+    out.reserve_back(num_tiles);
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        tile_regs_acquire();
+        copy_tile(in.get_id(), i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, out.get_id());
+        tile_regs_release();
+        out.push_back(1);
+    }
+    if constexpr (pop_in) {
+        in.pop_front(num_tiles);
+    }
 }
 
-constexpr uint32_t cb_out_o = get_compile_time_arg_val(0);                // l (output)
-constexpr uint32_t cb_out_accumulate_im_2 = get_compile_time_arg_val(1);  // l2 (input)
-constexpr uint32_t cb_out_accumulate_im = get_compile_time_arg_val(2);    // l1 (input)
-constexpr uint32_t cb_prev_sum_2 = get_compile_time_arg_val(3);           // s2 (input)
-constexpr uint32_t cb_m_in = get_compile_time_arg_val(4);                 // m1 (input)
-constexpr uint32_t cb_prev_max = get_compile_time_arg_val(5);             // m2 (input)
-constexpr uint32_t cb_cur_max = get_compile_time_arg_val(6);              // m (output)
-constexpr uint32_t cb_exp_max_diff_2 = get_compile_time_arg_val(7);       // exp((m1-m)*scale) (P1)
-constexpr uint32_t cb_prev_sum = get_compile_time_arg_val(8);             // s1 (input)
-constexpr uint32_t cb_exp_max_diff = get_compile_time_arg_val(9);         // exp((m2-m)*scale) (P2)
-constexpr uint32_t cb_cur_sum = get_compile_time_arg_val(10);             // s (output)
-constexpr uint32_t cb_m_temp = get_compile_time_arg_val(11);              // temp for m
-constexpr uint32_t cb_s_temp = get_compile_time_arg_val(12);              // temp for s
-constexpr uint32_t cb_s1_temp = get_compile_time_arg_val(13);             // temp for s1
-constexpr uint32_t cb_s2_temp = get_compile_time_arg_val(14);             // temp for s2
-constexpr uint32_t cb_l1_temp = get_compile_time_arg_val(15);             // temp for l1
-constexpr uint32_t cb_l2_temp = get_compile_time_arg_val(16);             // temp for l2
-constexpr uint32_t scale_fp32 = get_compile_time_arg_val(17);
-constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(18);
-constexpr uint32_t vDHt = get_compile_time_arg_val(19);
-constexpr uint32_t loop_size = get_compile_time_arg_val(20);
-constexpr uint32_t int_l_cb = get_compile_time_arg_val(21);
-constexpr uint32_t int_s_cb = get_compile_time_arg_val(22);
-constexpr uint32_t int_m_cb = get_compile_time_arg_val(23);
+// out = max(in0, in1), one tile
+void max_tile(DataflowBuffer& in0, DataflowBuffer& in1, DataflowBuffer& out) {
+    copy_init(in0.get_id());
+    binary_max_tile_init();
+    in0.wait_front(1);
+    in1.wait_front(1);
+    out.reserve_back(1);
+    tile_regs_acquire();
+    copy_tile(in0.get_id(), 0, 0);
+    copy_tile(in1.get_id(), 0, 1);
+    binary_max_tile(0, 1, 0, VectorMode::R);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, out.get_id());
+    tile_regs_release();
+    out.push_back(1);
+}
+
+// out = exp((in0 - in1) * scale) in the first column, one tile
+void sub_exp_tile(DataflowBuffer& in0, DataflowBuffer& in1, DataflowBuffer& out) {
+    constexpr uint16_t scale_bf16 = scale_fp32 >> 16;
+    sub_init(in0.get_id(), in1.get_id());
+    exp_tile_init<EXP_APPROX_MODE>();
+    in0.wait_front(1);
+    in1.wait_front(1);
+    out.reserve_back(1);
+    tile_regs_acquire();
+    sub_tiles(in0.get_id(), in1.get_id(), 0, 0, 0);
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        calculate_exponential_first_column,
+        (EXP_APPROX_MODE, scale_bf16, DST_ACCUM_MODE),
+        0,
+        VectorMode::C));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, out.get_id());
+    tile_regs_release();
+    out.push_back(1);
+}
+
+// in0 *= in1, one tile
+void mul_tile_inplace(DataflowBuffer& in0, DataflowBuffer& in1) {
+    mul_init(in0.get_id(), in1.get_id());
+    in0.wait_front(1);
+    in1.wait_front(1);
+    tile_regs_acquire();
+    mul_tiles(in0.get_id(), in1.get_id(), 0, 0, 0);
+    tile_regs_commit();
+    in0.pop_front(1);
+    in0.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, in0.get_id());
+    tile_regs_release();
+    in0.push_back(1);
+}
+
+// in0 += in1, in1 is consumed
+void add_block_inplace(DataflowBuffer& in0, DataflowBuffer& in1, uint32_t num_tiles) {
+    reconfig_data_format(in0.get_id(), in1.get_id());
+    pack_reconfig_data_format(in0.get_id());
+    add_init(in0.get_id(), in1.get_id());
+    in0.wait_front(num_tiles);
+    in1.wait_front(num_tiles);
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        tile_regs_acquire();
+        add_tiles(in0.get_id(), in1.get_id(), i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, in0.get_id());
+        tile_regs_release();
+    }
+    in0.pop_front(num_tiles);
+    in1.pop_front(num_tiles);
+    in0.reserve_back(num_tiles);
+    in0.push_back(num_tiles);
+}
+
+// out = in * (first column of the tile in col), both inputs are consumed. out may be in.
+void mul_block_bcast_col(DataflowBuffer& in, DataflowBuffer& col, DataflowBuffer& out, uint32_t num_tiles) {
+    reconfig_data_format(in.get_id(), col.get_id());
+    pack_reconfig_data_format(out.get_id());
+    mul_bcast_cols_init(in.get_id(), col.get_id());
+    in.wait_front(num_tiles);
+    col.wait_front(1);
+    for (uint32_t i = 0; i < num_tiles; ++i) {
+        tile_regs_acquire();
+        mul_tiles_bcast_cols(in.get_id(), col.get_id(), 0, 0, 0);
+        tile_regs_commit();
+        in.pop_front(1);
+        out.reserve_back(1);
+        tile_regs_wait();
+        pack_tile(0, out.get_id());
+        tile_regs_release();
+        out.push_back(1);
+    }
+    col.pop_front(1);
+}
+
+// inout = 1 / inout in the first column, one tile
+void recip_tile_inplace(DataflowBuffer& inout) {
+    reconfig_data_format_srca(inout.get_id());
+    copy_init(inout.get_id());
+    // The first-column helper uses SFPI, not full-tile LOADMACRO/replay state.
+    MATH(SFPU_UNARY_INIT_FN(reciprocal, sfpu::sfpu_reciprocal_init, (APPROX)));
+    pack_reconfig_data_format(inout.get_id());
+    inout.wait_front(1);
+    tile_regs_acquire();
+    copy_tile(inout.get_id(), 0, 0);
+    MATH(SFPU_UNARY_CALL(
+        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_recip_first_column, (DST_ACCUM_MODE), 0, VectorMode::C));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, inout.get_id());
+    tile_regs_release();
+    inout.pop_front(1);
+    inout.reserve_back(1);
+    inout.push_back(1);
+}
 
 void kernel_main() {
-    // this kernel receives l, m, s tensors from the reader and perform the following computations
-    // - inputs: l1, s1, m1 and l2, s2, m2; output: l, s, m
-    //----> m = max(m1, m2)
-    //- P1 = exp((m1 - m) * scale)
-    //- P2 = exp((m2 - m) * scale)
-    //----> s = s1 * P1 + s2 * P2
-    //----> l = l1 * P1 + l2 * P2
-    // writes the tensors l, s, m to the writer buffers
+    DataflowBuffer l1_dfb(dfb::l1);
+    DataflowBuffer s1_dfb(dfb::s1);
+    DataflowBuffer m1_dfb(dfb::m1);
+    DataflowBuffer l2_dfb(dfb::l2);
+    DataflowBuffer s2_dfb(dfb::s2);
+    DataflowBuffer m2_dfb(dfb::m2);
+    DataflowBuffer p1_dfb(dfb::p1);
+    DataflowBuffer p2_dfb(dfb::p2);
+    DataflowBuffer m_temp_dfb(dfb::m_temp);
+    DataflowBuffer s1_temp_dfb(dfb::s1_temp);
+    DataflowBuffer s2_temp_dfb(dfb::s2_temp);
+    DataflowBuffer l1_temp_dfb(dfb::l1_temp);
+    DataflowBuffer l2_temp_dfb(dfb::l2_temp);
+    DataflowBuffer out_l_dfb(dfb::out_l);
+    DataflowBuffer out_s_dfb(dfb::out_s);
+    DataflowBuffer out_m_dfb(dfb::out_m);
 
-    // for last round of device 1 add extra compute:
-    // out = l / s
-    constexpr uint32_t out_chunk_tiles = Sq_chunk_t * vDHt;
+    compute_kernel_hw_startup<SrcOrder::Reverse>(l1_dfb.get_id(), l1_dfb.get_id(), l1_dfb.get_id());
 
-    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_out_accumulate_im, cb_out_accumulate_im, cb_out_accumulate_im);
+    // Leaves l in l1_temp, s in s1_temp and m in m_temp.
+    auto reduce = [&](DataflowBuffer& l2, DataflowBuffer& s2, DataflowBuffer& m2) {
+        m1_dfb.wait_front(1);
+        m2.wait_front(1);
+        s1_dfb.wait_front(1);
+        s2.wait_front(1);
+        l1_dfb.wait_front(num_l_tiles);
+        l2.wait_front(num_l_tiles);
 
-    OutputCBs output_cbs = reduce_fct<scale_fp32, Sq_chunk_t, vDHt>(
-        cb_out_o,
-        cb_out_accumulate_im_2,
-        cb_out_accumulate_im,
-        cb_prev_sum_2,
-        cb_m_in,
-        cb_prev_max,
-        cb_cur_max,
-        cb_exp_max_diff_2,
-        cb_prev_sum,
-        cb_exp_max_diff,
-        cb_cur_sum,
-        cb_m_temp,
-        cb_s_temp,
-        cb_s1_temp,
-        cb_s2_temp,
-        cb_l1_temp,
-        cb_l2_temp,
-        loop_size);
+        move_block<false>(s1_dfb, s1_temp_dfb, 1);
+        move_block<false>(s2, s2_temp_dfb, 1);
+        max_tile(m1_dfb, m2, m_temp_dfb);
+        sub_exp_tile(m1_dfb, m_temp_dfb, p1_dfb);
+        sub_exp_tile(m2, m_temp_dfb, p2_dfb);
+        mul_tile_inplace(s1_temp_dfb, p1_dfb);
+        mul_tile_inplace(s2_temp_dfb, p2_dfb);
+        add_block_inplace(s1_temp_dfb, s2_temp_dfb, 1);
+        mul_block_bcast_col(l1_dfb, p1_dfb, l1_temp_dfb, num_l_tiles);
+        mul_block_bcast_col(l2, p2_dfb, l2_temp_dfb, num_l_tiles);
+        add_block_inplace(l1_temp_dfb, l2_temp_dfb, num_l_tiles);
+    };
+    auto pop_inputs = [&](DataflowBuffer& s2, DataflowBuffer& m2) {
+        m1_dfb.pop_front(1);
+        m2.pop_front(1);
+        s1_dfb.pop_front(1);
+        s2.pop_front(1);
+    };
 
-    if (loop_size == 1) {
-        // Move results to output cbs
-        move_block<true>(output_cbs.l_cb, cb_out_o, out_chunk_tiles);
-        move_block<true>(output_cbs.m_cb, cb_cur_max, Sq_chunk_t);
-        move_block<true>(output_cbs.s_cb, cb_cur_sum, Sq_chunk_t);
+    reduce(l2_dfb, s2_dfb, m2_dfb);
+#ifdef HAS_ROUND2
+    DataflowBuffer round1_l_dfb(dfb::round1_l);
+    DataflowBuffer round1_s_dfb(dfb::round1_s);
+    DataflowBuffer round1_m_dfb(dfb::round1_m);
+    DataflowBuffer s_recip_dfb(dfb::s_recip);
+    move_block<true>(l1_temp_dfb, round1_l_dfb, num_l_tiles);
+    move_block<true>(m_temp_dfb, round1_m_dfb, 1);
+    move_block<true>(s1_temp_dfb, round1_s_dfb, 1);
+    pop_inputs(s2_dfb, m2_dfb);
 
-        // pop front all the input cbs from first reduction
-        cb_pop_front(cb_m_in, Sq_chunk_t);
-        cb_pop_front(cb_prev_max, Sq_chunk_t);
-        cb_pop_front(cb_prev_sum, Sq_chunk_t);
-        cb_pop_front(cb_prev_sum_2, Sq_chunk_t);
-    } else {
-        // Move results to intermediate CBs
-        move_block<true>(output_cbs.l_cb, int_l_cb, out_chunk_tiles);
-        move_block<true>(output_cbs.m_cb, int_m_cb, Sq_chunk_t);
-        move_block<true>(output_cbs.s_cb, int_s_cb, Sq_chunk_t);
-
-        cb_pop_front(cb_m_in, Sq_chunk_t);
-        cb_pop_front(cb_prev_max, Sq_chunk_t);
-        cb_pop_front(cb_prev_sum, Sq_chunk_t);
-        cb_pop_front(cb_prev_sum_2, Sq_chunk_t);
-
-        // do final reduction
-        OutputCBs output_cbs2 = reduce_fct<scale_fp32, Sq_chunk_t, vDHt>(
-            cb_out_o,
-            int_l_cb,
-            cb_out_accumulate_im,
-            int_s_cb,
-            cb_m_in,
-            int_m_cb,
-            cb_cur_max,
-            cb_exp_max_diff_2,
-            cb_prev_sum,
-            cb_exp_max_diff,
-            cb_cur_sum,
-            cb_m_temp,
-            cb_s_temp,
-            cb_s1_temp,
-            cb_s2_temp,
-            cb_l1_temp,
-            cb_l2_temp,
-            loop_size);
-
-        // final division
-        move_block<false>(output_cbs2.s_cb, cb_s_temp, Sq_chunk_t);
-        recip_block_inplace(cb_s_temp, Sq_chunk_t);
-        mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(output_cbs2.l_cb, cb_s_temp);
-
-        move_block<true>(output_cbs2.l_cb, cb_out_o, out_chunk_tiles);
-        move_block<true>(output_cbs2.m_cb, cb_cur_max, Sq_chunk_t);
-        move_block<true>(output_cbs2.s_cb, cb_cur_sum, Sq_chunk_t);
-
-        // pop front all the input cbs from second reduction
-        cb_pop_front(cb_m_in, Sq_chunk_t);
-        cb_pop_front(int_m_cb, Sq_chunk_t);
-        cb_pop_front(cb_prev_sum, Sq_chunk_t);
-        cb_pop_front(int_s_cb, Sq_chunk_t);
-    }
+    reduce(round1_l_dfb, round1_s_dfb, round1_m_dfb);
+    move_block<false>(s1_temp_dfb, s_recip_dfb, 1);
+    recip_tile_inplace(s_recip_dfb);
+    mul_block_bcast_col(l1_temp_dfb, s_recip_dfb, l1_temp_dfb, num_l_tiles);
+#endif
+    move_block<true>(l1_temp_dfb, out_l_dfb, num_l_tiles);
+    move_block<true>(m_temp_dfb, out_m_dfb, 1);
+    move_block<true>(s1_temp_dfb, out_s_dfb, 1);
+#ifdef HAS_ROUND2
+    pop_inputs(round1_s_dfb, round1_m_dfb);
+#else
+    pop_inputs(s2_dfb, m2_dfb);
+#endif
 }

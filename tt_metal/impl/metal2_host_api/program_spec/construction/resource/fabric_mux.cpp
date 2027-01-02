@@ -55,16 +55,19 @@ std::vector<FabricMuxClient> MuxClients(const experimental::FabricMuxSpec& mux, 
     return clients;
 }
 
-// The target of `mux` resolved on the device of `src`.
+// The target of `mux` on device `device_index` of `fabric_devices`, resolved there.
 ResolvedFabricTarget ResolveMuxTarget(
-    const FabricDevices& fabric_devices, const FabricNodeId& src, const experimental::FabricMuxSpec& mux) {
+    const FabricDevices& fabric_devices, size_t device_index, const experimental::FabricMuxSpec& mux) {
     const std::string owner = MuxOwner(mux);
-    if (const auto* direction = std::get_if<RoutingDirection>(&mux.target)) {
+    const FabricNodeId& src = fabric_devices.srcs[device_index];
+    const auto own_target = mux.device_targets.find(fabric_devices.coords[device_index]);
+    const experimental::FabricTarget& target = own_target != mux.device_targets.end() ? own_target->second : mux.target;
+    if (const auto* direction = std::get_if<RoutingDirection>(&target)) {
         TT_FATAL(!fabric_devices.is_2d_fabric, "{} has a direction target, but the fabric is not in a 1D mode", owner);
         return ResolveDirectionTarget(*fabric_devices.control_plane, src, *direction, owner);
     }
     TT_FATAL(fabric_devices.is_2d_fabric, "{} has a peer target, but the fabric is not in a 2D mode", owner);
-    return ResolvePeerTarget(*fabric_devices.control_plane, src, std::get<FabricNodeId>(mux.target), owner);
+    return ResolvePeerTarget(*fabric_devices.control_plane, src, std::get<FabricNodeId>(target), owner);
 }
 
 // A semaphore with initial value 0 on `node`.
@@ -87,7 +90,7 @@ FabricConnectionWordsByDevice RegisterMuxRouterConnection(
     FabricConnectionWordsByDevice words_by_device;
     for (size_t device_index = 0; device_index < fabric_devices.srcs.size(); ++device_index) {
         const FabricNodeId& src = fabric_devices.srcs[device_index];
-        const ResolvedFabricTarget target = ResolveMuxTarget(fabric_devices, src, mux);
+        const ResolvedFabricTarget target = ResolveMuxTarget(fabric_devices, device_index, mux);
         CheckFabricLinkExists(*fabric_devices.control_plane, src, target.direction, mux.link, mux.node, owner);
         link_usage.claim(device_index, src, target.direction, mux.link, owner);
         const auto eth_channel = tt::tt_fabric::get_worker_fabric_router_channel(

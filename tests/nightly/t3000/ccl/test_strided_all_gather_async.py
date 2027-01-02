@@ -386,3 +386,47 @@ def test_strided_all_gather_async_program_cache(
         mm_block_w=mm_block_w,
         check_program_cache=True,
     )
+
+
+# Several batches (dims 0 and 1), and tiles so large that a fabric packet holds only one.
+@skip_for_blackhole("Requires wormhole_b0 to run")
+@pytest.mark.parametrize("mesh_device", [(1, 8)], indirect=True)
+@pytest.mark.parametrize(
+    "ag_output_shape, ag_input_dtype, mm_cores_y",
+    [
+        ([2, 3, 128, 512], ttnn.bfloat16, 2),
+        ([1, 1, 128, 512], ttnn.float32, 2),
+        ([2, 1, 96, 512], ttnn.float32, 1),
+    ],
+    ids=["6batches", "fp32", "fp32_2batches"],
+)
+@pytest.mark.parametrize(
+    "device_params, all_gather_topology",
+    [
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D}, ttnn.Topology.Ring),
+        ({"fabric_config": ttnn.FabricConfig.FABRIC_1D}, ttnn.Topology.Linear),
+    ],
+    indirect=["device_params"],
+    ids=["fabric_ring", "fabric_linear"],
+)
+def test_strided_all_gather_async_batches_and_fp32(
+    mesh_device, ag_output_shape, ag_input_dtype, mm_cores_y, all_gather_topology
+):
+    run_strided_all_gather_impl(
+        mesh_device,
+        mesh_device.get_num_devices(),
+        ag_output_shape,
+        dim=3,
+        other_dim=2,
+        num_links=1,
+        ag_input_dtype=ag_input_dtype,
+        layout=ttnn.TILE_LAYOUT,
+        mem_config_input=ttnn.DRAM_MEMORY_CONFIG,
+        mem_config_ag=ttnn.DRAM_MEMORY_CONFIG,
+        all_gather_topology=all_gather_topology,
+        enable_trace=False,
+        num_workers_per_link=2,
+        mm_cores_y=mm_cores_y,
+        mm_block_h=32,
+        mm_block_w=32,
+    )

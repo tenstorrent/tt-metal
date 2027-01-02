@@ -6,9 +6,7 @@
 
 #include "all_to_all_async_generic_device_operation_types.hpp"
 #include "ttnn/distributed/types.hpp"
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/workload/legacy/workload_descriptor.hpp>
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::experimental::prim {
 
@@ -20,12 +18,11 @@ struct AllToAllAsyncGenericProgram {
         bool axis_is_straight;
     };
 
-    // The per-chip programs differ only in runtime-arg values: one program per range, with per-device runtime args.
-    static constexpr bool merge_per_device_programs = true;
-    // Edge chips have fewer targets; the kernels read their target counts from the args.
-    static constexpr bool pad_per_device_runtime_args = true;
+    // One program per block of chips whose programs differ only in run args (schedules, routes) and fabric targets.
+    static constexpr bool uses_per_device_run_args = true;
+    static constexpr bool fixed_per_device_run_args = true;
 
-    static tt::tt_metal::WorkloadDescriptor create_workload_descriptor(
+    static ttnn::device_operation::MeshWorkloadArtifacts create_mesh_workload_artifacts(
         const AllToAllAsyncGenericParams& operation_attributes,
         const AllToAllAsyncGenericInputs& tensor_args,
         Tensor& tensor_return_value,

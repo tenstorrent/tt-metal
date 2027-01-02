@@ -105,5 +105,26 @@ TEST_F(ProgramSpecFabric2DMeshTest, CPU_RangedProgramWithPeerThatIsOneOfItsDevic
         ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("is the Program's own fabric node")));
 }
 
+TEST_F(ProgramSpecFabric2DMeshTest, CPU_DeviceTargetsConnectEachDeviceToItsOwnPeer) {
+    // On a Program on two devices, a device in device_targets connects to its own peers, and the other to `targets`.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    const tt_fabric::FabricNodeId first_peer = fixture_fabric_node_id(second);
+    const tt_fabric::FabricNodeId second_peer = fixture_fabric_node_id(first);
+    auto connection = MakeFabricConnectionForTest(experimental::Fabric2DTargets{first_peer});
+    connection.device_targets = {{second, experimental::Fabric2DTargets{second_peer}}};
+    const ProgramSpec spec = MakeSpecWithFabricConnectionForTest(std::move(connection));
+    distributed::MeshWorkload workload(
+        fixture_mesh_device(), {{distributed::MeshCoordinateRange(first, second), spec}});
+    const uint32_t first_router = LegacyConnectionArgsForTest(fixture_mesh_device(), first_peer, first)[0];
+    const uint32_t second_router = LegacyConnectionArgsForTest(fixture_mesh_device(), second_peer, second)[0];
+    EXPECT_THAT(
+        WriterRuntimeArgsOnDeviceForTest(workload, first, NodeCoord{0, 0}),
+        ElementsAre(first_router, _, _, first_peer.chip_id, *first_peer.mesh_id));
+    EXPECT_THAT(
+        WriterRuntimeArgsOnDeviceForTest(workload, second, NodeCoord{0, 0}),
+        ElementsAre(second_router, _, _, second_peer.chip_id, *second_peer.mesh_id));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal

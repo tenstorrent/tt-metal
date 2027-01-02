@@ -26,7 +26,7 @@ NEIGHBOR_EXCHANGE_DEVICE_PARAMS = {
 
 
 def _run_all_gather_async(mesh_device, enable_trace, num_buffers_per_channel=8):
-    # FabricMuxConfig, ProgramDescriptor factory.
+    # FabricMuxSpec (V1), Metal 2.0 factory.
     run_all_gather_impl(
         mesh_device,
         ag_output_shape=[1, 1, 256, 2048],
@@ -45,7 +45,7 @@ def _run_all_gather_async(mesh_device, enable_trace, num_buffers_per_channel=8):
 
 
 def _run_reduce_scatter(mesh_device, enable_trace, use_new):
-    # FabricMuxConfig, line builder: Program (reduce_scatter_minimal_async) or ProgramDescriptor (ttnn.reduce_scatter).
+    # FabricMuxSpec (V1), Metal 2.0 line factory behind both entry points.
     run_reduce_scatter_impl(
         mesh_device,
         mesh_device.get_num_devices(),
@@ -66,7 +66,7 @@ def _run_reduce_scatter(mesh_device, enable_trace, use_new):
 
 
 def _run_strided_all_gather(mesh_device, enable_trace):
-    # FabricMuxV2Config, Program factory. On two devices the op runs Ring as Linear.
+    # FabricMuxSpec (V2), Metal 2.0 factory. On two devices the op runs Ring as Linear.
     run_strided_all_gather_impl(
         mesh_device,
         mesh_device.get_num_devices(),

@@ -109,5 +109,17 @@ TEST_F(ProgramSpecTestQuasar, CPU_FabricConnectionOnGen2WithoutFlatAddressingFai
         ThrowsMessage<std::runtime_error>(HasSubstr("except on a fabric with flat addressing")));
 }
 
+TEST_F(ProgramSpecFabric1DTest, CPU_FabricConnectionWithOtherNumberOfDeviceTargetsFails) {
+    // A device in device_targets has as many targets as `targets`.
+    auto connection = MakeFabricConnectionForTest(experimental::Fabric1DTargets{fixture_neighbour_direction()});
+    connection.device_targets = {
+        {distributed::MeshCoordinate(0, 0),
+         experimental::Fabric1DTargets{fixture_neighbour_direction(), fixture_other_neighbour_direction()}}};
+    const ProgramSpec spec = MakeSpecWithFabricConnectionForTest(std::move(connection));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_device(), spec); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("differ from `targets` in kind or number")));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal

@@ -55,6 +55,13 @@ void ValidateFabricMuxTerminationMaster(
 
 void ValidateFabricMuxSpec(const experimental::FabricMuxSpec& mux) {
     TT_FATAL(mux.num_buffers_per_client > 0, "FabricMuxSpec '{}' has 0 buffers per client", mux.unique_id);
+    for (const auto& [device, target] : mux.device_targets) {
+        TT_FATAL(
+            target.index() == mux.target.index(),
+            "FabricMuxSpec '{}': the target of device {} is not of the same kind as `target`",
+            mux.unique_id,
+            device);
+    }
 }
 
 void ValidateFabricMuxBindings(const KernelSpec& kernel, tt::ARCH arch) {

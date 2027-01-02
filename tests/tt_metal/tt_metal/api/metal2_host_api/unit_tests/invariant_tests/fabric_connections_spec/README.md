@@ -22,6 +22,11 @@ struct FabricConnectionsSpec {
     std::variant<Fabric1DTargets, Fabric2DTargets> targets;
 
     // Invariant:
+    // - The targets of each device are of the same kind as `targets`, and as many.
+    // - The invariants of `targets` hold for the targets of each device.
+    Table<distributed::MeshCoordinate, FabricTargets> device_targets;
+
+    // Invariant:
     // - Must not be empty.
     // - On each device, each node's link exists in each resolved direction.
     //   Under flat addressing, the link index is not used (the routing table handles addressing).

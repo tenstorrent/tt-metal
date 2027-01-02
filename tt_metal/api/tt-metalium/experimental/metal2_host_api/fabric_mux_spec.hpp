@@ -9,8 +9,10 @@
 #include <variant>
 
 #include <tt-metalium/experimental/metal2_host_api/fabric_connections_spec.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/workload/specification/kernel_hardware_types.hpp>
+#include <tt-metalium/workload/utils/table.hpp>
 #include <tt_stl/strong_type.hpp>
 
 namespace tt::tt_metal::experimental {
@@ -103,6 +105,10 @@ struct FabricMuxSpec {
     // The target of the mux server's fabric connection: a routing direction on a 1D fabric,
     // or a peer fabric node on a 2D fabric.
     FabricTarget target;
+
+    // The devices whose target is not `target`, with their own, of the same kind (see
+    // FabricConnectionsSpec::device_targets).
+    Table<distributed::MeshCoordinate, FabricTarget> device_targets = {};
 
     // The link of the mux server's fabric connection. A link is the index of a routing plane:
     // an independent instance of the fabric network.

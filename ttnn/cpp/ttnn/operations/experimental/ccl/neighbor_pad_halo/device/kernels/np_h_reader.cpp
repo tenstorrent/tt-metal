@@ -3,181 +3,140 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
-#include "tt_metal/fabric/hw/inc/noc_addr.h"
-#include "ttnn/cpp/ttnn/operations/experimental/ccl/neighbor_pad_common/kernels/np_zero_pad.hpp"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/global_semaphore.h"
+#include "api/scratchpad.h"
+#include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 #include <cstdint>
 
-using address_t = uint32_t;
-
-// Compile-time args (uniform across all H fabric reader cores)
-constexpr uint32_t cb_output_id = get_compile_time_arg_val(0);
-constexpr bool is_padding_zeros = get_compile_time_arg_val(1);
-constexpr uint32_t stick_size = get_compile_time_arg_val(2);
-// Input TensorAccessorArgs at index 3 (variable length)
-constexpr auto src_ct_args = TensorAccessorArgs<3>();
-constexpr uint32_t ct_after_src = src_ct_args.next_compile_time_args_offset();
-// L1 intermediate config
-constexpr bool use_l1_intermediate = get_compile_time_arg_val(ct_after_src);
-constexpr uint32_t recv_cb_id = get_compile_time_arg_val(ct_after_src + 1);
-// Dedicated send CB for the batched H-halo send
-constexpr uint32_t send_cb_id = get_compile_time_arg_val(ct_after_src + 2);
+constexpr bool is_padding_zeros = get_arg(args::is_padding_zeros);
+constexpr uint32_t stick_size = get_arg(args::stick_size);
+// Incoming corner sticks land in the recv scratchpad, from where the paired writer commits them to DRAM.
+constexpr bool use_l1_intermediate = get_arg(args::use_l1_intermediate);
 // H-send bank-major coalesce factor (0 = row-contiguous)
-constexpr uint32_t H_COALESCE = get_compile_time_arg_val(ct_after_src + 3);
-// When set (H-mux path), this reader owns the H->W barrier: it signals the W-reader cores only AFTER its incoming H
-constexpr uint32_t H_SIGNAL_W_RECV = get_compile_time_arg_val(ct_after_src + 4);
-constexpr uint32_t NP_NUM_DRAM_BANKS = NP_DRAM_BANKS;
-constexpr uint32_t MAX_W_BAR_TARGETS = 16;
+constexpr uint32_t H_COALESCE = get_arg(args::coalesce);
+constexpr uint32_t NUM_BANKS = get_arg(args::num_dram_banks);
 
 void kernel_main() {
-    // ///////////////////////////////////////////////// ARGS /////////////////////////////////////////////////
-    const address_t input_tensor_address = get_common_arg_val<address_t>(0);
-    const size_t h_neighbor_sem = get_common_arg_val<uint32_t>(2);
+    GlobalSemaphore h_neighbor_sem(global_sem::neighbor_sem);
 
-    // Per-core runtime args
-    uint32_t arg_idx = 0;
-    const uint32_t outer_dim_offset_start_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t stick_start_id = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t input_halo_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t outer_dim_size = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t padding = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_to_read = get_arg_val<uint32_t>(arg_idx++);
-    const uint32_t num_sticks_per_halo_dim = get_arg_val<uint32_t>(arg_idx++);
-    // Number of corner sticks per pad row in L1 recv buffer (= pad2_left + pad2_right for 2D corners-only)
-    const uint32_t num_l1_recv_sticks_per_row = get_arg_val<uint32_t>(arg_idx++);
-    // Rows per input frame for the per-frame stride (num_sticks_per_halo_dim * input_frame_rows)
-    const uint32_t input_frame_rows = get_arg_val<uint32_t>(arg_idx++);
-    // Per-core direction args (moved from compile-time for kernel consolidation)
-    const bool is_first_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool is_last_chip = get_arg_val<uint32_t>(arg_idx++);
-    const bool direction = get_arg_val<uint32_t>(arg_idx++);
-    // H->W barrier targets (H-mux path only): W-reader cores this reader signals once its recv is done.
-    uint32_t num_w_bar = 0;
-    uint8_t w_bar_x[MAX_W_BAR_TARGETS];
-    uint8_t w_bar_y[MAX_W_BAR_TARGETS];
-    if constexpr (H_SIGNAL_W_RECV) {
-        num_w_bar = get_arg_val<uint32_t>(arg_idx++);
-        for (uint32_t t = 0; t < MAX_W_BAR_TARGETS; t++) {
-            w_bar_x[t] = get_arg_val<uint32_t>(arg_idx++);
-            w_bar_y[t] = get_arg_val<uint32_t>(arg_idx++);
-        }
-    }
+    // Interior H and W of the device, the halo rows per side, and the strides of the (possibly padded) input
+    const uint32_t input_halo_dim_size = get_arg(args::input_halo_dim_size);
+    const uint32_t num_sticks_to_read = get_arg(args::num_sticks_to_read);
+    const uint32_t padding = get_arg(args::padding);
+    const uint32_t input_row_sticks = get_arg(args::input_row_sticks);
+    const uint32_t input_frame_rows = get_arg(args::input_frame_rows);
+    const uint32_t stick_start_id = get_arg(args::stick_start_id);
+    // Number of corner sticks per pad row in the recv scratchpad
+    const uint32_t num_l1_recv_sticks_per_row = get_arg(args::num_l1_recv_sticks_per_row);
 
-    uint32_t read_size = stick_size;
-    const auto src_accessor = TensorAccessor(src_ct_args, input_tensor_address);
+    const uint32_t outer_dim_offset_start_id = get_arg(args::outer_dim_offset_start_id);
+    const uint32_t outer_dim_size = get_arg(args::outer_dim_size);
+    const bool is_first_chip = get_arg(args::is_first_chip);
+    const bool is_last_chip = get_arg(args::is_last_chip);
+    const bool direction = get_arg(args::direction);
+
+    const auto src_accessor = TensorAccessor(tensor::input);
+
+    Noc noc;
+    DataflowBuffer pad_dfb(dfb::pad);
+    DataflowBuffer send_dfb(dfb::send);
 
     uint32_t outer_dim_offset = outer_dim_offset_start_id;
-    uint32_t recv_buf_addr = 0;
-    uint32_t buf_offset = 0;  // recv: accumulates across all outer_dims (no L1 reuse)
-    if constexpr (use_l1_intermediate) {
-        if (!is_first_chip) {
-            recv_buf_addr = get_write_ptr(recv_cb_id);
-        }
-    }
+    uint32_t recv_offset = 0;  // accumulates across all outer_dims (no L1 reuse)
     for (uint32_t outer_dim = 0; outer_dim < outer_dim_size; outer_dim++) {
         if (is_first_chip) {
             if (!is_padding_zeros) {
                 // Replicate a slice of 1 from input to output
-                uint32_t src_stick_id = 0;
+                uint32_t src_stick_id = outer_dim_offset + stick_start_id;
                 if (direction) {
-                    src_stick_id = num_sticks_per_halo_dim * (input_halo_dim_size - 1) + stick_start_id;
-                } else {
-                    src_stick_id = stick_start_id;
+                    src_stick_id += input_row_sticks * (input_halo_dim_size - 1);
                 }
-                src_stick_id += outer_dim_offset;
                 for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
-                    cb_reserve_back(cb_output_id, 1);
-                    uint32_t src_buffer_l1_addr = get_write_ptr(cb_output_id);
-
-                    uint64_t src_noc_addr = get_noc_addr(src_stick_id, src_accessor);
-                    noc_async_read(src_noc_addr, src_buffer_l1_addr, read_size);
-
+                    pad_dfb.reserve_back(1);
+                    noc.async_read(src_accessor, pad_dfb, stick_size, {.page_id = src_stick_id}, {});
                     src_stick_id++;
-
-                    noc_async_read_barrier();
-                    cb_push_back(cb_output_id, 1);
+                    noc.async_read_barrier();
+                    pad_dfb.push_back(1);
                 }
             } else {
-                cb_reserve_back(cb_output_id, 1);
-                zeroPadCb<stick_size>(cb_output_id);
-                noc_async_read_barrier();
-                cb_push_back(cb_output_id, 1);
+                pad_dfb.reserve_back(1);
+                noc.async_write_zeros(pad_dfb, stick_size);
+                noc.write_zeros_l1_barrier();
+                pad_dfb.push_back(1);
             }
         }
 
         if (!is_last_chip) {
-            // Read the "end" of each slice into the dedicated send CB
+            // Read the "end" of each slice into the send DFB
             for (uint32_t pad_id = padding; pad_id > 0; pad_id--) {
-                uint32_t src_stick_id = 0;
-                if (direction) {
-                    src_stick_id = (padding - pad_id) * num_sticks_per_halo_dim + stick_start_id;
-                } else {
-                    src_stick_id = (input_halo_dim_size - pad_id) * num_sticks_per_halo_dim + stick_start_id;
-                }
-                src_stick_id += outer_dim_offset;
-                cb_reserve_back(send_cb_id, num_sticks_to_read);
-                uint32_t row_base_l1_addr = get_write_ptr(send_cb_id);
+                const uint32_t src_row = direction ? (padding - pad_id) : (input_halo_dim_size - pad_id);
+                const uint32_t src_stick_id = outer_dim_offset + stick_start_id + src_row * input_row_sticks;
+                send_dfb.reserve_back(num_sticks_to_read);
                 if constexpr (H_COALESCE > 0) {
-                    // Bank-major gather: send_cb[m] = column w in dst-bank order
-                    uint32_t m = 0;
-                    for (uint32_t j = 0; j < NP_NUM_DRAM_BANKS; j++) {
-                        for (uint32_t w = j; w < num_sticks_to_read; w += NP_NUM_DRAM_BANKS) {
-                            noc_async_read(
-                                get_noc_addr(src_stick_id + w, src_accessor),
-                                row_base_l1_addr + m * stick_size,
-                                read_size);
-                            m++;
+                    // Bank-major gather: entry m = column w in dst-bank order
+                    uint32_t entry_offset = 0;
+                    for (uint32_t j = 0; j < NUM_BANKS; j++) {
+                        for (uint32_t w = j; w < num_sticks_to_read; w += NUM_BANKS) {
+                            noc.async_read(
+                                src_accessor,
+                                send_dfb,
+                                stick_size,
+                                {.page_id = src_stick_id + w},
+                                {.offset_bytes = entry_offset});
+                            entry_offset += stick_size;
                         }
                     }
                 } else {
                     for (uint32_t iter = 0; iter < num_sticks_to_read; ++iter) {
-                        uint64_t src_noc_addr = get_noc_addr(src_stick_id + iter, src_accessor);
-                        noc_async_read(src_noc_addr, row_base_l1_addr + iter * stick_size, read_size);
+                        noc.async_read(
+                            src_accessor,
+                            send_dfb,
+                            stick_size,
+                            {.page_id = src_stick_id + iter},
+                            {.offset_bytes = iter * stick_size});
                     }
                 }
-                noc_async_read_barrier();
-                cb_push_back(send_cb_id, num_sticks_to_read);
+                noc.async_read_barrier();
+                send_dfb.push_back(num_sticks_to_read);
             }
         }
 
-        // No local interior copy in this kernel. Dedicated local-copy kernels handle that work.
+        outer_dim_offset += input_row_sticks * input_frame_rows;
 
-        outer_dim_offset += (num_sticks_per_halo_dim * input_frame_rows);
-
-        // Per-batch H-commit: pull this od's incoming H-halo from the L1 recv buffer into the CB as soon
+        // Per-batch H-commit: hand this outer_dim's incoming corner sticks to the writer as soon as they land
         if constexpr (use_l1_intermediate) {
             if (!is_first_chip) {
-                noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), outer_dim + 1);
-                for (uint32_t pad_id = 0; pad_id < padding; pad_id++) {
-                    // num_l1_recv_sticks_per_row (corners-only) not num_sticks_to_read (full row).
-                    for (uint32_t iter = 0; iter < num_l1_recv_sticks_per_row; iter++) {
-                        cb_reserve_back(cb_output_id, 1);
-                        uint32_t dst_l1_addr = get_write_ptr(cb_output_id);
-                        noc_async_read(get_noc_addr(recv_buf_addr + buf_offset), dst_l1_addr, stick_size);
-                        noc_async_read_barrier();
-                        cb_push_back(cb_output_id, 1);
-                        buf_offset += stick_size;
-                    }
+                Scratchpad<uint8_t> recv(*scratch::get_token_if_present<"recv">());
+                h_neighbor_sem.wait_min(outer_dim + 1);
+                for (uint32_t iter = 0; iter < padding * num_l1_recv_sticks_per_row; iter++) {
+                    pad_dfb.reserve_back(1);
+                    noc.async_read(recv, pad_dfb, stick_size, {.offset_bytes = recv_offset}, {});
+                    noc.async_read_barrier();
+                    pad_dfb.push_back(1);
+                    recv_offset += stick_size;
                 }
             }
         }
     }
 
-    // Drain the per-core fabric-arrival sem
     if (!is_first_chip) {
-        if constexpr (use_l1_intermediate) {
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), 0);
-        } else {
-            noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), outer_dim_size);
-            noc_semaphore_set(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(h_neighbor_sem), 0);
-        }
+        h_neighbor_sem.wait_min(outer_dim_size);
+        h_neighbor_sem.set(0);
     }
 
-    // H-mux path: the incoming H has now landed (recv drained above)
-    if constexpr (H_SIGNAL_W_RECV) {
-        const uint32_t barrier_sem = get_common_arg_val<uint32_t>(3);
-        for (uint32_t t = 0; t < num_w_bar; t++) {
-            noc_semaphore_inc(safe_get_noc_addr(w_bar_x[t], w_bar_y[t], barrier_sem, 0), 1);
-        }
-        noc_async_atomic_barrier();
+#ifdef SIGNAL_W_READERS
+    // The incoming H halo has landed in DRAM. The writer frees the pad DFB once the outward padding is there too: then
+    // release the W readers, which read the corners.
+    pad_dfb.reserve_back(get_arg(args::pad_dfb_entries));
+    GlobalSemaphore barrier_sem(global_sem::barrier_sem);
+    const auto w_reader_noc_x = get_arg(args::w_reader_noc_x);
+    const auto w_reader_noc_y = get_arg(args::w_reader_noc_y);
+    for (uint32_t t = 0; t < get_arg(args::num_w_readers); t++) {
+        barrier_sem.up(noc, w_reader_noc_x[t], w_reader_noc_y[t], 1);
     }
+    noc.async_atomic_barrier();
+#endif
 }

@@ -13,7 +13,8 @@
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/eltwise_binary_sfpu.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "ttnn/operations/common/shared_with_host/runtime_length.hpp"
 #include "grouped_n_split.hpp"
 #ifdef GATHER_IN1
@@ -35,18 +36,18 @@ constexpr uint32_t out_glu_div = 1;
 
 // Program factory options: Blackhole row MOP (one math MOP per reuse row of a subblock), in1 in column chunks of
 // in1_chunk_w columns (0: whole blocks, multicast only), the last K block packed straight to the output.
-constexpr bool row_mop = get_named_compile_time_arg_val("row_mop");
-constexpr uint32_t in1_chunk_w = get_named_compile_time_arg_val("in1_chunk_w");
-constexpr bool direct_out = get_named_compile_time_arg_val("direct_out");
+constexpr bool row_mop = get_arg(args::row_mop);
+constexpr uint32_t in1_chunk_w = get_arg(args::in1_chunk_w);
+constexpr bool direct_out = get_arg(args::direct_out);
 
 #if defined(FUSE_SWIGLU) || defined(GROUPED_N)
 constexpr expert_activation::Kind glu_activation =
     static_cast<expert_activation::Kind>(get_named_compile_time_arg_val("expert_activation"));
 
-// Fused GLU output stage. The matmul produced an interleaved gate/up block in `in_cb`: within each M row, column tile
+// Fused GLU output stage. The matmul produced an interleaved gate/up block in `in_dfb`: within each M row, column tile
 // 2p is the gate projection and 2p+1 the up projection (the weight was tile-pair interleaved on the host). Each pair
 // emits one output tile = act(gate, up) (expert_activation: silu(gate) * up, or SiTU-GLU), so the block shrinks from
-// N_block_tiles to N_block_tiles/2 along N. No extra CB / DRAM round-trip. N_block_tiles must be even (enforced
+// N_block_tiles to N_block_tiles/2 along N. No extra DFB / DRAM round-trip. N_block_tiles must be even (enforced
 // host-side). The MATH thread moves the pair into DEST; the activation runs on the PACK thread's SFPU, as the MoE
 // experts run it, so the MATH thread goes on to the next pair.
 //
@@ -55,15 +56,22 @@ constexpr expert_activation::Kind glu_activation =
 //
 // This epilogue serves where the direct output does not run (bias, a single K block, odd subblocks, ...); with the
 // direct output, the last K block applies the GLU itself (matmul_blocks_k), overlapped with the matmul.
-void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
+void swiglu_block(
+    DataflowBuffer& in_dfb,
 #ifdef FUSE_BIAS
-    reconfig_data_format(in_cb, bias_cb);
-    add_bcast_rows_init(in_cb, bias_cb);
-#else
-    reconfig_data_format_srca(in_cb);
-    copy_init(in_cb);
+    DataflowBuffer& bias_dfb,
 #endif
-    pack_reconfig_data_format(out_cb);
+    DataflowBuffer& out_dfb,
+    uint32_t M_block_tiles,
+    uint32_t N_block_tiles) {
+#ifdef FUSE_BIAS
+    reconfig_data_format(in_dfb.get_id(), bias_dfb.get_id());
+    add_bcast_rows_init(in_dfb.get_id(), bias_dfb.get_id());
+#else
+    reconfig_data_format_srca(in_dfb.get_id());
+    copy_init(in_dfb.get_id());
+#endif
+    pack_reconfig_data_format(out_dfb.get_id());
     expert_activation::init<glu_activation>();
 
     constexpr uint32_t GATE_DST = 0;
@@ -80,11 +88,11 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
 
             tile_regs_acquire();
 #ifdef FUSE_BIAS
-            add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, gate_tile_id, gate_n, GATE_DST);
-            add_tiles_bcast<BroadcastType::ROW>(in_cb, bias_cb, up_tile_id, up_n, UP_DST);
+            add_tiles_bcast<BroadcastType::ROW>(in_dfb.get_id(), bias_dfb.get_id(), gate_tile_id, gate_n, GATE_DST);
+            add_tiles_bcast<BroadcastType::ROW>(in_dfb.get_id(), bias_dfb.get_id(), up_tile_id, up_n, UP_DST);
 #else
-            copy_tile(in_cb, gate_tile_id, GATE_DST);
-            copy_tile(in_cb, up_tile_id, UP_DST);
+            copy_tile(in_dfb.get_id(), gate_tile_id, GATE_DST);
+            copy_tile(in_dfb.get_id(), up_tile_id, UP_DST);
 #endif
             tile_regs_commit();
 
@@ -93,39 +101,40 @@ void swiglu_block(uint32_t in_cb, uint32_t bias_cb, uint32_t out_cb, uint32_t M_
             PACK(TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, ckernel::packer::get_packer_dest_offset()));
             expert_activation::tile_pair<glu_activation>(GATE_DST);
             PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
-            pack_tile(GATE_DST, out_cb);
+            pack_tile(GATE_DST, out_dfb.get_id());
             tile_regs_release();
         }
-        cb_push_back(out_cb, out_N_block_tiles);
+        out_dfb.push_back(out_N_block_tiles);
     }
 }
 #endif  // FUSE_SWIGLU || GROUPED_N
 
-void copy_block(CircularBuffer& in_cb, CircularBuffer& out_cb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
-    copy_init(in_cb.get_cb_id());
-    reconfig_data_format_srca(in_cb.get_cb_id());
-    pack_reconfig_data_format(out_cb.get_cb_id());
+void copy_block(DataflowBuffer& in_dfb, DataflowBuffer& out_dfb, uint32_t M_block_tiles, uint32_t N_block_tiles) {
+    copy_init(in_dfb.get_id());
+    reconfig_data_format_srca(in_dfb.get_id());
+    pack_reconfig_data_format(out_dfb.get_id());
     uint32_t fused_act_dst_id = 0;
 
     uint32_t tile_id = 0;
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         for (uint32_t n = 0; n < N_block_tiles; n++) {
             tile_regs_acquire();
-            copy_tile(in_cb.get_cb_id(), tile_id, fused_act_dst_id /*dst*/);
+            copy_tile(in_dfb.get_id(), tile_id, fused_act_dst_id /*dst*/);
 #ifdef SFPU_OP_INIT_ACTIVATION
             SFPU_OP_FUNC_ACTIVATION
 #endif
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(fused_act_dst_id, out_cb.get_cb_id());
+            pack_tile(fused_act_dst_id, out_dfb.get_id());
             tile_regs_release();
             tile_id++;
         }
-        out_cb.push_back(N_block_tiles);
+        out_dfb.push_back(N_block_tiles);
     }
 }
 
-// For caller: if FUSE_TERNARY defined then out_cb == in_cb
+#ifdef FUSE_BIAS
+// For caller: if FUSE_TERNARY defined then out_dfb == in_dfb
 /**
  * Add bias to input block
  * Performs: output = input + bias (row broadcast)
@@ -135,14 +144,14 @@ void copy_block(CircularBuffer& in_cb, CircularBuffer& out_cb, uint32_t M_block_
  *   - false: Pushes all tiles at end (for final output)
  */
 void add_bias_block(
-    CircularBuffer& in_cb,
-    CircularBuffer& bias_cb,
-    CircularBuffer& out_cb,
+    DataflowBuffer& in_dfb,
+    DataflowBuffer& bias_dfb,
+    DataflowBuffer& out_dfb,
     uint32_t M_block_tiles,
     uint32_t N_block_tiles) {
-    add_bcast_rows_init(in_cb.get_cb_id(), bias_cb.get_cb_id());
-    reconfig_data_format(in_cb.get_cb_id(), bias_cb.get_cb_id());
-    pack_reconfig_data_format(out_cb.get_cb_id());
+    add_bcast_rows_init(in_dfb.get_id(), bias_dfb.get_id());
+    reconfig_data_format(in_dfb.get_id(), bias_dfb.get_id());
+    pack_reconfig_data_format(out_dfb.get_id());
     uint32_t fused_act_dst_id = 0;
 
     uint32_t tile_id = 0;
@@ -150,27 +159,32 @@ void add_bias_block(
         for (uint32_t n = 0; n < N_block_tiles; n++) {
             tile_regs_acquire();
             add_tiles_bcast<BroadcastType::ROW>(
-                in_cb.get_cb_id(), bias_cb.get_cb_id(), tile_id, n, fused_act_dst_id /*dst*/);
+                in_dfb.get_id(), bias_dfb.get_id(), tile_id, n, fused_act_dst_id /*dst*/);
 #ifdef SFPU_OP_INIT_ACTIVATION
             SFPU_OP_FUNC_ACTIVATION
 #endif
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(fused_act_dst_id, out_cb.get_cb_id());
+            pack_tile(fused_act_dst_id, out_dfb.get_id());
             tile_regs_release();
             tile_id++;
         }
-        out_cb.push_back(N_block_tiles);
+        out_dfb.push_back(N_block_tiles);
     }
 }
 
+#endif  // FUSE_BIAS
+
+#ifdef FUSE_TERNARY
 void add_bias_and_addcmul_block(
-    CircularBuffer& intermediate_cb,
-    CircularBuffer& bias_cb,
-    CircularBuffer& ternary_a_cb,
-    CircularBuffer& ternary_b_cb,
+    DataflowBuffer& intermediate_dfb,
+#ifdef FUSE_BIAS
+    DataflowBuffer& bias_dfb,
+#endif
+    DataflowBuffer& ternary_a_dfb,
+    DataflowBuffer& ternary_b_dfb,
     uint32_t scalar_value,
-    CircularBuffer& out_cb,
+    DataflowBuffer& out_dfb,
     uint32_t M_block_tiles,
     uint32_t N_block_tiles,
     uint32_t broadcast_ternary_b) {
@@ -183,74 +197,74 @@ void add_bias_and_addcmul_block(
 #ifdef FUSE_BIAS
     // ============================================
     // STEP 1: Add bias block
-    // Read from intermediate_cb and write back to intermediate_cb
+    // Read from intermediate_dfb and write back to intermediate_dfb
     // ============================================
 
-    add_bcast_rows_init(intermediate_cb.get_cb_id(), bias_cb.get_cb_id());
-    reconfig_data_format(intermediate_cb.get_cb_id(), bias_cb.get_cb_id());
-    pack_reconfig_data_format(intermediate_cb.get_cb_id());
+    add_bcast_rows_init(intermediate_dfb.get_id(), bias_dfb.get_id());
+    reconfig_data_format(intermediate_dfb.get_id(), bias_dfb.get_id());
+    pack_reconfig_data_format(intermediate_dfb.get_id());
 
     // Wait for ALL input data ONCE at the beginning
-    bias_cb.wait_front(N_block_tiles);
+    bias_dfb.wait_front(N_block_tiles);
 
-    // Unpacker waits for intermediate_cb to be ready
-    intermediate_cb.wait_front(out_block_num_tiles);
+    // Unpacker waits for intermediate_dfb to be ready
+    intermediate_dfb.wait_front(out_block_num_tiles);
 
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         for (uint32_t n = 0; n < N_block_tiles; n++) {
             uint32_t tile_id = m * N_block_tiles + n;
 
             tile_regs_acquire();
-            add_tiles_bcast<BroadcastType::ROW>(intermediate_cb.get_cb_id(), bias_cb.get_cb_id(), tile_id, n, DST_ID);
+            add_tiles_bcast<BroadcastType::ROW>(intermediate_dfb.get_id(), bias_dfb.get_id(), tile_id, n, DST_ID);
 
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(DST_ID, intermediate_cb.get_cb_id());
+            pack_tile(DST_ID, intermediate_dfb.get_id());
             tile_regs_release();
         }
     }
 
     // Pop input and push output ONCE at the end
-    // intermediate_cb.wait_front(out_block_num_tiles); // Unpacker-Packer sync
-    // intermediate_cb.pop_front(out_block_num_tiles);
-    bias_cb.pop_front(N_block_tiles);
+    // intermediate_dfb.wait_front(out_block_num_tiles); // Unpacker-Packer sync
+    // intermediate_dfb.pop_front(out_block_num_tiles);
+    bias_dfb.pop_front(N_block_tiles);
 
-    intermediate_cb.pop_front(out_block_num_tiles);
+    intermediate_dfb.pop_front(out_block_num_tiles);
 
-    // Restore intermediate_cb to ready (+ sync packer/unpacker)
-    intermediate_cb.reserve_back(out_block_num_tiles);
-    intermediate_cb.push_back(out_block_num_tiles);
+    // Restore intermediate_dfb to ready (+ sync packer/unpacker)
+    intermediate_dfb.reserve_back(out_block_num_tiles);
+    intermediate_dfb.push_back(out_block_num_tiles);
 #endif  // FUSE_BIAS
 
     // ============================================
     // STEP 2: Multiply by ternary_b and scalar
-    // Read from intermediate_cb and write back to intermediate_cb
+    // Read from intermediate_dfb and write back to intermediate_dfb
     // broadcast_ternary_b: 1 = single row broadcast, 0 = row-by-row streaming
     // ============================================
 
-    intermediate_cb.wait_front(out_block_num_tiles);
+    intermediate_dfb.wait_front(out_block_num_tiles);
 
     uint32_t tile_id = 0;
 
     if (broadcast_ternary_b) {
         // === BROADCAST: single row, wait/pop once ===
-        ternary_b_cb.wait_front(N_block_tiles);
+        ternary_b_dfb.wait_front(N_block_tiles);
 
 #ifndef TERNARY_B_IS_FLOAT32
-        mul_bcast_rows_init(intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id());
+        mul_bcast_rows_init(intermediate_dfb.get_id(), ternary_b_dfb.get_id());
 #else
         // Full re-arm (hw_configure + pack_dest/math_pack_sync), matching the pre-cleanup
-        // 2-arg unary_bcast_init(ternary_b_cb, intermediate_cb); this runs after matmul_blocks_k
+        // 2-arg unary_bcast_init(ternary_b_dfb, intermediate_dfb); this runs after matmul_blocks_k
         // regardless of FUSE_BIAS, so a plain reconfig would drop the MATH<->PACK DST re-arm.
         // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the
         // pre-cleanup full-init behaviour) should become a targeted DST re-arm.
-        compute_kernel_hw_startup(ternary_b_cb.get_cb_id(), intermediate_cb.get_cb_id());
-        unary_bcast_init<BroadcastType::ROW>(ternary_b_cb.get_cb_id());
+        compute_kernel_hw_startup(ternary_b_dfb.get_id(), intermediate_dfb.get_id());
+        unary_bcast_init<BroadcastType::ROW>(ternary_b_dfb.get_id());
 #endif  // TERNARY_B_IS_FLOAT32
 
         binop_with_scalar_tile_init();
-        reconfig_data_format(intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id());
-        pack_reconfig_data_format(intermediate_cb.get_cb_id());
+        reconfig_data_format(intermediate_dfb.get_id(), ternary_b_dfb.get_id());
+        pack_reconfig_data_format(intermediate_dfb.get_id());
 
         tile_id = 0;
         for (uint32_t m = 0; m < M_block_tiles; m++) {
@@ -264,18 +278,19 @@ void add_bias_and_addcmul_block(
                 // - unary_bcast/mul_binary_tile for fp32 (more accurate)
                 // - mul_tiles_bcast for bfloat16 (LLK bug workaround).
 
-                // ternary_b_cb is [1, N], broadcast across M rows
+                // ternary_b_dfb is [1, N], broadcast across M rows
                 mul_tiles_bcast<BroadcastType::ROW>(
-                    intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id(), tile_id, n, DST_ID);
+                    intermediate_dfb.get_id(), ternary_b_dfb.get_id(), tile_id, n, DST_ID);
 #else
                 constexpr uint32_t TERNARY_B_DST_ID = 1;
-                // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the pre-cleanup full-init behaviour) should become a targeted DST re-arm.
-                compute_kernel_hw_startup(ternary_b_cb.get_cb_id(), intermediate_cb.get_cb_id());
-                unary_bcast_init<BroadcastType::ROW>(ternary_b_cb.get_cb_id());
-                unary_bcast<BroadcastType::ROW>(ternary_b_cb.get_cb_id(), n, TERNARY_B_DST_ID);
+                // TODO(#52395): compute_kernel_hw_startup is a call-once API; this mid-kernel re-init (preserving the
+                // pre-cleanup full-init behaviour) should become a targeted DST re-arm.
+                compute_kernel_hw_startup(ternary_b_dfb.get_id(), intermediate_dfb.get_id());
+                unary_bcast_init<BroadcastType::ROW>(ternary_b_dfb.get_id());
+                unary_bcast<BroadcastType::ROW>(ternary_b_dfb.get_id(), n, TERNARY_B_DST_ID);
 
-                copy_init(intermediate_cb.get_cb_id());
-                copy_tile(intermediate_cb.get_cb_id(), tile_id, DST_ID);
+                copy_init(intermediate_dfb.get_id());
+                copy_tile(intermediate_dfb.get_id(), tile_id, DST_ID);
 
                 mul_binary_tile_init();
                 mul_binary_tile(DST_ID, TERNARY_B_DST_ID, DST_ID);
@@ -285,37 +300,37 @@ void add_bias_and_addcmul_block(
 
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile(DST_ID, intermediate_cb.get_cb_id());
+                pack_tile(DST_ID, intermediate_dfb.get_id());
                 tile_regs_release();
                 tile_id++;
             }
         }
 
-        ternary_b_cb.pop_front(N_block_tiles);
+        ternary_b_dfb.pop_front(N_block_tiles);
     } else {
         // === NO BROADCAST: row-by-row, wait/pop per M row ===
 #ifndef TERNARY_B_IS_FLOAT32
-        mul_init(intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id());
+        mul_init(intermediate_dfb.get_id(), ternary_b_dfb.get_id());
 #endif
         binop_with_scalar_tile_init();
-        reconfig_data_format(intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id());
-        pack_reconfig_data_format(intermediate_cb.get_cb_id());
+        reconfig_data_format(intermediate_dfb.get_id(), ternary_b_dfb.get_id());
+        pack_reconfig_data_format(intermediate_dfb.get_id());
 
         tile_id = 0;
         for (uint32_t m = 0; m < M_block_tiles; m++) {
-            ternary_b_cb.wait_front(N_block_tiles);
+            ternary_b_dfb.wait_front(N_block_tiles);
             for (uint32_t n = 0; n < N_block_tiles; n++) {
                 tile_regs_acquire();
 
 #ifndef TERNARY_B_IS_FLOAT32
-                mul_tiles(intermediate_cb.get_cb_id(), ternary_b_cb.get_cb_id(), tile_id, n, DST_ID);
+                mul_tiles(intermediate_dfb.get_id(), ternary_b_dfb.get_id(), tile_id, n, DST_ID);
 #else
                 constexpr uint32_t TERNARY_B_DST_ID = 1;
-                copy_init(ternary_b_cb.get_cb_id());
-                copy_tile(ternary_b_cb.get_cb_id(), n, TERNARY_B_DST_ID);
+                copy_init(ternary_b_dfb.get_id());
+                copy_tile(ternary_b_dfb.get_id(), n, TERNARY_B_DST_ID);
 
-                copy_init(intermediate_cb.get_cb_id());
-                copy_tile(intermediate_cb.get_cb_id(), tile_id, DST_ID);
+                copy_init(intermediate_dfb.get_id());
+                copy_tile(intermediate_dfb.get_id(), tile_id, DST_ID);
 
                 mul_binary_tile_init();
                 mul_binary_tile(DST_ID, TERNARY_B_DST_ID, DST_ID);
@@ -325,53 +340,54 @@ void add_bias_and_addcmul_block(
 
                 tile_regs_commit();
                 tile_regs_wait();
-                pack_tile(DST_ID, intermediate_cb.get_cb_id());
+                pack_tile(DST_ID, intermediate_dfb.get_id());
                 tile_regs_release();
                 tile_id++;
             }
-            ternary_b_cb.pop_front(N_block_tiles);
+            ternary_b_dfb.pop_front(N_block_tiles);
         }
     }
 
-    intermediate_cb.pop_front(out_block_num_tiles);
+    intermediate_dfb.pop_front(out_block_num_tiles);
 
-    // 'refill' intermediate_cb (also synchronize packer/unpacker)
-    intermediate_cb.reserve_back(out_block_num_tiles);
-    intermediate_cb.push_back(out_block_num_tiles);
+    // 'refill' intermediate_dfb (also synchronize packer/unpacker)
+    intermediate_dfb.reserve_back(out_block_num_tiles);
+    intermediate_dfb.push_back(out_block_num_tiles);
 
-    intermediate_cb.wait_front(out_block_num_tiles);
+    intermediate_dfb.wait_front(out_block_num_tiles);
 
-    add_init(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
-    reconfig_data_format(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id());
-    pack_reconfig_data_format(out_cb.get_cb_id());
+    add_init(intermediate_dfb.get_id(), ternary_a_dfb.get_id());
+    reconfig_data_format(intermediate_dfb.get_id(), ternary_a_dfb.get_id());
+    pack_reconfig_data_format(out_dfb.get_id());
 
     tile_id = 0;
     for (uint32_t m = 0; m < M_block_tiles; m++) {
         // Wait for one row of ternary_a tiles
-        ternary_a_cb.wait_front(N_block_tiles);
+        ternary_a_dfb.wait_front(N_block_tiles);
 
         for (uint32_t n = 0; n < N_block_tiles; n++) {
             tile_regs_acquire();
 
-            // ternary_a_cb is pushed one row at a time, so use column index n
-            add_tiles(intermediate_cb.get_cb_id(), ternary_a_cb.get_cb_id(), tile_id, n, DST_ID);
+            // ternary_a_dfb is pushed one row at a time, so use column index n
+            add_tiles(intermediate_dfb.get_id(), ternary_a_dfb.get_id(), tile_id, n, DST_ID);
 
             tile_regs_commit();
             tile_regs_wait();
-            pack_tile(DST_ID, out_cb.get_cb_id());
+            pack_tile(DST_ID, out_dfb.get_id());
             tile_regs_release();
             tile_id++;
         }
 
-        ternary_a_cb.pop_front(N_block_tiles);
-        out_cb.push_back(N_block_tiles);
+        ternary_a_dfb.pop_front(N_block_tiles);
+        out_dfb.push_back(N_block_tiles);
     }
 
-    intermediate_cb.pop_front(out_block_num_tiles);
+    intermediate_dfb.pop_front(out_block_num_tiles);
 }
+#endif  // FUSE_TERNARY
 
 #ifdef GATHER_IN1
-// The gathered tiles (in0_cb) are the right-hand operand of the tile multiply, which needs them as [K, N] tiles. With
+// The gathered tiles (in0_dfb) are the right-hand operand of the tile multiply, which needs them as [K, N] tiles. With
 // TRANSPOSE_B the shard is [N, K / n] and the unpacker transposes them; otherwise they are [K, N] tiles already.
 #ifdef TRANSPOSE_B
 constexpr bool transpose_gathered = true;
@@ -381,7 +397,7 @@ constexpr bool transpose_gathered = false;
 #endif
 
 // One K block of an output block (adapted from compute_common.hpp). DIRECT_OUT (last K block) reloads the partials,
-// adds this block and packs to out_cb a subblock at a time. With in1 chunks, accumulating blocks go chunk-major.
+// adds this block and packs to out_dfb a subblock at a time. With in1 chunks, accumulating blocks go chunk-major.
 //
 // With FUSE_SWIGLU, DIRECT_OUT also applies the GLU: the subblock's gate/up pairs (DEST 2q, 2q + 1) go through the
 // activation on the PACK thread's SFPU, which packs the subblock_w / 2 results. The MATH thread meanwhile reloads and
@@ -389,10 +405,10 @@ constexpr bool transpose_gathered = false;
 // gate/up compute does the same) and the block needs no epilogue pass.
 template <bool DIRECT_OUT>
 void matmul_blocks_k(
-    CircularBuffer& in0_cb,
-    CircularBuffer& in1_cb,
-    CircularBuffer& partials_cb,
-    CircularBuffer& out_cb,
+    DataflowBuffer& in0_dfb,
+    DataflowBuffer& in1_dfb,
+    DataflowBuffer& partials_dfb,
+    DataflowBuffer& out_dfb,
     const uint32_t M_block_tiles,
     const uint32_t N_block_tiles,
     const uint32_t full_M_block_tiles,
@@ -401,7 +417,7 @@ void matmul_blocks_k(
     const uint32_t subblock_h,
     const uint32_t subblock_w) {
     if constexpr (DIRECT_OUT) {
-        partials_cb.wait_front(full_M_block_tiles * full_N_block_tiles);
+        partials_dfb.wait_front(full_M_block_tiles * full_N_block_tiles);
     }
     const uint32_t num_m = ((DIRECT_OUT ? full_M_block_tiles : M_block_tiles) + subblock_h - 1) / subblock_h;
     const uint32_t num_n = ((DIRECT_OUT ? full_N_block_tiles : N_block_tiles) + subblock_w - 1) / subblock_w;
@@ -413,9 +429,9 @@ void matmul_blocks_k(
             const uint32_t M_start = (chunk_major ? inner : outer) * subblock_h;
             const uint32_t N_start = (chunk_major ? outer : inner) * subblock_w;
             if constexpr (DIRECT_OUT) {
-                out_cb.reserve_back(subblock_w / out_glu_div);
+                out_dfb.reserve_back(subblock_w / out_glu_div);
                 if (M_start >= M_block_tiles || N_start >= N_block_tiles) {
-                    out_cb.push_back(subblock_w / out_glu_div);
+                    out_dfb.push_back(subblock_w / out_glu_div);
                     continue;
                 }
             }
@@ -426,7 +442,7 @@ void matmul_blocks_k(
                 const uint32_t in1_chunk_tiles = chunk_w * K_block_tiles;
                 const uint32_t in1_chunk = N_start / chunk_w;
                 if (M_start == 0 && N_start % chunk_w == 0) {
-                    in1_cb.wait_front((in1_chunk + 1) * in1_chunk_tiles);
+                    in1_dfb.wait_front((in1_chunk + 1) * in1_chunk_tiles);
                 }
                 in1_index = in1_chunk * in1_chunk_tiles + (N_start % chunk_w);
                 in1_k_stride = chunk_w;
@@ -434,21 +450,21 @@ void matmul_blocks_k(
             tile_regs_acquire();
             if constexpr (DIRECT_OUT) {
                 // The earlier K blocks' FP32 partials into DEST, then srcA's format and the matmul init back.
-                reconfig_data_format_srca(in1_cb.get_cb_id(), partials_cb.get_cb_id());
-                copy_init(partials_cb.get_cb_id());
-                copy_block(partials_cb.get_cb_id(), M_start * full_N_block_tiles + N_start, 0, subblock_w);
-                reconfig_data_format_srca(partials_cb.get_cb_id(), in1_cb.get_cb_id());
+                reconfig_data_format_srca(in1_dfb.get_id(), partials_dfb.get_id());
+                copy_init(partials_dfb.get_id());
+                copy_block(partials_dfb.get_id(), M_start * full_N_block_tiles + N_start, 0, subblock_w);
+                reconfig_data_format_srca(partials_dfb.get_id(), in1_dfb.get_id());
                 matmul_block_init<row_mop>(
-                    in0_cb.get_cb_id(), in1_cb.get_cb_id(), false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
+                    in0_dfb.get_id(), in1_dfb.get_id(), false /*transpose*/, subblock_w, subblock_h, K_block_tiles);
             }
 #ifdef GATHER_IN1
-            // in0_cb holds the gathered tiles (the caller's in1) and in1_cb the activation's. Each output tile is the
-            // sum over k of (activation tile) @ (in1 tile): in1_cb on the left and in0_cb on the right, a K step at a
+            // in0_dfb holds the gathered tiles (the caller's in1) and in1_dfb the activation's. Each output tile is the
+            // sum over k of (activation tile) @ (in1 tile): in1_dfb on the left and in0_dfb on the right, a K step at a
             // time. kernel_main sets the in1 column stride and keeps subblock_h >= subblock_w or subblock_h == 1.
             for (uint32_t k = 0; k < K_block_tiles; k++) {
                 matmul_block(
-                    in1_cb.get_cb_id(),
-                    in0_cb.get_cb_id(),
+                    in1_dfb.get_id(),
+                    in0_dfb.get_id(),
                     in1_index + k * in1_k_stride,
                     M_start * K_block_tiles + k,
                     0 /*dst_index*/,
@@ -459,8 +475,8 @@ void matmul_blocks_k(
             }
 #else
             matmul_block_k<row_mop>(
-                in0_cb.get_cb_id(),
-                in1_cb.get_cb_id(),
+                in0_dfb.get_id(),
+                in1_dfb.get_id(),
                 M_start * K_block_tiles /*in0_index*/,
                 in1_index,
                 0 /*dst_index*/,
@@ -482,11 +498,11 @@ void matmul_blocks_k(
                 }
                 PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
                 for (uint32_t q = 0; q < subblock_w / 2; q++) {
-                    pack_tile<true>(2 * q, out_cb.get_cb_id(), q);
+                    pack_tile<true>(2 * q, out_dfb.get_id(), q);
                 }
 #else
                 for (uint32_t w = 0; w < subblock_w; w++) {
-                    pack_tile<true>(w, out_cb.get_cb_id(), w);
+                    pack_tile<true>(w, out_dfb.get_id(), w);
                 }
 #endif
             } else {
@@ -498,40 +514,39 @@ void matmul_blocks_k(
                 for (uint32_t h = 0; h < subblock_h; h++) {
                     for (uint32_t w = 0; w < subblock_w; w++) {
 #endif
-                        pack_tile<true>(
-                            dst++, partials_cb.get_cb_id(), (M_start + h) * full_N_block_tiles + N_start + w);
+                        pack_tile<true>(dst++, partials_dfb.get_id(), (M_start + h) * full_N_block_tiles + N_start + w);
                     }
                 }
             }
             tile_regs_release();
             if constexpr (DIRECT_OUT) {
-                out_cb.push_back(subblock_w / out_glu_div);
+                out_dfb.push_back(subblock_w / out_glu_div);
             }
         }
     }
     if constexpr (DIRECT_OUT) {
-        partials_cb.pop_front(full_M_block_tiles * full_N_block_tiles);
+        partials_dfb.pop_front(full_M_block_tiles * full_N_block_tiles);
     }
 }
 
 void kernel_main() {
-    constexpr uint32_t K_num_blocks = get_compile_time_arg_val(0);
-    constexpr uint32_t M_block_tiles = get_compile_time_arg_val(1);
-    constexpr uint32_t K_block_tiles = get_compile_time_arg_val(2);
-    constexpr uint32_t N_block_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(4);
-    constexpr uint32_t subblock_h = get_compile_time_arg_val(5);
-    constexpr uint32_t subblock_w = get_compile_time_arg_val(6);
+    constexpr uint32_t K_num_blocks = get_arg(args::K_num_blocks);
+    constexpr uint32_t M_block_tiles = get_arg(args::M_block_tiles);
+    constexpr uint32_t K_block_tiles = get_arg(args::K_block_tiles);
+    constexpr uint32_t N_block_tiles = get_arg(args::N_block_tiles);
+    constexpr uint32_t N_blocks_per_core = get_arg(args::N_blocks_per_core);
+    constexpr uint32_t subblock_h = get_arg(args::subblock_h);
+    constexpr uint32_t subblock_w = get_arg(args::subblock_w);
     static_assert(
-        !direct_out || get_named_compile_time_arg_val("out_piece_w") == subblock_w / out_glu_div,
+        !direct_out || get_arg(args::out_piece_w) == subblock_w / out_glu_div,
         "the writers take the output in the pieces the compute packs");
-    constexpr uint32_t in0_parallel_axis_cores = get_compile_time_arg_val(7);
+    constexpr uint32_t in0_parallel_axis_cores = get_arg(args::in0_parallel_axis_cores);
 
     // Same uniform M split as the data-movement kernels (see dm_in0_sender.cpp).
-    const uint32_t M_tiles = get_common_arg_val<uint32_t>(0);
+    const uint32_t M_tiles = get_arg(args::M_tiles);
     // This core's M and N ranges, from its logical coordinates (see AgmmCore in matmul_dataflow_common.hpp)
-    constexpr bool transpose_grid = get_named_compile_time_arg_val("transpose_grid");
-    constexpr uint32_t N_tiles_per_core = get_named_compile_time_arg_val("N_tiles_per_core");
+    constexpr bool transpose_grid = get_arg(args::transpose_grid);
+    constexpr uint32_t N_tiles_per_core = get_arg(args::N_tiles_per_core);
     const uint32_t in0_idx = transpose_grid ? get_absolute_logical_x() : get_absolute_logical_y();
     const uint32_t in1_idx = transpose_grid ? get_absolute_logical_y() : get_absolute_logical_x();
     const uint32_t N_start_tile = N_tiles_per_core * in1_idx;
@@ -540,29 +555,21 @@ void kernel_main() {
         ttnn::runtime_length::uniform_split(M_tiles, in0_parallel_axis_cores, in0_idx, M_block_tiles);
 
 #ifdef FUSE_TERNARY
-    const uint32_t fused_ternary_scalar_uint = get_common_arg_val<uint32_t>(1);
-    const uint32_t broadcast_ternary_b = get_common_arg_val<uint32_t>(2);
-#else
-    // Default value when ternary is not fused (not used, helps compiler optimize)
-    constexpr uint32_t fused_ternary_scalar_uint = 0;
-    constexpr uint32_t broadcast_ternary_b = 1;
+    const uint32_t fused_ternary_scalar_uint = get_arg(args::fused_ternary_scalar);
+    const uint32_t broadcast_ternary_b = get_arg(args::broadcast_ternary_b);
 #endif
 
-    constexpr uint32_t in0_cb_id = tt::CBIndex::c_0;
-    constexpr uint32_t in1_cb_id = tt::CBIndex::c_1;
-    constexpr uint32_t out_cb_id = tt::CBIndex::c_2;
-    constexpr uint32_t intermediate_cb_id = tt::CBIndex::c_3;
-    constexpr uint32_t in2_cb_id = tt::CBIndex::c_4;
-    constexpr uint32_t ternary_a_cb_id = tt::CBIndex::c_5;
-    constexpr uint32_t ternary_b_cb_id = tt::CBIndex::c_6;
-
-    CircularBuffer in0_cb(in0_cb_id);
-    CircularBuffer in1_cb(in1_cb_id);
-    CircularBuffer out_cb(out_cb_id);
-    CircularBuffer intermediate_cb(intermediate_cb_id);
-    CircularBuffer in2_cb(in2_cb_id);
-    CircularBuffer ternary_a_cb(ternary_a_cb_id);
-    CircularBuffer ternary_b_cb(ternary_b_cb_id);
+    DataflowBuffer in0_dfb(dfb::in0);
+    DataflowBuffer in1_dfb(dfb::in1);
+    DataflowBuffer out_dfb(dfb::out);
+    DataflowBuffer intermediate_dfb(dfb::intermediate);
+#ifdef FUSE_BIAS
+    DataflowBuffer in2_dfb(dfb::in2);
+#endif
+#ifdef FUSE_TERNARY
+    DataflowBuffer ternary_a_dfb(dfb::ternary_a);
+    DataflowBuffer ternary_b_dfb(dfb::ternary_b);
+#endif
 
 #ifdef SFPU_OP_INIT_ACTIVATION
     SFPU_OP_INIT_ACTIVATION
@@ -576,11 +583,11 @@ void kernel_main() {
 #endif
 #ifdef GATHER_IN1
     static_assert(!direct_out && in1_chunk_w == 0, "gather_in1 takes whole in1 blocks and no direct output");
-    compute_kernel_hw_startup<SrcOrder::Reverse>(in1_cb_id, in0_cb_id, intermediate_cb_id);
-    matmul_init(in1_cb_id, in0_cb_id, transpose_gathered /*transpose*/);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::in1, dfb::in0, dfb::intermediate);
+    matmul_init(dfb::in1, dfb::in0, transpose_gathered /*transpose*/);
 #else
-    compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb_id, in1_cb_id, intermediate_cb_id);
-    matmul_init(in0_cb_id, in1_cb_id);
+    compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::in0, dfb::in1, dfb::intermediate);
+    matmul_init(dfb::in0, dfb::in1);
 #endif
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
@@ -621,44 +628,44 @@ void kernel_main() {
                 current_subblock_h = 1;
             }
             matmul_block_init(
-                in1_cb_id, in0_cb_id, transpose_gathered /*transpose*/, current_subblock_h, current_subblock_w, 1);
-            reconfig_data_format(in0_cb_id, in1_cb_id);
-            matmul_set_in1_column_stride(in0_cb_id, K_block_tiles);
+                dfb::in1, dfb::in0, transpose_gathered /*transpose*/, current_subblock_h, current_subblock_w, 1);
+            reconfig_data_format(dfb::in0, dfb::in1);
+            matmul_set_in1_column_stride(dfb::in0, K_block_tiles);
 #else
             matmul_block_init<row_mop>(
-                in0_cb_id,
-                in1_cb_id,
+                dfb::in0,
+                dfb::in1,
                 false /*transpose*/,
                 current_subblock_w /*ct_dim*/,
                 current_subblock_h /*rt_dim*/,
                 K_block_tiles /*kt_dim*/);
-            reconfig_data_format(in1_cb_id, in0_cb_id);
+            reconfig_data_format(dfb::in1, dfb::in0);
 #endif
-            pack_reconfig_data_format(intermediate_cb_id);
+            pack_reconfig_data_format(dfb::intermediate);
             // Accumulation buffer
-            intermediate_cb.reserve_back(out_block_num_tiles);
+            intermediate_dfb.reserve_back(out_block_num_tiles);
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
-                in0_cb.wait_front(in0_block_num_tiles);
+                in0_dfb.wait_front(in0_block_num_tiles);
                 if constexpr (in1_chunk_w == 0) {  // chunked: matmul_blocks_k waits for each chunk
-                    in1_cb.wait_front(in1_block_num_tiles);
+                    in1_dfb.wait_front(in1_block_num_tiles);
                 }
 
                 // The last K block reloads the earlier blocks' partials and packs straight to the output.
                 const bool last_direct = direct_out && k_block == K_num_blocks - 1;
                 if (last_direct) {
-                    intermediate_cb.push_back(out_block_num_tiles);
+                    intermediate_dfb.push_back(out_block_num_tiles);
                     PACK((llk_pack_reconfig_l1_acc(0)));
-                    pack_reconfig_data_format(out_cb.get_cb_id());
+                    pack_reconfig_data_format(out_dfb.get_id());
 #ifdef FUSE_SWIGLU
                     expert_activation::init<glu_activation>();
 #endif
                 }
                 auto run = [&](auto direct) {
                     matmul_blocks_k<decltype(direct)::value>(
-                        in0_cb,
-                        in1_cb,
-                        intermediate_cb,
-                        out_cb,
+                        in0_dfb,
+                        in1_dfb,
+                        intermediate_dfb,
+                        out_dfb,
                         current_M_block_tiles,
                         current_N_block_tiles,
                         M_block_tiles,
@@ -669,7 +676,7 @@ void kernel_main() {
                 };
                 if (last_direct) {
                     run(std::true_type{});
-                    pack_reconfig_data_format(intermediate_cb.get_cb_id());
+                    pack_reconfig_data_format(intermediate_dfb.get_id());
                 } else {
                     run(std::false_type{});
                 }
@@ -690,9 +697,9 @@ void kernel_main() {
 #endif
                 }
                 if (!reuse_in0_block) {
-                    in0_cb.pop_front(in0_block_num_tiles);
+                    in0_dfb.pop_front(in0_block_num_tiles);
                 }
-                in1_cb.pop_front(in1_block_num_tiles);
+                in1_dfb.pop_front(in1_block_num_tiles);
                 reuse_in0_block = false;
                 if (k_block == 0) {
                     PACK((llk_pack_reconfig_l1_acc(1)));
@@ -700,66 +707,73 @@ void kernel_main() {
             }
 
             if constexpr (!direct_out) {  // direct output: pushed before the last K block
-                intermediate_cb.push_back(out_block_num_tiles);
+                intermediate_dfb.push_back(out_block_num_tiles);
             }
             PACK((llk_pack_reconfig_l1_acc(0)));
 #ifdef GATHER_IN1
-            matmul_set_in1_column_stride(in0_cb_id, 1);
+            matmul_set_in1_column_stride(dfb::in0, 1);
 #endif
             if constexpr (direct_out) {
-                continue;  // the last K block already wrote out_cb
+                continue;  // the last K block already wrote out_dfb
             }
 
 #ifdef FUSE_SWIGLU
             // SwiGLU collapses the interleaved gate/up block to half its N width.
-            out_cb.reserve_back(out_block_num_tiles >> 1);
-            intermediate_cb.wait_front(out_block_num_tiles);
+            out_dfb.reserve_back(out_block_num_tiles >> 1);
+            intermediate_dfb.wait_front(out_block_num_tiles);
 #ifdef FUSE_BIAS
-            in2_cb.wait_front(N_block_tiles);
+            in2_dfb.wait_front(N_block_tiles);
 #endif
             swiglu_block(
-                intermediate_cb.get_cb_id(), in2_cb.get_cb_id(), out_cb.get_cb_id(), M_block_tiles, N_block_tiles);
+                intermediate_dfb,
 #ifdef FUSE_BIAS
-            in2_cb.pop_front(N_block_tiles);
+                in2_dfb,
 #endif
-            intermediate_cb.pop_front(out_block_num_tiles);
+                out_dfb,
+                M_block_tiles,
+                N_block_tiles);
+#ifdef FUSE_BIAS
+            in2_dfb.pop_front(N_block_tiles);
+#endif
+            intermediate_dfb.pop_front(out_block_num_tiles);
 
 #elif defined(GROUPED_N)
             // Group B blocks (gate / up pairs) -> SwiGLU at half width; group A: copied as is.
             if (n_tile >= GRP_A_TILES) {
-                out_cb.reserve_back(out_block_num_tiles >> 1);
-                intermediate_cb.wait_front(out_block_num_tiles);
-                swiglu_block(
-                    intermediate_cb.get_cb_id(), in2_cb.get_cb_id(), out_cb.get_cb_id(), M_block_tiles, N_block_tiles);
-                intermediate_cb.pop_front(out_block_num_tiles);
+                out_dfb.reserve_back(out_block_num_tiles >> 1);
+                intermediate_dfb.wait_front(out_block_num_tiles);
+                swiglu_block(intermediate_dfb, out_dfb, M_block_tiles, N_block_tiles);
+                intermediate_dfb.pop_front(out_block_num_tiles);
             } else {
-                out_cb.reserve_back(out_block_num_tiles);
-                intermediate_cb.wait_front(out_block_num_tiles);
-                copy_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
-                intermediate_cb.pop_front(out_block_num_tiles);
+                out_dfb.reserve_back(out_block_num_tiles);
+                intermediate_dfb.wait_front(out_block_num_tiles);
+                copy_block(intermediate_dfb, out_dfb, M_block_tiles, N_block_tiles);
+                intermediate_dfb.pop_front(out_block_num_tiles);
             }
 
 #elif !defined(FUSE_TERNARY)
-            out_cb.reserve_back(out_block_num_tiles);
-            intermediate_cb.wait_front(out_block_num_tiles);
+            out_dfb.reserve_back(out_block_num_tiles);
+            intermediate_dfb.wait_front(out_block_num_tiles);
 #ifndef FUSE_BIAS
-            copy_block(intermediate_cb, out_cb, M_block_tiles, N_block_tiles);
+            copy_block(intermediate_dfb, out_dfb, M_block_tiles, N_block_tiles);
 #else
-            in2_cb.wait_front(N_block_tiles);
-            add_bias_block(intermediate_cb, in2_cb, out_cb, M_block_tiles, N_block_tiles);
-            in2_cb.pop_front(N_block_tiles);
+            in2_dfb.wait_front(N_block_tiles);
+            add_bias_block(intermediate_dfb, in2_dfb, out_dfb, M_block_tiles, N_block_tiles);
+            in2_dfb.pop_front(N_block_tiles);
 #endif  // FUSE_BIAS
-            intermediate_cb.pop_front(out_block_num_tiles);
+            intermediate_dfb.pop_front(out_block_num_tiles);
 
-#else   // FUSE_TERNARY is set
-            out_cb.reserve_back(out_block_num_tiles);
+#else  // FUSE_TERNARY is set
+            out_dfb.reserve_back(out_block_num_tiles);
             add_bias_and_addcmul_block(
-                intermediate_cb,
-                in2_cb,
-                ternary_a_cb,
-                ternary_b_cb,
+                intermediate_dfb,
+#ifdef FUSE_BIAS
+                in2_dfb,
+#endif
+                ternary_a_dfb,
+                ternary_b_dfb,
                 fused_ternary_scalar_uint,
-                out_cb,
+                out_dfb,
                 M_block_tiles,
                 N_block_tiles,
                 broadcast_ternary_b);

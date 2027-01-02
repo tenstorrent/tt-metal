@@ -1534,10 +1534,12 @@ public:
     //   base run args plus the per-device values. For values that change between calls (a seed). Keep the base values
     //   under per-device args constant across calls: a changed base word under a per-device arg rebuilds the
     //   per-device commands at the next enqueue.
-    // - `static constexpr bool fixed_per_device_run_args = true` (opt-in, no override): the per-device values are set
-    //   once, at the cache miss, and a hit only refreshes the tensor bindings (Program::update_tensor_args keeps
-    //   per-device values). Only for values that depend on nothing but the device's coordinate and the op's hashed
-    //   attributes (a rank, a fabric route): every hit keeps the miss's values.
+    // - `static constexpr bool fixed_per_device_run_args = true` (opt-in): the per-device values are set once, at the
+    //   cache miss, and a hit only refreshes the tensor bindings (Program::update_tensor_args keeps per-device
+    //   values). Only for values that depend on nothing but the device's coordinate and the op's hashed attributes (a
+    //   rank, a fabric route): every hit keeps the miss's values. If other run args change between calls, the factory
+    //   also declares `static ProgramRunArgs override_runtime_arguments(attrs, args, ret, range)`: a hit applies what
+    //   it returns to every device of the range. It must not list an arg that has per-device values.
     // A per-device factory with neither does not compile, so a forgotten override cannot silently keep the miss's
     // values.
     // -----------------------------------------------------------------------
@@ -1597,10 +1599,10 @@ public:
             "`fixed_per_device_run_args = true` needs `uses_per_device_run_args = true`.");
         // The call check also catches an overloaded or templated override, whose address is ill-formed.
         static_assert(
-            !fixed_per_device_run_args() ||
+            !fixed_per_device_run_args() || detail::HasSpecRuntimeArgsOverride<WorkloadSpecFactory> ||
                 (!requires { &WorkloadSpecFactory::override_runtime_arguments; } && !has_override_runtime_arguments()),
-            "A factory with `fixed_per_device_run_args = true` keeps the cache miss's per-device values and must not "
-            "declare override_runtime_arguments.");
+            "A factory with `fixed_per_device_run_args = true` keeps the cache miss's per-device values: its "
+            "override_runtime_arguments, if it declares one, returns ProgramRunArgs (the values of every device).");
         // Off by default: a per-device factory that forgets its override must not keep the miss's values on every hit.
         static_assert(
             !uses_per_device_run_args() || fixed_per_device_run_args() ||
@@ -1718,8 +1720,9 @@ public:
                 state.factory_range);
         }
 
-        // Per-device run args with `fixed_per_device_run_args`, cache hit: the per-device values set at the miss stay;
-        // only the tensor bindings are refreshed (Program::update_tensor_args keeps per-device values).
+        // Per-device run args with `fixed_per_device_run_args`, cache hit: the per-device values set at the miss stay.
+        // The override's run args, which list none of them, reach every device; without an override, only the tensor
+        // bindings are refreshed (Program::update_tensor_args keeps per-device values).
         static void apply_fixed_per_device_run_args(
             cached_mesh_workload_t& cached_workload,
             const operation_attributes_t& attrs,
@@ -1730,7 +1733,24 @@ public:
                 check_merged_entry_usable(*sv.per_device, *mesh_device);
             }
             SpecBindingSupport::refresh_attrs_bound_args(cached_workload, attrs);
-            SpecBindingSupport::refresh_tensor_args(cached_workload, tensor_args, tensor_return_value);
+            if constexpr (has_override_runtime_arguments()) {
+                const tt::tt_metal::ValidationMode validation = program_args_validation_mode();
+                auto& programs = cached_workload.workload.get_programs();
+                for (const auto& [coordinate_range, program] : programs) {
+                    const auto& state = *cached_workload.shared_variables.at(coordinate_range).per_device;
+                    if (coordinate_range != state.program_ranges.front()) {
+                        continue;  // the range's first program stands for all of them
+                    }
+                    const auto run_args = WorkloadSpecFactory::override_runtime_arguments(
+                        attrs, tensor_args, tensor_return_value, state.factory_range);
+                    per_device_run_args::check_base_leaves(run_args, state.prev_keys, state.factory_range);
+                    for (const auto& program_range : state.program_ranges) {
+                        programs.at(program_range).update_program_run_args(run_args, validation);
+                    }
+                }
+            } else {
+                SpecBindingSupport::refresh_tensor_args(cached_workload, tensor_args, tensor_return_value);
+            }
         }
 
         // Per-device run args with an override, cache hit: one override call per factory range; the adapter's checks

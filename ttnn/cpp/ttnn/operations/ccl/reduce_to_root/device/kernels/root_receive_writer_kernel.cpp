@@ -2,86 +2,34 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 ///
-#include "api/dataflow/dataflow_api.h"
+// Writes the final l, s and m tiles to this core's shards of the output tensors.
+
+#include <cstdint>
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
-#include "api/dataflow/endpoints.h"
-#include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/tensor/local_tensor_accessor.h"
+#include "experimental/kernel_args.h"
 
-inline void write_data(
-    const Noc& noc,
-    uint32_t dst_addr_l,
-    uint32_t dst_addr_s,
-    uint32_t dst_addr_m,
-    uint32_t page_bytes,
-    uint32_t core_noc_x,
-    uint32_t core_noc_y,
-    uint32_t cb_int_cb_l,
-    uint32_t cb_int_cb_s,
-    uint32_t cb_int_cb_m,
-    uint32_t onetile,
-    uint32_t input_num_tiles) {
-    CircularBuffer cb_l(cb_int_cb_l);
-    CircularBuffer cb_s(cb_int_cb_s);
-    CircularBuffer cb_m(cb_int_cb_m);
-
-    cb_l.wait_front(input_num_tiles);
-    noc.async_write(
-        cb_l,
-        UnicastEndpoint{},
-        input_num_tiles * page_bytes,
-        {},
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_l});
-    cb_l.pop_front(input_num_tiles);
-
-    //  for tensor s
-    cb_s.wait_front(onetile);
-    noc.async_write(
-        cb_s,
-        UnicastEndpoint{},
-        onetile * page_bytes,
-        {},
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_s});
-    cb_s.pop_front(onetile);
-
-    // for tensor m
-    cb_m.wait_front(onetile);
-    noc.async_write(
-        cb_m,
-        UnicastEndpoint{},
-        onetile * page_bytes,
-        {},
-        {.noc_x = core_noc_x, .noc_y = core_noc_y, .addr = dst_addr_m});
-    noc.async_write_barrier();
-    cb_m.pop_front(onetile);
-}
 void kernel_main() {
-    uint32_t final_dst_addr_l = get_arg_val<uint32_t>(0);
-    uint32_t final_dst_addr_s = get_arg_val<uint32_t>(1);
-    uint32_t final_dst_addr_m = get_arg_val<uint32_t>(2);
-    const uint32_t core_noc_x = get_arg_val<uint32_t>(3);
-    const uint32_t core_noc_y = get_arg_val<uint32_t>(4);
+    constexpr uint32_t num_l_tiles = get_arg(args::num_l_tiles);
+    constexpr uint32_t page_bytes = get_arg(args::page_bytes);
 
-    constexpr uint32_t cb_int_cb_l = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_int_cb_s = get_compile_time_arg_val(1);
-    constexpr uint32_t cb_int_cb_m = get_compile_time_arg_val(2);
-    constexpr uint32_t input_num_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t page_bytes = get_compile_time_arg_val(4);
-
-    // receives l, m, s tensors from the compute kernel and writes to the final output buffers
-    constexpr uint32_t onetile = 1;
     Noc noc;
-    write_data(
-        noc,
-        final_dst_addr_l,
-        final_dst_addr_s,
-        final_dst_addr_m,
-        page_bytes,
-        core_noc_x,
-        core_noc_y,
-        cb_int_cb_l,
-        cb_int_cb_s,
-        cb_int_cb_m,
-        onetile,
-        input_num_tiles);
+    DataflowBuffer out_l_dfb(dfb::out_l);
+    DataflowBuffer out_s_dfb(dfb::out_s);
+    DataflowBuffer out_m_dfb(dfb::out_m);
+    const LocalTensorAccessor<uint32_t> output_l(tensor::output_l);
+    const LocalTensorAccessor<uint32_t> output_s(tensor::output_s);
+    const LocalTensorAccessor<uint32_t> output_m(tensor::output_m);
+
+    out_l_dfb.wait_front(num_l_tiles);
+    noc.async_write(out_l_dfb, output_l, num_l_tiles * page_bytes, {.offset_bytes = 0}, {.offset_bytes = 0});
+    out_s_dfb.wait_front(1);
+    noc.async_write(out_s_dfb, output_s, page_bytes, {.offset_bytes = 0}, {.offset_bytes = 0});
+    out_m_dfb.wait_front(1);
+    noc.async_write(out_m_dfb, output_m, page_bytes, {.offset_bytes = 0}, {.offset_bytes = 0});
+    noc.async_write_barrier();
+    out_l_dfb.pop_front(num_l_tiles);
+    out_s_dfb.pop_front(1);
+    out_m_dfb.pop_front(1);
 }

@@ -29,6 +29,29 @@ bool HasRepeatedTarget(const std::vector<T>& targets) {
     return std::ranges::any_of(targets, [&](const T& target) { return std::ranges::count(targets, target) > 1; });
 }
 
+// Checks `targets`, the targets of `connection` on every device or on one device.
+void ValidateFabricTargets(
+    const experimental::FabricConnectionsSpec& connection,
+    const experimental::FabricTargets& targets,
+    bool uses_flat_addressing) {
+    const bool is_empty = std::visit([](const auto& list) { return list.empty(); }, targets);
+    TT_FATAL(!is_empty, "FabricConnectionsSpec '{}' has no targets", connection.unique_id);
+    const bool has_repeated_target = std::visit([](const auto& list) { return HasRepeatedTarget(list); }, targets);
+    TT_FATAL(
+        !has_repeated_target || uses_flat_addressing,
+        "FabricConnectionsSpec '{}' has a target more than once",
+        connection.unique_id);
+    if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&targets)) {
+        for (const auto direction : *directions) {
+            TT_FATAL(
+                IsAllowedDirectionTarget(direction),
+                "FabricConnectionsSpec '{}' has direction target {}; a direction target is N, E, S, W or Z",
+                connection.unique_id,
+                direction);
+        }
+    }
+}
+
 }  // namespace
 
 void ValidateFabricConnectionsSpec(
@@ -38,23 +61,20 @@ void ValidateFabricConnectionsSpec(
         "FabricConnectionsSpec '{}' is not supported on 2nd-gen architectures yet, except on a fabric with flat "
         "addressing",
         connection.unique_id);
-    const bool is_empty = std::visit([](const auto& targets) { return targets.empty(); }, connection.targets);
-    TT_FATAL(!is_empty, "FabricConnectionsSpec '{}' has no targets", connection.unique_id);
     TT_FATAL(!connection.links.empty(), "FabricConnectionsSpec '{}' has no links", connection.unique_id);
-    const bool has_repeated_target =
-        std::visit([](const auto& targets) { return HasRepeatedTarget(targets); }, connection.targets);
-    TT_FATAL(
-        !has_repeated_target || uses_flat_addressing,
-        "FabricConnectionsSpec '{}' has a target more than once",
-        connection.unique_id);
-    if (const auto* directions = std::get_if<experimental::Fabric1DTargets>(&connection.targets)) {
-        for (const auto direction : *directions) {
-            TT_FATAL(
-                IsAllowedDirectionTarget(direction),
-                "FabricConnectionsSpec '{}' has direction target {}; a direction target is N, E, S, W or Z",
-                connection.unique_id,
-                direction);
-        }
+    ValidateFabricTargets(connection, connection.targets, uses_flat_addressing);
+    const auto num_targets = [](const experimental::FabricTargets& targets) {
+        return std::visit([](const auto& list) { return list.size(); }, targets);
+    };
+    for (const auto& [device, targets] : connection.device_targets) {
+        TT_FATAL(
+            targets.index() == connection.targets.index() && num_targets(targets) == num_targets(connection.targets),
+            "FabricConnectionsSpec '{}': the targets of device {} differ from `targets` in kind or number ({} and {})",
+            connection.unique_id,
+            device,
+            num_targets(targets),
+            num_targets(connection.targets));
+        ValidateFabricTargets(connection, targets, uses_flat_addressing);
     }
 }
 

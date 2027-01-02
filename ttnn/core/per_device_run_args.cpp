@@ -7,10 +7,14 @@
 #include <algorithm>
 #include <functional>
 #include <type_traits>
+#include <unordered_map>
+#include <utility>
 #include <variant>
 
 #include <fmt/format.h>
 #include <tt_stl/assert.hpp>
+#include <tt_stl/overloaded.hpp>
+#include <tt_stl/reflection.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
 
 namespace ttnn::device_operation::per_device_run_args {
@@ -210,6 +214,35 @@ void check_base_covers(
     }
 }
 
+void check_base_leaves(const ProgramRunArgs& base, const KeySet& fixed, const ttnn::MeshCoordinateRange& range) {
+    auto check = [&](const Key& key) {
+        TT_FATAL(
+            !fixed.contains(key),
+            "Per-device run args of range {}: override_runtime_arguments lists {}, which the cache miss set per device "
+            "for good (fixed_per_device_run_args)",
+            range,
+            describe(key));
+    };
+    for (const auto& kernel : base.kernel_run_args) {
+        for (const auto& [arg, value] : kernel.common_runtime_arg_values) {
+            check({kernel.kernel.get(), arg, std::nullopt});
+        }
+        for (const auto& [arg, value] : kernel.common_runtime_array_arg_values) {
+            check({kernel.kernel.get(), arg, std::nullopt});
+        }
+        for (const auto& [arg, per_node] : kernel.runtime_arg_values) {
+            for (const auto& [node, value] : per_node) {
+                check({kernel.kernel.get(), arg, node});
+            }
+        }
+        for (const auto& [arg, per_node] : kernel.runtime_array_arg_values) {
+            for (const auto& [node, value] : per_node) {
+                check({kernel.kernel.get(), arg, node});
+            }
+        }
+    }
+}
+
 ProgramRunArgs overlay(const ProgramRunArgs& base, const ProgramRunArgs& values) {
     ProgramRunArgs out = base;
     for (const auto& kernel_values : values.kernel_run_args) {
@@ -266,3 +299,249 @@ ScopedForceSplit::~ScopedForceSplit() {
 bool force_split() { return force_split_flag; }
 
 }  // namespace ttnn::device_operation::per_device_run_args
+
+namespace ttnn::device_operation {
+
+namespace {
+
+using PerCoordProgram = MeshWorkloadArtifacts::PerCoordProgram;
+using tt::tt_metal::ArrayArgValue;
+using tt::tt_metal::ProgramRunArgs;
+using tt::tt_metal::ProgramSpec;
+using ArrayArgDecls = tt::tt_metal::Group<tt::tt_metal::KernelSpec::RuntimeArgSchema::ArrayArgDecl>;
+
+// The hash of what must be the same on every device: all of `spec` but array arg lengths and fabric targets.
+ttsl::hash::hash_t structure_hash(ProgramSpec spec) {
+    const auto clear_target = ttsl::overloaded{
+        [](tt::tt_fabric::RoutingDirection& direction) { direction = tt::tt_fabric::RoutingDirection::N; },
+        [](tt::tt_fabric::FabricNodeId& node) {
+            node = tt::tt_fabric::FabricNodeId(tt::tt_fabric::MeshId{0}, /*chip_id=*/0);
+        }};
+    for (auto& kernel : spec.kernels) {
+        for (auto* arrays :
+             {&kernel.runtime_arg_schema.runtime_array_args, &kernel.runtime_arg_schema.common_runtime_array_args}) {
+            for (auto& array : *arrays) {
+                array.size = 0;
+            }
+        }
+    }
+    for (auto& connection : spec.advanced_options.fabric_connections) {
+        std::visit([&](auto& targets) { std::ranges::for_each(targets, clear_target); }, connection.targets);
+    }
+    for (auto& mux : spec.advanced_options.fabric_muxes) {
+        std::visit(clear_target, mux.target);
+    }
+    return ttsl::hash::hash_objects_with_default_seed(spec);
+}
+
+// Whether `a` and `b` bind the same tensors and GlobalSemaphores, and otherwise hold only named kernel run args.
+bool same_program_args(const ProgramRunArgs& a, const ProgramRunArgs& b) {
+    const auto named_kernel_args_only = [](const ProgramRunArgs& args) {
+        return args.dfb_run_overrides.empty() && args.advanced_options.sram_arena_args.empty() &&
+               args.advanced_options.prefetcher_pipe_args.empty() && args.advanced_options.mesh_socket_args.empty() &&
+               std::ranges::all_of(args.kernel_run_args, [](const auto& kernel) {
+                   return kernel.advanced_options.runtime_varargs.empty() &&
+                          kernel.advanced_options.common_runtime_varargs.empty();
+               });
+    };
+    return named_kernel_args_only(a) && named_kernel_args_only(b) && a.tensor_args.size() == b.tensor_args.size() &&
+           a.global_semaphore_args.size() == b.global_semaphore_args.size() &&
+           std::ranges::all_of(
+               a.tensor_args,
+               [&](const auto& arg) {
+                   const auto other = b.tensor_args.get(arg.first);
+                   return other.has_value() &&
+                          &tt::tt_metal::mesh_tensor_of(arg.second) == &tt::tt_metal::mesh_tensor_of(*other);
+               }) &&
+           std::ranges::all_of(a.global_semaphore_args, [&](const auto& arg) {
+               const auto other = b.global_semaphore_args.get(arg.first);
+               return other.has_value() && &arg.second.get() == &other->get();
+           });
+}
+
+ArrayArgValue padded(const ArrayArgValue& value, size_t size) {
+    std::vector<uint32_t> words(size, 0);
+    for (size_t i = 0; i < value.size(); ++i) {
+        words[i] = value[i].to_uint32();
+    }
+    return words;
+}
+
+// The values of `args` that differ from `base`, which lists the same args.
+template <typename Values>
+Values differing(const Values& base, const Values& args) {
+    Values out;
+    for (const auto& [arg, value] : args) {
+        if (const auto base_value = base.get(arg); !base_value.has_value() || !(*base_value == value)) {
+            out.emplace(arg, value);
+        }
+    }
+    return out;
+}
+
+// As `differing`, node by node.
+template <typename Values>
+Values differing_on_nodes(const Values& base, const Values& args) {
+    Values out;
+    for (const auto& [arg, per_node] : args) {
+        const auto base_per_node = base.get(arg);
+        auto values = base_per_node.has_value() ? differing(*base_per_node, per_node) : per_node;
+        if (!values.empty()) {
+            out.emplace(arg, std::move(values));
+        }
+    }
+    return out;
+}
+
+// Gives every array arg of `programs` the length of its longest declaration among them.
+void pad_array_args(const std::vector<PerCoordProgram*>& programs) {
+    const size_t num_kernels = programs.front()->spec.kernels.size();
+    for (size_t k = 0; k < num_kernels; ++k) {
+        for (const bool common : {false, true}) {
+            const auto arrays_of = [&](PerCoordProgram& program) -> ArrayArgDecls& {
+                auto& schema = program.spec.kernels[k].runtime_arg_schema;
+                return common ? schema.common_runtime_array_args : schema.runtime_array_args;
+            };
+            for (size_t i = 0; i < arrays_of(*programs.front()).size(); ++i) {
+                uint32_t size = 0;
+                for (auto* program : programs) {
+                    size = std::max(size, arrays_of(*program)[i].size);
+                }
+                for (auto* program : programs) {
+                    auto& array = arrays_of(*program)[i];
+                    if (array.size == size) {
+                        continue;
+                    }
+                    array.size = size;
+                    for (auto& kernel_args : program->run_params.kernel_run_args) {
+                        if (kernel_args.kernel != program->spec.kernels[k].unique_id) {
+                            continue;
+                        }
+                        if (common) {
+                            auto& value = kernel_args.common_runtime_array_arg_values[array.name];
+                            value = padded(value, size);
+                        } else {
+                            for (auto& [node, value] : kernel_args.runtime_array_arg_values[array.name]) {
+                                value = padded(value, size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// `programs`, one per coordinate of `range` in its order which may merge, as one program.
+PerCoordProgram merge_range(const std::vector<PerCoordProgram*>& programs, const ttnn::MeshCoordinateRange& range) {
+    const auto& first = *programs.front();
+    pad_array_args(programs);
+
+    PerCoordProgram merged{.range = range, .spec = first.spec, .run_params = first.run_params};
+    for (const auto* program : programs) {
+        const auto& device = program->range.start_coord();
+        auto& options = merged.spec.advanced_options;
+        for (size_t i = 0; i < options.fabric_connections.size(); ++i) {
+            const auto& targets = program->spec.advanced_options.fabric_connections[i].targets;
+            if (targets != options.fabric_connections[i].targets) {
+                options.fabric_connections[i].device_targets.emplace(device, targets);
+            }
+        }
+        for (size_t i = 0; i < options.fabric_muxes.size(); ++i) {
+            const auto& target = program->spec.advanced_options.fabric_muxes[i].target;
+            if (target != options.fabric_muxes[i].target) {
+                options.fabric_muxes[i].device_targets.emplace(device, target);
+            }
+        }
+        ProgramRunArgs values;
+        for (size_t k = 0; k < program->run_params.kernel_run_args.size(); ++k) {
+            const auto& args = program->run_params.kernel_run_args[k];
+            const auto& base = merged.run_params.kernel_run_args.at(k);
+            TT_FATAL(
+                args.kernel == base.kernel,
+                "Per-device programs of range {} list their kernels' run args in different orders",
+                range);
+            ProgramRunArgs::KernelRunArgs own{
+                .kernel = args.kernel,
+                .runtime_arg_values = differing_on_nodes(base.runtime_arg_values, args.runtime_arg_values),
+                .common_runtime_arg_values = differing(base.common_runtime_arg_values, args.common_runtime_arg_values),
+                .runtime_array_arg_values =
+                    differing_on_nodes(base.runtime_array_arg_values, args.runtime_array_arg_values),
+                .common_runtime_array_arg_values =
+                    differing(base.common_runtime_array_arg_values, args.common_runtime_array_arg_values)};
+            if (!own.runtime_arg_values.empty() || !own.common_runtime_arg_values.empty() ||
+                !own.runtime_array_arg_values.empty() || !own.common_runtime_array_arg_values.empty()) {
+                values.kernel_run_args.push_back(std::move(own));
+            }
+        }
+        if (!values.kernel_run_args.empty()) {
+            merged.per_device_run_params.push_back({.device = device, .values = std::move(values)});
+        }
+    }
+    return merged;
+}
+
+}  // namespace
+
+std::vector<PerCoordProgram> merge_per_device_programs(
+    std::vector<PerCoordProgram> programs, const ttnn::MeshCoordinateRangeSet& ranges) {
+    std::unordered_map<ttnn::MeshCoordinate, size_t> index_of;
+    for (size_t i = 0; i < programs.size(); ++i) {
+        TT_FATAL(
+            programs[i].range.shape().mesh_size() == 1 && index_of.emplace(programs[i].range.start_coord(), i).second,
+            "merge_per_device_programs takes one program per coordinate, but got range {}",
+            programs[i].range);
+    }
+    std::vector<ttsl::hash::hash_t> structures;
+    structures.reserve(programs.size());
+    for (const auto& program : programs) {
+        structures.push_back(structure_hash(program.spec));
+    }
+    const auto can_merge = [&](size_t a, size_t b) {
+        return structures[a] == structures[b] && programs[a].per_device_run_params.empty() &&
+               programs[b].per_device_run_params.empty() &&
+               same_program_args(programs[a].run_params, programs[b].run_params);
+    };
+
+    std::vector<PerCoordProgram> out;
+    std::vector<bool> done(programs.size(), false);
+    for (const auto& range : ranges.ranges()) {
+        for (const auto& start : range) {
+            const auto first = index_of.find(start);
+            if (first == index_of.end() || done[first->second]) {
+                continue;
+            }
+            // Grow a block from `start`, last dimension first, while its programs merge with that of `start`.
+            ttnn::MeshCoordinate end = start;
+            for (size_t dim = start.dims(); dim-- > 0;) {
+                while (end[dim] < range.end_coord()[dim]) {
+                    ttnn::MeshCoordinate next = end;
+                    ++next[dim];
+                    const ttnn::MeshCoordinateRange grown(start, next);
+                    const bool merges = std::all_of(grown.begin(), grown.end(), [&](const auto& coord) {
+                        const auto it = index_of.find(coord);
+                        return it != index_of.end() && !done[it->second] && can_merge(first->second, it->second);
+                    });
+                    if (!merges) {
+                        break;
+                    }
+                    end = next;
+                }
+            }
+            const ttnn::MeshCoordinateRange block(start, end);
+            std::vector<PerCoordProgram*> in_block;
+            for (const auto& coord : block) {
+                const size_t index = index_of.at(coord);
+                done[index] = true;
+                in_block.push_back(&programs[index]);
+            }
+            out.push_back(in_block.size() == 1 ? std::move(*in_block.front()) : merge_range(in_block, block));
+        }
+    }
+    for (size_t i = 0; i < programs.size(); ++i) {
+        TT_FATAL(done[i], "merge_per_device_programs: the program of {} is outside `ranges`", programs[i].range);
+    }
+    return out;
+}
+
+}  // namespace ttnn::device_operation

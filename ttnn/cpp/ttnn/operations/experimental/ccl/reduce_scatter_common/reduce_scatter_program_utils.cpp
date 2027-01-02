@@ -415,41 +415,6 @@ void append_fabric_mux_connection_rt_args(
     uint32_t worker_per_direction_id,
     bool is_termination_master,
     tt::tt_metal::CoreCoord termination_master_virtual_core,
-    tt::tt_metal::Program& program,
-    std::vector<uint32_t>& worker_rt_args) {
-    constexpr auto num_rt_args = 17;
-    const std::array<uint32_t, num_rt_args> rt_args = {
-        mux_connection_valid,
-        is_termination_master,
-        mux_virtual_core.x,
-        mux_virtual_core.y,
-        mux_kernel_config.get_channel_base_address(channel_type, worker_per_direction_id),
-        mux_kernel_config.get_connection_info_address(channel_type, worker_per_direction_id),
-        mux_kernel_config.get_connection_handshake_address(channel_type, worker_per_direction_id),
-        mux_kernel_config.get_flow_control_address(channel_type, worker_per_direction_id),
-        mux_kernel_config.get_buffer_index_address(channel_type, worker_per_direction_id),
-        mux_kernel_config.get_channel_credits_stream_id(channel_type, worker_per_direction_id),
-        tt::tt_metal::CreateSemaphore(program, {worker_logical_core}, 0),
-        tt::tt_metal::CreateSemaphore(program, {worker_logical_core}, 0),
-        tt::tt_metal::CreateSemaphore(program, {worker_logical_core}, 0),
-        tt::tt_metal::CreateSemaphore(program, {worker_logical_core}, 0),
-        tt::tt_metal::CreateSemaphore(program, {worker_logical_core}, 0),
-        termination_master_virtual_core.x,
-        termination_master_virtual_core.y,
-    };
-    worker_rt_args.reserve(worker_rt_args.capacity() + num_rt_args);
-    std::copy(rt_args.begin(), rt_args.end(), std::back_inserter(worker_rt_args));
-}
-
-void append_fabric_mux_connection_rt_args(
-    bool mux_connection_valid,
-    const tt::tt_metal::CoreCoord& mux_virtual_core,
-    tt::tt_fabric::FabricMuxChannelType channel_type,
-    const tt::tt_fabric::FabricMuxConfig& mux_kernel_config,
-    const tt::tt_metal::CoreCoord& worker_logical_core,
-    uint32_t worker_per_direction_id,
-    bool is_termination_master,
-    tt::tt_metal::CoreCoord termination_master_virtual_core,
     tt::tt_metal::ProgramDescriptor& desc,
     tt::tt_metal::KernelDescriptor::RTArgList& worker_rt_args) {
     // Allocate a worker-core-scoped semaphore by querying the next available ID

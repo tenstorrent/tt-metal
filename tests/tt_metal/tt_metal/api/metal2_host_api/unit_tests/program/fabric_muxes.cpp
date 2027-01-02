@@ -499,5 +499,38 @@ TEST_F(ProgramSpecFabric1DMeshTest, CPU_V2MuxOnTwoDevicesConnectsEachDeviceThrou
         ElementsAre(second_router, _, _));
 }
 
+TEST_F(ProgramSpecFabric1DMeshTest, CPU_DeviceTargetsConnectTheMuxOfEachDeviceInItsOwnDirection) {
+    // On a Program on two devices, the mux of a device in device_targets sends in that device's own direction.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    auto mux = MakeFabricMuxForTest(fixture_direction(first, second));
+    mux.device_targets = {{second, fixture_direction(second, first)}};
+    const std::unordered_map<distributed::MeshCoordinateRange, ProgramSpec> specs = {
+        {distributed::MeshCoordinateRange(first, second), MakeSpecWithFabricMuxForTest(std::move(mux))}};
+    distributed::MeshWorkload workload(fixture_mesh_device(), specs);
+    const uint32_t first_router =
+        LegacyConnectionArgsForTest(fixture_mesh_device(), fixture_fabric_node_id(second), first)[0];
+    const uint32_t second_router =
+        LegacyConnectionArgsForTest(fixture_mesh_device(), fixture_fabric_node_id(first), second)[0];
+    EXPECT_THAT(
+        MuxRouterWordsOnDeviceForTest(workload, DataMovementProcessor::RISCV_0, first),
+        ElementsAre(first_router, _, _));
+    EXPECT_THAT(
+        MuxRouterWordsOnDeviceForTest(workload, DataMovementProcessor::RISCV_0, second),
+        ElementsAre(second_router, _, _));
+}
+
+TEST_F(ProgramSpecFabric1DMeshTest, CPU_MuxDeviceTargetOfAnotherKindFails) {
+    // The target of a device in device_targets is of the same kind as `target`.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    auto mux = MakeFabricMuxForTest(fixture_direction(first, second));
+    mux.device_targets = {{second, fixture_fabric_node_id(first)}};
+    const ProgramSpec spec = MakeSpecWithFabricMuxForTest(std::move(mux));
+    EXPECT_THAT(
+        [&] { distributed::MeshWorkload(fixture_mesh_device(), spec); },
+        ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr("is not of the same kind as `target`")));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal

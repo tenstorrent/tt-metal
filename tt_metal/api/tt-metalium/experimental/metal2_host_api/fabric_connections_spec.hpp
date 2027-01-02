@@ -11,6 +11,7 @@
 
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/vocabulary/node_coord.hpp>
 #include <tt-metalium/workload/utils/table.hpp>
 #include <tt_stl/strong_type.hpp>
@@ -43,6 +44,8 @@ namespace tt::tt_metal::experimental {
 //   On each node, the connection of a target uses the router of the node's link in the resolved
 //   direction. Directions resolve against the fabric, not the edge of the MeshDevice: the device
 //   at the end of a submesh can connect to a chip outside the submesh.
+//   Where devices need different targets (each device its own peer nodes, or a ring that turns a
+//   corner), `device_targets` gives a device its own.
 //   The op handles the edges of the fabric: a device at an edge gets its own ProgramSpec, in its
 //   own device range, that lists only the targets it has, or that does not bind the spec.
 //   Each device that the Program runs on gets its own connection args. Where they differ from
@@ -90,6 +93,10 @@ struct FabricConnectionsSpec {
 
     // The targets of the connections, in the order of the binding token's slots.
     FabricTargets targets;
+
+    // The devices whose targets are not `targets`, with their own: as many targets as `targets` and of the same kind.
+    // Entries of devices that the Program does not run on are ignored.
+    Table<distributed::MeshCoordinate, FabricTargets> device_targets = {};
 
     // For each node whose kernel instance opens these connections:
     // the link that the node uses in every resolved direction.

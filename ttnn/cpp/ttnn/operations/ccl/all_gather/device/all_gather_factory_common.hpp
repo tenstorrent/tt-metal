@@ -12,7 +12,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/specification/kernel_spec.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "all_gather_device_operation_types.hpp"
 #include "ttnn/operations/ccl/all_gather/shared_with_host/all_gather_walk.hpp"
@@ -71,21 +71,17 @@ constexpr bool unicast_relay_reads_output(bool is_ring, uint32_t num_devices) {
 // Appends the walk geometry and the packet cap as named kernel compile-time args, under the names
 // all_gather_walk::walk_geometry_from_ct_args and packet_cap_from_ct_args read them by.
 inline void append_walk_ct_args(
-    tt::tt_metal::KernelDescriptor::NamedCompileTimeArgs& args,
-    const all_gather_walk::WalkGeometry& geo,
-    uint32_t packet_cap) {
-    args.insert(
-        args.end(),
-        {{"unit_bytes", geo.unit_bytes},
-         {"in_page_units", geo.in_page_units},
-         {"out_page_units", geo.out_page_units},
-         {"stripe_units", geo.stripe_units},
-         {"num_devices", geo.num_devices},
-         {"element_units", geo.element_units},
-         {"max_packet_bytes", geo.max_packet_bytes},
-         {"out_pages_abut", geo.out_pages_abut},
-         {"in_pages_abut", geo.in_pages_abut},
-         {"packet_cap", packet_cap}});
+    tt::tt_metal::KernelSpec::CompileTimeArgs& args, const all_gather_walk::WalkGeometry& geo, uint32_t packet_cap) {
+    args.emplace("unit_bytes", geo.unit_bytes);
+    args.emplace("in_page_units", geo.in_page_units);
+    args.emplace("out_page_units", geo.out_page_units);
+    args.emplace("stripe_units", geo.stripe_units);
+    args.emplace("num_devices", geo.num_devices);
+    args.emplace("element_units", geo.element_units);
+    args.emplace("max_packet_bytes", geo.max_packet_bytes);
+    args.emplace("out_pages_abut", static_cast<uint32_t>(geo.out_pages_abut));
+    args.emplace("in_pages_abut", static_cast<uint32_t>(geo.in_pages_abut));
+    args.emplace("packet_cap", packet_cap);
 }
 
 // The worker's slice of num_elements walk elements split over num_slices workers: contiguous, the first
@@ -99,20 +95,6 @@ inline WalkSlice walk_slice(uint32_t num_elements, uint32_t num_slices, uint32_t
     return {
         .start = (slice_idx * per_slice) + std::min(slice_idx, remainder),
         .count = per_slice + (slice_idx < remainder ? 1 : 0)};
-}
-
-// The CB of the worker cores: kNumSlots slots of slot_bytes. A slot is untyped bytes; the format only sizes the page.
-inline tt::tt_metal::CBDescriptor slot_cb_descriptor(
-    uint32_t cb_id, uint32_t slot_bytes, const CoreRangeSet& worker_core_range) {
-    return tt::tt_metal::CBDescriptor{
-        .total_size = all_gather_walk::kNumSlots * slot_bytes,
-        .core_ranges = worker_core_range,
-        .format_descriptors = {{tt::tt_metal::CBFormatDescriptor{
-            .buffer_index = static_cast<uint8_t>(cb_id),
-            .data_format = tt::DataFormat::RawUInt8,
-            .page_size = slot_bytes,
-        }}},
-    };
 }
 
 }  // namespace ttnn::operations::ccl

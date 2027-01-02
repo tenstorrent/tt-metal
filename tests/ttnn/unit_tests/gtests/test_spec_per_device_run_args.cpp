@@ -349,9 +349,10 @@ uint32_t tensor_bias(uint32_t index, uint32_t call) { return 50000 + 100 * index
 
 struct TensorPerDeviceRunArgsOp {
     struct operation_attributes_t {
-        uint32_t call = 0;    // hash-excluded: the per-device values this call sets
-        uint32_t nonce = 0;   // hash-excluded: added to the salt (see tensor_salt)
-        uint32_t ranges = 0;  // hashed: as PerDeviceRunArgsOp::operation_attributes_t::ranges
+        uint32_t call = 0;                 // hash-excluded: the per-device values this call sets
+        uint32_t nonce = 0;                // hash-excluded: added to the salt (see tensor_salt)
+        uint32_t ranges = 0;               // hashed: as PerDeviceRunArgsOp::operation_attributes_t::ranges
+        bool override_lists_salt = false;  // hash-excluded, FixedOverrideFactory only: an invalid override
     };
     using tensor_args_t = PerDeviceRunArgsOp::tensor_args_t;
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -440,6 +441,49 @@ struct TensorPerDeviceRunArgsOp {
             return Factory::create_mesh_workload_artifacts(attrs, tensor_args, output, tensor_coords);
         }
     };
+    // The salt per device, set once at the miss; the override sets the bias of every device on each hit. Built as one
+    // program per coordinate and merged.
+    struct FixedOverrideFactory {
+        static constexpr bool uses_per_device_run_args = true;
+        static constexpr bool fixed_per_device_run_args = true;
+
+        static MeshWorkloadArtifacts create_mesh_workload_artifacts(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& tensor_args,
+            tensor_return_value_t& output,
+            const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+            const auto shape = tensor_args.input.device()->shape();
+            std::vector<MeshWorkloadArtifacts::PerCoordProgram> programs;
+            for (const auto& coord : tensor_coords.coords()) {
+                auto run_params = base(output);
+                run_params.kernel_run_args[0].common_runtime_arg_values["salt"] =
+                    tensor_salt(attrs.nonce, PerDeviceRunArgsOp::index_of(coord, shape), attrs.call);
+                run_params.kernel_run_args[0].runtime_arg_values["bias"][kCores.front()] = tensor_bias(0, attrs.call);
+                programs.push_back({
+                    .range = ttnn::MeshCoordinateRange(coord),
+                    .spec = spec(output),
+                    .run_params = std::move(run_params),
+                });
+            }
+            MeshWorkloadArtifacts artifacts;
+            artifacts.programs = ttnn::device_operation::merge_per_device_programs(std::move(programs), tensor_coords);
+            return artifacts;
+        }
+
+        static m2::ProgramRunArgs override_runtime_arguments(
+            const operation_attributes_t& attrs,
+            const tensor_args_t& /*tensor_args*/,
+            tensor_return_value_t& output,
+            const ttnn::MeshCoordinateRange& /*range*/) {
+            auto args = base(output);
+            auto& main = args.kernel_run_args[0];
+            main.runtime_arg_values["bias"][kCores.front()] = tensor_bias(0, attrs.call);
+            if (!attrs.override_lists_salt) {
+                main.common_runtime_arg_values.erase("salt");
+            }
+            return args;
+        }
+    };
     using program_factory_t = std::variant<Factory>;
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&) {}
@@ -457,6 +501,10 @@ struct TensorPerDeviceRunArgsOp {
 
 struct FixedTensorPerDeviceRunArgsOp : TensorPerDeviceRunArgsOp {
     using program_factory_t = std::variant<TensorPerDeviceRunArgsOp::FixedFactory>;
+};
+
+struct FixedOverrideTensorPerDeviceRunArgsOp : TensorPerDeviceRunArgsOp {
+    using program_factory_t = std::variant<TensorPerDeviceRunArgsOp::FixedOverrideFactory>;
 };
 
 class SpecPerDeviceRunArgsTest : public tt::tt_metal::MeshDeviceFixtureBase {
@@ -669,6 +717,32 @@ protected:
             expected_programs);
     }
 
+    // Two calls on one cache entry with fixed per-device salts and an override: the hit's bias and output tensor reach
+    // every device, and each device keeps the miss's salt.
+    void run_fixed_override() {
+        using Attrs = TensorPerDeviceRunArgsOp::operation_attributes_t;
+        const uint32_t nonce = std::random_device{}() & 0x7fffffffu;
+        SCOPED_TRACE("nonce " + std::to_string(nonce));
+        std::vector<Tensor> outputs;
+        for (const uint32_t call : {0u, 1u}) {
+            outputs.push_back(ttnn::device_operation::launch<FixedOverrideTensorPerDeviceRunArgsOp>(
+                Attrs{.call = call, .nonce = nonce}, input()));
+            tt::tt_metal::distributed::Finish(mesh_device_->mesh_command_queue(0));
+            for (const auto& shard : ttnn::distributed::get_device_tensors(outputs.back())) {
+                const auto coord = shard.device_storage().get_coords().front();
+                const uint32_t index = PerDeviceRunArgsOp::index_of(coord, mesh_device_->shape());
+                const auto words = shard.to_vector<uint32_t>();
+                EXPECT_EQ(
+                    (std::vector<uint32_t>{words.at(0), words.at(1)}),
+                    (std::vector<uint32_t>{tensor_salt(nonce, index, 0), tensor_bias(0, call)}))
+                    << "device " << coord << ", call " << call;
+            }
+        }
+        EXPECT_EQ(mesh_device_->get_program_cache().num_entries(), 1u);
+        EXPECT_ANY_THROW(ttnn::device_operation::launch<FixedOverrideTensorPerDeviceRunArgsOp>(
+            Attrs{.call = 2, .nonce = nonce, .override_lists_salt = true}, input()));
+    }
+
     // A sequence of calls on one cache entry: per-device values change, a core and an array start and stop being set
     // per device, the per-device lists go empty and come back.
     void run_sequence(bool with_extra, uint32_t ranges, size_t expected_programs) {
@@ -749,6 +823,84 @@ TEST_F(SpecPerDeviceRunArgsTest, OverrideSplitHitRebindsTensor) {
     ttnn::device_operation::per_device_run_args::ScopedForceSplit split(*mesh_device_);
     run_tensor_hit<TensorPerDeviceRunArgsOp>(
         /*ranges=*/0, /*expected_programs=*/mesh_device_->shape().mesh_size());
+}
+
+TEST_F(SpecPerDeviceRunArgsTest, FixedHitWithOverrideSetsTheOtherArgs) { run_fixed_override(); }
+
+TEST_F(SpecPerDeviceRunArgsTest, FixedSplitHitWithOverrideSetsTheOtherArgs) {
+    ttnn::device_operation::per_device_run_args::ScopedForceSplit split(*mesh_device_);
+    run_fixed_override();
+}
+
+// A program of one kernel for the device at `coord`, with a compile-time arg, a common arg and an array arg.
+MeshWorkloadArtifacts::PerCoordProgram program_at(
+    const ttnn::MeshCoordinate& coord, uint32_t compile_arg, uint32_t rank, const std::vector<uint32_t>& targets) {
+    auto kernel = dm_kernel(kMain, kMainSource, tt::tt_metal::DataMovementProcessor::RISCV_0);
+    kernel.compile_time_args = {{"mode", compile_arg}};
+    kernel.runtime_arg_schema = {
+        .common_runtime_arg_names = {"rank", "shared"},
+        .runtime_array_args = {{.name = "targets", .size = static_cast<uint32_t>(targets.size())}}};
+    m2::ProgramRunArgs::KernelRunArgs args{
+        .kernel = m2::KernelSpecName{kMain}, .common_runtime_arg_values = {{"rank", rank}, {"shared", 3u}}};
+    args.runtime_array_arg_values["targets"][kCores.front()] = targets;
+    m2::ProgramRunArgs run_params;
+    run_params.kernel_run_args.push_back(std::move(args));
+    return {
+        .range = ttnn::MeshCoordinateRange(coord),
+        .spec =
+            m2::ProgramSpec{
+                .name = "merge_test",
+                .kernels = {kernel},
+                .work_units = {m2::WorkUnitSpec{
+                    .name = "core", .kernels = {m2::KernelSpecName{kMain}}, .target_nodes = kCores.front()}}},
+        .run_params = std::move(run_params)};
+}
+
+const ttnn::MeshCoordinate kFirst(0, 0);
+const ttnn::MeshCoordinate kSecond(0, 1);
+
+// Programs that differ in a common arg and in the length of an array arg merge: the array is padded, and only the args
+// that differ are per device.
+TEST(MergePerDeviceProgramsTest, MergesProgramsThatDifferInRunArgs) {
+    const ttnn::MeshCoordinateRange range(kFirst, kSecond);
+    const auto merged = ttnn::device_operation::merge_per_device_programs(
+        {program_at(kFirst, 1, 10, {7}), program_at(kSecond, 1, 11, {8, 9})}, ttnn::MeshCoordinateRangeSet(range));
+    ASSERT_EQ(merged.size(), 1u);
+    EXPECT_EQ(merged[0].range, range);
+    EXPECT_EQ(merged[0].spec.kernels[0].runtime_arg_schema.runtime_array_args[0].size, 2u);
+    const auto& base = merged[0].run_params.kernel_run_args[0];
+    EXPECT_EQ(base.runtime_array_arg_values.get("targets")->get(kCores.front()).value(), (m2::ArrayArgValue{7u, 0u}));
+    ASSERT_EQ(merged[0].per_device_run_params.size(), 1u);
+    EXPECT_EQ(merged[0].per_device_run_params[0].device, kSecond);
+    const auto& own = merged[0].per_device_run_params[0].values.kernel_run_args[0];
+    EXPECT_EQ(own.common_runtime_arg_values, (m2::Table<std::string, m2::ArgValue>{{"rank", 11u}}));
+    EXPECT_EQ(own.runtime_array_arg_values.get("targets")->get(kCores.front()).value(), (m2::ArrayArgValue{8u, 9u}));
+}
+
+// Programs that differ in a compile-time arg stay one per coordinate.
+TEST(MergePerDeviceProgramsTest, KeepsProgramsThatDifferInStructure) {
+    const auto programs = ttnn::device_operation::merge_per_device_programs(
+        {program_at(kFirst, 1, 10, {7}), program_at(kSecond, 2, 11, {8})},
+        ttnn::MeshCoordinateRangeSet(ttnn::MeshCoordinateRange(kFirst, kSecond)));
+    ASSERT_EQ(programs.size(), 2u);
+    EXPECT_TRUE(programs[0].per_device_run_params.empty() && programs[1].per_device_run_params.empty());
+}
+
+// Where a range's programs are not all alike, the alike ones merge block by block: on two lines of four, both first
+// ends, the four chips in between, and both last ends.
+TEST(MergePerDeviceProgramsTest, MergesTheMiddleOfALine) {
+    const ttnn::MeshCoordinateRange range(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(1, 3));
+    std::vector<MeshWorkloadArtifacts::PerCoordProgram> programs;
+    for (const auto& coord : range) {
+        const uint32_t mode = coord[1] == 0 ? 1 : (coord[1] == 3 ? 2 : 0);
+        programs.push_back(program_at(coord, mode, coord[1], {7}));
+    }
+    const auto merged =
+        ttnn::device_operation::merge_per_device_programs(std::move(programs), ttnn::MeshCoordinateRangeSet(range));
+    ASSERT_EQ(merged.size(), 3u);
+    EXPECT_EQ(merged[0].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 0), ttnn::MeshCoordinate(1, 0)));
+    EXPECT_EQ(merged[1].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 1), ttnn::MeshCoordinate(1, 2)));
+    EXPECT_EQ(merged[2].range, ttnn::MeshCoordinateRange(ttnn::MeshCoordinate(0, 3), ttnn::MeshCoordinate(1, 3)));
 }
 
 // Per-device values metal would reject (an array of the wrong length on one device, an arg the kernel does not
