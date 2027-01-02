@@ -10,8 +10,8 @@
 # custom_mm's Dense layout produces, so the C++ driver runs the whole documented
 # chain:  producer custom_mm (DenseSplitAcc)  ->  consumer custom_mm_reuse_dest_srcb.
 #
-# Golden: the chained LoFi matmul (A0 @ B0) @ B1, with the producer result
-# narrowed to the DEST format before the consumer reads it. Only the first
+# Golden: the chained matmul (A0 @ B0) @ B1 (LoFi, or a HiFi2 producer), with the
+# producer result narrowed to the DEST format before the consumer reads it. Only the first
 # IN0_TILE_R_DIM (=8) rows of each output tile are defined; the device packs them
 # as two 8-row faces (cols 0..15, then cols 16..31), and only those are asserted.
 
@@ -26,6 +26,7 @@ from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
     CUSTOM_MM_REUSE_CFG,
+    MATH_FIDELITY,
     NUM_FACES,
 )
 from helpers.tilize_untilize import tilize_block
@@ -40,8 +41,14 @@ PRODUCER_KT = 2  # producer inner dim in tiles (its kt_dim)
 # kt_dim * 32 in0 rows from DEST row 0 must stay below the accumulator at row 256.
 REUSE_KT_NT = [(kt, nt) for kt in range(1, 9) for nt in (1, 2, 3, 4)]
 
-# LoFi only for both custom_mm and the reuse LLK.
-MATH_FIDELITY = MathFidelity.LoFi
+# The reuse LLK is LoFi only. Its producer custom_mm is LoFi, or HiFi2 in
+# test_custom_mm_reuse_dest_srcb_hifi2_producer: a HiFi2 program reaches the replay
+# slots this op keeps its program in, so the driver loads it after the producer
+# (load_replay = true) and re-inits the producer every iteration.
+# (consumer kt_dim, consumer nt_dim) for the HiFi2 producer: kt_dim 1 runs the
+# 15-slot shared-rows program, kt_dim >= 2 opts in to the 16-slot DEST scratch one,
+# whose rows 256+ (cleared after its finalize) hold the consumer accumulator.
+HIFI2_PRODUCER_KT_NT = [(1, 1), (2, 1), (5, 3), (8, 4)]
 
 # 16-bit float operands keep the chained matmul well inside format tolerance.
 REUSE_FORMATS = input_output_formats([DataFormat.Float16_b])
@@ -65,6 +72,7 @@ def test_custom_mm_reuse_dest_srcb(
     dest_acc,
     reuse_kt_nt,
     *,
+    producer_fidelity=MathFidelity.LoFi,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -88,15 +96,16 @@ def test_custom_mm_reuse_dest_srcb(
     # consumer weights B1   : [kt, nt]  (32x32 tiles)
     B1 = torch.rand((kt, nt), dtype=torch.float32)
 
-    # Golden: chained LoFi matmul (A0 @ B0) @ B1. The producer result is narrowed
-    # to the DEST format (Float16_b, dest_acc off) before the consumer reads it.
-    def _lofi_mm(a, b, rows, k, n):
+    # Golden: chained matmul (A0 @ B0) @ B1, the producer at producer_fidelity and
+    # the consumer LoFi. The producer result is narrowed to the DEST format
+    # (Float16_b, dest_acc off) before the consumer reads it.
+    def _mm(a, b, rows, k, n, fidelity=MathFidelity.LoFi):
         return (
             MatmulGolden()(
                 a,
                 b,
                 formats.output_format,
-                MathFidelity.LoFi,
+                fidelity,
                 input_A_dimensions=[rows, k],
                 input_B_dimensions=[k, n],
                 tilize=False,
@@ -107,8 +116,10 @@ def test_custom_mm_reuse_dest_srcb(
             .to(torch_format)
         )
 
-    in0 = _lofi_mm(A0, B0, m, kp, kt)  # [m, kt] == producer output in DEST
-    golden = _lofi_mm(in0.float(), B1, m, kt, nt)  # [m, nt]
+    in0 = _mm(
+        A0, B0, m, kp, kt, producer_fidelity
+    )  # [m, kt] == producer output in DEST
+    golden = _mm(in0.float(), B1, m, kt, nt)  # [m, nt]
 
     # Hand all three operands over as packed L1 images.  in0 (A0) is a dense run of
     # 8-row faces with no tile geometry write_matrix can stride by; the weights are
@@ -128,6 +139,7 @@ def test_custom_mm_reuse_dest_srcb(
                 reuse_kt=REUSE_KT,
                 reuse_nt=REUSE_NT,
             ),
+            MATH_FIDELITY(producer_fidelity),
         ],
         runtimes=[
             NUM_FACES(num_faces=4, num_faces_A=2, num_faces_B=4),
@@ -177,3 +189,26 @@ def test_custom_mm_reuse_dest_srcb(
     assert passed_test(
         golden, device, formats.output_format, max_ulp=4
     ), "Assert against golden failed (defined lanes)"
+
+    if producer_fidelity == MathFidelity.HiFi2:
+        # The producer's second fidelity phase must show: the result sits much closer
+        # to the HiFi2-producer golden than to the LoFi one.
+        lofi_golden = _mm(_mm(A0, B0, m, kp, kt).float(), B1, m, kt, nt)
+        err_hifi2 = (device.float() - golden.float()).abs().mean().item()
+        err_lofi = (device.float() - lofi_golden.float()).abs().mean().item()
+        assert err_hifi2 * 2 < err_lofi, (
+            f"result is not closer to the HiFi2-producer golden ({err_hifi2:.4g}) than to half the LoFi "
+            f"one ({err_lofi:.4g}): the producer's second fidelity phase did not run"
+        )
+
+
+@blackhole_only
+@parametrize(
+    formats=REUSE_FORMATS,
+    dest_acc=[DestAccumulation.No],
+    reuse_kt_nt=HIFI2_PRODUCER_KT_NT,
+)
+def test_custom_mm_reuse_dest_srcb_hifi2_producer(formats, dest_acc, reuse_kt_nt):
+    test_custom_mm_reuse_dest_srcb(
+        formats, dest_acc, reuse_kt_nt, producer_fidelity=MathFidelity.HiFi2
+    )

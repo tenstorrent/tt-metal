@@ -40,12 +40,16 @@
 //
 // Therefore the end-to-end golden is a plain chained matmul:
 //     golden = (A0 @ B0) @ B1
-// with LoFi products and the producer result narrowed to the DEST format.  The
+// with LoFi products (or HiFi2 ones in the producer, MATH_FIDELITY) and the producer
+// result narrowed to the DEST format.  The
 // packer writes each output tile's `r`(=8) defined rows as two 8-row faces
 // (cols 0..15, then cols 16..31); the rest of the tile is undefined and the
 // python side validates only the defined rows.
 //
-// Fidelity is LoFi only (both custom_mm and the reuse LLK are LoFi-only).
+// The reuse LLK is LoFi only; the producer runs at MATH_FIDELITY (LoFi or HiFi2).
+// A HiFi2 producer's replay program reaches the slots the reuse program sits in, so
+// the math thread loads the reuse program after each producer (load_replay = true)
+// and re-inits the producer before the next one.
 // ============================================================================
 
 #include <algorithm>
@@ -187,6 +191,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_math_common.h"
 #include "params.h"
 
+// A HiFi2 producer (16-bit DEST) opts in to the phase-1 DEST scratch rows 256 .. 256 + 32 * ct_dim - 1 (ct_dim >= 2),
+// where the consumer accumulator at IDST later lives; the producer clears them after its finalize, leaving IDST zero.
+constexpr bool hifi2_dest_scratch = MATH_FIDELITY == ckernel::MathFidelity::HiFi2 && !is_fp32_dest_acc_en;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
     static constexpr std::uint32_t REUSE_OUTPUT_POSTS = REUSE_KT * REUSE_NT;
@@ -235,11 +243,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 }
 
                 // Reuse overwrites ADDR_MOD_0..3, which custom_mm's MOP/replay
-                // use, so restore custom_mm before every producer execute.
-                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc, true /* clear_src */>(IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
+                // use (and, with a HiFi2 producer, the top of its replay), so
+                // restore custom_mm before every producer execute.
+                _llk_math_custom_mm_init_<false /* transpose */, CustomMmDestLayout::DenseSplitAcc, true /* clear_src */, MATH_FIDELITY, hifi2_dest_scratch>(
+                    IN0_TILE_R_DIM, REUSE_KT /* producer ct_dim */);
 
                 // Producer output starts at DEST row ISRC (dst_index is a tile slot; ISRC=0).
-                _llk_math_custom_mm_<CustomMmDestLayout::DenseSplitAcc, true /* finalize */>(
+                _llk_math_custom_mm_<CustomMmDestLayout::DenseSplitAcc, true /* finalize */, MATH_FIDELITY, hifi2_dest_scratch>(
                     IN0_TILE_R_DIM, 0 /* dst_index (tile slot) */, PRODUCER_KT, REUSE_KT /* ct_dim */);
 
                 // Must follow the producer's last instruction because custom_mm

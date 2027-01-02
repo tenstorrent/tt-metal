@@ -55,6 +55,26 @@ constexpr bool custom_mm_split_acc(const CustomMmDestLayout layout)
     return layout == CustomMmDestLayout::DefaultSplitAcc || layout == CustomMmDestLayout::DenseSplitAcc;
 }
 
+// Phase-1 DEST row offset for DenseSplitAcc HiFi2 in a 16-bit DEST bank (512 rows = 16 Dense tiles). When at most 8
+// Dense tiles occupy the lower half of the bank (rows 0..255), rows 256..511 are free scratch space for fidelity
+// phase 1, avoiding the 5-cycle DEST block-read scoreboard stall between phases.
+// Opt-in (hifi2_dest_scratch of the math init and call): the caller reserves rows 256..256 + ct_dim*32 - 1 of the
+// acquired DEST bank for the matmul (no live data there during a finalizing call; dead data is fine, as the call clears
+// those faces with ZEROACC before its first MVMUL and again after its finalize).
+constexpr std::uint32_t CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET    = 256;
+constexpr std::uint32_t CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES = CUSTOM_MM_HIFI2_DENSE_SCRATCH_OFFSET / custom_mm_tile_rows(CustomMmDestLayout::DenseSplitAcc);
+
+// Whether an opted-in (hifi2_dest_scratch) DenseSplitAcc HiFi2 init separates its fidelity phase-1 partials into the
+// upper half of the 16-bit DEST bank (+256 rows from each output tile). Evaluated once per init or call, never per tile.
+constexpr bool custom_mm_hifi2_dense_phase1_scratch(const CustomMmDestLayout layout, const std::uint32_t ct_dim)
+{
+    return layout == CustomMmDestLayout::DenseSplitAcc && ct_dim >= 2 && ct_dim <= CUSTOM_MM_HIFI2_DENSE_SCRATCH_MAX_TILES;
+}
+
+// MVMULs of one output tile per fidelity phase (2 output faces x 2 k-faces), and of both HiFi2 phases.
+constexpr std::uint32_t CUSTOM_MM_MVMULS_PER_PHASE = 4;
+constexpr std::uint32_t CUSTOM_MM_HIFI2_NUM_MVMULS = 2 * CUSTOM_MM_MVMULS_PER_PHASE;
+
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
 constexpr std::uint32_t CUSTOM_MM_NARROW_IN1_NUM_FACES = MAX_NUM_FACES / 2;
 
@@ -80,16 +100,41 @@ constexpr bool custom_mm_legal_in1_shape(const TensorShape shape)
     return shape.face_r_dim == MAX_FACE_R_DIM && shape.face_c_dim == MAX_FACE_C_DIM && (full || narrow);
 }
 
+// Instructions in the HiFi2 separate-rows finalize of one output face: per group of 4 in0 rows a MOVD2B of the phase-0
+// split partial, a MOVD2A of the phase-1 main partial and a MOVD2B of the phase-1 split partial, plus the ELWADD that
+// sums the first two onto the phase-0 main partial and the ZEROSRC of SrcA.
+constexpr std::uint32_t custom_mm_hifi2_face_finalize_len(const std::uint32_t operandB_face_r_dim)
+{
+    return (operandB_face_r_dim == 8 ? 2 : 1) * 3 + 2;
+}
+
 // Math replay length of one output tile (MOVD2Bs doubled for 8-row in0 faces):
 // full: 4 MVMUL + 2 MOVD2B + ZEROSRC + 2 ELWADD = 9 (11); narrow: 2 MVMUL + 1 MOVD2B + ZEROSRC + 1 ELWADD = 5 (6).
+// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15). With phase1_rows (see
+// custom_mm_hifi2_dense_phase1_scratch) it records the 8 MVMULs and then the finalize of one output face, which the
+// call replays once per face (custom_mm_hifi2_face_finalize_len): 13 (16).
 // Keep in sync with the replay recordings in llk_math_custom_mm.h.
-constexpr std::uint32_t custom_mm_replay_buf_len(const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces)
+constexpr std::uint32_t custom_mm_replay_buf_len(
+    const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces, const bool hifi2 = false, const bool phase1_rows = false)
 {
     if (custom_mm_narrow(in1_num_faces))
     {
         return operandB_face_r_dim == 8 ? 6 : 5;
     }
-    return operandB_face_r_dim == 8 ? 11 : 9;
+    if (hifi2 && phase1_rows)
+    {
+        return CUSTOM_MM_HIFI2_NUM_MVMULS + custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
+    }
+    return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? CUSTOM_MM_HIFI2_NUM_MVMULS - CUSTOM_MM_MVMULS_PER_PHASE : 0);
+}
+
+// Longest math replay program an init of this fidelity records: full in1 with 8-row in0 faces, LoFi 11 and HiFi2 16
+// (with phase1_rows; 15 without).
+constexpr std::uint32_t custom_mm_max_replay_buf_len(const bool hifi2)
+{
+    const std::uint32_t full_in1 = custom_mm_replay_buf_len(8, MAX_NUM_FACES, hifi2);
+    const std::uint32_t rows     = custom_mm_replay_buf_len(8, MAX_NUM_FACES, hifi2, hifi2);
+    return full_in1 > rows ? full_in1 : rows;
 }
 
 // Widest ct_dim the unpack MOP covers: the full unpack and 8 reuses, two more runs of 8 reuses, then 9 reuses ending

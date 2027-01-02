@@ -18,7 +18,8 @@ A standard tiled matmul ``C[M,N] = A[M,K] @ B[K,N]`` with the header's tile-shap
               ``face_r_dim = M`` rows tall. So M is restricted to {1,2,4,8}.
   in1 (B)  -> SrcA, full ``[32,32]`` tiles, or 2-face ``[32,16]`` ones for N = 16 * ct_dim
               (``tile_c = 16``), which give ``[M,16]`` output tiles holding a single face.
-  rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, LoFi only.
+  rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, LoFi, or HiFi2
+  with [32,32] in1 and a SplitAcc layout (test_custom_mm_hifi2*).
 
 The SplitAcc layouts accumulate the second k-face apart and finalize on the last call,
 merging it back; the other layouts need no finalization. Either way DEST ends up holding the
@@ -61,6 +62,7 @@ from helpers.llk_params import (
 )
 from helpers.pack import pack_bfp4_b, pack_bfp8_b, pack_bfp16, pack_fp32
 from helpers.param_config import input_output_formats, max_dest_tiles, parametrize
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.test_variant_parameters import (
@@ -71,6 +73,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     IN_FACE_DIMS,
     LOOP_FACTOR,
+    MATH_FIDELITY,
     NUM_FACES,
     TILE_COUNT,
     TemplateParameter,
@@ -136,6 +139,46 @@ class CUSTOM_MM_READ_TRANSPOSED(TemplateParameter):
         return f"constexpr bool CUSTOM_MM_READ_TRANSPOSED = {str(self.in1_read_transposed).lower()};"
 
 
+@dataclass
+class CUSTOM_MM_LEAD_DST_INDEX(TemplateParameter):
+    """The DEST tile index of a lead call that writes, packs and leaves the same product in DEST before the
+    dst_index 0 calls run in the same DEST section and with the same init (see custom_mm_test.cpp). Functional only,
+    passed only when set and compile-only, so it adds no perf-report column."""
+
+    lead_dst_index: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define CUSTOM_MM_LEAD_DST_INDEX {self.lead_dst_index}"
+
+
+@dataclass
+class CUSTOM_MM_DST_INDEX(TemplateParameter):
+    """The DEST tile index of the main calls (see custom_mm_test.cpp). Functional only, passed only when set and
+    compile-only, so it adds no perf-report column."""
+
+    main_dst_index: int
+
+    def convert_to_cpp(self) -> str:
+        return f"#define CUSTOM_MM_DST_INDEX {self.main_dst_index}"
+
+
+@dataclass
+class CUSTOM_MM_LEAD_LIVE(TemplateParameter):
+    """Keep the lead tiles live: the packer packs them after the main calls instead of before them, so the main calls
+    must leave them intact. Functional only, passed only when set and compile-only."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define CUSTOM_MM_LEAD_LIVE"
+
+
+# With a lead call the result holds the main tiles, the lead tiles and two untouched neighbour tiles.
+LEAD_NEIGHBOUR_TILES = 2
+
+
+def _result_tile_count(ct, lead_dst_index):
+    return 2 * ct + LEAD_NEIGHBOUR_TILES if lead_dst_index else ct
+
+
 class CustomMMStimuliConfig(StimuliConfig):
     """A into buffer_A (kt*2 faces of [M,16]), B tilized into buffer_B (kt*ct [32,32] or [32,16] tiles).
 
@@ -143,7 +186,17 @@ class CustomMMStimuliConfig(StimuliConfig):
     focused odd-K cases also use a uniform BFP4_b or BFP8_b stream for B.
     """
 
-    def __init__(self, kt, ct, in0_format, in1_format, out_format, packed_a, packed_b):
+    def __init__(
+        self,
+        kt,
+        ct,
+        in0_format,
+        in1_format,
+        out_format,
+        packed_a,
+        packed_b,
+        res_tiles=None,
+    ):
         super().__init__(
             buffer_A=torch.zeros(
                 1, dtype=torch.float32
@@ -154,7 +207,7 @@ class CustomMMStimuliConfig(StimuliConfig):
             stimuli_B_format=in1_format,
             tile_count_B=kt * ct,
             stimuli_res_format=out_format,
-            tile_count_res=ct,
+            tile_count_res=res_tiles if res_tiles is not None else ct,
         )
         self.packed_a = packed_a
         self.packed_b = packed_b
@@ -189,6 +242,10 @@ def _build_custom_mm(
     is_perf=False,
     run_types=None,
     loop_factor=1,
+    math_fidelity=MathFidelity.LoFi,
+    lead_dst_index=0,
+    lead_live=False,
+    dst_index=0,
 ):
     """Build (but do not run) one custom_mm variant; return it with its (M, N) golden.
 
@@ -253,7 +310,7 @@ def _build_custom_mm(
             )
             golden_b[rows, cols] = stored.T if transpose else stored
 
-    # Golden: plain A @ B (LoFi), row-major, NOT tilized -- the device-side layout is
+    # Golden: plain A @ B at the run's fidelity (LoFi or HiFi2), row-major, NOT tilized -- the device-side layout is
     # undone in _device_rows. Instantiate MatmulGolden directly (not via
     # get_golden_generator) so the compile-producer's dummy generator does not break the
     # narrow-M reshape.
@@ -261,7 +318,7 @@ def _build_custom_mm(
         torch_a,
         golden_b,
         out_format,
-        MathFidelity.LoFi,
+        math_fidelity,
         input_A_dimensions=[M, K],
         input_B_dimensions=[K, N],
         tilize=False,
@@ -288,7 +345,15 @@ def _build_custom_mm(
                 CUSTOM_MM_CLEAR_SRC(clear_src),
                 CUSTOM_MM_LAYOUT(layout),
                 DEST_SYNC(dest_sync),
-            ],
+                MATH_FIDELITY(math_fidelity),
+            ]
+            + (
+                [compile_only(CUSTOM_MM_LEAD_DST_INDEX(lead_dst_index))]
+                if lead_dst_index
+                else []
+            )
+            + ([compile_only(CUSTOM_MM_LEAD_LIVE())] if lead_live else [])
+            + ([compile_only(CUSTOM_MM_DST_INDEX(dst_index))] if dst_index else []),
             runtimes=[
                 # in0 has 2 faces; in1/result have 4/2, or 2/1 for 16-wide tiles.
                 NUM_FACES(
@@ -300,7 +365,14 @@ def _build_custom_mm(
                 TILE_COUNT(ct * kt),
             ],
             variant_stimuli=CustomMMStimuliConfig(
-                kt, ct, in0_format, in1_format, out_format, packed_a, packed_b
+                kt,
+                ct,
+                in0_format,
+                in1_format,
+                out_format,
+                packed_a,
+                packed_b,
+                res_tiles=_result_tile_count(ct, lead_dst_index),
             ),
             dest_acc=dest_acc,
         ),
@@ -352,12 +424,20 @@ def _run_custom_mm(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    math_fidelity=MathFidelity.LoFi,
+    lead_dst_index=0,
+    lead_live=False,
+    dst_index=0,
+    dest_sync=DestSync.Half,
 ):
     """Run custom_mm functionally, or collect performance data when ``is_perf`` is true.
 
     Functional runs check the golden and return the (M, N) result. Performance runs
     require ``perf_report``, use ``run_types``/``loop_factor``, skip checking, and return
     ``None``. ``operands`` optionally supplies ``(A, B)`` instead of seeded operands.
+    ``lead_dst_index`` adds the lead call of custom_mm_test.cpp: its tiles must match the same golden and its two
+    untouched neighbour tiles must read zero; ``lead_live`` keeps them live across the main calls. ``dst_index`` is
+    the main calls' first DEST tile.
     """
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -380,14 +460,21 @@ def _run_custom_mm(
         transpose=transpose,
         read_transposed=read_transposed,
         clear_src=clear_src,
+        dest_sync=dest_sync,
         is_perf=is_perf,
         run_types=run_types,
         loop_factor=loop_factor,
+        math_fidelity=math_fidelity,
+        lead_dst_index=lead_dst_index,
+        lead_live=lead_live,
+        dst_index=dst_index,
     )
     if is_perf:
         configuration.run(perf_report)
         return None
-    res_tensor = _device_rows(configuration.run().result, M, ct, out_format, tile_c)
+    result = list(configuration.run().result)
+    tile_len = len(result) // _result_tile_count(ct, lead_dst_index)
+    res_tensor = _device_rows(result[: ct * tile_len], M, ct, out_format, tile_c)
 
     torch_out = torch.float32 if out_format == DataFormat.Float32 else torch.bfloat16
     golden = golden.reshape(M, ct * tile_c).to(torch_out)
@@ -400,7 +487,15 @@ def _run_custom_mm(
     # compressed sibling (compressed_utils.run_compressed). Float32 dest accumulates in
     # fp32, so its noise is negligible and it keeps the default (tighter) atol.
     custom_atol = None
-    if out_format == DataFormat.Float16_b:
+    if math_fidelity == MathFidelity.HiFi2:
+        # The HiFi2 golden models the fidelity masks per product but not the device's accumulation order, and
+        # differs from the exact product by about as much as the device does, so a k-aware floor applies at either
+        # DEST width. That the second phase ran is checked apart, against the LoFi golden, below.
+        active_golden = golden.abs()
+        active_golden = active_golden[active_golden > 0]
+        mean_active = active_golden.mean().item() if active_golden.numel() else 0.0
+        custom_atol = max(0.05, 0.01 * kt * mean_active)
+    elif out_format == DataFormat.Float16_b:
         FLOAT16B_DEFAULT_ATOL = 0.05
         ACC_ATOL_PER_KT = 0.005
         active_golden = golden.abs()
@@ -414,10 +509,50 @@ def _run_custom_mm(
         f"custom_mm matmul failed for M={M} kt={kt} ct={ct} tile_c={tile_c} transpose={transpose} "
         f"read_transposed={read_transposed} formats={formats}"
     )
+    if lead_dst_index:
+        lead_tensor = _device_rows(
+            result[ct * tile_len : 2 * ct * tile_len], M, ct, out_format, tile_c
+        )
+        assert passed_test(
+            golden, lead_tensor, out_format, custom_atol=custom_atol, print_pcc=True
+        ), f"custom_mm lead call at dst_index {lead_dst_index} failed for M={M} kt={kt} ct={ct}"
+        neighbours = _device_rows(
+            result[2 * ct * tile_len :], M, LEAD_NEIGHBOUR_TILES, out_format, tile_c
+        )
+        assert torch.count_nonzero(neighbours).item() == 0, (
+            f"custom_mm DEST tiles {lead_dst_index - 1} and {lead_dst_index + ct}, which no call writes, are not "
+            f"zero: {torch.count_nonzero(neighbours).item()} nonzero values"
+        )
+    if math_fidelity == MathFidelity.HiFi2 and operands is None:
+        # The second fidelity phase must show: the result sits much closer to the HiFi2 golden than to the LoFi one
+        # (on random operands the LoFi error is 3 to 7 times the HiFi2 one).
+        _, lofi_golden = _build_custom_mm(
+            M,
+            kt,
+            ct,
+            formats,
+            dest_acc,
+            torch_a,
+            torch_b,
+            calls,
+            preserve_zero_flag,
+            layout,
+            tile_c=tile_c,
+            transpose=transpose,
+            read_transposed=read_transposed,
+            clear_src=clear_src,
+        )
+        lofi_golden = lofi_golden.reshape(M, ct * tile_c).to(torch_out)
+        err_hifi2 = (res_tensor.float() - golden.float()).abs().mean().item()
+        err_lofi = (res_tensor.float() - lofi_golden.float()).abs().mean().item()
+        assert err_hifi2 * 2 < err_lofi, (
+            f"custom_mm HiFi2 result is not closer to the HiFi2 golden ({err_hifi2:.4g}) than to half the "
+            f"LoFi one ({err_lofi:.4g}): the second fidelity phase did not run"
+        )
     return res_tensor
 
 
-# LoFi-only per the header ("fidelity: LoFi only").
+# LoFi unless a test says otherwise; the HiFi2 cells are test_custom_mm_hifi2*.
 # kt = 2 accumulates over several unpack MOP iterations; kt = 1 is covered by the compact sweep.
 KT_DIMS = [2]
 
@@ -986,4 +1121,188 @@ def test_custom_mm_transpose(formats, tile_c, layout, M, kt, ct):
         layout=layout,
         tile_c=tile_c,
         transpose=True,
+    )
+
+
+# HiFi2: each output tile's four MVMULs run again at fidelity phase 1 (the next in1 mantissa bits), SplitAcc only.
+# The production shapes (Kimi K3 KDA q/k/v projection: K = 7168, 64 columns per core, Bfp8_b weights, fp32 DEST; LM
+# head: 8-row blocks, 160 columns per core, Bfp8_b weights) are the perf cells in perf_custom_mm.py.
+HIFI2_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Bfp8_b),
+]
+
+
+@blackhole_only
+@parametrize(
+    formats=HIFI2_FORMATS,
+    layout=SPLIT_ACC_LAYOUTS,
+    M=[1, 8],
+    kt=[1, 2, 9],
+    ct=[1, 2, 5],
+)
+def test_custom_mm_hifi2(formats, layout, M, kt, ct):
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.No,
+        layout=layout,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+@blackhole_only
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b)
+    ],
+    M=[1, 8],
+    kt=[2, 9],
+    ct=[1, 2],
+)
+def test_custom_mm_hifi2_fp32_dest(formats, M, kt, ct):
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.Yes,
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+@blackhole_only
+@parametrize(layout=SPLIT_ACC_LAYOUTS, ct=[1, 2])
+def test_custom_mm_hifi2_multi_call(layout, ct):
+    """HiFi2 with only the last of several calls into the same tiles finalizing."""
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    _run_custom_mm(
+        8,
+        8,
+        ct,
+        formats,
+        DestAccumulation.No,
+        CUSTOM_MM_CALLS(num_calls=4),
+        layout=layout,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+# 16-bit DEST DenseSplitAcc HiFi2 with ct_dim 2 to 8 runs fidelity phase 1 on scratch rows 256 + 32 * dst_index on,
+# and falls back to the shared rows when dst_index + ct_dim > 8. Each case runs such a fallback lead call, packs it,
+# and then, without a re-init, runs the scratch calls at dst_index 0, whose scratch rows still hold the lead result.
+HIFI2_LEAD_CALL_CASES = [
+    pytest.param(
+        M, kt, ct, lead, num_calls, id=f"m{M}-k{kt}-ct{ct}-lead{lead}-calls{num_calls}"
+    )
+    for M, kt, ct, lead, num_calls in (
+        (1, 2, 2, 8, 1),
+        (8, 2, 2, 8, 1),
+        (8, 9, 5, 6, 1),
+        (8, 8, 2, 8, 4),
+        (1, 8, 5, 6, 4),
+    )
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize("M,kt,ct,lead,num_calls", HIFI2_LEAD_CALL_CASES)
+def test_custom_mm_hifi2_scratch_after_lead_call(M, kt, ct, lead, num_calls):
+    """Scratch rows start each accumulation from zero, and the fallback's address-mode and replay swap is undone."""
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        CUSTOM_MM_CALLS(num_calls=num_calls),
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+        lead_dst_index=lead,
+    )
+
+
+# The scratch path away from dst_index 0 (ZEROACC face base 16 + 2 * dst_index, scratch rows 256 + 32 * dst_index on),
+# at the dst_index + ct_dim == 8 boundary, at ct_dim 8 (the whole upper half), and in SyncFull. A dead lead call
+# (packed before the main calls) leaves its result in the main calls' scratch rows. A live one (packed after them)
+# must come through intact: in SyncFull a lead at tile 24 leaves the math DEST offset at row 768, in the other half
+# of DEST, so a scratch clear that ran before the main call set its own offset would clear the lead tiles instead.
+HIFI2_SCRATCH_PLACEMENT_CASES = [
+    pytest.param(
+        M,
+        kt,
+        ct,
+        dst_index,
+        lead,
+        lead_live,
+        dest_sync,
+        id=f"m{M}-k{kt}-ct{ct}-dst{dst_index}-lead{lead}{'live' if lead_live else ''}-sync{dest_sync.name}",
+    )
+    for M, kt, ct, dst_index, lead, lead_live, dest_sync in (
+        (8, 2, 3, 5, 0, False, DestSync.Half),
+        (1, 9, 2, 3, 0, False, DestSync.Half),
+        (8, 2, 8, 0, 0, False, DestSync.Half),
+        (1, 9, 8, 0, 0, False, DestSync.Half),
+        (8, 2, 3, 5, 12, False, DestSync.Half),
+        (8, 2, 5, 0, 0, False, DestSync.Full),
+        (8, 2, 2, 0, 24, True, DestSync.Full),
+        (1, 9, 5, 0, 24, True, DestSync.Full),
+    )
+]
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,kt,ct,dst_index,lead,lead_live,dest_sync", HIFI2_SCRATCH_PLACEMENT_CASES
+)
+def test_custom_mm_hifi2_scratch_placement(
+    M, kt, ct, dst_index, lead, lead_live, dest_sync
+):
+    """Scratch rows follow dst_index, start from zero, and leave tiles outside them intact."""
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+        lead_dst_index=lead,
+        lead_live=lead_live,
+        dst_index=dst_index,
+        dest_sync=dest_sync,
+    )
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,kt,ct",
+    [
+        pytest.param(8, 256, 2, id="m8-k256-ct2"),
+        pytest.param(1, 300, 1, id="m1-k300-ct1"),
+    ],
+)
+def test_custom_mm_hifi2_face_walk_exact(M, kt, ct):
+    """HiFi2 across SrcB face walks; the face-walk operands are exact at either fidelity."""
+    formats = InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Bfp8_b
+    )
+    torch_a, torch_b = face_walk_operands(M, kt, ct)
+    res = _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.No,
+        operands=(torch_a, torch_b),
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+    golden = (torch_a @ torch_b).to(res.dtype)
+    assert torch.equal(res, golden), (
+        f"custom_mm HiFi2 kt={kt}: {(res != golden).sum().item()} of {res.numel()} "
+        "outputs differ from the exact golden"
     )
