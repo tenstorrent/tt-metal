@@ -215,11 +215,14 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
     // ---------------------------------------------------------------------
     if (convert_dtype) {
         auto compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
-        // fp32 -> bf16 forces a 32-bit DEST so the packer rounds, overriding the user's fp32_dest_acc_en.
-        // Every other case keeps the user's config and only sets unpack_modes when Metal 2.0 needs it.
-        if (datacopy_rounds_fp32_to_bf16(input.device()->arch(), input_data_format, output_data_format)) {
-            // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the 32-bit-DEST
-            // packer then rounds to bf16.
+        // fp32 -> bf16 keeps full fp32 in a 32-bit DEST so the SFPU typecast can round ties to even,
+        // overriding the user's fp32_dest_acc_en. Every other case keeps the user's config and only
+        // sets unpack_modes when Metal 2.0 needs it.
+        const bool round_fp32_to_bf16 =
+            datacopy_rounds_fp32_to_bf16(input.device()->arch(), input_data_format, output_data_format);
+        if (round_fp32_to_bf16) {
+            // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the ROUND_FP32_TO_BF16
+            // kernel then rounds to bf16 with the SFPU typecast.
             compute_hw.enable_32_bit_dest = true;
             compute_hw.unpack_modes = ComputeHardwareConfig::ComputeUnpackModes{{SRC, UnpackMode::UnpackToDest}};
         } else if (input.device()->arch() != tt::ARCH::QUASAR) {
@@ -232,7 +235,10 @@ ttnn::device_operation::ProgramArtifacts CloneProgramFactory::create_program_art
             return KernelSpec{
                 .unique_id = unique_id,
                 .source = "ttnn/cpp/ttnn/operations/data_movement/clone/device/kernels/compute_kernel.cpp",
-                .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+                .compiler_options =
+                    {.defines = round_fp32_to_bf16 ? KernelSpec::CompilerOptions::Defines{{"ROUND_FP32_TO_BF16", "1"}}
+                                                   : KernelSpec::CompilerOptions::Defines{},
+                     .opt_level = KernelBuildOptLevel::O3},
                 .dfb_bindings =
                     {DFBBinding{
                          .dfb_spec_name = SRC, .accessor_name = "src", .endpoint_type = DFBEndpointType::CONSUMER},

@@ -213,18 +213,24 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::SameMemoryConfig::
     m2::Group<m2::KernelSpecName> work_unit_kernels{READER, WRITER};
     if (convert_dtype) {
         // ComputeHardwareConfig's defaults match the legacy ComputeConfigDescriptor{}; legacy compute builds at O3.
-        // fp32 -> bf16 (the predicate excludes Quasar) switches to a 32-bit DEST so the packer rounds to nearest.
+        // fp32 -> bf16 (the predicate excludes Quasar) keeps full fp32 in a 32-bit DEST so the SFPU typecast
+        // rounds ties to even.
         m2::ComputeHardwareConfig compute_hw{};
-        if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
-                input.device()->arch(), input_cb_data_format, output_cb_data_format)) {
-            // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the packer rounds to bf16.
+        const bool round_fp32_to_bf16 = ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+            input.device()->arch(), input_cb_data_format, output_cb_data_format);
+        if (round_fp32_to_bf16) {
+            // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the ROUND_FP32_TO_BF16
+            // kernel then rounds to bf16 with the SFPU typecast.
             compute_hw.enable_32_bit_dest = true;
             compute_hw.unpack_modes = m2::ComputeHardwareConfig::ComputeUnpackModes{{IN, m2::UnpackMode::UnpackToDest}};
         }
         kernels.push_back(m2::KernelSpec{
             .unique_id = COMPUTE,
             .source = KERNEL_COMPUTE_ELTWISE_COPY,
-            .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+            .compiler_options =
+                {.defines = round_fp32_to_bf16 ? m2::KernelSpec::CompilerOptions::Defines{{"ROUND_FP32_TO_BF16", "1"}}
+                                               : m2::KernelSpec::CompilerOptions::Defines{},
+                 .opt_level = KernelBuildOptLevel::O3},
             .dfb_bindings =
                 {
                     m2::DFBBinding{

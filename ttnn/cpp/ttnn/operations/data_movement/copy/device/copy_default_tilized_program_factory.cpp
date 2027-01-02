@@ -180,10 +180,11 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
 
     // Compute kernel (only present when converting data format): consumes IN, produces OUT.
     m2::ComputeHardwareConfig compute_hw{};
-    if (ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
-            input.device()->arch(), input_data_format, output_data_format)) {
-        // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the 32-bit-DEST
-        // packer then rounds to bf16.
+    const bool round_fp32_to_bf16 = ttnn::operations::data_movement::datacopy_rounds_fp32_to_bf16(
+        input.device()->arch(), input_data_format, output_data_format);
+    if (round_fp32_to_bf16) {
+        // UnpackToDest keeps full fp32 in DEST (UnpackToSrc truncates it to tf32); the ROUND_FP32_TO_BF16
+        // kernel then rounds to bf16 with the SFPU typecast.
         compute_hw.enable_32_bit_dest = true;
         compute_hw.unpack_modes =
             m2::ComputeHardwareConfig::ComputeUnpackModes{{IN, tt::tt_metal::UnpackMode::UnpackToDest}};
@@ -193,7 +194,10 @@ ttnn::device_operation::ProgramArtifacts CopyDeviceOperation::DefaultTilized::cr
     m2::KernelSpec compute{
         .unique_id = COMPUTE,
         .source = KERNEL_COMPUTE_ELTWISE_COPY_METAL2,
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compiler_options =
+            {.defines = round_fp32_to_bf16 ? m2::KernelSpec::CompilerOptions::Defines{{"ROUND_FP32_TO_BF16", "1"}}
+                                           : m2::KernelSpec::CompilerOptions::Defines{},
+             .opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {
                 m2::DFBBinding{

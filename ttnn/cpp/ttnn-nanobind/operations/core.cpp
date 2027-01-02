@@ -267,7 +267,7 @@ void py_module(nb::module_& mod) {
             ttnn.Tensor: the converted tensor.
 
         Note:
-            On Wormhole and Blackhole, this ``FLOAT32`` to ``BFLOAT16`` datacopy rounds to nearest, with ties away from zero. The packer flushes results that remain subnormal to +0.0, converts -0.0 to +0.0, and maps NaN to infinity.
+            On Wormhole and Blackhole, this ``FLOAT32`` to ``BFLOAT16`` datacopy rounds to nearest, ties to even. The packer flushes results that remain subnormal to +0.0, converts -0.0 to +0.0, and maps NaN to infinity.
         )doc",
         &ttnn::to_memory_config,
         nb::arg("tensor"),
