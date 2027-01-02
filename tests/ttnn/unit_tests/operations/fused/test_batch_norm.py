@@ -253,15 +253,20 @@ def test_batch_norm_fp32(
     tt_output = ttnn.to_torch(tt_output_tensor_on_device)
     # PyTorch 2.11+ requires eps > 0; substitute a negligible positive value for the reference call.
     ref_eps = eps if eps > 0 else 1e-12
+
+    # Computed in float64: torch's float32 result is up to ~2e-6 off near zero, more than atol, and host-dependent.
+    def f64(t):
+        return None if t is None else t.double()
+
     torch_result = torch.nn.functional.batch_norm(
-        input=in_data,
-        running_mean=mean_data,
-        running_var=var_data,
-        weight=weight_data,
-        bias=bias_data,
+        input=f64(in_data),
+        running_mean=f64(mean_data),
+        running_var=f64(var_data),
+        weight=f64(weight_data),
+        bias=f64(bias_data),
         training=training,
         eps=ref_eps,
-    )
+    ).float()
     assert_numeric_metrics(torch_result, tt_output, pcc_threshold=0.99, rtol=1e-3, atol=1e-6, frobenius_threshold=0.05)
 
 
