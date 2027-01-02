@@ -712,7 +712,8 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     bool split_forwarding_enabled,
     bool partial_readiness_enabled,
     RingAttentionRankMapping rank_mapping,
-    RingAttentionBalance* balance) {
+    RingAttentionBalance* balance,
+    uint32_t end_tokens_per_key) {
     using namespace CMAKE_UNIQUE_NAMESPACE;
     using tt::tt_metal::CBDescriptor;
     using tt::tt_metal::CBFormatDescriptor;
@@ -1229,6 +1230,16 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     }
     sender_writer_backward_kernel.common_runtime_args = {
         ring_index, num_targets_forward, num_targets_backward, unicast_forward_args[0], unicast_forward_args[1]};
+
+    if (end_tokens_per_key != 0) {
+        for (auto* kernel :
+             {&sender_reader_forward_kernel,
+              &sender_writer_forward_kernel,
+              &sender_reader_backward_kernel,
+              &sender_writer_backward_kernel}) {
+            kernel->defines.emplace_back("RING_END_TOKENS_PER_KEY", std::to_string(end_tokens_per_key));
+        }
+    }
 
     /* All gather fusion */
     // Inline equivalent of AllGatherFusedOpSignaler::init_all_gather for the descriptor

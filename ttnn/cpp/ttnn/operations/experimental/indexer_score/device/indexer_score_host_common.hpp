@@ -69,6 +69,7 @@ struct IndexerCbShape {
     bool apply_relu;
     uint32_t block_tiles;  // block-max-pool width in tiles; 0 = no pooling
     uint32_t key_compression_ratio;
+    bool transposed_fp32 = false;
 };
 
 // Allocate the CbArg circular buffers in slot order through make_cb(slot, tiles, format, tile_bytes). All heads
@@ -84,7 +85,11 @@ void make_indexer_cbs(MakeCb&& make_cb, const IndexerCbShape& s) {
     make_cb(cb_mask_arg, s.key_compression_ratio + 1, bf16, bf16_tile);
     if (s.apply_relu) {
         // The positive-w-row and negative-w-row sums of one q row.
-        make_cb(cb_qk_arg, 2 * s.KC, bf16, bf16_tile);
+        if (s.transposed_fp32) {
+            make_cb(cb_qk_arg, s.Hi, tt::DataFormat::Float32, tt::tile_size(tt::DataFormat::Float32));
+        } else {
+            make_cb(cb_qk_arg, 2 * s.KC, bf16, bf16_tile);
+        }
     }
     // cb_out_strip holds the pooled/untilized output: double-buffered rows, or with pooling a whole unit's
     // blocks so the pool and writer decouple.
@@ -98,7 +103,12 @@ void make_indexer_cbs(MakeCb&& make_cb, const IndexerCbShape& s) {
     // cb_acc_strip accumulates a whole unit's QC*KC strip, then untilizes under ONE pack_untilize bracket.
     // max(2*KC, .) keeps the QC<=2 double buffer and a whole multiple of QC*KC so a push never wraps mid-unit.
     make_cb(cb_acc_strip_arg, std::max(2u * s.KC, s.QC * s.KC), bf16, bf16_tile);
-    make_cb(cb_q_gated_arg, s.Hi * s.QC * s.Dt, bf16, bf16_tile);
+    if (s.transposed_fp32) {
+        // The FP32 path gates after QK. It uses this slot for one [keys, queries] score tile.
+        make_cb(cb_q_gated_arg, 1, tt::DataFormat::Float32, tt::tile_size(tt::DataFormat::Float32));
+    } else {
+        make_cb(cb_q_gated_arg, s.Hi * s.QC * s.Dt, bf16, bf16_tile);
+    }
 }
 
 // Compile-time args every kernel starts with: the dims, then the CB indices in CbArg order.
@@ -267,6 +277,10 @@ inline bool rotation_exact_sp_geometry(const operation_attributes_t& args) {
 // (row, col) and rotates over mesh_rows slabs of mesh_cols * chunk_local. 1 everywhere else. The metadata
 // path folds this into the reader's geometry split, so host and device regroup identically.
 inline uint32_t query_geometry_split(const operation_attributes_t& args) {
+    // Paired keys use linear query ownership across all tensor ranks.
+    if (args.key_compression_ratio == 2) {
+        return 1u;
+    }
     if (!args.has_fused_ring() || !args.fused_ring->full_mesh) {
         return 1u;
     }
@@ -332,7 +346,14 @@ inline CausalGeometryTiles device_causal_geometry(
         device_index,
         sp);
     return causal_geometry_tiles(
-        args.chunk_start_idx, has_bc, rotation_exact, sp, chunk_local, device_index, tp_index, Sq);
+        args.chunk_start_idx,
+        has_bc && args.key_compression_ratio != 2,
+        rotation_exact,
+        sp,
+        chunk_local,
+        device_index,
+        tp_index,
+        Sq);
 }
 
 // This device's linearized SP-ring index; 0 on a single device (no coordinate lookup needed).

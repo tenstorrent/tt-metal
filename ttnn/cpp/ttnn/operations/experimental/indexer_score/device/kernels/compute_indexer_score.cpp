@@ -29,6 +29,9 @@
 #include "indexer_score_common.hpp"                             // shared CB indices, compile-time dims, work-unit walk
 #include "block_maxima_pool.hpp"
 #include "pack_row_select.hpp"
+#ifdef TRANSPOSED_FP32_SCORE
+#include "transposed_fp32_score.hpp"
+#endif
 
 // Shard-major physical -> logical causal mapping (fused ring only).
 constexpr bool shard_block_cyclic = fused_ring_enabled && get_named_compile_time_arg_val("block_cyclic") != 0;
@@ -423,7 +426,12 @@ void kernel_main() {
             }
             k.wait_front(k_chunk_tiles);
             if (!q_gated) {
+#ifdef TRANSPOSED_FP32_SCORE
+                CircularBuffer(cb_q).wait_front(q_group_tiles);
+                CircularBuffer(cb_w).wait_front(w_group_tiles);
+#else
                 fold_gate_into_q();
+#endif
                 q_gated = true;
             }
 
@@ -435,12 +443,16 @@ void kernel_main() {
                 acc.reserve_back(unit_strip);
                 for (uint32_t r = 0; r < q_tiles_per_unit; ++r) {
                     const uint32_t slot_base = r * k_tiles_per_unit;
+#ifdef TRANSPOSED_FP32_SCORE
+                    transposed_fp32_score(r, slot_base);
+#else
                     if constexpr (apply_relu) {
                         packer_gate_row(r, head_base);
                         combine_gate_sums(slot_base);
                     } else {
                         gated_row_to_acc(r, head_base, slot_base);
                     }
+#endif
                     if constexpr (fused_ring_enabled) {
                         stamp_masked_row(shard_span, r, k_tiles_in_unit, bounds);
                     } else {
@@ -478,8 +490,10 @@ void kernel_main() {
         q.wait_front(q_group_tiles);
         w.pop_front(w_group_tiles);
         q.pop_front(q_group_tiles);
+#ifndef TRANSPOSED_FP32_SCORE
         if (q_gated) {
             CircularBuffer(cb_q_gated).pop_front(q_group_tiles);
         }
+#endif
     }
 }

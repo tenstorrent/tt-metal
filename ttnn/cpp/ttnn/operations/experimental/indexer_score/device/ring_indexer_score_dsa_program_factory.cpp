@@ -229,7 +229,17 @@ ProgramDescriptor build_ring_program_descriptor(
     };
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
     make_indexer_cbs(
-        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, /*apply_relu=*/true, /*block_tiles=*/0u, args.key_compression_ratio});
+        make_cb,
+        {Hi,
+         QC,
+         KC,
+         Dt,
+         q_fmt,
+         k_fmt,
+         /*apply_relu=*/true,
+         /*block_tiles=*/0u,
+         args.key_compression_ratio,
+         fp32_dest_acc_en});
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
@@ -446,6 +456,10 @@ ProgramDescriptor build_ring_program_descriptor(
         .dst_full_sync_en = dst_full_sync_en,
         .math_approx_mode = math_approx_mode};
 
+    if (fp32_dest_acc_en) {
+        reader_kernel.defines.emplace_back("TRANSPOSED_FP32_SCORE", "1");
+        compute_kernel.defines.emplace_back("TRANSPOSED_FP32_SCORE", "1");
+    }
     reader_kernel.named_compile_time_args = named_args;
     writer_kernel.named_compile_time_args = named_args;
     compute_kernel.named_compile_time_args = named_args;
@@ -641,7 +655,9 @@ ProgramDescriptor build_ring_program_descriptor(
         // the two disagree about the producer/consumer midpoint boundary this file's header calls out.
         // Withhold it on the deduped path so both paths gather the same rows.
         /*kv_actual_isl=*/
-        args.key_stripe_split > 1 ? std::optional<ttnn::Tensor>{} : tensors.chunk_start_idx_tensor,
+        args.key_compression_ratio == 2 ? tensors.valid_end_tensor
+        : args.key_stripe_split > 1     ? std::optional<ttnn::Tensor>{}
+                                        : tensors.chunk_start_idx_tensor,
         /*chunk_local_tiles=*/
         has_meta ? args.block_cyclic->chunk_local / tt::constants::TILE_HEIGHT : 0,
         /*kv_cache_num_layers=*/args.index_cache_num_layers,
@@ -649,7 +665,9 @@ ProgramDescriptor build_ring_program_descriptor(
         // This consumer uses midpoint/completion readiness rather than diametric split forwarding.
         /*split_forwarding_enabled=*/false,
         /*partial_readiness_enabled=*/partial_readiness_enabled,
-        rank_mapping);
+        rank_mapping,
+        /*balance=*/nullptr,
+        /*end_tokens_per_key=*/args.key_compression_ratio == 2 ? 2u : 0u);
 
     log_debug(
         tt::LogOp,
@@ -701,7 +719,10 @@ operation_attributes_t resolve_full_mesh_route(const operation_attributes_t& arg
         route->plan.mesh_cols,
         fused.mesh_rows,
         fused.mesh_cols);
-    fused.topology = route->topology;
+    // Every consecutive neighbor was proved above. An explicitly open route skips only its closing edge.
+    if (fused.topology != ttnn::ccl::Topology::Linear) {
+        fused.topology = route->topology;
+    }
     fused.snake_orientation = route->plan.orientation;
     fused.route_plan_hash = route->plan.route_plan_hash;
     return resolved;
