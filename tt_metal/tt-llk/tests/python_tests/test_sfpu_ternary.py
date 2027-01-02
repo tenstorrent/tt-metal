@@ -3,11 +3,13 @@
 
 import struct
 
+import numpy as np
 import pytest
 import torch
-from conftest import blackhole_only
+from conftest import blackhole_only, skip_for_quasar
 from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.constraints import skip_if_32bit_input_without_dest_acc
+from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat
 from helpers.golden_generators import (
     TernarySFPUGolden,
@@ -23,7 +25,8 @@ from helpers.llk_params import (
     VectorMode,
     format_dict,
 )
-from helpers.param_config import input_output_formats, parametrize
+from helpers.param_config import input_output_formats, parametrize, runtime
+from helpers.perf.blaze import compile_only
 from helpers.perf.core import (
     ALL_PERF_RUN_TYPES,
     create_test_or_perf_config,
@@ -56,12 +59,19 @@ from helpers.test_variant_parameters import (
     PERF_RUN_TYPE,
     SFPU_CLOBBER_LREGS,
     SFPU_TERNARY_SCALAR,
+    SFPU_TERNARY_TILES,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
     VECTOR_MODE,
 )
-from helpers.tile_constants import MAX_FACE_R_DIM, MAX_NUM_FACES
+from helpers.tile_constants import (
+    FACE_C_DIM,
+    MAX_FACE_ELEMENTS,
+    MAX_FACE_R_DIM,
+    MAX_NUM_FACES,
+    MAX_TILE_ELEMENTS,
+)
 
 _SCALAR_VALUE = 2.0
 
@@ -929,3 +939,378 @@ def test_ttnn_where_mcw(
         golden_tensor
     ), "Result tensor and golden tensor are not of the same length"
     assert torch_equal_nan(golden_tensor, res_tensor), "Assert against golden failed"
+
+
+# =============================================================================
+# where_tile on raw words. Each operand's words go to L1 as they are, and every result word is checked against a
+# model of the op and of the words' path through Dest.
+# =============================================================================
+
+# The formats where_tile takes, each on the Dest ttnn runs it on: Float16_b on a 16-bit Dest, the rest on a 32-bit one.
+_WHERE_WORD_FORMATS = [
+    DataFormat.Float16_b,
+    DataFormat.Float32,
+    DataFormat.Int32,
+    DataFormat.UInt32,
+]
+
+# Dest tiles (condition, true value, false value, result) of the call: in place on the condition, as ttnn's ternary
+# kernels call it; out of place, above or below the operands; on the true value's tile; and with the condition and the
+# true value on one tile, as argmax keeps its running maximum.
+_WHERE_TILES = {
+    "in_place": (0, 1, 2, 0),
+    "out_of_place": (0, 1, 2, 3),
+    "out_below": (1, 2, 3, 0),
+    "on_true": (0, 1, 2, 1),
+    "shared_condition": (0, 0, 1, 0),
+}
+_WHERE_IN_PLACE = _WHERE_TILES["in_place"]
+
+_BF16_SIGN = 0x8000
+_BF16_MAGNITUDE = 0x7FFF
+_BF16_INF = 0x7F80
+_BF16_SMALLEST_NORMAL = 0x0080
+_BF16_ONE = 0x3F80
+_BF16_WORDS = 1 << 16
+_FP32_SIGN = 0x80000000
+_FP32_ONE = 0x3F800000
+# Lane patterns repeat every this many lanes, which doesn't divide a tile, so no two tiles hold the same words.
+_WHERE_PATTERN_PERIOD = 127
+# 32-bit patterns step the upper half of the word, the exponent and the top of the mantissa of a float.
+_WHERE_PATTERN_SHIFT_32 = 16
+
+# 32-bit condition and value words for every 32-bit format: zeros of both signs (sign-magnitude -0 is two's complement
+# INT32_MIN), subnormals, the smallest normals, +-1, infinities, NaN payloads of both signs (0xFFFFFFFF is also -1),
+# words with only their low or only their high half set, and the ends of the integer ranges.
+_WHERE_EDGE_WORDS_32 = [
+    0x00000000,
+    0x80000000,
+    0x00000001,
+    0x007FFFFF,
+    0x80000001,
+    0x807FFFFF,
+    0x00800000,
+    0x80800000,
+    0x3F800000,
+    0xBF800000,
+    0x7F800000,
+    0xFF800000,
+    0x7FC00000,
+    0x7F800001,
+    0x7FFFFFFF,
+    0xFFC00000,
+    0xFF800001,
+    0xFFFFFFFF,
+    0x0000FFFF,
+    0xFFFF0000,
+    0x00010000,
+    0x00008000,
+    0x7FFFFFFE,
+    0x80000002,
+    0xFFFFFFFE,
+]
+# Random 32-bit words staged after the edge words.
+_WHERE_RANDOM_TILES_32 = 7
+_WHERE_SEED = 0
+
+
+def _where_word_dtype(data_format):
+    return np.uint16 if data_format == DataFormat.Float16_b else np.uint32
+
+
+def _where_selects_true(data_format, words):
+    """Lanes whose condition word selects the true value. A bf16 zero of either sign or subnormal selects the false
+    value; a 32-bit word selects it only when all 32 bits are 0, so -0.0 and subnormals select the true value.
+    """
+    if data_format == DataFormat.Float16_b:
+        return (words & _BF16_MAGNITUDE) >= _BF16_SMALLEST_NORMAL
+    return words != 0
+
+
+def _where_packed(data_format, words):
+    """Selected words as they come back to L1. bf16 goes through SrcA and the packer: a zero or subnormal comes back
+    as +0 and a NaN as the infinity of its sign. 32-bit words come back unchanged, NaN payloads included.
+    """
+    if data_format != DataFormat.Float16_b:
+        return words
+    magnitude = words & _BF16_MAGNITUDE
+    words = np.where(magnitude > _BF16_INF, (words & _BF16_SIGN) | _BF16_INF, words)
+    return np.where(magnitude < _BF16_SMALLEST_NORMAL, 0, words).astype(np.uint16)
+
+
+def _where_expected(data_format, tiles, cond, true, false, walked=True):
+    """The result words of a call on Dest *tiles*: A, B and C are copied to the first three in order, so a tile named
+    twice holds the later copy. Lanes outside *walked* keep the words of the operand on the result's tile.
+    """
+    dest = {}
+    for tile, words in zip(tiles[:3], (cond, true, false)):
+        dest[tile] = words
+    selected = np.where(
+        _where_selects_true(data_format, dest[tiles[0]]),
+        dest[tiles[1]],
+        dest[tiles[2]],
+    )
+    if walked is not True:
+        selected = np.where(walked, selected, dest[tiles[3]])
+    return _where_packed(data_format, selected)
+
+
+def _run_where_words(
+    data_format,
+    tiles,
+    cond,
+    true,
+    false,
+    vector_mode=VectorMode.RC,
+    iterations=_SFPU_ITERATIONS,
+):
+    """Run where_tile once per tile on raw words (*cond*, *true*, *false*: one row of 1024 words per tile) over the
+    shape *vector_mode* and *iterations* map to, and return the result words as they come back to L1.
+    """
+    tile_count = cond.shape[0]
+    dtype = _where_word_dtype(data_format)
+    formats = input_output_formats([data_format], same=True)[0]
+    templates = [
+        (
+            ITERATIONS(iterations)
+            if isinstance(param, ITERATIONS)
+            else VECTOR_MODE(vector_mode) if isinstance(param, VECTOR_MODE) else param
+        )
+        for param in _sfpu_ternary_compile_params(
+            MathOperation.SfpuWhere, _APPROX_MODE, tile_count, 1, MAX_NUM_FACES
+        )
+    ] + [DEST_SYNC()]
+    if tiles != _WHERE_IN_PLACE:
+        templates.append(compile_only(SFPU_TERNARY_TILES(*tiles)))
+
+    def staged(words):
+        return np.ascontiguousarray(words, dtype=dtype).tobytes()
+
+    # Not named runtimes: that name would add block columns to the perf schema.
+    block_runtimes = [NUM_BLOCKS(tile_count), NUM_TILES_IN_BLOCK(1)]
+    # Functional only: create_test_or_perf_config adds the L1_TO_L1 run type the kernel reads.
+    configuration = create_test_or_perf_config(
+        is_perf=False,
+        run_types=[],
+        test_config_kwargs={
+            "test_name": "sources/sfpu_ternary_test.cpp",
+            "formats": formats,
+            "templates": templates,
+            "runtimes": block_runtimes,
+            "variant_stimuli": StimuliConfig(
+                staged(cond),
+                data_format,
+                staged(true),
+                data_format,
+                data_format,
+                tile_count_A=tile_count,
+                tile_count_B=tile_count,
+                tile_count_res=tile_count,
+                buffer_C=staged(false),
+                stimuli_C_format=data_format,
+                tile_count_C=tile_count,
+            ),
+            "unpack_to_dest": data_format.is_32_bit(),
+            "dest_acc": dest_acc_for(data_format),
+            "compile_time_formats": True,
+        },
+    )
+    configuration.run()
+    raw = configuration.variant_stimuli.collect_raw_result_bytes(
+        TestConfig.TENSIX_LOCATION
+    )
+    return np.frombuffer(raw, dtype=dtype).reshape(tile_count, MAX_TILE_ELEMENTS)
+
+
+def _assert_where_words(cond, true, false, got, want):
+    """Every result word is its word of *want*."""
+    wrong = np.flatnonzero(got.reshape(-1) != want.reshape(-1))
+    cond, true, false = (x.reshape(-1) for x in (cond, true, false))
+    got, want = got.reshape(-1), want.reshape(-1)
+    assert (
+        wrong.size == 0
+    ), f"{wrong.size} of {got.size} words differ; first " + ", ".join(
+        f"lane {i}: where({cond[i]:#x}, {true[i]:#x}, {false[i]:#x}) -> {got[i]:#x}, want {want[i]:#x}"
+        for i in wrong[:8]
+    )
+
+
+def _where_value_pattern(data_format, lanes, base):
+    """*lanes* normal words of *data_format* that differ from lane to lane and tile to tile, from *base* up."""
+    step = np.arange(lanes) % _WHERE_PATTERN_PERIOD
+    if data_format == DataFormat.Float16_b:
+        return (base + step).astype(np.uint16)
+    return (base + (step << _WHERE_PATTERN_SHIFT_32)).astype(np.uint32)
+
+
+def _where_condition_words(data_format):
+    """Condition words: every bf16 word, or the 32-bit edge words and random words, in whole tiles."""
+    if data_format == DataFormat.Float16_b:
+        return np.arange(_BF16_WORDS, dtype=np.uint16)
+    rng = np.random.default_rng(_WHERE_SEED)
+    edges = np.resize(
+        np.array(_WHERE_EDGE_WORDS_32, dtype=np.uint32), MAX_TILE_ELEMENTS
+    )
+    random_words = rng.integers(
+        0, 1 << 32, size=_WHERE_RANDOM_TILES_32 * MAX_TILE_ELEMENTS, dtype=np.uint64
+    ).astype(np.uint32)
+    return np.concatenate([edges, random_words])
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=_WHERE_WORD_FORMATS,
+    tiles=list(_WHERE_TILES),
+)
+def test_where_condition_words(data_format, tiles):
+    """Every bf16 word, and the 32-bit edge and random words, as the condition, against true and false values that
+    differ from lane to lane. With the condition on the true value's tile, the words are both.
+    """
+    tiles = _WHERE_TILES[tiles]
+    cond = _where_condition_words(data_format)
+    lanes = cond.size
+    if data_format == DataFormat.Float16_b:
+        true = _where_value_pattern(data_format, lanes, _BF16_ONE)
+        false = _where_value_pattern(data_format, lanes, _BF16_ONE | _BF16_SIGN)
+    else:
+        true = _where_value_pattern(data_format, lanes, _FP32_ONE)
+        false = _where_value_pattern(data_format, lanes, _FP32_ONE | _FP32_SIGN)
+    if tiles[1] == tiles[0]:
+        true = cond
+    cond, true, false = (x.reshape(-1, MAX_TILE_ELEMENTS) for x in (cond, true, false))
+    got = _run_where_words(data_format, tiles, cond, true, false)
+    _assert_where_words(
+        cond, true, false, got, _where_expected(data_format, tiles, cond, true, false)
+    )
+
+
+# bf16 covers every word as the true value and as the false value in two runs of 64 tiles each, the 32-bit formats
+# the edge and random words in one.
+_WHERE_BF16_VALUE_RUNS = 2
+
+
+def _where_value_runs(data_format):
+    return list(
+        range(_WHERE_BF16_VALUE_RUNS if data_format == DataFormat.Float16_b else 1)
+    )
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=_WHERE_WORD_FORMATS,
+    tiles=["in_place", "out_of_place"],
+    run=runtime(_where_value_runs),
+)
+def test_where_value_words(data_format, tiles, run):
+    """Each value word selected once as the true value and once as the false value: even lanes take the true value,
+    odd lanes the false one, and lanes 2k and 2k + 1 hold word k in the operand they select.
+    """
+    tiles = _WHERE_TILES[tiles]
+    if data_format == DataFormat.Float16_b:
+        words = np.arange(_BF16_WORDS, dtype=np.uint16)
+        words = words[run::_WHERE_BF16_VALUE_RUNS]
+        one = _BF16_ONE
+    else:
+        words = _where_condition_words(data_format)
+        words = words[: words.size // 2]
+        one = _FP32_ONE if data_format == DataFormat.Float32 else 1
+    dtype = _where_word_dtype(data_format)
+    lanes = 2 * words.size
+    selects_true = np.arange(lanes) % 2 == 0
+    cond = np.where(selects_true, one, 0).astype(dtype)
+    # The operand a lane doesn't select holds the previous word, so reading the wrong one fails.
+    paired = np.repeat(words, 2)
+    other = np.repeat(np.roll(words, 1), 2)
+    true = np.where(selects_true, paired, other).astype(dtype)
+    false = np.where(selects_true, other, paired).astype(dtype)
+    cond, true, false = (x.reshape(-1, MAX_TILE_ELEMENTS) for x in (cond, true, false))
+    got = _run_where_words(data_format, tiles, cond, true, false)
+    _assert_where_words(
+        cond, true, false, got, _where_expected(data_format, tiles, cond, true, false)
+    )
+
+
+# The faces of each tile a vector mode walks.
+_WHERE_VECTOR_MODE_FACES = {
+    VectorMode.RC: (0, 1, 2, 3),
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.None_: (0,),
+}
+# Rows a face walk covers: whole bands of four, two vectors each.
+_WHERE_DEST_VECTOR_ROWS = 4
+_WHERE_VECTORS_PER_BAND = 2
+# (vector mode, iterations) pairs the shapes of the math coverage table come from: the whole tile, the vector modes'
+# faces, and one or two faces of 8 and 4 rows.
+_WHERE_SHAPES = {
+    "RC_8": (VectorMode.RC, 8),
+    "R_8": (VectorMode.R, 8),
+    "C_8": (VectorMode.C, 8),
+    "None_8": (VectorMode.None_, 8),
+    "R_4": (VectorMode.R, 4),
+    "R_2": (VectorMode.R, 2),
+    "None_4": (VectorMode.None_, 4),
+    "None_2": (VectorMode.None_, 2),
+}
+# Dest tiles of the partial-shape runs: the result goes to an operand's tile, so every lane outside the walk has a
+# known word to keep.
+_WHERE_SHAPE_TILES = {
+    "in_place": _WHERE_TILES["in_place"],
+    "on_true": _WHERE_TILES["on_true"],
+    "on_false": (0, 1, 2, 2),
+}
+_WHERE_SHAPE_TILE_COUNT = 4
+
+
+def _where_walked_lanes(vector_mode, iterations):
+    """The lanes of a tile, in L1 order, that the shape with_legacy_shape maps *vector_mode* and *iterations* to
+    covers."""
+    rows = _WHERE_DEST_VECTOR_ROWS * -(-iterations // _WHERE_VECTORS_PER_BAND)
+    lane = np.arange(MAX_TILE_ELEMENTS)
+    face = lane // MAX_FACE_ELEMENTS
+    row = (lane % MAX_FACE_ELEMENTS) // FACE_C_DIM
+    return np.isin(face, _WHERE_VECTOR_MODE_FACES[vector_mode]) & (row < rows)
+
+
+@skip_for_quasar
+@parametrize(
+    data_format=_WHERE_WORD_FORMATS,
+    shape=list(_WHERE_SHAPES),
+    tiles=list(_WHERE_SHAPE_TILES),
+)
+def test_where_shapes(data_format, shape, tiles):
+    """Over the whole tile and part of it, the result written in place on the condition, on the true value or on the
+    false value: the condition words of test_where_condition_words against lane-varying values, and every lane
+    outside the walk keeps the word of the operand on the result's tile."""
+    vector_mode, iterations = _WHERE_SHAPES[shape]
+    tiles = _WHERE_SHAPE_TILES[tiles]
+    lanes = _WHERE_SHAPE_TILE_COUNT * MAX_TILE_ELEMENTS
+    words = _where_condition_words(data_format)
+    # Even lanes: for bf16 every 32nd word, all exponents of both signs, for 32-bit the edge words and the first random
+    # ones. Odd lanes: 0, so every region of every tile selects both values.
+    sampled = lanes // 2
+    words = (
+        words[:: words.size // sampled]
+        if data_format == DataFormat.Float16_b
+        else words[:sampled]
+    )
+    cond = np.zeros(lanes, dtype=words.dtype)
+    cond[::2] = words
+    if data_format == DataFormat.Float16_b:
+        true = _where_value_pattern(data_format, lanes, _BF16_ONE)
+        false = _where_value_pattern(data_format, lanes, _BF16_ONE | _BF16_SIGN)
+    else:
+        true = _where_value_pattern(data_format, lanes, _FP32_ONE)
+        false = _where_value_pattern(data_format, lanes, _FP32_ONE | _FP32_SIGN)
+    cond, true, false = (x.reshape(-1, MAX_TILE_ELEMENTS) for x in (cond, true, false))
+    got = _run_where_words(
+        data_format, tiles, cond, true, false, vector_mode, iterations
+    )
+    walked = _where_walked_lanes(vector_mode, iterations)
+    _assert_where_words(
+        cond,
+        true,
+        false,
+        got,
+        _where_expected(data_format, tiles, cond, true, false, walked),
+    )

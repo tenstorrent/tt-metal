@@ -137,9 +137,9 @@
 #include "llk_sfpu/ckernel_sfpu_unary_max_min.h"
 #include "llk_sfpu/ckernel_sfpu_unary_power.h"
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
-#include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
 #include "sfpu/macro/prelu.h"
+#include "sfpu/macro/where.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -2979,7 +2979,7 @@ void call_ternary_sfpu_operation_init()
 {
     if constexpr (OPERATION == SfpuType::where)
     {
-        SFPU_TERNARY_INIT_FN(where, sfpu::_init_where_, (APPROX_MODE));
+        llk::sfpu::Where::init();
     }
     else if constexpr (OPERATION == SfpuType::addcmul)
     {
@@ -3043,9 +3043,9 @@ void call_ternary_sfpu_operation(
     ckernel::VectorMode vector_mode   = ckernel::VectorMode::RC)
 {
 #if defined(ARCH_BLACKHOLE)
-    // Blackhole's where, addcmul, addcdiv, lerp and mac entry points issue a full tile as one 32-row call.
-    constexpr bool one_call = ITERATIONS == 8 && (OPERATION == SfpuType::where || OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv ||
-                                                  OPERATION == SfpuType::lerp || OPERATION == SfpuType::mac);
+    // Blackhole's addcmul, addcdiv, lerp and mac entry points issue a full tile as one 32-row call.
+    constexpr bool one_call =
+        ITERATIONS == 8 && (OPERATION == SfpuType::addcmul || OPERATION == SfpuType::addcdiv || OPERATION == SfpuType::lerp || OPERATION == SfpuType::mac);
     if constexpr (one_call)
     {
         if (vector_mode == ckernel::VectorMode::RC)
@@ -3058,16 +3058,12 @@ void call_ternary_sfpu_operation(
 #endif
     if constexpr (OPERATION == SfpuType::where)
     {
-        SFPU_TERNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            _calculate_where_,
-            (APPROX_MODE, MATH_FORMAT, ITERATIONS),
-            dst_index_in0,
-            dst_index_in1,
-            dst_index_in2,
-            dst_index_out,
-            vector_mode);
+        // Condition from in0, true value from in1, false value from in2, result to out, over the shape
+        // with_legacy_shape maps the vector mode and count to: where_tile's whole tile at 8 iterations and RC.
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Where::execute<MATH_FORMAT, DST_SYNC_MODE, decltype(shape)::value>(dst_index_out, dst_index_in0, dst_index_in1, dst_index_in2); });
     }
     else if constexpr (OPERATION == SfpuType::addcmul)
     {

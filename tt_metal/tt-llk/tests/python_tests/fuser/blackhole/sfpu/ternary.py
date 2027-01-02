@@ -13,7 +13,7 @@ class TernarySfpu(Sfpu):
     granularity = InvocationGranularity.TILE
     input_count = 3
     golden_fn = staticmethod(ternary_golden)
-    # _calculate_where_ static_asserts on these Dst formats.
+    # llk::sfpu::Where static_asserts on these Dest formats.
     _WHERE_FORMATS = {
         DataFormat.Float32,
         DataFormat.Float16_b,

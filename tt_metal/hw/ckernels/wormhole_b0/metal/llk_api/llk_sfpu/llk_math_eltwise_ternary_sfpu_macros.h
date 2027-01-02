@@ -97,7 +97,6 @@ inline __attribute__((always_inline)) void _sfpu_ternary_check_(
 
 /*
  * Init with a templated callback.
- *   SFPU_TERNARY_INIT_FN(where, sfpu::_init_where_, (APPROXIMATE));
  *   SFPU_TERNARY_INIT_FN(snake_beta, sfpu::snake_beta_init, (APPROXIMATE));
  */
 #define SFPU_TERNARY_INIT_FN(OP, INIT_FN, TEMPLATES) \

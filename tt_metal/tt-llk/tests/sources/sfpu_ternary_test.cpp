@@ -24,6 +24,17 @@ static constexpr std::uint32_t MAX_TILES_DEST          = is_fp32_dest_acc_en ? 4
 static constexpr ckernel::DstSync DST_SYNC_MODE        = dest_sync;
 static constexpr ckernel::BroadcastType BROADCAST_TYPE = ckernel::BroadcastType::NONE;
 
+// Dest tiles of the functional run: A, B and C are copied to the first three in that order, the op writes the fourth
+// and the pack reads it. A tile named twice holds the later copy.
+#ifndef SFPU_TERNARY_TILES
+#define SFPU_TERNARY_TILES 0, 1, 2, 0
+#endif
+static constexpr std::uint32_t TERNARY_TILES[]  = {SFPU_TERNARY_TILES};
+static constexpr std::uint32_t TERNARY_TILE_A   = TERNARY_TILES[0];
+static constexpr std::uint32_t TERNARY_TILE_B   = TERNARY_TILES[1];
+static constexpr std::uint32_t TERNARY_TILE_C   = TERNARY_TILES[2];
+static constexpr std::uint32_t TERNARY_TILE_OUT = TERNARY_TILES[3];
+
 // The perf schema omits block runtimes and derives one full-tensor block from TILE_CNT.
 template <typename T, typename = void>
 struct has_num_blocks : std::false_type
@@ -254,11 +265,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         _llk_math_eltwise_unary_datacopy_init_<data_copy_type, is_fp32_dest_acc_en>(
                             ckernel::make_tensor_shape_from_legacy(FACE_R_DIM, num_faces), formats.math);
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
-                            0 /* dst_index_in0 */, formats.math, formats.math);
+                            TERNARY_TILE_A /* dst_index_in0 */, formats.math, formats.math);
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
-                            1 /* dst_index_in1 */, formats.math, formats.math);
+                            TERNARY_TILE_B /* dst_index_in1 */, formats.math, formats.math);
                         _llk_math_eltwise_unary_datacopy_<data_copy_type, DST_SYNC_MODE, is_fp32_dest_acc_en, BROADCAST_TYPE, unpack_to_dest>(
-                            2 /* dst_index_in2 */, formats.math, formats.math);
+                            TERNARY_TILE_C /* dst_index_in2 */, formats.math, formats.math);
                         // sfpi dst_reg[] expects Dest RWC reset to the tile-0 base after the A2D copies.
                         _llk_math_eltwise_unary_datacopy_uninit_<BROADCAST_TYPE, unpack_to_dest>();
 #ifdef SFPU_CLOBBER_LREGS
@@ -273,10 +284,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             is_fp32_dest_acc_en,
                             MATH_FORMAT_ENUM,
                             ITERATIONS>(
-                            0 /* dst_index_in0 */,
-                            1 /* dst_index_in1 */,
-                            2 /* dst_index_in2 */,
-                            0 /* dst_index_out */,
+                            TERNARY_TILE_A /* dst_index_in0 */,
+                            TERNARY_TILE_B /* dst_index_in1 */,
+                            TERNARY_TILE_C /* dst_index_in2 */,
+                            TERNARY_TILE_OUT /* dst_index_out */,
                             SFPU_TERNARY_SCALAR /* value */,
                             VECTOR_MODE /* vector_mode */);
                         _llk_math_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
@@ -341,7 +352,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     {
                         const std::uint32_t result_tile = block * NUM_TILES_IN_BLOCK + tile;
                         _llk_packer_wait_for_math_done_();
-                        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en>(0 /* dst_index */, L1_ADDRESS(buffer_Res[result_tile]));
+                        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en>(TERNARY_TILE_OUT /* dst_index */, L1_ADDRESS(buffer_Res[result_tile]));
                         _llk_pack_dest_section_done_<DST_SYNC_MODE, is_fp32_dest_acc_en>();
                     }
                 }
