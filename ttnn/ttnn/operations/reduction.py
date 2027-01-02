@@ -123,20 +123,31 @@ def _create_golden_function_topk():
             values, indices = sorted_values.narrow(dim, 0, k), sorted_indices.narrow(dim, 0, k)
         else:
             values, indices = torch.topk(input_tensor, k, dim=dim, largest=largest, sorted=sorted)
-        if indices_tensor is not None:
-            # indices_tensor supplies the label returned for each position along dim.
-            indices = torch.gather(indices_tensor.to(torch.int64), dim, indices)
         if not stable:
             # The unstable device network may return any index among equal values, including ties at the k-th
             # boundary, so only positions whose value is unique in its row are compared exactly.
-            value_counts = (
-                (input_tensor.movedim(dim, -1).unsqueeze(-2) == values.movedim(dim, -1).unsqueeze(-1)).sum(-1)
-            ).movedim(-1, dim)
-            tie_mask = value_counts > 1
-            if bool(torch.any(tie_mask)):
-                ttnn.decorators.set_golden_comparison_config(
-                    indices, method="allclose", scope="all", rtol=0.0, atol=0.0, mask=~tie_mask
-                )
+            if k <= 8:
+                value_counts = (
+                    (input_tensor.movedim(dim, -1).unsqueeze(-2) == values.movedim(dim, -1).unsqueeze(-1)).sum(-1)
+                ).movedim(-1, dim)
+                tie_mask = value_counts > 1
+            else:
+                # Compare neighbours in each sorted row, including ties beyond the k-th value.
+                # Scatter back to input positions before replacing positions with custom labels.
+                row, order = torch.sort(input_tensor.movedim(dim, -1))
+                equal = row[..., 1:] == row[..., :-1]
+                tied = torch.zeros_like(row, dtype=torch.bool)
+                tied[..., 1:] = equal
+                tied[..., :-1] |= equal
+                by_position = torch.zeros_like(tied).scatter_(-1, order, tied)
+                tie_mask = by_position.movedim(-1, dim).gather(dim, indices)
+        if indices_tensor is not None:
+            # indices_tensor supplies the label returned for each position along dim.
+            indices = torch.gather(indices_tensor.to(torch.int64), dim, indices)
+        if not stable and bool(torch.any(tie_mask)):
+            ttnn.decorators.set_golden_comparison_config(
+                indices, method="allclose", scope="all", rtol=0.0, atol=0.0, mask=~tie_mask
+            )
         return values, indices
 
     return golden_function
