@@ -24,7 +24,7 @@
 //   dfb::out — PRODUCER (host pre-binds the same DFB the DM consumer reads).
 
 #include "api/dataflow/dataflow_buffer.h"
-#include "api/compute/common.h"  // for dummy_pack (TEN-4746 no-write pack ordering)
+#include "api/compute/common.h"  // for dummy_pack (TEN-4746 push ordering)
 #include "experimental/kernel_args.h"
 
 void kernel_main() {
@@ -43,10 +43,7 @@ void kernel_main() {
 
     DataflowBuffer dfb(dfb::out);
 
-    // dummy_pack's PACR_STRIDE validates a pack-partition bd_table entry; compute_kernel_hw_startup
-    // is what runs llk_pack_init and programs that entry. copy_init is not needed: this kernel
-    // never unpacks.
-    compute_kernel_hw_startup(dfb::out, dfb::out);
+    // No compute_kernel_hw_startup: this kernel neither packs nor unpacks, and dummy_pack needs no pack init.
 
     // One reserve/push per share (1 on a plain ring, more when a side is BLOCKED). Nothing is
     // packed: the host pre-fills the ring.
@@ -55,12 +52,11 @@ void kernel_main() {
     const uint32_t stride_tiles = dfb.get_producer_stride_tiles();
     for (uint32_t tile_id = 0; tile_id < num_entries_per_producer; tile_id += share) {
         dfb.reserve_back(share);
-        // TEN-4746: a real packer op must sit between reserve_back's WAIT_FREE and push_back's
-        // PUSH_TILES. The host pre-fills the ring, so a no-write dummy pack supplies that op
-        // without modifying the payload.
+        // TEN-4746: push_back's PUSH_TILES must not pass reserve_back's WAIT_FREE. The host pre-fills
+        // the ring, so dummy_pack orders them without packing anything.
         ckernel::dummy_pack(dfb::out);
         if constexpr (i_produce) {
-            // Make sure the space is free before storing: tensix_sync waits for the pack queued behind reserve_back.
+            // Make sure the space is free before storing: tensix_sync waits for reserve_back's WAIT_FREE.
             ckernel::tensix_sync();
             const uint32_t share_base = dfb.get_write_ptr() << 4;
             for (uint32_t j = 0; j < share; ++j) {

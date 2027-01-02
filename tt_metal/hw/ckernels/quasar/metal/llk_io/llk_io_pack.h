@@ -59,7 +59,7 @@ inline void llk_wait_for_free_tiles(const std::int32_t dfb_id, const std::int32_
     }
     // The RISC poll issues no WAIT_FREE, so there is no guard to arm.
 #if !defined(UCK_CHLKC_ISOLATE_SFPU)
-    // TEN-4746: arm this dfb; a real pack (PACR) on it must clear this before the matching push.
+    // TEN-4746: arm this dfb; a real pack (PACR) or llk_pack_dummy on it must clear this before the matching push.
     LLK_TDMA_GUARD_NOTE_WAIT(dfb_id);
 #endif
 }
@@ -75,10 +75,10 @@ template <
     dfb::AccessPattern Pap = dfb::AccessPattern::UNKNOWN,
     dfb::AccessPattern Cap = dfb::AccessPattern::UNKNOWN>
 inline void llk_push_tiles(const std::int32_t dfb_id, const std::int32_t num_tiles) {
-    // TEN-4746: pushing a dfb that was reserved but never packed (no PACR since wait_for_free) is a HW
-    // hazard -- the free-space wait can resolve before space is actually available.
+    // TEN-4746: with no pack (PACR) or llk_pack_dummy since wait_for_free, the PUSH_TILES can pass the
+    // WAIT_FREE and retire before the space is available.
     LLK_TDMA_GUARD_ASSERT_DISARMED(
-        dfb_id, "TEN-4746: llk_push_tiles on a dfb with no pack (PACR) since llk_wait_for_free_tiles");
+        dfb_id, "TEN-4746: llk_push_tiles on a dfb with no pack (PACR) or dummy_pack since llk_wait_for_free_tiles");
     LocalDFBInterface& local_dfb_interface = get_local_dfb_interface(dfb_id);
     LLK_ASSERT(
         dfb_op_is_whole_share(local_dfb_interface, num_tiles),
