@@ -26,7 +26,7 @@ Wt_of_input, which is already determined by input.logical_shape()[-1] in the has
 
 Mask tensor properties added to the hash:
   - mask dtype → affects CB data format (compile-time configuration)
-  - mask memory_config → affects TensorAccessorArgs IsDram flag (compile-time arg)
+  - mask memory_config → affects TensorAccessorArgs (DRAM or L1, compile-time arg)
 """
 
 import pytest
@@ -406,8 +406,8 @@ def test_scale_mask_softmax_cache_miss_different_mask_dtypes(device, isolate_pro
 def test_scale_mask_softmax_cache_miss_different_mask_memory_configs(device, isolate_program_cache):
     """scale_mask_softmax with masks in different memory locations -> different cache entries.
 
-    mask memory_config determines the TensorAccessorArgs (IsDram compile-time flag).
-    DRAM accessor (IsDram=1) vs L1 accessor (IsDram=0) require different compiled kernels.
+    mask memory_config determines whether TensorAccessorArgs selects DRAM or L1 (at compile time).
+    DRAM and L1 accessors require different compiled kernels.
     Before the fix, both calls would hit the same cache entry using the wrong accessor
     for the second call.
     """
