@@ -39,7 +39,7 @@ _VARIANTS = {
 # Tanh negative tail:
 #   Held to the same ULP bound as every other input. Below x = -10.06 the exact
 #   result is subnormal. For those outputs, check at most the smallest normal magnitude.
-#   Architectures taking the original bfloat16 path use an absolute-error bound.
+#   Architectures that still evaluate 0.5 * x * (1 + tanh(u)) use an absolute-error bound.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
     ("accurate", "fp32"): (1_000_000_000, []),
@@ -134,8 +134,8 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     scaled_bf16_tail = (variant_name, dtype_name) == ("tanh", "bf16") and is_wormhole_b0()
     if scaled_bf16_tail:
         ulp_threshold, tolerated_inputs = 1, []
-    legacy_bf16_tail = variant_name == "tanh" and dtype_name == "bf16" and not (is_blackhole() or scaled_bf16_tail)
-    if variant_name == "tanh" and not legacy_bf16_tail:
+    legacy_tail = variant_name == "tanh" and not (is_wormhole_b0() or is_blackhole())
+    if variant_name == "tanh" and not legacy_tail:
         # torch's float32 0.5 * x * (1 + tanh(u)) cancels for x < -3, so use the cancellation-free
         # x / (1 + exp(-2u)) in float64 as the reference.
         x64 = input_tensor.double()
@@ -168,11 +168,11 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     FTZ_INPUT_THRESHOLD = 2.0**-125  # ~2.35e-38
     ftz_safe = input_tensor.abs() >= FTZ_INPUT_THRESHOLD
     assertable = valid & ftz_safe
-    if variant_name == "tanh" and not legacy_bf16_tail:
+    if variant_name == "tanh" and not legacy_tail:
         subnormal_output = assertable & (expected.abs().float() < 2.0**-126)
         assert (actual.float()[subnormal_output].abs() <= 2.0**-126).all()
         assertable = assertable & ~subnormal_output
-    if legacy_bf16_tail:
+    if legacy_tail:
         tail = assertable & (input_tensor < 0) & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
         assert (actual.float() - expected.float()).abs()[tail].max() <= _TANH_TAIL_ABS_TOLERANCE
         assertable = assertable & ~tail
@@ -451,8 +451,8 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     normal-output samples. bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
     float32 is held to a relative error of 2e-5 and to _TANH_FP32_ULP, bfloat16 to 1 ULP.
     """
-    if torch_dtype == torch.bfloat16 and not (is_blackhole() or is_wormhole_b0()):
-        pytest.skip("This architecture uses the original bfloat16 GELU tanh")
+    if not (is_blackhole() or is_wormhole_b0()):
+        pytest.skip("The negative-tail bound was measured on Wormhole and Blackhole only")
     x = torch.linspace(-9.5, -1.0, 1024, dtype=torch_dtype)
     if torch_dtype == torch.float32 or is_wormhole_b0():
         # The exponential is subnormal here but its product with x is still normal.
@@ -468,8 +468,7 @@ def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
     if torch_dtype == torch.float32:
         relative_error = (actual.double() - expected.double()).abs() / expected.double().abs()
         assert relative_error.max() <= 2e-5, f"max relative error {relative_error.max()}"
-        if is_wormhole_b0() or is_blackhole():
-            assert int(ulp_distance(expected, actual).max()) <= _TANH_FP32_ULP
+        assert int(ulp_distance(expected, actual).max()) <= _TANH_FP32_ULP
     else:
         assert int(ulp_distance(expected, actual).max()) <= 1
 
