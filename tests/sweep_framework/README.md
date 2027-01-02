@@ -6,7 +6,7 @@ The sweep framework tests TTNN operations across large parameter spaces. It gene
 
 ```bash
 # 1. Install dependencies (if not already in your venv)
-uv pip install -r requirements-dev.txt
+uv pip install -r tt_metal/python_env/requirements-dev.txt
 
 # 2. Generate test vectors for one module
 # {module.name} uses Python path notation rooted at tests/sweep_framework/sweeps/
