@@ -10,7 +10,7 @@
 
 namespace ckernel::sfpu {
 
-// Reciprocal of two softsign denominators in lockstep: out = 1 / in for in = |v| + 1.
+// Reciprocal of two softsign denominators in lockstep: y * scale = 1 / in for in = |v| + 1.
 //
 // The reciprocal is sfpu_reciprocal_iter<max_iter> from ckernel_sfpu_recip.h (same seed,
 // scale and Newton-Raphson steps; keep the two in sync) with the two rows' chains interleaved
@@ -28,24 +28,29 @@ namespace ckernel::sfpu {
 //   -mantissa (one SFPSETEXP instead of an SFPMOV and an SFPSETMAN), and
 //   init_softsign programs the seed k0, k1, k2 as -k0/8, k1/4, -k2/2, so every seed and
 //   Newton-Raphson value is exactly -1/2 times sfpu_reciprocal_iter's (t is the same value)
-//   and y * scale is the same product, rounded and flushed the same way: 0 for |v| in
-//   (2^126, 2^127) where 1/in is below the smallest normal.
+//   and y * scale is the same product.
 // - -NaN: Wormhole sfpi::abs keeps a NaN's sign, so in is -NaN and the precondition fails. The
-//   result keeps the input's sign (-NaN, or -inf through a 16-bit Dest), where the copysgn(y, in)
-//   of sfpu_reciprocal_iter makes it positive.
-// Returns 1 / in per row; the caller multiplies by v. Peak: scale, x, y and t per row, which
-// fill the 8 LRegs for two rows.
+//   result is still a NaN (+NaN, or +inf through a 16-bit Dest).
+// Returns y and scale per row instead of their product, which flushes to 0 for |v| > 2^126. The
+// caller computes (v * scale) * y: scale is a normal power of two, so v * scale is exact.
+// Peak: scale, x, y and t per row, which fill the 8 LRegs for two rows.
 template <int max_iter>
-sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFloat in0, sfpi::vFloat in1) {
+sfpi_inline void _softsign_x2_(
+    sfpi::vFloat& y0,
+    sfpi::vFloat& y1,
+    sfpi::vFloat& scale0,
+    sfpi::vFloat& scale1,
+    sfpi::vFloat in0,
+    sfpi::vFloat in1) {
     constexpr int BIASED_EXPONENT_OF_TWO = 128;
     sfpi::vFloat x0 = sfpi::setexp(in0, BIASED_EXPONENT_OF_TWO);
     sfpi::vFloat x1 = sfpi::setexp(in1, BIASED_EXPONENT_OF_TWO);
     sfpi::vUInt scale_bits0 = ~sfpi::as<sfpi::vUInt>(in0);
     sfpi::vUInt scale_bits1 = ~sfpi::as<sfpi::vUInt>(in1);
-    sfpi::vFloat scale0 = sfpi::setman(sfpi::as<sfpi::vFloat>(scale_bits0), 0);
-    sfpi::vFloat scale1 = sfpi::setman(sfpi::as<sfpi::vFloat>(scale_bits1), 0);
-    sfpi::vFloat y0 = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * x0;
-    sfpi::vFloat y1 = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * x1;
+    scale0 = sfpi::setman(sfpi::as<sfpi::vFloat>(scale_bits0), 0);
+    scale1 = sfpi::setman(sfpi::as<sfpi::vFloat>(scale_bits1), 0);
+    y0 = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * x0;
+    y1 = sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0 * x1;
     y0 = sfpi::vConstFloatPrgm2 + y0 * x0;
     y1 = sfpi::vConstFloatPrgm2 + y1 * x1;
     sfpi::vFloat t0 = 1.0f + x0 * y0;
@@ -58,8 +63,6 @@ sfpi_inline void _softsign_x2_(sfpi::vFloat& out0, sfpi::vFloat& out1, sfpi::vFl
         y0 = y0 + y0 * t0;
         y1 = y1 + y1 * t1;
     }
-    out0 = y0 * scale0;
-    out1 = y1 * scale1;
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
@@ -71,13 +74,15 @@ inline void calculate_softsign() {
         sfpi::vFloat v1 = sfpi::dst_reg[1];
         sfpi::vFloat denominator0 = sfpi::abs(v0) + 1.0f;
         sfpi::vFloat denominator1 = sfpi::abs(v1) + 1.0f;
-        sfpi::vFloat reciprocal0, reciprocal1;
-        _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(reciprocal0, reciprocal1, denominator0, denominator1);
+        sfpi::vFloat y0, y1, scale0, scale1;
+        _softsign_x2_<APPROXIMATION_MODE ? 0 : 2 /*max_iter*/>(y0, y1, scale0, scale1, denominator0, denominator1);
         // Reload v: keeping both inputs live across the two interleaved chains exceeds the 8 LRegs.
         v0 = sfpi::dst_reg[0];
         v1 = sfpi::dst_reg[1];
-        sfpi::vFloat out0 = v0 * reciprocal0;
-        sfpi::vFloat out1 = v1 * reciprocal1;
+        sfpi::vFloat out0 = v0 * scale0;
+        sfpi::vFloat out1 = v1 * scale1;
+        out0 = out0 * y0;
+        out1 = out1 * y1;
         sfpi::dst_reg[0] = out0;
         sfpi::dst_reg[1] = out1;
         sfpi::dst_reg += 2;
