@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <type_traits>
@@ -69,6 +70,7 @@
 
 #include <tracy/Tracy.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/host_bfp_conversion.hpp>
 #include <tt-metalium/data_formats/float8.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
@@ -431,6 +433,34 @@ HostBuffer convert_py_tensor_to_host_buffer(const nb::ndarray<nb::array_api>& py
         contiguous_py_tensor, target_dtype, contiguous_py_tensor.size(), /*copy_if_unaligned=*/true);
 }
 
+std::optional<HostBuffer> try_copy_transposed_bfp_input(
+    const nb::ndarray<nb::array_api>& tensor, PyDType source, DataType host_dtype, DataType destination) {
+    constexpr size_t min_elements = 8 * 1024 * 1024;
+    if (host_dtype != DataType::BFLOAT16 ||
+        (destination != DataType::BFLOAT8_B && destination != DataType::BFLOAT4_B) ||
+        tensor.device_type() != nb::device::cpu::value || tensor.ndim() < 2 || tensor.size() < min_elements ||
+        source != PyDType::BFLOAT16) {
+        return std::nullopt;
+    }
+    const size_t row_dim = tensor.ndim() - 2;
+    const size_t rows = tensor.shape(row_dim);
+    const size_t columns = tensor.shape(row_dim + 1);
+    constexpr size_t tile_size = 32;
+    if (rows == 0 || columns == 0 || rows % tile_size != 0 || columns % tile_size != 0 || tensor.stride(row_dim) != 1 ||
+        tensor.stride(row_dim + 1) != static_cast<int64_t>(rows) ||
+        reinterpret_cast<uintptr_t>(tensor.data()) % alignof(bfloat16) != 0) {
+        return std::nullopt;
+    }
+    // A transpose with leading singleton dimensions still describes one matrix.
+    for (size_t dim = 0; dim < row_dim; ++dim) {
+        if (tensor.shape(dim) != 1) {
+            return std::nullopt;
+        }
+    }
+    return tt::tt_metal::experimental::copy_transposed_bfloat16(
+        std::span(static_cast<const bfloat16*>(tensor.data()), tensor.size()), rows, columns);
+}
+
 }  // namespace
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 
@@ -771,6 +801,10 @@ void pytensor_module(nb::module_& mod) {
                     memory_config,
                     src_dtype,
                     [&](DataType dtype) -> HostBuffer {
+                        if (auto transposed = CMAKE_UNIQUE_NAMESPACE::try_copy_transposed_bfp_input(
+                                dlpack_tensor, src_dtype, dtype, dst_dtype)) {
+                            return std::move(*transposed);
+                        }
                         nb::gil_scoped_acquire gil;
                         return CMAKE_UNIQUE_NAMESPACE::convert_py_tensor_to_host_buffer(dlpack_tensor, dtype);
                     },

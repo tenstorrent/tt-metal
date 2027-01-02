@@ -16,7 +16,9 @@
 #include "mx_host_packing.hpp"
 #include "tensor_impl.hpp"
 #include "impl/data_format/bfp_tile_encode.hpp"
+#include "common/executor.hpp"
 
+#include <tt_stl/joined_tasks.hpp>
 #include <tt_stl/span.hpp>
 #include <tt_stl/fmt.hpp>
 
@@ -90,6 +92,42 @@ std::optional<HostTensor> try_encode_bfp_matrix(
 }  // namespace detail
 
 namespace experimental {
+HostBuffer copy_transposed_bfloat16(std::span<const bfloat16> input, size_t rows, size_t columns) {
+    TT_FATAL(columns != 0 && input.size() / columns == rows && input.size() % columns == 0, "Invalid matrix size");
+
+    constexpr size_t block = 16;
+    auto output = std::make_shared_for_overwrite<bfloat16[]>(input.size());
+    const size_t row_blocks = (rows + block - 1) / block;
+    auto copy_blocks = [&](size_t begin, size_t end) {
+        for (size_t row_block = begin; row_block < end; ++row_block) {
+            const size_t row = row_block * block;
+            const size_t row_end = std::min(rows, row + block);
+            for (size_t column = 0; column < columns; column += block) {
+                const size_t column_end = std::min(columns, column + block);
+                for (size_t i = row; i < row_end; ++i) {
+                    for (size_t j = column; j < column_end; ++j) {
+                        output[i * columns + j] = input[j * rows + i];
+                    }
+                }
+            }
+        }
+    };
+
+    auto& executor = detail::GetExecutor();
+    const size_t chunks = std::min({row_blocks, executor.num_workers(), size_t{8}});
+    // Each task owns complete output rows. Workers already in this pool copy
+    // inline so nested conversions never wait for work from the same pool.
+    if (chunks < 2 || executor.this_worker_id() != -1) {
+        copy_blocks(0, row_blocks);
+    } else {
+        ttsl::run_joined_tasks(chunks, [&](size_t chunk) {
+            return detail::async(
+                [&, chunk] { copy_blocks(row_blocks * chunk / chunks, row_blocks * (chunk + 1) / chunks); });
+        });
+    }
+    return HostBuffer(ttsl::Span<bfloat16>(output.get(), input.size()), MemoryPin(output));
+}
+
 template <typename T>
 std::optional<HostTensor> try_create_bfp_host_tensor(
     std::span<const T> buffer, const TensorSpec& spec, size_t row_stride) {
