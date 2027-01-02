@@ -29,8 +29,10 @@
 #include <iostream>
 #include <iterator>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <typeinfo>
 #include <unordered_map>
 #include <vector>
 
@@ -1461,8 +1463,27 @@ void sync_build_steps(std::vector<std::shared_future<void>>& events) {
             }
         }
     }
-    if (first_error) {
+    if (!first_error) {
+        return;
+    }
+
+    // event.get() rethrows the object the step threw, and the step's packaged_task holds a
+    // reference to it. The executor thread that ran the step drops that reference when it tears
+    // the task down, which can come after `events` is gone and the caller is reading what(). The
+    // exception's reference count lives in uninstrumented libstdc++, so ThreadSanitizer reports
+    // that free as racing the read. TT_THROW and TT_FATAL raise a plain std::runtime_error:
+    // rebuild it here, while `events` still holds the original, so callers read an object this
+    // thread owns. Build it from what() rather than copying it: a copy shares the original's
+    // message buffer, whose reference count is uninstrumented too. Every step has finished by now,
+    // so a failure while rebuilding (bad_alloc) can't abandon one. Derived types
+    // (PrecompiledKernelNotFoundError) are rethrown as the original, so callers can still catch them.
+    try {
         std::rethrow_exception(first_error);
+    } catch (const std::runtime_error& e) {
+        if (typeid(e) != typeid(std::runtime_error)) {
+            throw;
+        }
+        throw std::runtime_error(e.what());
     }
 }
 
