@@ -127,8 +127,8 @@ inline WelfordStats<std::uint16_t> combine_welford_stats(T means, T vars) {
     const float means_m2 = mean_delta_sq_sum - (mean_delta_sum * mean_delta);
 
     WelfordStats<std::uint16_t> result;
-    result.mean = fp32_to_bf16_truncate(base_mean + mean_delta);
-    result.variance = fp32_to_bf16_truncate((var_sum + means_m2) * inv_size);
+    result.mean = fp32_to_bf16(base_mean + mean_delta);
+    result.variance = fp32_to_bf16((var_sum + means_m2) * inv_size);
     result.count = ARRAY_SIZE * COUNT_PER_VALUE;
 
     return result;
