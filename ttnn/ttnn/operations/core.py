@@ -13,7 +13,7 @@ import ttnn.decorators
 from loguru import logger
 
 import ttnn
-from ttnn.operations.golden_common import golden_to_output_dtype
+from ttnn.operations.golden_common import golden_host_float_to_integer, golden_to_output_dtype
 
 
 def _validate_file_extension(file_name: pathlib.Path):
@@ -277,9 +277,11 @@ def _golden_function_from_torch(input_tensor, dtype=None, *, spec=None, layout=N
     if target_dtype is None:
         return input_tensor
 
-    # Host float-to-uint16 conversion truncates and clamps, unlike PyTorch's direct unsigned cast.
-    if isinstance(input_tensor, torch.Tensor) and input_tensor.is_floating_point() and target_dtype == ttnn.uint16:
-        return torch.clamp(input_tensor.to(torch.int32), min=0, max=65535).to(torch.uint16)
+    # Host float-to-integer conversion truncates, saturates and maps NaN to the maximum, unlike PyTorch's direct cast.
+    if isinstance(input_tensor, torch.Tensor) and input_tensor.is_floating_point():
+        converted = golden_host_float_to_integer(input_tensor, target_dtype)
+        if converted is not input_tensor:
+            return converted
 
     if target_dtype == ttnn.fp8_e4m3:
         # Match FP8 storage quantization while keeping the golden exportable as torch.float32.
@@ -637,7 +639,7 @@ ttnn.attach_golden_function(ttnn.to_layout, golden_function=_golden_function)
 
 
 def _golden_function(tensor, dtype, *args, **kwargs):
-    return golden_to_output_dtype(tensor, dtype)
+    return golden_to_output_dtype(golden_host_float_to_integer(tensor, dtype), dtype)
 
 
 ttnn.attach_golden_function(ttnn.to_dtype, golden_function=_golden_function)
@@ -695,6 +697,11 @@ def _typecast_golden_function(
         arch_name = "quasar"
     elif output_dtype in (ttnn.uint8, ttnn.uint16) and arch_name is None:
         arch_name = ttnn.get_arch_name().lower()
+
+    if _ttnn_is_host and output_dtype in (ttnn.int32, ttnn.uint32, ttnn.uint16, ttnn.uint8, ttnn.int8):
+        converted = golden_host_float_to_integer(input_tensor, output_dtype)
+        if converted is not input_tensor:
+            return converted
 
     # Comparison preprocessing supplies source values rather than the cast result.
     # Integer conversion differs across host, Wormhole/Blackhole, and Quasar paths,
