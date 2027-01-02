@@ -327,6 +327,7 @@ void expect_tables_equal(const KvChunkAddressTable& a, const KvChunkAddressTable
         EXPECT_EQ(ca.num_slots, cb.num_slots);
         EXPECT_EQ(ca.chunk_n_tokens, cb.chunk_n_tokens);
         EXPECT_EQ(ca.tensor_type, cb.tensor_type) << "tensor_type mismatch at id " << c;
+        EXPECT_EQ(ca.page_tokens, cb.page_tokens) << "page_tokens mismatch at id " << c;
         for (uint32_t slot = 0; slot < ca.num_slots; slot++) {
             for (uint32_t layer = 0; layer < ca.num_layers; layer++) {
                 for (uint32_t pos = 0; pos < ca.max_sequence_length; pos += ca.chunk_n_tokens) {
@@ -526,6 +527,73 @@ TEST(KvChunkAddressTableProtobuf, UnknownTensorTypeRejected) {
     ASSERT_TRUE(pb.ParseFromString(export_to_protobuf(original)));
     pb.mutable_configs(0)->set_tensor_type(static_cast<::tt::disaggregation::proto::KvChunkTensorType>(7));
     EXPECT_ANY_THROW(import_from_protobuf(pb.SerializeAsString()));
+}
+
+// A paged KV config beside a Window ring.
+KvChunkAddressTable make_paged_pool_table() {
+    std::map<std::string, KvChunkAddressTableConfig> configs = {
+        {"global",
+         {.num_layers = 2, .max_sequence_length = 2048, .num_slots = 3, .chunk_n_tokens = 32, .page_tokens = 1024}},
+        {"ring",
+         {.num_layers = 2,
+          .max_sequence_length = 512,
+          .num_slots = 2,
+          .chunk_n_tokens = 32,
+          .tensor_type = KvChunkTensorType::Window}},
+    };
+    KvChunkAddressTable table(configs);
+    auto grp = table.add_device_group({make_proto_fnid(0, 0)});
+    table.set_fabric_node_host(make_proto_fnid(0, 0), "alpha-host");
+    for (uint32_t c = 0; c < table.num_configs(); c++) {
+        const auto& cfg = table.config(c);
+        for (uint32_t slot = 0; slot < cfg.num_slots; slot++) {
+            for (uint32_t layer = 0; layer < cfg.num_layers; layer++) {
+                for (uint32_t pos = 0; pos < cfg.max_sequence_length; pos += cfg.chunk_n_tokens) {
+                    const uint64_t h = pseudo_rand(c * 100 + slot, layer, pos);
+                    table.set(
+                        layer,
+                        pos,
+                        slot,
+                        KvCacheLocation{
+                            .noc_addr = 0x1'0000'0000ULL + (h & 0xFFFF'FF00ULL),
+                            .size_bytes = 512,
+                            .device_group_index = grp},
+                        c);
+                }
+            }
+        }
+    }
+    return table;
+}
+
+TEST(KvChunkAddressTableProtobuf, PagedPoolConfigsRoundTrip) {
+    auto original = make_paged_pool_table();
+    ::tt::disaggregation::proto::KvChunkAddressTable pb;
+    ASSERT_TRUE(pb.ParseFromString(export_to_protobuf(original)));
+    for (const auto& c : pb.configs()) {
+        const bool ring = c.name() == "ring";
+        EXPECT_EQ(c.tensor_type(), ring ? ::tt::disaggregation::proto::WINDOW : ::tt::disaggregation::proto::KV);
+        EXPECT_EQ(c.page_tokens(), ring ? 0u : 1024u) << "config " << c.name();
+    }
+    auto restored = import_from_protobuf(export_to_protobuf(original));
+    EXPECT_EQ(restored.config(restored.config_id_of("global")).page_tokens, 1024u);
+    EXPECT_EQ(restored.config(restored.config_id_of("ring")).tensor_type, KvChunkTensorType::Window);
+    expect_tables_equal(original, restored);
+    const std::string text = export_to_protobuf_text(original);
+    EXPECT_NE(text.find("WINDOW"), std::string::npos);
+    expect_tables_equal(original, import_from_protobuf_text(text));
+}
+
+TEST(KvChunkAddressTableProtobuf, ConfigWithoutPageTokensReadsAsOneChunk) {
+    // Absent page_tokens pages by one chunk.
+    auto original = make_paged_pool_table();
+    ::tt::disaggregation::proto::KvChunkAddressTable pb;
+    ASSERT_TRUE(pb.ParseFromString(export_to_protobuf(original)));
+    for (auto& c : *pb.mutable_configs()) {
+        c.clear_page_tokens();
+    }
+    auto restored = import_from_protobuf(pb.SerializeAsString());
+    EXPECT_EQ(restored.config(restored.config_id_of("global")).page_tokens, 0u);
 }
 
 // --- Strided-run compression (field 11 `runs`) ---

@@ -49,6 +49,7 @@ enum class KvChunkTensorType : uint8_t {
     Kv = 0,        // temporal::Dense — full KV / MLA latent over [0, prefix_len)
     Snapshot = 1,  // temporal::None  — fixed-size state keyed by the prefix_len it was snapshotted at
                    //                   (no sequence axis; SSM / KDA state)
+    Window = 2,    // sliding-window ring of a slot's positions
 };
 
 // Configuration for constructing a KvChunkAddressTable.
@@ -59,6 +60,7 @@ struct KvChunkAddressTableConfig {
     uint32_t chunk_n_tokens = 32;       // tokens per chunk (KV atomic block granularity)
     uint32_t chunk_size_bytes = 19584;  // physical size of one chunk in bytes (18 x 1088 bfp8 tiles)
     KvChunkTensorType tensor_type = KvChunkTensorType::Kv;
+    uint32_t page_tokens = 0;  // tokens per KV Manager page (0: one chunk)
 };
 
 // How a config's chunk map is represented in memory (and on the wire; values must match
