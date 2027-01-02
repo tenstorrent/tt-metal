@@ -1531,10 +1531,16 @@ class TtDS41Model:
         """A chunk may start below the engine's global_write_start (an encoder replay)."""
         return self.skip_mode in ("decode", "fill", "exact", "replay128")
 
-    def runs_decoder(self, end: int, request_end: int) -> bool:
-        """DECODER_SKIP=exact / replay128: whether the chunk ending at ``end`` holds rows that the window snapshot at
-        ``request_end`` depends on. Under exact that can be the last two chunks, when the last one is short."""
-        return int(end) > max(0, int(request_end) - self.last_rows) if self.last_rows else int(end) >= int(request_end)
+    def chunk_last(self, start: int, end: int, request_end: int, first: bool) -> bool | None:
+        """DECODER_SKIP=exact / replay128: begin_chunk's ``last`` for the chunk [start, end) of a request whose prefill
+        stops at ``request_end``; ``first``: the request's first chunk. A chunk that ends past last_start(request_end)
+        holds rows the last window depends on, so it runs the decoder too (None: every layer). replay128's tail needs
+        its rows in the last chunk, so a shorter last chunk runs every layer on the carry of the one before it."""
+        start, end, request_end = int(start), int(end), int(request_end)
+        if end < request_end:
+            return None if end > self.last_start(request_end) else False
+        fits = start <= self.last_start(request_end, start if first else 0)
+        return True if fits or self.skip_mode == "exact" else None
 
     def write_from(self, start: int) -> int:
         """DECODER_SKIP=decode (P.51): the first position of the chunk at ``start`` whose history-cache rows are written
