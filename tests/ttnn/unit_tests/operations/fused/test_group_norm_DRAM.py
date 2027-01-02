@@ -20,6 +20,7 @@ import math
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics, assert_with_pcc
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype, skip_if_grid_too_small
 from tt_py_test_utils_common.utility_functions import (
     is_blackhole,
     is_watcher_enabled,
@@ -838,11 +839,11 @@ def test_sdxl_base_group_norm_split(device, N, C, H, W, num_groups, num_splits, 
     # Generate input mask
     num_groups_per_split = num_groups // num_splits  # 16
     C_per_split = C // num_splits
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C_per_split, num_groups_per_split, 1, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C_per_split, num_groups_per_split, 1, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
-        C_per_split, num_groups_per_split, 1, ttnn.DataType.BFLOAT8_B
+        C_per_split, num_groups_per_split, 1, gn_mask_dtype()
     )
     input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
 
@@ -1043,6 +1044,7 @@ def test_group_norm_interleaved_all_config(
     # fp32/bf16 gamma-beta, gamma/beta/mask prep via dram_group_norm_params_from_torch) is identical.
     # Interleaved input/output is TILE-only (ROW_MAJOR is rejected by the op for non-sharded tensors).
     grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
+    skip_if_grid_too_small(device, grid)
     torch.manual_seed(0)
 
     use_welford = _use_two_pass_statistics(statistics_mode)

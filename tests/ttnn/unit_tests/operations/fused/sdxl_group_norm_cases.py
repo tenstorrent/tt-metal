@@ -9,6 +9,7 @@ import torch
 
 import ttnn
 from tt_py_test_utils_common.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype, skip_if_grid_too_small
 
 
 def run_sdxl_base_group_norm_test(
@@ -22,6 +23,7 @@ def run_sdxl_base_group_norm_test(
         pytest.skip()
 
     core_grid = ttnn.CoreGrid(y=8, x=8)
+    skip_if_grid_too_small(device, core_grid)
 
     # Generate torch tensor
     torch_input_tensor = torch.rand((N, C, H, W), dtype=torch.bfloat16)
@@ -47,7 +49,7 @@ def run_sdxl_base_group_norm_test(
     )
 
     # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, core_grid.x, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     # Execute ttnn group_norm
@@ -127,12 +129,10 @@ def run_sdxl_base_group_norm_negative_mask(device, input_shape, specify_grid=Tru
     )
 
     # Generate input mask
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.x, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
-    input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(
-        C, num_groups, grid_size.x, ttnn.DataType.BFLOAT8_B
-    )
+    input_negative_mask_tensor = ttnn.create_group_norm_input_negative_mask(C, num_groups, grid_size.x, gn_mask_dtype())
     input_negative_mask_tensor = ttnn.to_device(input_negative_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.x)

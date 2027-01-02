@@ -235,12 +235,8 @@ XFAIL: dict[str, dict[str, str]] = {
         "01_1x1x64x128_bf16_nd-dram_6a7ee3": _DMK,
     },
     "ttnn.experimental.dit_fused_distributed_groupnorm": {
-        "00_1x1x64x32_bf16_i-dram_57a1a7": _DMK,
-        "01_1x1x64x32_bf16_i-dram_e73741": _DMK,
-        "00_1x1x64x32_bf16_i-dram_mesh1x2_bb6b70": _SA_DMK
-        + "experimental/ccl/dit_fused_distributed_groupnorm/device/dit_fused_distributed_groupnorm_program_factory.cpp:533",
-        "01_1x1x64x32_bf16_i-dram_mesh1x2_02aade": _SA_DMK
-        + "experimental/ccl/dit_fused_distributed_groupnorm/device/dit_fused_distributed_groupnorm_program_factory.cpp:533",
+        "00_1x1x64x32_bf16_i-dram_mesh1x2_bb6b70": "not run on Quasar: stats all-gather over fabric needs two chips",
+        "01_1x1x64x32_bf16_i-dram_mesh1x2_02aade": "not run on Quasar: stats all-gather over fabric needs two chips",
     },
     "ttnn.experimental.dit_fused_distributed_layernorm": {
         "00_1x1x64x64_bf16_i-dram_30f3d6": _DMK,
@@ -302,9 +298,6 @@ XFAIL: dict[str, dict[str, str]] = {
     },
     "ttnn.gelu": {
         "03_1x1x56x32_bf16_hs-l1_014307": "Gen2 forbids self-looped DM DFB 'in_shard' (kernel 'reader')",
-    },
-    "ttnn.group_norm": {
-        "00_1x1x64x32_bf16_i-dram_e5b16b": "group_norm use_welford=True is Wormhole/Blackhole only",
     },
     "ttnn.gt": {
         "01_32x32_i32_i-dram_b06536": "binary_ng Quasar gate: GT i32 TILE with b scalar, broadcast NONE",

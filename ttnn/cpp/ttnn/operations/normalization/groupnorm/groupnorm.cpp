@@ -19,6 +19,7 @@
 #include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
+#include "ttnn/operations/experimental/quasar/binary/binary.hpp"
 
 namespace {
 
@@ -515,7 +516,11 @@ Tensor group_norm(
             operations::normalization::create_group_norm_row_mask(
                 rows_in_last_tile, mask.padded_shape()[1], mask.padded_shape()[3], mask.dtype(), tile_height_align)
                 .to_device(mask.device());
-        const auto row_masked = ttnn::multiply(mask, row_mask, mask.dtype());
+        // Quasar runs the multiply through its own binary op: the WH/BH one has no Quasar kernels.
+        const auto row_masked =
+            mask.device()->arch() == tt::ARCH::QUASAR
+                ? ttnn::operations::experimental::quasar::binary::multiply(mask, row_mask, mask.dtype())
+                : ttnn::multiply(mask, row_mask, mask.dtype());
         effective_input_mask = ttnn::concat({mask, row_masked}, 1);
     }
 

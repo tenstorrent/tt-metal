@@ -76,9 +76,9 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm w"
-            "elford TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no "
-            "Quasar guard. fp32_dest_acc_en=true is required (factory :188)"
+            "efault 1e-5 | QUASAR: runs the same Metal 2.0 kernels as interleaved ttnn.group_"
+            "norm welford (welford_groupnorm_metal2.cpp). Single-device cases pass on ttsim; "
+            "multi-device cases have not been run. fp32_dest_acc_en=true is required"
         ),
         "id": "00_1x1x64x32_bf16_i-dram_57a1a7",
         "kernel_key": [
@@ -151,9 +151,9 @@ CASES = [
         ],
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
-            "efault 1e-5 | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm w"
-            "elford TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no "
-            "Quasar guard. fp32_dest_acc_en=true is required (factory :188)"
+            "efault 1e-5 | QUASAR: runs the same Metal 2.0 kernels as interleaved ttnn.group_"
+            "norm welford (welford_groupnorm_metal2.cpp). Single-device cases pass on ttsim; "
+            "multi-device cases have not been run. fp32_dest_acc_en=true is required"
         ),
         "id": "01_1x1x64x32_bf16_i-dram_e73741",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", False, True, True, True, True, True, False, None],

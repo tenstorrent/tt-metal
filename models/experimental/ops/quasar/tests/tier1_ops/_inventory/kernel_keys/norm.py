@@ -1701,16 +1701,15 @@ def quasar_notes(record) -> list:
         out += _ln_quasar_blockers(record, key)
     if op in GN_OPS:
         p = _gn_parse(record)
-        if p["welford"]:
-            out.append("QUASAR: group_norm use_welford TT_FATALs (groupnorm_device_operation.cpp:191)")
         if not _sharded(p["a"]) and (p["tilize_in"] or p["untilize_out"]):
             out.append("QUASAR: interleaved ROW_MAJOR group_norm TT_FATALs off Wormhole (groupnorm.cpp:388)")
     if op in DIT_FUSED_OPS and not key[2]:
         out.append("multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device")
     if op in DIT_GN_OPS:
         out.append(
-            "QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm welford TT_FATALs on Quasar, "
-            "groupnorm_device_operation.cpp:191); this op has no Quasar guard. fp32_dest_acc_en=true is required (factory :188)"
+            "QUASAR: runs the same Metal 2.0 kernels as interleaved ttnn.group_norm welford "
+            "(welford_groupnorm_metal2.cpp). Single-device cases pass on ttsim; multi-device cases have not been run. "
+            "fp32_dest_acc_en=true is required"
         )
         if key[1]:
             out.append(
