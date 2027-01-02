@@ -50,8 +50,27 @@ def _golden_function_lerp(input, end, weight, *args, **kwargs):
 ttnn.attach_golden_function(ttnn.lerp, golden_function=_golden_function_lerp)
 
 
-def _golden_function_mac(input_tensor_a, input_tensor_b, input_tensor_c, *args, **kwargs):
+def _golden_function_mac(
+    input_tensor_a,
+    input_tensor_b=None,
+    input_tensor_c=None,
+    *args,
+    value=None,
+    value1=None,
+    value2=None,
+    **kwargs,
+):
     import torch
+
+    if value1 is not None:
+        input_tensor_b = value1
+    if value2 is not None:
+        input_tensor_c = value2
+    if value is not None:
+        if input_tensor_b is None:
+            input_tensor_b = value
+        else:
+            input_tensor_c = value
 
     # The device path is a fused multiply-add: SFPMAD accumulates in fp32 and rounds once on
     # store. Rounding the product to the input dtype before the add rounds twice and drifts up
