@@ -445,7 +445,9 @@ def plan_splitfree(
     else:
         nsub = max(1, unit_cfg // chunk)  # the legacy 4096, or the env's pin
     max_units = min(split, max_chunks) if split else ceil_div(max_chunks, nsub)
-    n_slots = max_units if not window else min(max_units, ceil_div(window - 1, chunk) + 1)
+    # A bounded sliding ring can have more live units than its page table has chunks.
+    # Size the scratch from the window so overlapping live units never share a slot.
+    n_slots = max_units if not window else ceil_div(window - 1, chunk) + 1
     modulus = min(n_cores, max_units)
     stride, stride_inv = unit_stride(batch * groups, n_cores)
     ct = _env_int(env, COMBINE_TILES_ENV, 0)
