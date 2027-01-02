@@ -30,12 +30,13 @@
 #include "api/compute/reduce_custom.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/experimental/sdpa_decode_sfpu.h"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/q_chunk_remapping.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/kernel_lib/dest_helpers.hpp"
 // ckernel_sfpu_sdpa.h has no Quasar implementation (raw WH/BH SFPI microcode for the fused
-// first-column softmax primitives). On Quasar, every helper below that used a fused primitive
-// is routed to generic SFPU tile ops instead (see the ARCH_QUASAR branches throughout this file).
+// first-column softmax primitives). On Quasar, those helpers use api/compute/experimental/sdpa_decode_sfpu.h
+// or generic SFPU tile ops instead (see the ARCH_QUASAR branches throughout this file).
 #if (defined(TRISC_MATH) || defined(TRISC_PACK)) && !defined(ARCH_QUASAR)
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
 #endif
@@ -50,6 +51,12 @@ constexpr uint32_t fpu_dst_index(uint32_t sfpu_dst_index) {
 #else
     return sfpu_dst_index;
 #endif
+}
+
+// Statistics tiles hold data in column 0 only: faces 0 and 2 of a 32x32 tile, face 0 of a 16x32 tile.
+template <VectorMode vector_mode>
+constexpr VectorMode col0_vector_mode() {
+    return vector_mode == VectorMode::R ? VectorMode::R : VectorMode::C;
 }
 
 #ifdef ARCH_QUASAR
@@ -375,7 +382,7 @@ void recip_block_inplace(InDFB& dfb_in, uint32_t num_tiles) {
         tile_regs_acquire();
         copy_tile(in_dfb, i, 0);
 #ifdef ARCH_QUASAR
-        recip_tile(0);  // full-tile 1/x; only col 0 is consumed downstream
+        recip_tile(0, VectorMode::C);  // only col 0 is consumed downstream
 #else
         MATH((recip_tile_first_column(0)));  // WH/BH fused fast path
 #endif
@@ -426,10 +433,9 @@ void sub_exp_block_bcast_cols_inplace(
     // Enable packer ReLU to zero any negative values produced by the exponential approximation.
     exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
 #endif
-    // Quasar's exp only supports the default scale (1.0) and CLAMP_NEGATIVE=true (see the
-    // ARCH_QUASAR branch below, which applies scale_fp32 via a separate multiply before an
-    // unscaled exp). CLAMP_NEGATIVE matches the WH packer-ReLU-zeroes-negatives intent, so the
-    // ReLU config below stays shared for both archs (it's a no-op once inputs are already clamped).
+    // Quasar's exp only supports the default scale (1.0) and CLAMP_NEGATIVE=true (the ARCH_QUASAR
+    // branch below folds scale_fp32 into its own exp pass). CLAMP_NEGATIVE matches the WH packer-ReLU-zeroes-negatives
+    // intent, so the ReLU config below stays shared for both archs (it's a no-op once inputs are already clamped).
     PACK((llk_pack_relu_config(ReluConfig::zero())));
 
     dfb_in0.wait_front(rows * cols);
@@ -450,21 +456,13 @@ void sub_exp_block_bcast_cols_inplace(
         for (uint32_t u = 0; u < granularity; u++) {
             tile_regs_acquire();
 #ifdef ARCH_QUASAR
-            // Quasar's exp only supports scale=1.0 (see exp_init's static_assert), so scale_fp32 is
-            // applied via a separate multiply pass across all tiles in this dst block, then an
-            // unscaled exp pass. sub_tiles_bcast_cols is an FPU op (separate pipeline, no state to
-            // reissue); mul and exp are both SFPU op families, so each family's _init is issued once,
-            // immediately before its own loop over j, rather than interleaved per-tile.
+            // FPU subtract over the dst block, then one scaled-exp SFPU pass per tile.
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, in1_offset + i, j);
             }
-            binop_with_scalar_tile_init();
+            sdpa_decode_sfpu_init();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
-                mul_unary_tile(j, scale_fp32);
-            }
-            exp_tile_init<true /* approx */>();
-            for (uint32_t j = 0; j < dst_tiles; ++j) {
-                exp_tile<true /* approx */, false /* scale_en */>(j);
+                sdpa_scaled_exp_tile<scale_fp32>(j);
             }
 #else
             for (uint32_t j = 0; j < dst_tiles; ++j) {
@@ -781,7 +779,7 @@ void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, u
         copy_tile(dfb_sum, cur_offset + i, fpu_dst_index<vector_mode>(cur_scratch));
         // dst[i] = prev[i]*emd[i] + cur[i]
         add_binary_tile_init();
-        add_binary_tile(i, cur_scratch, i);
+        add_binary_tile(i, cur_scratch, i, col0_vector_mode<vector_mode>());
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -793,6 +791,53 @@ void fma_block_merged_sum(DSumDFB& d_sum, DEmdDFB& d_emd, uint32_t cur_offset, u
     tile_regs_release();
     d_sum.push_back(num_tiles);  // running sum is now the single contiguous front block
 }
+
+#ifdef ARCH_QUASAR
+/**
+ * One statistics tile: emd = exp((prev_max - cur_max) * scale), sum = prev_sum * emd + cur_sum in one SFPU
+ * pass. The merged sum ring [prev | cur] is re-based to the running sum; prev_max is popped, emd is pushed.
+ */
+template <
+    uint32_t scale_fp32,
+    VectorMode vector_mode,
+    typename PrevMaxDFB,
+    typename CurMaxDFB,
+    typename SumDFB,
+    typename EmdDFB>
+void lazy_stats_tile(PrevMaxDFB& d_prev_max, CurMaxDFB& d_cur_max, SumDFB& d_sum, EmdDFB& d_emd) {
+    const uint32_t prev_max = d_prev_max.get_id();
+    const uint32_t cur_max = d_cur_max.get_id();
+    const uint32_t sum = d_sum.get_id();
+    const uint32_t emd = d_emd.get_id();
+    d_prev_max.wait_front(1);
+    d_cur_max.wait_front(1);
+    d_sum.wait_front(2);
+    d_emd.reserve_back(1);
+    reconfig_data_format_srca(prev_max);
+    sdpa_decode_sfpu_init();
+    tile_regs_acquire();
+    copy_init(prev_max);
+    copy_tile(prev_max, 0, fpu_dst_index<vector_mode>(0));
+    copy_init(cur_max);
+    copy_tile(cur_max, 0, fpu_dst_index<vector_mode>(1));
+    copy_init(sum);
+    copy_tile(sum, 0, fpu_dst_index<vector_mode>(2));
+    copy_tile(sum, 1, fpu_dst_index<vector_mode>(3));
+    sdpa_lazy_stats_tile<scale_fp32>(0, col0_vector_mode<vector_mode>());
+    tile_regs_commit();
+    tile_regs_wait();
+    d_sum.pop_front(2);
+    d_sum.reserve_back(1);
+    pack_reconfig_out(emd);
+    pack_tile(fpu_dst_index<vector_mode>(0), emd);
+    pack_reconfig_out(sum);
+    pack_tile(fpu_dst_index<vector_mode>(2), sum);
+    tile_regs_release();
+    d_emd.push_back(1);
+    d_sum.push_back(1);
+    d_prev_max.pop_front(1);
+}
+#endif
 
 template <typename In0DFB, typename In1DFB>
 void mul_tiles_bcast_cols_inplace(In0DFB& dfb_in0, In1DFB& dfb_in1, uint32_t num_tiles) {
@@ -898,14 +943,9 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
         tile_regs_acquire();
         sub_tiles(in0_dfb, in1_dfb, i, in1_offset + i, 0);
 #ifdef ARCH_QUASAR
-        // No fused exp_tile_first_column on Quasar, and Quasar's exp only supports scale=1.0 (see
-        // exp_init's static_assert), so scale_fp32 (already fp32-encoded) is applied via a separate
-        // multiply before an unscaled exp. Full-tile exp is numerically safe; only column 0 is
-        // consumed downstream.
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, scale_fp32);
-        exp_tile_init<EXP_APPROX_MODE>();
-        exp_tile<EXP_APPROX_MODE, false /*scale_en*/>(0);
+        // Only column 0 is consumed downstream.
+        sdpa_decode_sfpu_init();
+        sdpa_scaled_exp_tile<scale_fp32>(0, VectorMode::C);
 #else
         MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(0)));  // WH/BH fused fast path
 #endif
@@ -1012,30 +1052,9 @@ void correction_block(
 #endif
         copy_tile(dfb_worker_sum, i, fpu_dst_index<vector_mode>(worker_sum_dst));
 #ifdef ARCH_QUASAR
-        // No fused max/sub/exp/add primitive on Quasar. Decompose into generic dst-to-dst SFPU
-        // ops: cur_max = max(prev_max, worker_max); exp_prev/exp_worker = exp((prev/worker_max -
-        // cur_max) * scale); cur_sum = exp_prev*prev_sum + exp_worker*worker_sum. Full-tile ops
-        // are numerically safe here; only column 0 is consumed downstream. Each op family's _init
-        // reprograms shared SFPU state (e.g. LREG polynomial constants), so it must be re-issued
-        // immediately before that family's calculate call, not hoisted above the other families.
-        binary_max_tile_init();
-        binary_max_tile(dst_reg_0, dst_reg_1, dst_reg_2);  // cur_max = max(prev_max, worker_max)
-        sub_binary_tile_init();
-        sub_binary_tile(dst_reg_0, dst_reg_2, dst_reg_0);  // dst_reg_0 = prev_max - cur_max
-        sub_binary_tile(dst_reg_1, dst_reg_2, dst_reg_1);  // dst_reg_1 = worker_max - cur_max
-        // Quasar's exp only supports scale=1.0 (see exp_init's static_assert), so scale_fp32
-        // (already fp32-encoded) is applied via a separate multiply before an unscaled exp.
-        binop_with_scalar_tile_init();
-        mul_unary_tile(dst_reg_0, scale_fp32);  // dst_reg_0 = (prev_max - cur_max) * scale
-        mul_unary_tile(dst_reg_1, scale_fp32);  // dst_reg_1 = (worker_max - cur_max) * scale
-        exp_tile_init<EXP_APPROX_MODE>();
-        exp_tile<EXP_APPROX_MODE, false /*scale_en*/>(dst_reg_0);  // dst_reg_0 = exp_prev
-        exp_tile<EXP_APPROX_MODE, false /*scale_en*/>(dst_reg_1);  // dst_reg_1 = exp_worker
-        mul_binary_tile_init();
-        mul_binary_tile(dst_reg_1, worker_sum_dst, worker_sum_dst);  // exp_worker * worker_sum
-        mul_binary_tile(dst_reg_0, dst_reg_3, dst_reg_3);            // exp_prev * prev_sum
-        add_binary_tile_init();
-        add_binary_tile(dst_reg_3, worker_sum_dst, dst_reg_3);  // cur_sum
+        // One SFPU pass: max, both scaled exps and the merged sum.
+        sdpa_decode_sfpu_init();
+        sdpa_correction_tile<scale_fp32, worker_sum_dst>(dst_reg_0, col0_vector_mode<vector_mode>());
 #else
         MATH((fused_max_sub_exp_add_tile<vector_mode>(0, scale_bf16)));  // WH/BH fused fast path
 #endif

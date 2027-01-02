@@ -78,15 +78,13 @@ inline std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t> ge
         k_chunk_start = window_start_chunk + (num_chunks_value - core_num - 1) * chunks_per_core;
         k_chunk_end = window_start_chunk + (num_chunks_value - core_num) * chunks_per_core;
     } else {
+        // Core 0 (the reducer) takes the last chunks. The residual chunks go to the lowest core numbers: the
+        // reducer waits for its children anyway, and the last chunk is often short (see get_tail_Sk_chunk_t).
         int chunks_per_core = num_chunks_value / num_cores_per_batch;
         int residuals = num_chunks_value % num_cores_per_batch;
-        int reversed_core_num = num_cores_per_batch - core_num - 1;
-        k_chunk_start =
-            window_start_chunk + reversed_core_num * chunks_per_core + std::min(residuals, reversed_core_num);
-        k_chunk_end = k_chunk_start + chunks_per_core;
-        if (reversed_core_num < residuals) {
-            k_chunk_end += 1;
-        }
+        k_chunk_end =
+            window_start_chunk + num_chunks_value - core_num * chunks_per_core - std::min(residuals, core_num);
+        k_chunk_start = k_chunk_end - chunks_per_core - (core_num < residuals ? 1 : 0);
     }
 
     return {pst_value, num_chunks_value, k_chunk_start, k_chunk_end, window_start_unaligned, window_start_chunk};
@@ -105,4 +103,27 @@ inline uint32_t get_dynamic_Sk_chunk_t(int cur_pos) {
         return nearest_pow_of_2_up_to_8<max_size>(seq_len_in_tiles);
     }
     return Sk_chunk_t;
+}
+
+// Whether reader, writer and compute run the last K chunk only over its tiles up to cur_pos.
+constexpr bool shorten_k_tail(
+    uint32_t q_tiles, uint32_t heads_per_core, uint32_t sliding_window_size, bool is_causal, bool use_attention_mask) {
+    return q_tiles == 1 && heads_per_core == 1 && sliding_window_size == 0 && is_causal && !use_attention_mask;
+}
+
+// Tiles of the last K chunk that hold positions <= cur_pos. Each in-place QK pass packs right behind the previous
+// one and a pack does not wrap the ring. A fixed chunk, or one with the block padding pass, rounds the count up to a
+// power of 2 so that it divides the ring. A dynamic chunk takes the exact count; the host then gives qk_im two
+// chunks so that the tail's QK and its in-place exp both fit.
+template <uint32_t Sk_chunk_t, bool has_block_padding>
+inline uint32_t get_tail_Sk_chunk_t(uint32_t cur_pos, uint32_t Sk_chunk_t_dynamic) {
+    const uint32_t valid_tiles = (cur_pos / tt::constants::TILE_HEIGHT) % Sk_chunk_t_dynamic + 1;
+    if constexpr (Sk_chunk_t == 0 && !has_block_padding) {
+        return valid_tiles;
+    }
+    uint32_t tail = 1;
+    while (tail < valid_tiles) {
+        tail <<= 1;
+    }
+    return tail;
 }

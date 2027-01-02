@@ -8,6 +8,7 @@
 #define LLK_ZEROFLAG_OUTLINE 1
 
 #include <cstdint>
+#include <utility>
 
 #define REDUCE_OP (PoolType::MAX)
 #define REDUCE_DIM (ReduceDim::REDUCE_ROW)
@@ -126,7 +127,7 @@ void kernel_main() {
     constexpr auto dfb_out_im = dfb::out_im;
     constexpr auto dfb_out_accumulate_im = dfb::out_accumulate_im;
     // Max ping-pong: two separate DFBs (each depth statistics_tiles). cur_max and prev_max are distinct
-    // physical buffers whose roles alternate by move_block(cur->prev) each chunk/round. Merging these into
+    // physical buffers whose roles alternate by pointer swap each chunk/round. Merging these into
     // one 2-deep DFB with a cur-offset read is NOT correct multi-chunk: the offset read (fifo_rd_ptr +
     // page_size*tile_index, no ring wrap) desyncs once the ring rotates off base, and reduce_c's prev==out
     // in-place eltwise-max hits a self-aliasing hazard. Kept split (like the prefill sdpa sibling).
@@ -140,11 +141,8 @@ void kernel_main() {
     // (fma_block_merged_sum) reads prev@front + cur@offset from that contiguous layout in one fused pass
     // (sum = cur + prev*exp_max_diff) and RE-BASES the ring: it pops BOTH prev and cur and re-pushes the
     // running sum as the single contiguous front block, leaving rd_ptr at the buffer base for the next
-    // chunk. CRITICAL: there must be NO move_block(cur_sum->prev_sum) after the fma — the fma already
-    // re-based the ring, and an extra move_block would rotate it off base, desyncing the next chunk's
-    // cur offset read (fifo_rd_ptr + page_size*tile_index has no ring wrap). This is the single-buffer
-    // analog of the prefill sdpa sibling's merged-sum discipline. (Unlike max, sum has no reduce_c
-    // prev==out eltwise hazard — reduce_c<SUM> here runs do_eltwise=false — so sum is safe to merge.)
+    // chunk, so no copy of cur into prev follows it (an extra rotation would desync the next chunk's cur
+    // offset read, which has no ring wrap). Sum has no reduce_c prev==out hazard (do_eltwise=false).
     constexpr auto dfb_sum = dfb::sum;
     constexpr auto dfb_exp_max_diff = dfb::exp_max_diff;
 
@@ -280,18 +278,13 @@ void kernel_main() {
     DataflowBuffer dfb_out_final_buf(dfb_out_final);
     // The zero tile is entry 1 of identity_scale_in (entry 0 is the reduce scaler); see matmul_blocks.
     auto& dfb_zero_in_buf = dfb_identity_scale_in_buf;
-    // Reuse compute-local buffers after the flash loop to stay within Quasar's eight-counter limit.
-    // QK holds the child sum at its front and the correction factor at its back; correction pops
-    // the sum, and the following multiply consumes the factor. The factory reserves at least two
-    // statistics blocks, with matching BF16 format and tile geometry, for this handoff.
-    // Child output uses out_im. Writer-owned out_m remains exclusively for the final parent send.
-    auto& dfb_prev_sum_2_buf = dfb_qk_im_buf;
+    // Reuse compute-local buffers after the flash loop to stay within Quasar's eight-counter limit:
+    // QK holds the child correction factor, which the following multiply consumes.
 #ifdef ARCH_QUASAR
     auto& dfb_exp_max_diff_2_buf = dfb_qk_im_buf;
 #else
     auto& dfb_exp_max_diff_2_buf = dfb_out_m_buf;
 #endif
-    auto& dfb_out_accumulate_im_2_buf = dfb_out_im_buf;
 
     // Determine which children actually participate in reduction (based on chunk allocation)
     // A child at core_num is active or has data if core_num < k_num_chunks
@@ -384,12 +377,19 @@ void kernel_main() {
     // NOTE: Using VectorMode::RC for 16x32 tiles will be correct accuracy, just slower due to unnecessary math
     constexpr VectorMode vector_mode = use_half_tile ? VectorMode::R : VectorMode::RC;
 
+    // The last K chunk runs only over its tiles that hold positions <= cur_pos (reader and writer agree).
+    constexpr bool shorten_tail =
+        shorten_k_tail(Sq_chunk_t, num_heads_per_core, sliding_window_size, is_causal, use_attention_mask);
+    const uint32_t Sk_tail_t = shorten_tail
+                                   ? get_tail_Sk_chunk_t<Sk_chunk_t, has_block_padding>(cur_pos, Sk_chunk_t_dynamic)
+                                   : Sk_chunk_t_dynamic;
+
     // We set up Ping Pong intermediate buffers between loops.
-    // max is a two-buffer ping-pong: cur and prev are distinct DFBs, swapped by move_block each chunk.
+    // max is a two-buffer ping-pong: cur and prev are distinct DFBs whose pointers swap each chunk.
     auto* dfb_cur_max = &dfb_max_1_buf;
     auto* dfb_prev_max = &dfb_max_2_buf;
     // sum is a single merged buffer: cur and prev alias the same DFB (prev at front, cur behind). The
-    // fma re-bases the ring each chunk, so no move_block(cur_sum->prev_sum) is needed (or allowed).
+    // running-sum update re-bases the ring each chunk.
     auto* dfb_cur_sum = &dfb_sum_buf;
     auto* dfb_prev_sum = &dfb_sum_buf;
 
@@ -452,10 +452,20 @@ void kernel_main() {
          * @param out_chunk_tiles - Number of output chunk tiles
          */
         /* START OF FLASH ATTENTION LOOP */
-        auto* dfb_out_mm = &dfb_out_accumulate_im_buf;
+        // The running output and the chunk output swap buffers each lazy-softmax step (see below).
+        auto* dfb_acc = &dfb_out_accumulate_im_buf;
+        auto* dfb_im = &dfb_out_im_buf;
+        auto* dfb_out_mm = dfb_acc;
 
         // Loop through all K chunks
         for (uint32_t k_chunk = k_chunk_start; k_chunk < k_chunk_end; ++k_chunk) {
+            const bool is_tail = shorten_tail && k_chunk == k_num_chunks - 1;
+            const uint32_t Sk_cur = is_tail ? Sk_tail_t : Sk_chunk_t_dynamic;
+            const uint32_t qk_chunk_tiles_cur = is_tail ? Sk_tail_t : qk_chunk_tiles_dynamic;
+            const uint32_t qk_subblock_w_cur =
+                is_tail ? std::min<uint32_t>(Sk_tail_t, qk_subblock_w_dynamic) : qk_subblock_w_dynamic;
+            const uint32_t qk_in1_num_subblocks_cur =
+                is_tail ? Sk_tail_t / qk_subblock_w_cur : qk_in1_num_subblocks_dynamic;
             // Reconfig register DF
             reconfig_data_format(dfb_k_in, dfb_q_in);
 
@@ -465,7 +475,8 @@ void kernel_main() {
             bool add_sliding_window_mask_fusion = k_chunk == window_start_chunk && window_start_unaligned > 0;
             bool add_mask_fusion = add_causal_mask_fusion || use_attention_mask || add_sliding_window_mask_fusion;
 #else
-            bool add_mask_fusion = false;
+            // A shortened last chunk fits one QK subblock, so its causal mask is added in DST by the matmul.
+            bool add_mask_fusion = is_tail && apply_mask_at_last_chunk && qk_in1_num_subblocks_cur == 1;
             bool add_sliding_window_mask_fusion = false;
 #endif
 
@@ -482,23 +493,43 @@ void kernel_main() {
             // matmul_blocks packs via pack_tile naming dfb_qk_im but does not itself reconfig the packer, so
             // re-point the packer to the QK output here first (mirrors prefill sdpa).
             pack_reconfig_out(dfb_qk_im);
-            matmul_blocks(
-                dfb_q_in_buf,
-                dfb_k_in_buf,
-                dfb_qk_im_buf,
-                Sq_chunk_t,
-                Sk_chunk_t_dynamic,
-                DHt,
-                qk_num_blocks,
-                qk_in0_num_subblocks_dynamic,
-                qk_in1_num_subblocks_dynamic,
-                qk_in0_block_w,
-                qk_subblock_h_dynamic,
-                qk_subblock_w_dynamic,
-                true /*transpose*/,
-                add_mask_fusion,
-                mask_dfb_to_use,
-                &dfb_zero_in_buf);
+            if (is_tail) {
+                matmul_blocks(
+                    dfb_q_in_buf,
+                    dfb_k_in_buf,
+                    dfb_qk_im_buf,
+                    Sq_chunk_t,
+                    Sk_cur,
+                    DHt,
+                    qk_num_blocks,
+                    qk_in0_num_subblocks_dynamic,
+                    qk_in1_num_subblocks_cur,
+                    qk_in0_block_w,
+                    1,
+                    qk_subblock_w_cur,
+                    true /*transpose*/,
+                    add_mask_fusion,
+                    mask_dfb_to_use,
+                    &dfb_zero_in_buf);
+            } else {
+                matmul_blocks(
+                    dfb_q_in_buf,
+                    dfb_k_in_buf,
+                    dfb_qk_im_buf,
+                    Sq_chunk_t,
+                    Sk_chunk_t_dynamic,
+                    DHt,
+                    qk_num_blocks,
+                    qk_in0_num_subblocks_dynamic,
+                    qk_in1_num_subblocks_dynamic,
+                    qk_in0_block_w,
+                    qk_subblock_h_dynamic,
+                    qk_subblock_w_dynamic,
+                    true /*transpose*/,
+                    add_mask_fusion,
+                    mask_dfb_to_use,
+                    &dfb_zero_in_buf);
+            }
 
             /* QK += MASK */
             // Apply block padding mask for every chunk when block_size < TILE_HEIGHT.
@@ -506,7 +537,7 @@ void kernel_main() {
             // Applied outside mask_fusion conditional since it's always needed independently.
 #ifdef HAS_BLOCK_PADDING
             reconfig_data_format(dfb_qk_im, dfb_block_pad_mask);
-            add_block_inplace<false>(dfb_qk_im_buf, dfb_block_pad_mask_buf, qk_chunk_tiles_dynamic);
+            add_block_inplace<false>(dfb_qk_im_buf, dfb_block_pad_mask_buf, qk_chunk_tiles_cur);
 #endif
 
             if (!add_mask_fusion) {
@@ -514,12 +545,12 @@ void kernel_main() {
                     // For decode, we only apply mask at the last chunk for causal mode
                     if (k_chunk == k_chunk_end - 1 && apply_mask_at_last_chunk) {
                         reconfig_data_format(dfb_qk_im, dfb_mask_in);
-                        add_block_inplace<false>(dfb_qk_im_buf, dfb_mask_in_buf, qk_chunk_tiles_dynamic);
+                        add_block_inplace<false>(dfb_qk_im_buf, dfb_mask_in_buf, qk_chunk_tiles_cur);
                     }
                 } else {
                     if constexpr (use_attention_mask) {
                         reconfig_data_format(dfb_qk_im, dfb_mask_in);
-                        add_block_inplace<true>(dfb_qk_im_buf, dfb_mask_in_buf, qk_chunk_tiles_dynamic);
+                        add_block_inplace<true>(dfb_qk_im_buf, dfb_mask_in_buf, qk_chunk_tiles_cur);
                     }
                 }
 
@@ -527,7 +558,7 @@ void kernel_main() {
 #ifdef SLIDING_WINDOW
                 if (k_chunk == window_start_chunk && window_start_unaligned > 0) {
                     reconfig_data_format(dfb_qk_im, dfb_sliding_window_mask_in);
-                    add_block_inplace<false>(dfb_qk_im_buf, dfb_sliding_window_mask_in_buf, qk_chunk_tiles_dynamic);
+                    add_block_inplace<false>(dfb_qk_im_buf, dfb_sliding_window_mask_in_buf, qk_chunk_tiles_cur);
                 }
 #endif
             }
@@ -550,13 +581,14 @@ void kernel_main() {
              * else:
              *  cur_max = max(qk, dim=-1)
              */
-            reduce_c<PoolType::MAX, ReduceDim::REDUCE_ROW, dfb_qk_im, dfb_identity_scale_in, Sq_chunk_t, vector_mode>(
-                dfb_qk_im_buf,
-                dfb_identity_scale_in_buf,
-                *dfb_cur_max,
-                *dfb_prev_max,
-                Sk_chunk_t_dynamic,
-                k_chunk > k_chunk_start);
+            reduce_c<
+                PoolType::MAX,
+                ReduceDim::REDUCE_ROW,
+                dfb_qk_im,
+                dfb_identity_scale_in,
+                Sq_chunk_t,
+                col0_vector_mode<vector_mode>()>(
+                dfb_qk_im_buf, dfb_identity_scale_in_buf, *dfb_cur_max, *dfb_prev_max, Sk_cur, k_chunk > k_chunk_start);
             /* QK -= dfb_cur_max */
             /* QK = exp(QK)*/
             reconfig_data_format(dfb_qk_im, dfb_cur_max->get_id());
@@ -567,8 +599,8 @@ void kernel_main() {
              */
             // Split max: cur_max is the front block of its own DFB, so no cur offset (defaults to 0).
             sub_exp_block_bcast_cols_inplace<dfb_qk_im, Sq_chunk_t, scale_fp32, true, false, vector_mode>(
-                dfb_qk_im_buf, *dfb_cur_max, *dfb_cur_sum, Sk_chunk_t_dynamic);
-            dfb_qk_im_buf.wait_front(qk_chunk_tiles_dynamic);
+                dfb_qk_im_buf, *dfb_cur_max, *dfb_cur_sum, Sk_cur);
+            dfb_qk_im_buf.wait_front(qk_chunk_tiles_cur);
 
             // Reconfig register DF
             reconfig_data_format(dfb_qk_im, dfb_identity_scale_in);
@@ -576,91 +608,83 @@ void kernel_main() {
 
             /* reduce_c performs CUR_SUM = sum(QK, dim = -1) */
             reduce_c<PoolType::SUM, ReduceDim::REDUCE_ROW, dfb_qk_im, dfb_identity_scale_in, Sq_chunk_t, vector_mode>(
-                dfb_qk_im_buf, dfb_identity_scale_in_buf, *dfb_cur_sum, *dfb_cur_sum, Sk_chunk_t_dynamic, false);
+                dfb_qk_im_buf, dfb_identity_scale_in_buf, *dfb_cur_sum, *dfb_cur_sum, Sk_cur, false);
 
             /* OUT_IM = QK @ V_CHUNK */
             reconfig_data_format(dfb_v_in, dfb_qk_im);  // DEBUG
-            // Re-point the packer to the ACTUAL matmul output (dfb_out_mm), not the hardcoded dfb_out_im:
-            // for the first chunk dfb_out_mm == dfb_out_accumulate_im (reassigned to dfb_out_im only after
-            // this matmul), so a hardcoded dfb_out_im pack_init sends chunk 0's OUT to the wrong ring and its
-            // contribution is lost. Must match the matmul's out arg.
+            // Re-point the packer to the ACTUAL matmul output (dfb_out_mm), not a hardcoded buffer: dfb_out_mm
+            // alternates between dfb_acc and dfb_im, so a fixed pack_init sends this chunk's OUT to the wrong ring
+            // and its contribution is lost. Must match the matmul's out arg.
             pack_reconfig_out(dfb_out_mm->get_id());
-            matmul_blocks(
-                dfb_qk_im_buf,
-                dfb_v_in_buf,
-                *dfb_out_mm,
-                Sq_chunk_t,
-                vDHt,
-                Sk_chunk_t_dynamic,
-                out_num_blocks_dynamic,
-                out_in0_num_subblocks,
-                out_in1_num_subblocks,
-                out_in0_block_w_dynamic,
-                out_subblock_h,
-                out_subblock_w,
-                false /*transpose*/,
-                false,
-                &dfb_mask_in_buf,
-                &dfb_zero_in_buf);
+            if (is_tail) {
+                matmul_blocks(
+                    dfb_qk_im_buf,
+                    dfb_v_in_buf,
+                    *dfb_out_mm,
+                    Sq_chunk_t,
+                    vDHt,
+                    Sk_cur,
+                    out_num_blocks_dynamic,
+                    out_in0_num_subblocks,
+                    out_in1_num_subblocks,
+                    Sk_cur,
+                    out_subblock_h,
+                    out_subblock_w,
+                    false /*transpose*/,
+                    false,
+                    &dfb_mask_in_buf,
+                    &dfb_zero_in_buf);
+            } else {
+                matmul_blocks(
+                    dfb_qk_im_buf,
+                    dfb_v_in_buf,
+                    *dfb_out_mm,
+                    Sq_chunk_t,
+                    vDHt,
+                    Sk_chunk_t_dynamic,
+                    out_num_blocks_dynamic,
+                    out_in0_num_subblocks,
+                    out_in1_num_subblocks,
+                    out_in0_block_w_dynamic,
+                    out_subblock_h,
+                    out_subblock_w,
+                    false /*transpose*/,
+                    false,
+                    &dfb_mask_in_buf,
+                    &dfb_zero_in_buf);
+            }
 
             // Reconfig register DF
             reconfig_data_format_srca(dfb_out_im);
-            dfb_qk_im_buf.pop_front(qk_chunk_tiles_dynamic);
+            dfb_qk_im_buf.pop_front(qk_chunk_tiles_cur);
 
             /* OUT_ACC += OUT_IM */
             if (k_chunk == k_chunk_start) {
-                dfb_out_mm = &dfb_out_im_buf;
+                dfb_out_mm = dfb_im;
             } else {
-                // When there is more than 1 chunk, we perform Lazy Softmax
-                // Reconfig register DF
-                reconfig_data_format(dfb_prev_max->get_id(), dfb_cur_max->get_id());
-                pack_reconfig_out(dfb_exp_max_diff);
+#ifdef ARCH_QUASAR
+                if constexpr (Sq_chunk_t == 1) {
+                    lazy_stats_tile<scale_fp32, vector_mode>(
+                        *dfb_prev_max, *dfb_cur_max, *dfb_cur_sum, dfb_exp_max_diff_buf);
+                } else
+#endif
+                {
+                    reconfig_data_format(dfb_prev_max->get_id(), dfb_cur_max->get_id());
+                    pack_reconfig_out(dfb_exp_max_diff);
+                    sub_exp_block<scale_fp32>(*dfb_prev_max, *dfb_cur_max, dfb_exp_max_diff_buf, Sq_chunk_t);
+                    dfb_prev_max->pop_front(Sq_chunk_t);
+                    fma_block_merged_sum<vector_mode>(*dfb_cur_sum, dfb_exp_max_diff_buf, Sq_chunk_t, Sq_chunk_t);
+                }
 
-                /* EXP_MAX_DIFF = exp(PREV_MAX - CUR_MAX) */
-                // Split max: prev_max and cur_max are distinct DFBs, each read at its own front (no offset).
-                sub_exp_block<scale_fp32>(*dfb_prev_max, *dfb_cur_max, dfb_exp_max_diff_buf, Sq_chunk_t);
-                dfb_prev_max->pop_front(Sq_chunk_t);
-
-                /* CUR_SUM = CUR_SUM + PREV_SUM * EXP_MAX_DIFF (fused) */
-                // Merged sum: cur_sum and prev_sum are the same DFB. reduce_c left the ring contiguous as
-                // [prev(front) | cur(behind at offset Sq_chunk_t)]. fma_block_merged_sum reads prev@front
-                // and cur@offset from that contiguous layout in one pass, then RE-BASES the ring (pops BOTH
-                // prev and cur, re-pushes the running sum as the single front block at rd_ptr==0). This
-                // replaces the old mul_block_inplace(prev) + add_block_inplace pair, and because it already
-                // re-bases the ring there must be NO move_block(cur_sum->prev_sum) after it (see below):
-                // an extra rotation would desync the next chunk's cur offset read (fifo_rd_ptr +
-                // page_size*tile_index, no ring wrap). EXP_MAX_DIFF is read but not popped here; the OUT_ACC
-                // scaling below pops it.
-                fma_block_merged_sum<vector_mode>(*dfb_cur_sum, dfb_exp_max_diff_buf, Sq_chunk_t, Sq_chunk_t);
-
-                /* OUT_ACC *= EXP_MAX_DIFF */
-                reconfig_data_format(dfb_out_accumulate_im, dfb_exp_max_diff);
-                pack_reconfig_out(dfb_out_accumulate_im);
-                mul_block_bcast_cols<Sq_chunk_t, vDHt, true, false>(
-                    dfb_out_accumulate_im_buf, dfb_exp_max_diff_buf, dfb_out_accumulate_im_buf);
-
-                /* OUT_ACC += OUT_IM */
-                reconfig_data_format(dfb_out_accumulate_im, dfb_out_im);
-                pack_reconfig_out(dfb_out_accumulate_im);
-                add_block_inplace<true>(dfb_out_accumulate_im_buf, dfb_out_im_buf, out_chunk_tiles);
+                /* OUT_IM += OUT_ACC * EXP_MAX_DIFF (packer L1 accumulation), then OUT_IM is the running output */
+                mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, true /*pack_accumulate*/>(
+                    *dfb_acc, dfb_exp_max_diff_buf, *dfb_im);
+                std::swap(dfb_acc, dfb_im);
+                dfb_out_mm = dfb_im;
             }
 
-            // More local chunks to process - carry the running max forward to the prev buffer.
-            // Split max: cur_max (dfb_max_1) and prev_max (dfb_max_2) are distinct DFBs, so this move_block
-            // copies the just-computed running max from cur into prev (through DST) and pops cur, setting up
-            // prev for the next chunk's reduce_c / the tree correction_block.
-            reconfig_data_format(dfb_cur_max->get_id(), dfb_cur_max->get_id());
-            pack_reconfig_out(dfb_prev_max->get_id());
-
-            // PREV_MAX <- CUR_MAX
-            move_block<true>(*dfb_cur_max, *dfb_prev_max, Sq_chunk_t);
-
-            // NOTE: no move_block for the merged sum in the flash loop. The multi-chunk fma re-bases the
-            // ring each chunk (pushes==pops==2N, running sum at rd_ptr==base) and an extra move_block would
-            // unbalance that and desync the next chunk's cur offset read. The single-chunk (batch1) case
-            // needs the running sum carried to the tree's expected position, but that carry is done once
-            // below (gated on the tree being active), not per-chunk here — the single-core flash->finalize
-            // path (batch32) reads the sum at the front directly and needs no carry at all.
+            // The running max becomes prev for the next chunk / the tree correction.
+            std::swap(dfb_cur_max, dfb_prev_max);
         }
 
         /* END OF FLASH ATTENTION LOOP */
@@ -681,16 +705,11 @@ void kernel_main() {
          */
         // Tree reduction: receive from children and combine
         // Buffer state entering tree reduction:
-        //   - dfb_out_accumulate_im: local O (output accumulator)
+        //   - *dfb_acc: local O (output accumulator)
         //   - dfb_prev_max: local M (max of logits)
         //   - dfb_prev_sum: local L (sum of exp)
         // Only receive from children that actually have data
         if (num_active_children > 0) {
-            // Merged sum: carry the flash-loop running sum into the ring position the tree's
-            // correction_block expects, ONCE before the rounds (the flash loop no longer does a per-chunk
-            // sum move_block). The single-core flash->finalize path (no children) skips this and reads the
-            // sum at the front directly.
-            move_block<true>(*dfb_cur_sum, *dfb_prev_sum, Sq_chunk_t);
             // Iterate through each round and receive from child if one exists AND has data
             for (uint32_t round = 0; round < num_active_rounds; ++round) {
                 uint32_t child_id = active_children_per_round[round];
@@ -699,8 +718,6 @@ void kernel_main() {
                     // Data arrives in order: l, m, o
 
                     // Combine child with existing local/accumulated data
-                    // Move child's L to dfb_prev_sum_2 for correction
-                    move_block<true>(dfb_l_in_buf, dfb_prev_sum_2_buf, Sq_chunk_t);
                     // Fused Softmax Correction
                     // * Fused Correction is a fused operation that performs the following steps:
                     // * 1. CUR_MAX = max(PREV_MAX, WORKER_MAX)
@@ -710,8 +727,8 @@ void kernel_main() {
                     // * 5. PREV_SUM *= EXP_MAX_DIFF
                     // * 6. CUR_SUM = PREV_SUM_2 + PREV_SUM
                     correction_block<scale_fp32, vector_mode>(
-                        dfb_m_in_buf,        // child max
-                        dfb_prev_sum_2_buf,  // child sum
+                        dfb_m_in_buf,  // child max
+                        dfb_l_in_buf,  // child sum (read in place, popped by correction_block)
                         *dfb_cur_max,
                         *dfb_prev_max,
                         *dfb_cur_sum,
@@ -720,31 +737,17 @@ void kernel_main() {
                         dfb_exp_max_diff_2_buf,
                         Sq_chunk_t);
 
-                    // OUT_ACC_2 <- CHILD_OUT: consume the child's O out of the borrowed out_o into the
-                    // compute-private out_accumulate_im_2 (== out_im, freed above when correction popped
-                    // prev_sum_2). This move_block only *consumes* out_o (wait_front+pop_front), preserving
-                    // its cross-core handshake; the in-place scale/add below then run on out_im, never on
-                    // out_o (in-place ops re-produce their operand, which compute may not do to a borrowed
-                    // buffer).
-                    move_block<true>(dfb_out_o_buf, dfb_out_accumulate_im_2_buf, out_chunk_tiles);
-
-                    // OUT_ACC *= EXP_MAX_DIFF (scale local accumulator)
-                    // OUT_ACC_2 *= EXP_MAX_DIFF_2 (scale child's accumulator)
-                    mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(dfb_out_accumulate_im_buf, dfb_exp_max_diff_buf);
-                    mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(dfb_out_accumulate_im_2_buf, dfb_exp_max_diff_2_buf);
-
-                    // OUT_ACC = OUT_ACC + OUT_ACC_2
-                    add_block_inplace<true>(dfb_out_accumulate_im_buf, dfb_out_accumulate_im_2_buf, out_chunk_tiles);
+                    // OUT_ACC *= EXP_MAX_DIFF, then OUT_ACC += CHILD_OUT * EXP_MAX_DIFF_2 by packer L1 accumulation
+                    // (consumes the child's O straight out of out_o).
+                    mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(*dfb_acc, dfb_exp_max_diff_buf);
+                    mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, true /*pack_accumulate*/>(
+                        dfb_out_o_buf, dfb_exp_max_diff_2_buf, *dfb_acc);
 
                     // Update prev buffers for next round.
-                    // Split max: pop the consumed prev_max (max_2), then move cur_max (max_1) into it.
+                    // Split max: pop the consumed prev_max, then cur_max becomes prev.
                     dfb_prev_max->pop_front(Sq_chunk_t);
                     dfb_m_in_buf.pop_front(Sq_chunk_t);
-                    move_block<true>(*dfb_cur_max, *dfb_prev_max, Sq_chunk_t);
-                    // Merged sum, tree path: unlike the flash loop (where fma re-bases the ring), the tree
-                    // uses correction_block, whose front-reads + reserve_back/pop_front leave the running
-                    // sum needing an explicit carry to prev for the next round. Keep the move_block here.
-                    move_block<true>(*dfb_cur_sum, *dfb_prev_sum, Sq_chunk_t);
+                    std::swap(dfb_cur_max, dfb_prev_max);
                 }
             }
         }
@@ -792,7 +795,7 @@ void kernel_main() {
                 add_block_inplace<true>(*dfb_prev_sum, dfb_exp_max_diff_2_buf, Sq_chunk_t);
 
                 // O -> O * exp(m - m_new)
-                mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(dfb_out_accumulate_im_buf, dfb_exp_max_diff_buf);
+                mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(*dfb_acc, dfb_exp_max_diff_buf);
             }
 #endif
 
@@ -801,11 +804,20 @@ void kernel_main() {
             recip_block_inplace(*dfb_prev_sum, Sq_chunk_t);
 
             /* OUT_ACC *= 1/SUM */
-            reconfig_data_format(dfb_out_accumulate_im, dfb_prev_sum->get_id());
-            pack_reconfig_out(dfb_out_accumulate_im);
+            reconfig_data_format(dfb_acc->get_id(), dfb_prev_sum->get_id());
+            pack_reconfig_out(dfb_acc->get_id());
 
             // dfb_prev_sum is consumed and popped by mul_block_bcast_cols_inplace
-            mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(dfb_out_accumulate_im_buf, *dfb_prev_sum);
+            if constexpr (untilize_output || use_half_tile) {
+                mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(*dfb_acc, *dfb_prev_sum);
+                if (untilize_output && dfb_acc != &dfb_out_accumulate_im_buf) {
+                    move_block<true>(*dfb_acc, dfb_out_accumulate_im_buf, out_chunk_tiles);
+                }
+            } else {
+                // OUT = OUT_ACC * (1/SUM), packed straight into the writer's output buffer.
+                mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, false /*pack_accumulate*/>(
+                    *dfb_acc, *dfb_prev_sum, dfb_out_final_buf);
+            }
             pack_reconfig_out(dfb_out_final);
 
             // Pop the max buffer that still has data
@@ -822,20 +834,20 @@ void kernel_main() {
                     compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
                     compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
                     dfb_out_accumulate_im_buf, dfb_out_final_buf, 1);
-            } else {
-                // Move output to buffer for the writer
-                move_block<true>(dfb_out_accumulate_im_buf, dfb_out_final_buf, out_chunk_tiles);
+            } else if constexpr (use_half_tile) {
+                // The output buffer holds 32x32 tiles, so a 16x32 result moves through Dest.
+                move_block<true>(*dfb_acc, dfb_out_final_buf, out_chunk_tiles);
             }
 
         } else if (has_parent) {
             // Non-root node with parent: send intermediate results
             // We have data (checked at function start), so send it
             // After tree reduction (if any), results are in:
-            //   - dfb_out_accumulate_im: O
+            //   - *dfb_acc: O
             //   - dfb_prev_sum: L
             //   - dfb_prev_max: M
             // Move O to the output DFB for the writer to send to parent
-            move_block<true>(dfb_out_accumulate_im_buf, dfb_out_worker_buf, out_chunk_tiles);
+            move_block<true>(*dfb_acc, dfb_out_worker_buf, out_chunk_tiles);
             // Move M to the output DFB
             move_block<true>(*dfb_prev_max, dfb_out_m_buf, Sq_chunk_t);
             // Move L to the output DFB
