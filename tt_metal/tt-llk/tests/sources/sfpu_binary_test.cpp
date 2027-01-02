@@ -142,6 +142,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel::sfpu;
 
+// SFPU_LEFT_OFFSET / SFPU_RIGHT_OFFSET: the Dest tiles an out-of-place run reads, relative to OUT_OF_PLACE_TILE,
+// which it writes. Both 0: the usual run, which writes the first tile of each pair. Only the llk::sfpu op classes
+// run out of place.
+#ifndef SFPU_LEFT_OFFSET
+#define SFPU_LEFT_OFFSET 0
+#endif
+#ifndef SFPU_RIGHT_OFFSET
+#define SFPU_RIGHT_OFFSET 0
+#endif
+constexpr bool OUT_OF_PLACE               = SFPU_LEFT_OFFSET != 0 || SFPU_RIGHT_OFFSET != 0;
+constexpr std::uint32_t OUT_OF_PLACE_TILE = 2;
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -294,8 +306,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         }
                     }
 
-                    for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += 2)
+                    if constexpr (OUT_OF_PLACE)
                     {
+                        // Out of place, the op runs once, when the whole block is in Dest.
                         test_utils::call_binary_sfpu_operation<
                             DstSync::SyncHalf,
                             is_fp32_dest_acc_en,
@@ -304,7 +317,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ITERATIONS,
                             formats.math,
                             SFPU_SIGN_MAGNITUDE,
-                            SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
+                            SFPU_DST_ROUNDING_MODE>(
+                            OUT_OF_PLACE_TILE + SFPU_LEFT_OFFSET, OUT_OF_PLACE_TILE + SFPU_RIGHT_OFFSET, OUT_OF_PLACE_TILE, VECTOR_MODE);
+                    }
+                    else
+                    {
+                        for (std::uint32_t tile = 0; tile < NUM_TILES_IN_BLOCK; tile += 2)
+                        {
+                            test_utils::call_binary_sfpu_operation<
+                                DstSync::SyncHalf,
+                                is_fp32_dest_acc_en,
+                                APPROX_MODE,
+                                SFPU_BINARY_OPERATION,
+                                ITERATIONS,
+                                formats.math,
+                                SFPU_SIGN_MAGNITUDE,
+                                SFPU_DST_ROUNDING_MODE>(tile, tile + 1, tile, VECTOR_MODE);
+                        }
                     }
                     _llk_math_dest_section_done_<DstSync::SyncHalf, is_fp32_dest_acc_en>();
                 }
