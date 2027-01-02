@@ -104,11 +104,13 @@ void kernel_main() {
 
         if (use_filled_page) {
             for (uint32_t kout = 0; kout < out_num_col_shards; ++kout) {
+                const uint32_t src_offset = kout * out_write_size;
+                const uint32_t write_size = std::min(out_write_size, in_page_size - src_offset);
                 noc.async_write(
                     fill_page,
                     s,
-                    out_write_size,
-                    {.offset_bytes = kout * out_write_size},
+                    write_size,
+                    {.offset_bytes = src_offset},
                     {.page_id = row_id * out_row_page_stride + out_col_shard_id + kout,
                      .offset_bytes = out_col_byte_offset});
             }
@@ -146,11 +148,13 @@ void kernel_main() {
             }
 
             for (uint32_t kout = 0; kout < out_num_col_shards; ++kout) {
+                const uint32_t src_offset = kout * out_write_size;
+                const uint32_t write_size = std::min(out_write_size, in_page_size - src_offset);
                 noc.async_write(
                     dfb_src,
                     s,
-                    out_write_size,
-                    {.offset_bytes = kout * out_write_size},
+                    write_size,
+                    {.offset_bytes = src_offset},
                     {.page_id = row_id * out_row_page_stride + out_col_shard_id + kout,
                      .offset_bytes = out_col_byte_offset});
             }
