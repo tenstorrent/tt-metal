@@ -19,10 +19,26 @@ namespace tt::llrt {
 class RunTimeOptions;
 }  // namespace tt::llrt
 
+namespace tt::umd {
+class SocDescriptor;
+}  // namespace tt::umd
+
 namespace tt::tt_metal {
 
 class Hal;
 class MetalContext;
+
+// The worker rows of each die of a Quasar package of several dies (QSR3.A2), in NOC coordinates: die d has rows
+// [first_worker_row + d * row_pitch, + worker_rows). row_pitch is 0 on a single die.
+struct NocDieRows {
+    uint32_t first_worker_row = 0;
+    uint32_t worker_rows = 0;
+    uint32_t row_pitch = 0;
+};
+
+// Each run of contiguous Tensix rows (harvested rows included) is one die. TT_FATALs unless the runs have the same
+// height at a uniform pitch.
+NocDieRows get_noc_die_rows(const tt::umd::SocDescriptor& soc_desc);
 
 // Device-specific configuration snapshot consumed by the JIT build system.
 //
@@ -58,6 +74,9 @@ struct JitDeviceConfig {
     // get TT_TA_ADDRGEN_INTERLEAVED_L1_SW and those transfers use software addresses. (DRAM banks always do: checked
     // per map at compile time.)
     bool l1_banks_form_selector_run = true;
+
+    // Quasar package of several dies (QSR3.A2); all zero on a single die.
+    NocDieRows noc_die_rows;
 
     // Pre-computed in the factory so that JitBuildEnv::init can consume it without
     // calling get_profiler_dram_bank_size_per_risc_bytes(), which has a side-effect

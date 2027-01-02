@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -32,6 +33,38 @@
 #include <tt-umd/types/core_coordinates.hpp>
 
 namespace tt::tt_metal {
+
+NocDieRows get_noc_die_rows(const tt::umd::SocDescriptor& soc_desc) {
+    // Dies sharing one NOC grid are separated by rows without Tensix cores.
+    std::set<uint32_t> rows;
+    for (const auto& cores : {soc_desc.get_cores(CoreType::TENSIX), soc_desc.get_harvested_cores(CoreType::TENSIX)}) {
+        for (const auto& core : cores) {
+            rows.insert(core.y);
+        }
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> dies;  // (first row, number of rows)
+    for (uint32_t row : rows) {
+        if (!dies.empty() && dies.back().first + dies.back().second == row) {
+            dies.back().second++;
+        } else {
+            dies.emplace_back(row, 1);
+        }
+    }
+    if (dies.size() < 2) {
+        return {};
+    }
+    const NocDieRows die_rows{dies[0].first, dies[0].second, dies[1].first - dies[0].first};
+    for (size_t d = 1; d < dies.size(); d++) {
+        TT_FATAL(
+            dies[d].second == die_rows.worker_rows &&
+                dies[d].first == die_rows.first_worker_row + d * die_rows.row_pitch,
+            "Tensix rows are not uniform per die (die {} starts at row {} with {} rows)",
+            d,
+            dies[d].first,
+            dies[d].second);
+    }
+    return die_rows;
+}
 
 JitDeviceConfig create_jit_device_config(ChipId device_id, uint8_t num_hw_cqs, MetalContext& ctx) {
     // Need both runtime state and hardware query
@@ -89,6 +122,7 @@ JitDeviceConfig create_jit_device_config(ChipId device_id, uint8_t num_hw_cqs, M
         .num_hw_cqs = num_hw_cqs,
         .routing_fw_enabled = cluster.is_base_routing_fw_enabled(),
         .l1_banks_form_selector_run = l1_banks_form_selector_run,
+        .noc_die_rows = cluster.arch() == tt::ARCH::QUASAR ? get_noc_die_rows(soc_d) : NocDieRows{},
         .profiler_dram_bank_size_per_risc_bytes = get_profiler_dram_bank_size_per_risc_bytes(ctx.rtoptions())};
 }
 
