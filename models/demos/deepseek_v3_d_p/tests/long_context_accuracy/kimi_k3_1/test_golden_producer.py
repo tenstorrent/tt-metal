@@ -17,6 +17,7 @@ import torch
 from safetensors.torch import save_file
 
 from models.demos.common.prefill.long_context_accuracy.fp64_golden import open_golden
+from models.demos.common.prefill.long_context_accuracy.vllm_trace import VllmTrace
 from models.demos.deepseek_v3_d_p.reference.cpu_deepseek_v32.model import IndexerCPU, ModelArgs
 from models.demos.deepseek_v3_d_p.reference.kimi_k3.modeling_kimi_k3_mla import KimiMLAAttention, KimiRMSNorm
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
@@ -42,8 +43,11 @@ def _write_trace(path: Path, streams: dict[str, torch.Tensor], chunk_rows: int) 
             "shape_tail": list(value.shape[1:]),
             "chunks": chunks,
         }
-    (path / "index.json").write_text(json.dumps({"tensor_streams": index}))
-    (path / "metadata.json").write_text(json.dumps({"n_prompt_tokens": next(iter(streams.values())).shape[0]}))
+    (path / "index.json").write_text(
+        json.dumps({"layout": "chunked_group_a_v1", "format_version": 1, "tensor_streams": index})
+    )
+    rows = next(iter(streams.values())).shape[0]
+    (path / "metadata.json").write_text(json.dumps({"n_prompt_tokens": rows, "model_id": "/models/Kimi-K3.1-Pro"}))
 
 
 SMALL = producer.Dims(heads=4, nope=8, rope=4, v=6, lora=16, index_heads=4, index_dim=16, topk=6, eps=1e-5)
@@ -493,7 +497,7 @@ def test_fp64_chain_segments_match_a_one_shot_reference_walk_and_resume(tmp_path
                 segment=4,
                 sampled=sampled,
                 identity=IDENTITY,
-                trace=producer.Trace(trace_dir),
+                trace=VllmTrace.open(trace_dir.name, root=trace_dir.parent),
                 max_segments=max_segments,
             )
 

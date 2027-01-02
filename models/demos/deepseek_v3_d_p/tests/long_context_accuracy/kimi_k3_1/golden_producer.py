@@ -74,6 +74,7 @@ from models.demos.common.prefill.long_context_accuracy.fp64_golden import (
     write_manifest,
 )
 from models.demos.common.prefill.long_context_accuracy.topk_selection import missed_keys, topk_hits, topk_recall
+from models.demos.common.prefill.long_context_accuracy.vllm_trace import VllmTrace
 from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse, pcc, row_nrmse, row_sums
 from models.demos.deepseek_v3_d_p.reference.kda.config import KDAConfig
 from models.demos.deepseek_v3_d_p.reference.kda.layer import KDAReferenceState, kda_forward_reference
@@ -167,6 +168,26 @@ def dense_mlp64(x: torch.Tensor, w: dict[str, torch.Tensor]) -> torch.Tensor:
     return situ64(x @ w["gate_proj.weight"].T, x @ w["up_proj.weight"].T) @ w["down_proj.weight"].T
 
 
+def route64(
+    x: torch.Tensor, gate: torch.Tensor, bias: torch.Tensor, top_k: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The K3 router in the dtype of its inputs (FP64 here): sigmoid scores, selection by score + ``bias``, top-``k``;
+    (ids ``[n, k]`` best first, weights ``[n, k]`` (the selected scores renormalized, x ROUTE_SCALE), margin ``[n]``:
+    k-th minus (k+1)-th choice score)."""
+    scores = (x @ gate.T).sigmoid()
+    choice = scores + bias
+    top = choice.topk(min(top_k + 1, choice.shape[-1]), dim=-1)
+    ids = top.indices[:, :top_k]
+    margin = (
+        top.values[:, top_k - 1] - top.values[:, top_k]
+        if top.values.shape[-1] > top_k
+        else torch.full_like(top.values[:, 0], float("inf"))
+    )
+    weights = scores.gather(1, ids)
+    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20) * C.ROUTE_SCALE
+    return ids, weights, margin
+
+
 class MoE64:
     """A K3 latent MoE layer in FP64: sigmoid router with selection bias, top-k, weights renormalized x ROUTE_SCALE;
     routed experts at the latent width (down-project, the experts' weighted sum, ``routed_expert_norm``, up-project)
@@ -184,19 +205,8 @@ class MoE64:
         self.buffers = [torch.empty(t.shape, dtype=F64) for t in experts[0]]
 
     def route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(ids ``[n, k]`` best first, weights ``[n, k]``, margin ``[n]``: k-th minus (k+1)-th choice score)."""
-        scores = (x @ self.w["gate.weight"].T).sigmoid()
-        choice = scores + self.w["gate.e_score_correction_bias"]
-        top = choice.topk(min(self.top_k + 1, choice.shape[-1]), dim=-1)
-        ids = top.indices[:, : self.top_k]
-        margin = (
-            top.values[:, self.top_k - 1] - top.values[:, self.top_k]
-            if top.values.shape[-1] > self.top_k
-            else torch.full_like(top.values[:, 0], float("inf"))
-        )
-        weights = scores.gather(1, ids)
-        weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20) * C.ROUTE_SCALE
-        return ids, weights, margin
+        """``route64`` with this layer's gate."""
+        return route64(x, self.w["gate.weight"], self.w["gate.e_score_correction_bias"], self.top_k)
 
     def __call__(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         ids, weights, margin = self.route(x)
@@ -550,52 +560,30 @@ def product_schemas(payload: dict, keys: dict, kda: dict) -> dict:
 # --- cross-checks against the GPU trace ----------------------------------------------------------------------------
 
 
-class Trace:
-    """A ``chunked_group_a_v1`` vLLM trace: each stream a directory of row shards listed in ``index.json``."""
-
-    def __init__(self, path: Path):
-        self.path = Path(path)
-        self.streams = json.loads((self.path / "index.json").read_text())["tensor_streams"]
-        self.metadata = json.loads((self.path / "metadata.json").read_text())
-
-    @property
-    def prompt_len(self) -> int:
-        return int(self.metadata["n_prompt_tokens"])
-
-    def rows(self, key: str, start: int, end: int) -> torch.Tensor:
-        """Rows ``[start, end)`` of one stream in its stored dtype."""
-        parts = []
-        for chunk in self.streams[key]["chunks"]:
-            lo, hi = chunk["row_start"], chunk["row_end"]
-            if hi <= start or lo >= end:
-                continue
-            with safe_open(str(self.path / chunk["path"]), framework="pt") as handle:
-                parts.append(handle.get_slice(key)[max(start, lo) - lo : min(end, hi) - lo])
-        if not parts:
-            raise ValueError(f"{self.path.name}: no {key} rows in [{start}, {end})")
-        return torch.cat(parts)
-
-
-def trace_checks(trace: Trace, start: int, end: int, products: dict, extra: dict, keys: dict, dims: Dims) -> dict:
+def trace_checks(trace: VllmTrace, start: int, end: int, products: dict, extra: dict, keys: dict, dims: Dims) -> dict:
     """This segment's chain against the trace (bf16 GPU streams; cross-checks, not targets)."""
+
+    def trace_rows(name: str, lo: int, hi: int) -> torch.Tensor:
+        return trace.read_rows([name], lo, hi)[name]
+
     lora, topk = dims.lora, dims.topk
-    emb = trace.rows("decoder_input_layer_0", start, end)
+    emb = trace_rows("decoder_input_layer_0", start, end)
     c = {"embedding_ulp_mismatches": int((emb.view(torch.int16) != extra["embedding"].view(torch.int16)).sum())}
     for name, stream in (("attn_output_0", "attn_output_layer_0"), ("ffn_output_0", "decoder_output_layer_0")):
-        sums = row_sums(extra[name], trace.rows(stream, start, end))
+        sums = row_sums(extra[name], trace_rows(stream, start, end))
         c[f"{name}_pcc"], c[f"{name}_nrmse"] = pcc(sums), nrmse(sums)
         c[f"{name}_row_nrmse_median"] = float(row_nrmse(sums, 0.0).median())
     for l in MOE_LAYERS:
-        got, want = products[f"routing_ids_{l}"].long(), trace.rows(f"expert_ids_layer_{l}", start, end).long()
+        got, want = products[f"routing_ids_{l}"].long(), trace_rows(f"expert_ids_layer_{l}", start, end).long()
         recall = topk_recall(topk_hits(got, want), want)
         c[f"routing_recall_{l}"] = float(recall.mean())
         c[f"routing_set_equal_{l}"] = float((recall == 1).float().mean())
     if products["sampled_rows"].numel():
-        want = torch.cat([trace.rows("expert_ids_layer_3", r, r + 1) for r in products["sampled_rows"].tolist()]).long()
+        want = torch.cat([trace_rows("expert_ids_layer_3", r, r + 1) for r in products["sampled_rows"].tolist()]).long()
         recall = topk_recall(topk_hits(extra["routing_ids_3_sampled"], want), want)
         c["routing_recall_3_sampled"], c["routing_sampled_rows"] = float(recall.mean()), int(recall.numel())
-    kv = trace.rows(f"kv_post_transform_layer_{DSA_LAYER}", start, end)
-    ik = trace.rows(f"indexer_k_layer_{DSA_LAYER}", start, end)
+    kv = trace_rows(f"kv_post_transform_layer_{DSA_LAYER}", start, end)
+    ik = trace_rows(f"indexer_k_layer_{DSA_LAYER}", start, end)
     for name, got, want in (
         ("kv_latent", kv[:, :lora], keys["latent"]),
         ("k_pe", kv[:, lora:], keys["kpe"]),
@@ -603,7 +591,7 @@ def trace_checks(trace: Trace, start: int, end: int, products: dict, extra: dict
     ):
         sums = row_sums(want, got)
         c[f"{name}_pcc"], c[f"{name}_nrmse"] = pcc(sums), nrmse(sums)
-    trace_sel = trace.rows(f"dsa_topk_indices_layer_{DSA_LAYER}", start, end).long()
+    trace_sel = trace_rows(f"dsa_topk_indices_layer_{DSA_LAYER}", start, end).long()
     golden_sel = products["topk_indices_3"].long()
     hits = topk_hits(trace_sel, golden_sel)
     recall = topk_recall(hits, golden_sel)
@@ -649,7 +637,7 @@ def run_chain(
     segment: int,
     sampled: list[int],
     identity: dict,
-    trace: Trace | None = None,
+    trace: VllmTrace | None = None,
     max_segments: int | None = None,
     log: Callable[[str], None] = print,
 ) -> dict:
@@ -751,9 +739,9 @@ def main() -> None:
     def log(msg: str) -> None:
         print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
 
-    trace = Trace(args.trace)
-    token_ids = torch.tensor(trace.metadata["token_ids"][: trace.prompt_len], dtype=torch.int64)
-    count = args.count or trace.prompt_len
+    trace = VllmTrace.open(args.trace.name, root=args.trace.parent)
+    token_ids = trace.token_ids()
+    count = args.count or trace.rows
     if count > token_ids.numel():
         raise ValueError(f"{trace.path} has {token_ids.numel()} prompt tokens, fewer than --count {count}")
     log(f"loading weights from {args.checkpoint}")
@@ -763,7 +751,7 @@ def main() -> None:
         "model": "Kimi-K3.1",
         "checkpoint": str(args.checkpoint),
         **trace_token_source(trace.path, count),
-        "trace_commit": trace.metadata.get("trace_commit"),
+        "trace_commit": trace.identity["trace_commit"],
     }
     run_chain(
         run_dir=args.out,
