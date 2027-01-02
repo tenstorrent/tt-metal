@@ -592,6 +592,8 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     TT_FATAL(ring_size % 2 == 0, "reduce_scatter_minimal_async ring implementation doesn't support odd ring size");
 
     bool fuse_op = fused_op_signaler.has_value();
+    // Fused with a producer that signals per (ring step, batch): one traversal, the reader waiting per step.
+    const bool step_signals = fuse_op && fused_op_signaler->step_signals;
     // Fused with a batched producer, the ring kernels make one traversal per batch so each batch's
     // reduce-scatter overlaps the matmul producing the next; every worker then has to hold a share of
     // every batch, which the page-major split gives and the unit-major split does not.
@@ -865,6 +867,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         // compile, so it is passed unconditionally.
         reader_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         reader_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
+        reader_named_compile_args["step_signals"] = step_signals ? 1 : 0;
     }
 
     // Positional args: TensorAccessorArgs
@@ -930,6 +933,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         writer_named_compile_args["contiguous_interm"] = use_contiguous_interm ? 1 : 0;
         writer_named_compile_args["chunks_per_channel"] = staging.chunks_per_channel;
         writer_named_compile_args["interm_tiles_per_packet"] = staging.interm_tiles_per_packet;
+        writer_named_compile_args["step_signals"] = step_signals ? 1 : 0;
     }
 
     // Positional args: routing info, TensorAccessorArgs. The V2 fabric mux client needs no worker-side
@@ -975,7 +979,7 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
     }
 
     // Compute kernel
-    const auto compute_named_compile_args = operations::experimental::ccl::detail::get_ring_compute_named_compile_args(
+    auto compute_named_compile_args = operations::experimental::ccl::detail::get_ring_compute_named_compile_args(
         input_cb_index,
         intermediate_cb_index,
         intermediate_2_cb_index,
@@ -987,6 +991,9 @@ ReduceScatterDescriptorArtifacts build_ring_reduce_scatter_minimal_async_program
         slice_C,
         normalized_dim,
         fuse_op);
+    if (normalized_dim != 0) {
+        compute_named_compile_args["step_signals"] = step_signals ? 1 : 0;
+    }
 
     std::string compute_kernel_path = normalized_dim == 0
                                           ? "ttnn/cpp/ttnn/operations/experimental/ccl/reduce_scatter_minimal_async/"
