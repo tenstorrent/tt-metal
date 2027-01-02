@@ -487,6 +487,33 @@ def test_modulo_ops_scalar(device, ttnn_op, golden_fn, scalar):
     )
 
 
+# Blackhole only: the test targets the cutoff path of the Blackhole remainder kernel, reordered when it was added.
+@pytest.mark.skipif(not is_blackhole(), reason="targets the quotient cutoff of the Blackhole remainder kernel")
+def test_remainder_scalar_quotient_truncation_cutoff(device):
+    """Tensor-scalar ttnn.remainder (the unary SFPU kernel) with divisor 2 and dividends whose quotient a / 2 lies
+    on both sides of exponent 23, from where the kernel keeps the quotient instead of truncating it.
+
+    | a        | a / 2        | quotient the kernel subtracts    | remainder |
+    |----------|--------------|----------------------------------|-----------|
+    | 1.5      | 0.75         | 0 (exponent below 0)             | 1.5       |
+    | 2^24 - 1 | 2^23 - 0.5   | 2^23 - 1 (fraction bit cleared)  | 1         |
+    | 2^24     | 2^23         | 2^23 (exponent 23, kept)         | 0         |
+    | 2^24 + 2 | 2^23 + 1     | 2^23 + 1 (exponent 23, kept)     | 0         |
+
+    Row r of the tile holds dividend r % 4. An SFPU vector covers four rows of a face, so every vector has all four
+    cases in different lanes. Checked exactly against torch.remainder.
+    """
+    scalar = 2.0
+    dividends = torch.tensor([1.5, 2.0**24 - 1, 2.0**24, 2.0**24 + 2], dtype=torch.float32)
+    input_a = dividends.reshape(4, 1).repeat(8, 32)
+    result = _float32_result(
+        ttnn.to_torch(ttnn.remainder(to_float32_tt_tensor(input_a, device), scalar)), "remainder truncation cutoff"
+    )
+    golden = torch.remainder(input_a.double(), scalar).to(torch.float32)
+    assert golden[:4, 0].tolist() == [1.5, 1.0, 0.0, 0.0]
+    assert_equal(golden, result)
+
+
 MODULO_NEAR_MULTIPLE_LIMIT = 100.0
 MODULO_NEAR_MULTIPLE_NEIGHBORS = 4
 
