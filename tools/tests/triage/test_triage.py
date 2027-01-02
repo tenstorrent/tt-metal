@@ -276,7 +276,7 @@ def fail_if_cards_are_visible() -> None:
     """Fail on a host with Tenstorrent cards. Unless told which simulation server to attach to, which tt-triage cannot
     be, tt-exalens and tt-triage look for cards before they look for one, and on a card whose cores read as halted, a
     test that writes to L1 would write to the card's."""
-    cards = tt_umd.PCIDevice.enumerate_devices()
+    cards = tt_umd.enumerate_tt_devices()
     if cards:
         pytest.fail(
             f"TT_METAL_SIMULATOR is set, but this host has Tenstorrent cards (PCI devices {cards}), and tt-exalens and "

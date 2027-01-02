@@ -14,9 +14,9 @@
 #include "llrt/rtoptions.hpp"
 #include "tracy/Tracy.hpp"
 #include <tt-umd/cluster_descriptor.hpp>
-#include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/soc_arch_descriptor.hpp>
 #include <tt-umd/tt_device/tt_device_factory.hpp>
+#include <tt-umd/types/arch.hpp>
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
 #include <tt-umd/simulation/simulator_paths.hpp>
 
