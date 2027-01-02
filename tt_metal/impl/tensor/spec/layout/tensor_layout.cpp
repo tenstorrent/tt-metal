@@ -98,6 +98,8 @@ void TensorLayoutImpl::initialize_alignment() {
 
     ttsl::SmallVector<uint32_t> result(std::max(alignment_.size(), default_alignment.size()), 1);
     for (size_t i = 0; i < alignment_.size(); i++) {
+        // compute_padded_shape divides by these entries.
+        TT_FATAL(alignment_[i] != 0, "Alignment {} has a zero entry; use 1 for no alignment", alignment_);
         result[i + result.size() - alignment_.size()] = alignment_[i];
     }
     for (size_t i = 0; i < default_alignment.size(); i++) {

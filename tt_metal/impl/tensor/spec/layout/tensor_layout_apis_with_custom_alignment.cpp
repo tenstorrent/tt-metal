@@ -2,6 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
+
 #include <tt_stl/fmt.hpp>
 #include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 #include <tt-metalium/utils/math.hpp>
@@ -106,6 +108,8 @@ Alignment legacyShapeToAlignment(
                 height_overpadded ? legacy_padded_shape[-2] : page_config.get_tile().get_height();
         }
         pad_row_major_width_to_shard(values, page_config, memory_config, logical_shape[-1]);
+        // An empty tensor can have a padded height or width of 0, which needs no alignment.
+        std::replace(values.begin(), values.end(), 0u, 1u);
         Alignment result(std::move(values));
         return result;
     }

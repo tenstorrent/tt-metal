@@ -96,11 +96,10 @@ def test_nd_sharded_zero_width_tensor_spec():
     ],
     ids=["width_sharded", "height_sharded"],
 )
-def test_legacy_zero_shard_spec_can_be_reused(layout, tensor_shape, shard_shape):
-    spec = ttnn.TensorSpec(
-        tensor_shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, memory_config=_one_core_shard(layout, shard_shape)
-    )
-    reused = ttnn.TensorSpec(spec.shape, ttnn.bfloat16, ttnn.TILE_LAYOUT, memory_config=spec.memory_config)
+@pytest.mark.parametrize("page_layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT], ids=["tile", "row_major"])
+def test_legacy_zero_shard_spec_can_be_reused(page_layout, layout, tensor_shape, shard_shape):
+    spec = ttnn.TensorSpec(tensor_shape, ttnn.bfloat16, page_layout, memory_config=_one_core_shard(layout, shard_shape))
+    reused = ttnn.TensorSpec(spec.shape, ttnn.bfloat16, page_layout, memory_config=spec.memory_config)
     assert list(reused.shape) == list(tensor_shape)
 
 
