@@ -275,6 +275,19 @@ void MetalEnvImpl::initialize_base_objects() {
         switch_quasar_noc_att_for_full_dram(*cluster_, *this->rtoptions_);
     }
     this->verify_fw_capabilities();
+    // ARC firmware before 19.15.0 can leave the Tensix clock gaters off (tt-system-firmware 49ae3c4b3, #71414).
+    if (platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {
+        constexpr tt::umd::FirmwareBundleVersion k_min_clock_gating_fw(19, 15, 0, 0);
+        const auto fw = cluster_->get_cluster_desc()->get_cluster_firmware_bundle_version();
+        if (fw && *fw < k_min_clock_gating_fw) {
+            log_warning(
+                tt::LogMetal,
+                "Blackhole firmware bundle {} can leave the Tensix clock gaters off, raising idle power. "
+                "Update to {} or newer.",
+                fw->to_string(),
+                k_min_clock_gating_fw.to_string());
+        }
+    }
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
         // An explicit TT_METAL_DRAM_BACKED_CQ setting (including =0) wins over the force-enable.
