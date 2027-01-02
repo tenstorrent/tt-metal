@@ -890,9 +890,9 @@ def test_continuation_records_the_same_programs_at_two_positions_over_two_block_
     assert a["start"] == 2432 and b["start"] == 8448
     assert a["positions"] == list(range(2432, 2432 + _SEQ)) and b["positions"] == list(range(8448, 8448 + _SEQ))
     # every host-built row is a whole number of 32-byte sticks (8 int32 columns): the chunk's one fill block plus
-    # 7 null columns the fill never writes (it writes seq_len rows), the 6 covered frame columns plus 2 null ones
+    # 7 skip columns the fill never writes (it writes seq_len rows), the 6 covered frame columns plus 2 null ones
     # the K walk never reads (it stops at rel_start + seq_len)
-    assert a["fill"] == [blocks_a[9]] + [0] * 7 and b["fill"] == [blocks_b[33]] + [0] * 7
+    assert a["fill"] == [blocks_a[9]] + [-1] * 7 and b["fill"] == [blocks_b[33]] + [-1] * 7
     # The K/V fill takes the whole padded chunk: the host cut nulls the columns past the prompt's real blocks
     # (``valid_cols``), so the fill height is the bucket's, never the prompt's tile-rounded valid length (one
     # paged_fill_cache program per bucket; its writer compiles per input height, 0.8-2.1 s per new length on the
@@ -901,8 +901,15 @@ def test_continuation_records_the_same_programs_at_two_positions_over_two_block_
         "mesh", None, chunk_start=4608, seq_len=1024, legacy_table=torch.arange(1, 101).view(1, 100)
     )
     cut = cont.for_layer(0).fill_table(64, 72, 16, valid_cols=15)  # 937 real tokens past 4608: 15 blocks
-    assert cut.host[0].tolist() == list(range(73, 88)) + [0], "the chunk's real blocks, then the null block"
+    assert cut.host[0].tolist() == list(range(73, 88)) + [-1], "the chunk's real blocks, then a skipped one"
     assert cont.for_layer(0).fill_table(64, 72, 16).host[0].tolist() == list(range(73, 89)), "keyed on valid_cols"
+    # A demo table keeps prompt tokens in block 0: no pad column may address it.
+    demo = continuation_mod.PrefillContinuation(
+        "mesh", None, chunk_start=2048, seq_len=2048, legacy_table=torch.arange(0, 64).view(1, 64)
+    )
+    demo_cut = demo.for_layer(0).fill_table(64, 32, 32, valid_cols=13)  # 2868-token prompt: 820 tokens past 2048
+    assert demo_cut.host[0].tolist() == list(range(32, 45)) + [-1] * 19, "padding is skipped, block 0 is kept"
+    demo.release()
     fill_rows = prefill_mod.continuation_fill_rows
     assert fill_rows(937, 1024, cut) is None and fill_rows(41, 128, cut) is None, "the whole bucket with the cut"
     assert fill_rows(937, 1024, None) == 960 and fill_rows(41, 128, None) == 64, "the legacy tables keep the cap"
@@ -987,6 +994,19 @@ def test_continuation_window_plan_is_a_fixed_number_of_sticks_and_covers_the_win
     assert (rel_start, int(start.host.item()), cols) == (960, 960, 24), "the frame starts on the first kept block"
     assert window.host[0, :17].tolist() == list(range(201, 218)) and int(window.host[0, 17:].max()) == 0
     cont.release()
+    # Without a reserved null block (the demos), block 0 stays in the window.
+    for reserved, first in ((False, 0), (True, 1)):
+        demo = continuation_mod.PrefillContinuation(
+            "mesh",
+            None,
+            chunk_start=1024,
+            seq_len=128,
+            legacy_table=torch.arange(0, 64).view(1, 64),
+            null_block_reserved=reserved,
+        )
+        window, _, rel_start, _ = demo.for_layer(0).sliding_inputs(64, _WINDOW, 32)
+        assert rel_start == 1024 - 64 * first and window.host[0, : 18 - first].tolist() == list(range(first, 18))
+        demo.release()
     assert continuation_mod.pad_page_table_cols(66) == 72 and continuation_mod.pad_page_table_cols(8) == 8
     cut = continuation_mod.continuation_window_table
     assert cut(torch.tensor([[7, 8, 9]]), 0, 8).tolist() == [[7, 8, 9, 0, 0, 0, 0, 0]]
