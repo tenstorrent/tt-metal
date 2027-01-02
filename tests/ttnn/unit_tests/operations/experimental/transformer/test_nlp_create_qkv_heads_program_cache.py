@@ -18,7 +18,7 @@ import torch
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_program_cache_flat
-from tt_py_test_utils_common.utility_functions import comp_pcc, tt2torch_tensor, skip_for_blackhole
+from tt_py_test_utils_common.utility_functions import comp_pcc, tt2torch_tensor
 
 
 @pytest.fixture
@@ -314,7 +314,6 @@ def test_nlp_cqkv_sharded_addr_change_on_hit(device, isolate_program_cache, num_
     assert device.num_program_cache_entries() == 1
 
 
-@skip_for_blackhole("L1 and Circular buffers are crashing on BH, see #12349")
 def test_nlp_cqkv_runtime_rows_ignored_on_sharded(device, isolate_program_cache):
     """Sharded input keeps the Sharded factory with the flag set: same config twice -> 1 entry, exact outputs."""
     batch, seq_len, head_dim, num_q_heads, num_kv_heads = 32, 1, 64, 16, 8
