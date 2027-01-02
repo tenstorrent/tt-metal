@@ -113,6 +113,14 @@ inline void _llk_tile_regs_return_()
     if constexpr (TRISC_ID == static_cast<std::uint8_t>(To))
     {
         dest_borrow::drain<To>();
+        if constexpr (To == DstClient::SFPU)
+        {
+            // The SFPU thread owns no Dest section: drop the borrowed base once its work has drained. A later kernel
+            // that runs SFPU on SrcS without a loan otherwise inherits the lent base and loses its SFPLOADMACRO stores.
+            trisc::dest_register_offset = 0;
+            _llk_stall_cfg_on_<p_stall::WAIT_SFPU>();
+            trisc::_set_dest_section_base_<TRISC_ID>(0 /*base_addr*/);
+        }
         _llk_sync_get_(sem);
     }
     else if constexpr (TRISC_ID == static_cast<std::uint8_t>(From))
