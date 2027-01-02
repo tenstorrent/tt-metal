@@ -191,7 +191,7 @@ def run_test_rotary_embedding_llama(
             with device.cache_entries_counter.measure():
                 cos, sin = rope_setup_decode.get_rot_mats(position_ids)
 
-            grid = ttnn.num_cores_to_corerangeset(batch, rope_setup_decode.core_grid, row_wise=True)
+            grid = rope_setup_decode.batch_grid
             input_mem_configs = [
                 ttnn.create_sharded_memory_config(
                     shape=(ttnn.TILE_SIZE, head_dim),
