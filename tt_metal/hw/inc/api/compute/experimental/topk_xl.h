@@ -52,7 +52,9 @@ namespace ckernel {
  *
  * On Quasar the face transposes inside need the ALU format that topk_xl_init
  * or a reinit entry programs, and any FPU init (copy_tile_init included)
- * resets it: run one of them after the last FPU init before this call.
+ * resets it: run a reinit entry after copy_tile_init, or full topk_xl_init
+ * after any FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast) or another SFPLOADMACRO user.
  *
  * Return value: None
  *
@@ -141,7 +143,9 @@ ALWI void topk_xl_merge(std::uint32_t idst) {
  *
  * On Quasar the face transposes inside need the ALU format that topk_xl_init
  * or a reinit entry programs, and any FPU init (copy_tile_init included)
- * resets it: run one of them after the last FPU init before this call.
+ * resets it: run a reinit entry after copy_tile_init, or full topk_xl_init
+ * after any FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast) or another SFPLOADMACRO user.
  *
  * Return value: None
  *
@@ -202,15 +206,25 @@ ALWI void topk_xl_rebuild_columns(std::uint32_t idst, bool ascending) {
  * The hot loop must not re-call this per stage.
  *
  * On Quasar this also programs the ALU format the local sort and rebuild
- * transposes need. Any FPU init resets that format, copy_tile_init included,
- * so after one call topk_xl_reinit_mop_after_copy (fused),
- * topk_xl_reinit_unfused_rebuild_after_copy (unfused) or this init before the
- * next topk_xl_local_sort or topk_xl_rebuild.
+ * transposes need. Any FPU init resets that format, copy_tile_init included:
+ * after copy_tile_init call topk_xl_reinit_mop_after_copy (fused),
+ * topk_xl_reinit_unfused_rebuild_after_copy (unfused), or this init; after an
+ * FPU init that uses Replay Bank 0 (transpose_dest, reduce, matmul,
+ * binary/broadcast), call this full init before the next topk_xl_local_sort or
+ * topk_xl_rebuild.
  *
- * On Quasar, from K = 1024, topk_xl_local_sort, the fused topk_xl_merge and
- * topk_xl_rebuild, and topk_xl_rebuild_columns program the SFPLOADMACRO
- * registers themselves (not when built with -DDISABLE_SFPLOADMACRO). An op that
- * relies on its own SFPLOADMACRO setup must run its init again after them.
+ * On Quasar, when not built with -DDISABLE_SFPLOADMACRO, this init
+ * unconditionally programs the SFPLOADMACRO templates, sequences, and control
+ * for the selected layout (fused or unfused, any K), records the fused len32
+ * macro body into Replay Bank 0 when fused, and clobbers LREG0. The sort,
+ * merge, and rebuild phases rely on that setup instead of reprogramming macros
+ * per call (whereas topk_xl_add_lsb_indices / topk_xl_add_lsb_indices_rt
+ * temporarily reprogram MACRO_SEQ0, template 4, and MACRO_CTRL and restore
+ * fused TopK SEQ0/INSTR4 afterward). Call this init or the matching
+ * topk_xl_reinit_* / topk_large_indices_reinit_fused_after_stamp helper after
+ * any other SFPLOADMACRO or Replay Bank 0 user (or TopK fused/unfused switch),
+ * and re-run another SFPLOADMACRO op's init after topk_xl_init or
+ * topk_xl_add_lsb_indices / topk_xl_add_lsb_indices_rt.
  */
 template <std::uint32_t K, bool fused = true>
 ALWI void topk_xl_init() {
@@ -340,11 +354,19 @@ ALWI void topk_xl_unpack_set_srcb_dummy_valid() { UNPACK((llk_unpack_set_srcb_du
 
 /**
  * Initializes the state for adding LSB indices to the topk_xl_copy_tile output.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), topk_xl_add_lsb_indices and
+ * topk_xl_add_lsb_indices_rt temporarily reprogram SFPLOADMACRO SEQ0, template 4 (INSTR4),
+ * and MACRO_CTRL; re-run another SFPLOADMACRO op's init after calling them.
  */
 ALWI void topk_xl_add_lsb_indices_init() { MATH((llk_math_eltwise_unary_sfpu_topk_xl_add_lsb_indices_init())); }
 
 /**
  * Adds LSB indices to the topk_xl_copy_tile output.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), temporarily reprograms SFPLOADMACRO
+ * SEQ0, template 4 (INSTR4), and MACRO_CTRL (restoring fused TopK SEQ0/INSTR4
+ * afterward). Re-run another SFPLOADMACRO op's init after calling this.
 
  * | Argument   | Description                                                                | Type     | Valid Range |
  Required |
@@ -423,8 +445,9 @@ ALWI void topk_xl_pack_supplied_indices(
  * them) and clobbers LREG0.
  *
  * On Quasar it reprograms the ALU format of the local sort and rebuild
- * transposes instead. Call it after any FPU init, not only
- * topk_xl_copy_tile_init, which Quasar does not have.
+ * transposes and, when not built with -DDISABLE_SFPLOADMACRO, unconditionally
+ * reprograms the TopK SFPLOADMACRO setup (and Bank-0 len32 replay when fused),
+ * clobbering LREG0.
  */
 template <bool fused = true>
 ALWI void topk_xl_reinit_mop_after_copy() {
@@ -443,6 +466,10 @@ ALWI void topk_xl_reinit_mop_after_copy() {
  * Supplied-index packing init clears index tracking; after that call, use the full
  * topk_xl_init<K, false>() instead of this helper.
  *
+ * On Quasar it restores the transpose ALU format after a datacopy init and
+ * unconditionally reprograms the unfused TopK SFPLOADMACRO setup (clobbering
+ * LREG0) when not built with -DDISABLE_SFPLOADMACRO.
+ *
  * NOT restored: ADDR_MOD_4. copy init does not touch it, but
  * topk_xl_add_lsb_indices_init reprograms it to +16 while unfused rebuild
  * needs +8 — so if add_lsb_indices_init has run since the last full
@@ -458,6 +485,10 @@ ALWI void topk_xl_reinit_unfused_rebuild_after_copy() {
  * Runtime-chunk-id variant of topk_xl_add_lsb_indices: the 5-bit id in index
  * bits [15:11] is a runtime argument, so one instantiation stamps every chunk
  * of a fused end-to-end row (chunk_id in 0..31). Same init.
+ *
+ * On Quasar (when not built with -DDISABLE_SFPLOADMACRO), temporarily reprograms
+ * SFPLOADMACRO SEQ0, template 4 (INSTR4), and MACRO_CTRL (restoring fused TopK
+ * SEQ0/INSTR4 afterward). Re-run another SFPLOADMACRO op's init after calling this.
  */
 template <std::uint32_t K>
 ALWI void topk_xl_add_lsb_indices_rt(std::uint32_t idst, std::uint32_t chunk_id) {
@@ -642,6 +673,8 @@ ALWI void topk_xl_separate_indices_row_major_advance_chunk_base() {
 
 // topk_large_indices survivor epilogue, dispatched to MATH, the conventional thread for SFPU work. A row split
 // across MATH and PACK runs the same routines on PACK instead, through the *_at_split entries below.
+// On Quasar, reinit_fused_after_stamp restores the transpose ALU format and unconditionally reprograms the fused
+// TopK SFPLOADMACRO setup and Bank-0 len32 replay (clobbering LREG0) when not built with -DDISABLE_SFPLOADMACRO.
 ALWI void topk_large_indices_reinit_fused_after_stamp() {
     MATH((llk_math_eltwise_unary_sfpu_topk_large_indices_reinit_fused_after_stamp()));
 }

@@ -701,14 +701,35 @@ def _positional_rank(values, descending):
     return rank
 
 
+# Distinct positive bf16 values in the stimulus band run out above 16384 elements; larger rows plant K
+# strictly larger winners so the top-K set remains unique.
+_MAX_DISTINCT_POSITIVE_ELEMENTS = 16384
+
+
+def _distinct_stimulus_mode(K: int, num_chunks: int) -> str:
+    return (
+        f"planted:{K}"
+        if num_chunks * K > _MAX_DISTINCT_POSITIVE_ELEMENTS
+        else "positive"
+    )
+
+
 @pytest.mark.quasar
-@parametrize(K=K_VALUES, fused=[False, True], presorted=PRESORTED)
-def test_topk_xl_rebuild_ascending(K, fused, presorted):
+@parametrize(
+    K=K_VALUES,
+    fused=[False, True],
+    presorted=PRESORTED,
+    num_chunks=lambda K, fused: [2, 66] if K == 1024 and fused else [2],
+)
+def test_topk_xl_rebuild_ascending(K, fused, presorted, num_chunks):
     """
     rebuild(ascending=true) against the descending run: the same top-K, each lane holding the same rank counted from
     the opposite end. fused=False is the unfused (classic) rebuild, fused=True the fused rebuild (fused_e2e).
     """
-    kwargs = dict(num_chunks=2, fused_e2e=fused, presorted=presorted)
+    mode = _distinct_stimulus_mode(K, num_chunks)
+    kwargs = dict(
+        num_chunks=num_chunks, fused_e2e=fused, presorted=presorted, mode=mode
+    )
     desc_cfg, rows = _variant(K, sort_direction=TopKSortDirection.Descending, **kwargs)
     asc_cfg, _ = _variant(K, sort_direction=TopKSortDirection.Ascending, **kwargs)
     # Build both before running either: under --compile-producer run() skips after the first build.
@@ -805,7 +826,7 @@ def test_topk_xl_fused_e2e(
     Fused end to end: runtime chunk-id stamp (ids 0 .. num_chunks-1 into bits [15:11]), fused merge/rebuild, one
     row-major global split. num_chunks=32 covers the full 5-bit id range.
     """
-    mode = f"planted:{K}" if num_chunks * K > 16384 else "positive"
+    mode = _distinct_stimulus_mode(K, num_chunks)
     variant = dict(
         num_chunks=num_chunks, fused_e2e=True, mode=mode, presorted=presorted
     )
@@ -881,12 +902,14 @@ def test_topk_xl_fused_e2e_single_chunk(K, presorted):
     _run_test_topk(K, num_chunks=1, fused_e2e=True, presorted=presorted)
 
 
-# More than 32 chunks: two fused segments, the second built at Dest tile 2 * tps (K = 2048: tiles 4-7), split with
-# seg_base = 32 * K and merged unfused into the first (incoming operand at rows 256-511 for K = 2048).
+# More than 32 chunks: two or more fused segments, each later segment built at Dest tile 2 * tps (K = 2048: tiles 4-7),
+# split with seg_base = segment * 32 * K and merged unfused into the first (incoming operand at rows 256-511 for K = 2048).
+# The 3-segment K = 1024 case (66 chunks = 32 + 32 + 2) exercises re-entering fused phases via
+# reinit_fused_after_stamp() immediately after Segment 1's unfused merge.
 @pytest.mark.quasar
 @parametrize(
-    K=[512, 2048],
-    num_chunks=lambda K: [40, 64] if K == 512 else [33],
+    K=[512, 1024, 2048],
+    num_chunks=lambda K: [40, 64] if K == 512 else ([66] if K == 1024 else [33]),
     presorted=PRESORTED,
 )
 def test_topk_xl_fused_segmented(K, num_chunks, presorted):
