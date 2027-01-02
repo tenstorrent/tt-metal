@@ -490,12 +490,27 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
 
     // ---- Kernels ----
 
+    // The shared SDPA kernels read the chunked K split's named compile-time args; ring-distributed SDPA never splits.
+    const KernelDescriptor::NamedCompileTimeArgs ksplit_disabled_args = {
+        {"ksplit_count", 1},
+        {"ksplit_sem_id", 0},
+        {"ksplit_ack_sem_id", 0},
+        {"cb_ksplit_max_in", 0},
+        {"cb_ksplit_sum_in", 0},
+        {"cb_ksplit_prev_out", 0},
+        {"cb_ksplit_signal", 0},
+        {"cb_ksplit_max_A", 0},
+        {"cb_ksplit_sum_A", 0},
+        {"cb_ksplit_out_im_A", 0},
+    };
+
     KernelDescriptor reader_desc;
     reader_desc.kernel_source =
         "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/reader_interleaved.cpp";
     reader_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     reader_desc.core_ranges = core_grid;
     reader_desc.compile_time_args = reader_compile_time_args;
+    reader_desc.named_compile_time_args = ksplit_disabled_args;
     reader_desc.defines = defines;
     reader_desc.config = ReaderConfigDescriptor{};
 
@@ -505,6 +520,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     writer_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     writer_desc.core_ranges = core_grid;
     writer_desc.compile_time_args = writer_compile_time_args;
+    writer_desc.named_compile_time_args = ksplit_disabled_args;
     writer_desc.defines = defines;
     writer_desc.config = WriterConfigDescriptor{};
 
@@ -513,6 +529,7 @@ ProgramDescriptor build_ring_distributed_sdpa_program_descriptor(
     compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute_desc.core_ranges = core_grid;
     compute_desc.compile_time_args = compute_compile_time_args;
+    compute_desc.named_compile_time_args = ksplit_disabled_args;
     compute_desc.defines = defines;
     compute_desc.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
