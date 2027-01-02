@@ -152,8 +152,8 @@ void MeshTrace::populate_mesh_buffer(
         if (!write_offset_per_device_range.contains(device_range)) {
             write_offset_per_device_range.insert({device_range, 0});
         }
-        std::vector<uint32_t> write_data = mesh_trace_data.data;
-        auto unpadded_data_size = write_data.size() * sizeof(uint32_t);
+        auto& write_data = mesh_trace_data.data;
+        const size_t unpadded_data_size = write_data.size() * sizeof(uint32_t);
         auto padded_data_size = round_up(unpadded_data_size, page_size);
         size_t numel_padding = (padded_data_size - unpadded_data_size) / sizeof(uint32_t);
         if (numel_padding > 0) {
@@ -183,8 +183,7 @@ void MeshTrace::populate_mesh_buffer(
                     }
                     TT_FATAL(
                         patch.byte_offset % sizeof(uint32_t) == 0 &&
-                            patch.byte_offset + patch.words.size() * sizeof(uint32_t) <=
-                                mesh_trace_data.data.size() * sizeof(uint32_t),
+                            patch.byte_offset + patch.words.size() * sizeof(uint32_t) <= unpadded_data_size,
                         "Per-device runtime args trace patch out of bounds");
                     const uint32_t first = patch.byte_offset / page_size;
                     const uint32_t last = (patch.byte_offset + patch.words.size() * sizeof(uint32_t) - 1) / page_size;
@@ -227,8 +226,10 @@ void MeshTrace::populate_mesh_buffer(
                 }
             }
         }
-        write_offset_per_device_range.at(device_range) += mesh_trace_data.data.size() * sizeof(uint32_t);
+        write_offset_per_device_range.at(device_range) += unpadded_data_size;
     }
+    // The command stream is now in the trace buffer and replay does not read the host copy.
+    trace_buffer->desc->ordered_trace_data.clear();
 }
 
 MeshTraceBuffer::~MeshTraceBuffer() {
