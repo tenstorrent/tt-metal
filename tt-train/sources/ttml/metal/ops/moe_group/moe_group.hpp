@@ -41,28 +41,21 @@ namespace ttml::metal {
 //                                                                0xFFFFFFFF for
 //                                                                pad slots)
 //
-// T_cap is the upper bound on the number of rows written. Host must allocate
-// for the worst case because actual routing is only known after phase 1:
+// Layout: expert e's rows are packed from row offsets[e] in token order, and its slot ends at offsets[e + 1], the
+// next multiple of 32 rows. Pad rows are the rest of each slot and every row past the last slot. In grouped a
+// slot's pad rows are zero, and the rows past the last slot are not written.
 //
-//   T_cap = round_up_32(min(E_local, K) · T_total
-//                       + E_local · (32 + (cursor_align-1) · N))
-//                       └──── worst-case active + padding ────┘
+// T_cap is the number of rows the buffers hold. The host allocates for the worst case, because the routing is only
+// known on the device:
 //
-//   T_total      = D · B · S        (total dispatched tokens)
-//   N            = num_total_cores  (worker grid size, typically 72 on WH Galaxy)
-//   cursor_align = L1_ALIGN_BYTES / 2  (= 8 on WH/BH; bumped from L1_ALIGN_U32=4
-//                                       so per-core writes of bf16 grouped_scores
-//                                       and uint16 k_slot land on 16 B boundaries
-//                                       alongside uint32 plan)
+//   T_cap = round_up_32(min(E_local, K) · T_total + E_local · 32)
 //
-// - Worst-case active: each of T_total tokens picks K experts, at most
-//   min(E_local, K) of those are local.
-// - Padding: up to 32 rows per expert for per-expert tile alignment in
-//   grouped, plus up to (cursor_align-1)·N SENTINEL rows per expert to keep
-//   per-core write boundaries 16 B-aligned for NOC L1→DRAM writes of all
-//   three side tensors (plan, grouped_scores, k_slot). The final capacity is
-//   also rounded to a 32-row tile boundary because downstream kernels consume
-//   plan/grouped_scores/expert_out in 32-row chunks.
+//   T_total = D · B · S  (total dispatched tokens)
+//
+// - Each of the T_total tokens picks K experts, and at most min(E_local, K) of them are local.
+// - Up to one tile per expert, because a slot ends at a multiple of 32 rows.
+// The local expert ids must all be different. The same id twice counts its tokens twice, and the rows may then not
+// fit: the kernel asserts that under the watcher, and without it writes past the buffers.
 using MoeGroupResult = std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor, ttnn::Tensor>;
 
 MoeGroupResult moe_group(

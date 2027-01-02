@@ -147,10 +147,10 @@ std::vector<DeviceOutputs> read_outputs(const ttml::metal::MoeGroupResult& group
 }
 
 // Checks one device's outputs against the tokens routed to its expert ids. moe_group lists the tokens that picked the
-// device's expert e in plan[offsets[e], offsets[e + 1]), padded with sentinel entries, each with the slot of its
-// routing that picked the expert (k_slot), its score there (grouped_scores) and its hidden row (the row of grouped);
-// every plan entry past the last expert is a sentinel. moe_ungroup then gives every token the sum of its scores for the
-// device's experts times its hidden row, and zero when the token picked none of them.
+// device's expert e in token order from plan[offsets[e]] on, then sentinel entries up to offsets[e + 1], each token
+// with the slot of its routing that picked the expert (k_slot), its score there (grouped_scores) and its hidden row
+// (the row of grouped); every plan entry past the last expert is a sentinel. moe_ungroup then gives every token the
+// sum of its scores for the device's experts times its hidden row, and zero when the token picked none of them.
 void expect_matches_reference(const DeviceOutputs& out, const EpInputs& in, uint32_t device_index) {
     const std::size_t tokens = in.metadata_values.size() / kK;
     const auto leids_begin = in.leids_values.begin() + device_index * kELocal;
@@ -194,8 +194,12 @@ void expect_matches_reference(const DeviceOutputs& out, const EpInputs& in, uint
         }
         EXPECT_EQ(wrong_entries, 0U) << "plan entries of expert " << e << " with a wrong k_slot or grouped_scores";
         EXPECT_EQ(wrong_rows, 0U) << "rows of grouped for expert " << e << " that are not their token's hidden row";
-        std::sort(listed.begin(), listed.end());
-        EXPECT_EQ(listed, routed) << "the tokens plan lists for expert " << e;
+        EXPECT_EQ(listed, routed) << "the tokens plan lists for expert " << e << ", in token order";
+        ASSERT_LE(out.offsets[e] + routed.size(), out.offsets[e + 1U]);
+        const auto empty_rows = out.plan.begin() + out.offsets[e] + routed.size();
+        const auto slot_end = out.plan.begin() + out.offsets[e + 1U];
+        EXPECT_EQ(std::count(empty_rows, slot_end, kPlanSentinel), slot_end - empty_rows)
+            << "plan entries of expert " << e << " after its tokens that are not the sentinel";
     }
     const auto tail = out.plan.begin() + out.offsets[kELocal];
     EXPECT_EQ(std::count(tail, out.plan.end(), kPlanSentinel), out.plan.end() - tail)
@@ -216,8 +220,8 @@ void expect_matches_reference(const DeviceOutputs& out, const EpInputs& in, uint
     EXPECT_TRUE(xt::allclose(out.ungrouped, expected, kRtol, kAtol)) << "ungrouped";
 }
 
-// Bit for bit: a later launch must not write into an earlier launch's buffers. The pad rows of grouped are never
-// written, so any bits they hold must stay too.
+// Bit for bit: a later launch must not write into an earlier launch's buffers. The rows of grouped past the last
+// slot are never written, so any bits they hold must stay too.
 void expect_unchanged(const DeviceOutputs& actual, const DeviceOutputs& expected) {
     EXPECT_EQ(ttml::test_utils::count_bit_mismatches(expected.grouped, actual.grouped), 0U) << "grouped";
     EXPECT_EQ(actual.counts, expected.counts) << "counts";
