@@ -717,7 +717,6 @@ void process_go_signal_mcast_cmd() {
         go_ring_slot,
         wait_count,
         wait_stream);
-    *aligned_go_signal_storage_uncached = go_signal_value;
 
     if (telemetry_enabled) {
         static uint32_t local_launch_seq_counter = 0;
@@ -759,7 +758,8 @@ void process_dispatch_s_wait_cmd() {
         static_cast<uintptr_t>(STREAM_REG_ADDR(stream, STREAM_REMOTE_DEST_BUF_SPACE_AVAILABLE_REG_INDEX)));
 
     // Wait for workers to complete
-    while (stream_wrap_gt(load_aligned<uint32_t>(&cmd->wait.count), *worker_sem)) {
+    uint32_t count = load_aligned<uint32_t>(&cmd->wait.count);
+    while (stream_wrap_gt(count, *worker_sem)) {
 #if DEVICE_PRINT_DISPATCH_ENABLED
         device_print_dispatcher.execute();
 #endif
@@ -901,15 +901,16 @@ void kernel_main() {
         invalidate_l2_cache_range(cmd_ptr, sizeof(CQDispatchCmd));
 #endif
         volatile CQDispatchCmd tt_l1_ptr* cmd = reinterpret_cast<volatile CQDispatchCmd tt_l1_ptr*>(cmd_ptr);
-        DeviceTimestampedData("process_cmd_d_dispatch_subordinate", (uint32_t)cmd->base.cmd_id);
+        const uint8_t cmd_id = cmd->base.cmd_id;
+        DeviceTimestampedData("process_cmd_d_dispatch_subordinate", (uint32_t)cmd_id);
         if (rt_profiler_enabled) {
-            const bool is_profiled_cmd = cmd->base.cmd_id == CQ_DISPATCH_CMD_SEND_GO_SIGNAL ||
-                                         cmd->base.cmd_id == CQ_DISPATCH_CMD_RT_PROFILER_FLUSH;
+            const bool is_profiled_cmd =
+                cmd_id == CQ_DISPATCH_CMD_SEND_GO_SIGNAL || cmd_id == CQ_DISPATCH_CMD_RT_PROFILER_FLUSH;
             write_buffer_id(
                 rt_profiler_msg,
                 is_profiled_cmd ? popped_pid : static_cast<uint32_t>(REALTIME_PROFILER_UNPROFILED_PROGRAM_HOST_ID));
         }
-        switch (cmd->base.cmd_id) {
+        switch (cmd_id) {
             case CQ_DISPATCH_CMD_SEND_GO_SIGNAL:
                 DPRINT("CQ_DISPATCH_CMD_SEND_GO_SIGNAL\n");
                 process_go_signal_mcast_cmd();
