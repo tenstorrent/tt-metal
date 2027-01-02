@@ -1,0 +1,904 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Compute-kernel API ordering rules, expressed at the LLK API level.
+#
+# The compute API (tt_metal/hw/inc/api/compute/) is a thin layer over the LLK API
+# (tt_metal/hw/ckernels/<arch>/metal/llk_api/).  The LLK API is stateful: an
+# operation runs only after a matching init has configured the engine, an init
+# snapshot must still match the operand/format configuration at execute time, and
+# a different init on the same engine replaces the seated operation.  These rules
+# used to live only in prose; this file makes them data.
+#
+# Each operation cites the sanitizer hook / API doc / bug that defines it.  The
+# sanitizer-agreement test (tests/test_check_compute_api_order.py) parses the
+# SAN_HOOKs in tt_metal/hw/ckernels/*/metal/llk_api/ and fails if this table and
+# the sanitizer's operation model disagree for an operation both cover.
+#
+# match syntax:
+#   template: [[init_index, execute_index], ...]   non-type template args
+#   args:     [[init_index, execute_index], ...]   runtime arguments
+# A value that is not a compile-time constant compares as unknown: the checker
+# reports "unknown" in JSON and never guesses a mismatch from it.
+#
+# requires_uninit is curated, not "every init needs an uninit": only operations
+# that arm persistent state the next operation would trip over are listed.
+version: 1
+
+threads:
+  UNPACK: {define: TRISC_UNPACK, compile_for_trisc: 0}
+  MATH: {define: TRISC_MATH, compile_for_trisc: 1}
+  PACK: {define: TRISC_PACK, compile_for_trisc: 2}
+
+# Calls that change operand/format configuration, invalidating inits that
+# snapshotted the changed fields.  The sanitizer models this as an operand-state
+# update: an init snapshot that no longer equals the operand state fails at
+# execute.  Statically we invalidate the operations named by each op's
+# `invalidated_by` list.
+invalidators:
+  - functions: [llk_unpack_reconfig_data_format_srca, llk_unpack_reconfig_data_format_srcb, llk_unpack_reconfig_data_format, llk_unpack_hw_configure]
+    exu: Unpack
+    thread: UNPACK
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_common_api.h (reconfigure/configure hooks); issue #61146
+  - functions: [llk_math_reconfig_data_format_srca, llk_math_reconfig_data_format_srcb, llk_math_reconfig_data_format, llk_math_hw_configure]
+    exu: Fpu
+    thread: MATH
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_common_api.h (reconfigure/configure hooks)
+  - functions: [llk_pack_reconfig_data_format, llk_pack_hw_configure]
+    exu: Pack
+    thread: PACK
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_pack_common_api.h (reconfigure/configure hooks); issue #61146
+
+operations:
+  # ------------------------------------------------------------------ UNPACK
+  - id: unpack.unary
+    compared_fields: [BroadcastType, AccumulateToDest, BinaryReuseDest, UnpackToDest]
+    sanitizer_operation: OperationUnpackUnary
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_unpack_A_init
+        execute: [llk_unpack_A, llk_unpack_A_block]
+        uninit: [llk_unpack_A_uninit]
+        match:
+          template: [[0, 0], [1, 1], [2, 2], [3, 3]]
+      - architectures: [blackhole]
+        init: llk_unpack_A_init_impl
+        execute: [llk_unpack_A, llk_unpack_A_block]
+        uninit: [llk_unpack_A_uninit]
+        match:
+          template: [[0, 0], [1, 1], [2, 2], [3, 3]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_A_api.h:24 (init hook); compute API doc tt_metal/hw/inc/api/compute/tile_move_copy.h:25
+
+  # The init/execute argument equality check below is the static form of the
+  # LLK_ASSERT unpack-configuration failures in #39184 and #39945: the init and
+  # the operation must agree on the configuration the unpacker was programmed
+  # with.  Runtime CB-descriptor mismatches remain host-data dependent and are
+  # reported by the LLK_ASSERT build, not guessed from a runtime value.
+  - id: unpack.binary
+    compared_fields: [BroadcastType]
+    sanitizer_operation: OperationUnpackBinary
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: false
+    invalidated_by: []
+    format_operands: {srca: 0, srcb: 1}
+    transitions:
+      - init: llk_unpack_AB_init
+        execute: [llk_unpack_AB]
+        match:
+          template: [[0, 0]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_AB_api.h:15 (init hook)
+
+  - id: unpack.matmul
+    compared_fields: [CtDim, RtDim, KtDim]
+    sanitizer_operation: OperationUnpackMatmul
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: false
+    invalidated_by: []
+    # Matmul maps in0 (arg 0) to SrcB and in1 (arg 1) to SrcA.  A format
+    # reconfig in natural order swaps the per-source formats and trips the
+    # unpacker verification assert (#39199 / #39945).
+    format_operands: {srca: 1, srcb: 0}
+    transitions:
+      - init: llk_unpack_AB_matmul_init
+        execute: [llk_unpack_AB_matmul]
+        match:
+          args: [[3, 4], [4, 5], [5, 6]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_AB_matmul_api.h:22 (init hook); issue #39199
+
+  - id: unpack.reduce
+    compared_fields: [PoolType, ReduceDim]
+    sanitizer_operation: OperationUnpackReduce
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_unpack_AB_reduce_init
+        execute: [llk_unpack_AB_reduce]
+        match:
+          template: [[0, 0], [1, 1]]
+      - architectures: [blackhole]
+        init: llk_unpack_AB_reduce_init_impl
+        execute: [llk_unpack_AB_reduce]
+        match:
+          template: [[0, 0], [1, 1]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_AB_reduce_api.h:15 (init hook)
+
+  - id: unpack.tilize
+    compared_fields: [BlockCtDim]
+    sanitizer_operation: OperationUnpackTilize
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: true
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_unpack_tilize_init
+        execute: [llk_unpack_tilize]
+        uninit: [llk_unpack_tilize_uninit]
+        match:
+          args: [[1, 2]]
+      - architectures: [blackhole]
+        init: llk_unpack_tilize_init_impl
+        execute: [llk_unpack_tilize_impl]
+        uninit: [llk_unpack_tilize_uninit_impl]
+        match: {}
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_tilize_api.h:24 (init hook); compute API doc tt_metal/hw/inc/api/compute/tilize.h:220 (uninit required before re-init)
+
+  - id: unpack.untilize
+    compared_fields: []
+    sanitizer_operation: null
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: true
+    invalidated_by: []
+    transitions:
+      - init: llk_unpack_untilize_init
+        execute: [llk_unpack_untilize]
+        uninit: [llk_unpack_untilize_uninit]
+        match: {}
+    citation: tt_metal/hw/inc/api/compute/untilize.h:20 (deprecated; uninit contract); llk_unpack_untilize_api.h is not modelled by the sanitizer (SAN_HOOK(unsupported))
+
+  - id: unpack.fast_tilize
+    compared_fields: [AddrMod]
+    sanitizer_operation: OperationUnpackFastTilizeWh
+    exu: Unpack
+    thread: UNPACK
+    architectures: [wormhole_b0]
+    requires_uninit: true
+    invalidated_by: []
+    transitions:
+      - init: llk_unpack_fast_tilize_init
+        execute: [llk_unpack_fast_tilize_block]
+        uninit: [llk_unpack_fast_tilize_uninit]
+        match: {}
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_unpack_tilize_api.h:292 (init hook)
+
+  # -------------------------------------------------------------------- MATH
+  - id: math.eltwise_binary
+    compared_fields: [EltwiseBinaryType, BroadcastType, MathFidelity, ReuseDest]
+    sanitizer_operation: OperationFpuEltwiseBinary
+    exu: Fpu
+    thread: MATH
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_math_eltwise_binary_init
+        execute: [llk_math_eltwise_binary]
+        match:
+          template: [[0, 0], [1, 1], [2, 3], [3, 4]]
+      - architectures: [blackhole]
+        init: llk_math_eltwise_binary_init_impl
+        execute: [llk_math_eltwise_binary]
+        match:
+          template: [[0, 0], [1, 1], [2, 3], [3, 4]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_binary_api.h:41 (init hook); issue #59276
+
+  - id: math.matmul
+    compared_fields: [MathFidelity, ThrottleLevel, CtDim, RtDim]
+    sanitizer_operation: OperationFpuMatmul
+    exu: Fpu
+    thread: MATH
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - init: llk_math_matmul_init
+        execute: [llk_math_matmul]
+        match:
+          template: [[0, 0], [1, 1]]
+          args: [[3, 1], [4, 2]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_matmul_api.h:32 (init hook)
+
+  - id: math.reduce
+    compared_fields: [PoolType, ReduceDim, MathFidelity]
+    sanitizer_operation: OperationFpuReduce
+    exu: Fpu
+    thread: MATH
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_math_reduce_init
+        execute: [llk_math_reduce]
+        uninit: [llk_math_reduce_uninit]
+        match:
+          template: [[0, 0], [1, 1], [3, 3]]
+      - architectures: [blackhole]
+        init: llk_math_reduce_init_impl
+        execute: [llk_math_reduce]
+        uninit: [llk_math_reduce_uninit]
+        match:
+          template: [[0, 0], [1, 1], [3, 3]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_reduce_api.h:67 (init hook)
+
+  - id: math.datacopy
+    compared_fields: [DataCopyType, BroadcastType]
+    sanitizer_operation: OperationFpuEltwiseUnaryDatacopy
+    exu: Fpu
+    thread: MATH
+    requires_uninit: false
+    invalidated_by: []
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_math_eltwise_unary_datacopy_init
+        execute: [llk_math_eltwise_unary_datacopy, llk_math_eltwise_unary_datacopy_block]
+        uninit: [llk_math_eltwise_unary_datacopy_uninit]
+        match:
+          template: [[0, 0], [2, 2]]
+      - architectures: [blackhole]
+        init: llk_math_eltwise_unary_datacopy_init_impl
+        execute: [llk_math_eltwise_unary_datacopy, llk_math_eltwise_unary_datacopy_block]
+        uninit: [llk_math_eltwise_unary_datacopy_uninit]
+        match:
+          template: [[0, 0], [2, 2]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_unary_datacopy_api.h:69 (init hook); broadcast uninit contract in tt_metal/hw/inc/api/compute/bcast.h:122
+
+  - id: math.fast_tilize
+    compared_fields: [AddrMod]
+    sanitizer_operation: OperationFpuFastTilizeWh
+    exu: Fpu
+    thread: MATH
+    architectures: [wormhole_b0]
+    requires_uninit: true
+    invalidated_by: []
+    transitions:
+      - init: llk_math_fast_tilize_init
+        execute: [llk_math_fast_tilize_block_]
+        uninit: [llk_math_fast_tilize_uninit]
+        match: {}
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_unary_datacopy_api.h:llk_math_fast_tilize_init (init hook)
+
+
+  - id: math.transpose_dest
+    compared_fields: []
+    sanitizer_operation: null
+    exu: Fpu
+    thread: MATH
+    requires_uninit: false
+    additive: true
+    # The LLK transpose-dest init has no sanitizer hook, so it does not displace
+    # the datacopy operation seated by transpose_init's datacopy init.
+    invalidated_by: []
+    transitions:
+      - init: llk_math_transpose_dest_init
+        execute: [llk_math_transpose_dest]
+        match:
+          template: [[0, 0], [1, 1]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_math_transpose_dest_api.h:20; issue #59276 (init configured differently from the operation that follows it)
+
+  # Compute-API-level broadcast rule: the LLK unpack_A / unary_datacopy inits are
+  # shared with copy_init (which does not need an uninit), so the "broadcast must
+  # be uninitialized" contract only exists at this level.
+  - id: compute.broadcast_unpack
+    sanitizer_operation: null
+    exu: Unpack
+    thread: UNPACK
+    requires_uninit: true
+    descend: true
+    additive: true
+    transitions:
+      - init: unary_bcast_init
+        execute: [unary_bcast]
+        uninit: [unary_bcast_uninit]
+        match: {}
+    citation: tt_metal/hw/inc/api/compute/bcast.h:122 (unary_bcast_uninit)
+
+  - id: compute.broadcast_math
+    sanitizer_operation: null
+    exu: Fpu
+    thread: MATH
+    requires_uninit: true
+    descend: true
+    additive: true
+    transitions:
+      - init: unary_bcast_init
+        execute: [unary_bcast]
+        uninit: [unary_bcast_uninit]
+        match: {}
+    citation: tt_metal/hw/inc/api/compute/bcast.h:122 (unary_bcast_uninit)
+
+  # PACK-side tilize context: tilize_init arms the packer's tilize mode on
+  # Blackhole, where a pack_reconfig_data_format in between resets the two-face
+  # tilize Z stride to Default (#61146).  Wormhole's stride setup has no mode
+  # toggle, so the same sequence is safe there.  Additive so it does not
+  # collide with pack.tile.
+  - id: compute.tilize_pack
+    sanitizer_operation: null
+    exu: Pack
+    thread: PACK
+    requires_uninit: true
+    additive: true
+    descend: true
+    invalidated_by:
+      - function: llk_pack_reconfig_data_format
+        architectures: [blackhole]
+    transitions:
+      - init: tilize_init
+        execute: [tilize_block]
+        uninit: [tilize_uninit]
+        match: {}
+    citation: tt_metal/hw/inc/api/compute/tilize.h:51; issue #61146 (Blackhole only: pack_reconfig_data_format after tilize_init resets the Tilize Z stride)
+
+  # -------------------------------------------------------------------- PACK
+  - id: pack.tile
+    compared_fields: []
+    sanitizer_operation: OperationPack
+    exu: Pack
+    thread: PACK
+    requires_uninit: false
+    invalidated_by: [llk_pack_hw_configure]
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_pack_init
+        execute: [llk_pack, llk_matmul_pack]
+        match: {}
+      - architectures: [blackhole]
+        init: llk_pack_init_impl
+        execute: [llk_pack, llk_matmul_pack]
+        match: {}
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_pack_tile_api.h:29 (init hook)
+
+  - id: pack.untilize
+    compared_fields: [BlockCtDim, FullCtDim, Diagonal]
+    sanitizer_operation: OperationPackUntilize
+    exu: Pack
+    thread: PACK
+    requires_uninit: true
+    invalidated_by: [llk_pack_reconfig_data_format, llk_pack_hw_configure]
+    transitions:
+      - architectures: [wormhole_b0]
+        init: llk_pack_untilize_init
+        execute: [llk_pack_untilize]
+        uninit: [llk_pack_untilize_uninit]
+        match:
+          template: [[0, 0], [1, 1], [2, 2]]
+      - architectures: [blackhole]
+        init: llk_pack_untilize_init_impl
+        execute: [llk_pack_untilize_impl]
+        uninit: [llk_pack_untilize_uninit_impl]
+        match:
+          template: [[0, 0], [1, 1], [2, 2]]
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_pack_untilize_api.h:37 (init hook); compute API tt_metal/hw/inc/api/compute/pack_untilize.h:374
+
+  - id: pack.fast_tilize
+    compared_fields: [AddrMod, Use32BitDest]
+    sanitizer_operation: OperationPackFastTilizeWh
+    exu: Pack
+    thread: PACK
+    architectures: [wormhole_b0]
+    requires_uninit: true
+    invalidated_by: [llk_pack_reconfig_data_format, llk_pack_hw_configure]
+    transitions:
+      - init: llk_pack_fast_tilize_init
+        execute: [llk_pack_fast_tilize_block]
+        uninit: [llk_pack_fast_tilize_uninit]
+        match: {}
+    citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_pack_fast_tilize_api.h:llk_pack_fast_tilize_uninit (nested init<OperationPack> hook)
+
+# SFPU init/execute pairs are generated from the host-side source generator; see
+# compute_api_order_sfpu.yaml.  These three pairs are emitted only through
+# std::make_pair / direct returns the generator does not parse.
+sfpu_extra_groups:
+  - id: sfpu.mac_tile
+    init: [mac_tile_init]
+    execute: [mac_tile]
+    citation: ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:684
+  - id: sfpu.where_tile
+    init: [where_tile_init]
+    execute: [where_tile]
+    citation: ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:678
+  - id: sfpu.signbit_tile
+    init: [signbit_tile_init]
+    execute: [signbit_tile]
+    citation: ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:784
+  - id: sfpu.negative_tile
+    init: [negative_tile_init]
+    execute: [negative_tile, negative_tile_int32]
+    citation: ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:951
+  - id: sfpu.rand_tile
+    init: [rand_tile_init]
+    execute: [rand_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:32 (rand_tile requires rand_tile_init or cleared SFPU control state)
+  - id: sfpu.rand_keyed_tile
+    init: [rand_keyed_tile_init]
+    execute: [rand_keyed_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:97 (rand_keyed_tile requires rand_keyed_tile_init once)
+  - id: sfpu.dropout_tile
+    init: [dropout_kernel_init]
+    execute: [dropout_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_tile requires dropout_kernel_init)
+  - id: sfpu.dropout_keyed_tile
+    init: [dropout_keyed_tile_init]
+    execute: [dropout_keyed_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_keyed_tile requires dropout_keyed_tile_init once)
+  - id: sfpu.sfpu_bcast
+    init:
+      - sfpu_bcast_init
+      - sfpu_bcast_col_init
+      - sfpu_bcast_row_init
+      - sfpu_add_bcast_col_init
+      - sfpu_sub_bcast_col_init
+      - sfpu_mul_bcast_col_init
+      - sfpu_add_bcast_row_init
+      - sfpu_sub_bcast_row_init
+      - sfpu_mul_bcast_row_init
+    execute:
+      - sfpu_bcast
+      - sfpu_add_bcast_col
+      - sfpu_sub_bcast_col
+      - sfpu_mul_bcast_col
+      - sfpu_add_bcast_row
+      - sfpu_sub_bcast_row
+      - sfpu_mul_bcast_row
+      - sfpu_add_bcast_col_band
+      - sfpu_sub_bcast_col_band
+      - sfpu_mul_bcast_col_band
+      - sfpu_bcast_col_band
+    citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:653 (sfpu_bcast/sfpu_bcast_* require matching broadcast init)
+  - id: sfpu.add_binary_tile
+    init: [add_binary_tile_init, binop_with_scalar_tile_init]
+    execute: [add_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:248 (add_binary_tile_init required before add_binary_tile; binop_with_scalar_tile_init programs the same generic SFPU config for ADD on WH/BH)
+  - id: sfpu.sub_binary_tile
+    init: [sub_binary_tile_init, binop_with_scalar_tile_init]
+    execute: [sub_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:252 (sub_binary_tile_init required before sub_binary_tile; binop_with_scalar_tile_init programs the same generic SFPU config for SUB on WH/BH)
+  - id: sfpu.mul_binary_tile
+    init: [mul_binary_tile_init]
+    execute: [mul_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:244 (mul_binary_tile_init required before mul_binary_tile)
+  - id: sfpu.div_binary_tile
+    init: [div_binary_tile_init]
+    execute: [div_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:240 (div_binary_tile_init required before div_binary_tile)
+  - id: sfpu.rsub_binary_tile
+    init: [rsub_binary_tile_init]
+    execute: [rsub_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:256 (rsub_binary_tile_init required before rsub_binary_tile)
+  - id: sfpu.power_binary_tile
+    init: [power_binary_tile_init]
+    execute: [power_binary_tile]
+    citation: tt_metal/hw/inc/api/compute/eltwise_binary_sfpu.h:260 (power_binary_tile_init required before power_binary_tile)
+
+# Sequence postconditions.  After the trigger init body has been followed, the
+# required operation must be seated with matching arguments.  require_args maps
+# trigger-argument index -> required-init argument index, compared as canonical
+# values.  This is how #52175 is kept from regressing: tilize_init must re-point
+# the packer at the OCB, otherwise a previous operation's geometry is reused.
+sequence_rules:
+  - id: tilize-packer-seated-wh
+    trigger: tilize_init
+    thread: PACK
+    architectures: [wormhole_b0]
+    require_init: pack.tile
+    # WH llk_pack_init takes the output operand first; compare it with
+    # tilize_init(icb, block, ocb) argument 2.
+    require_args: [[2, 0]]
+    message: "tilize_init did not re-initialize the packer for its output operand; the packer would use the previous operation's tile geometry"
+    citation: "tt_metal/hw/inc/api/compute/tilize.h:51; issue #52175"
+  - id: tilize-packer-seated-bh
+    trigger: tilize_init
+    thread: PACK
+    architectures: [blackhole]
+    require_init: pack.tile
+    # BH packs through llk_pack_init_impl, whose arguments are the resolved
+    # descriptor fields; freshness is the invariant, not the operand spelling.
+    require_args: []
+    message: "tilize_init did not re-initialize the packer for its output operand; the packer would use the previous operation's tile geometry"
+    citation: "tt_metal/hw/inc/api/compute/tilize.h:51; issue #52175"
+
+# Deprecated init APIs called out by .github/deprecations.json.  The checker also
+# reports any call whose C++ declaration carries [[deprecated]]: init-style
+# functions produce deprecated-init, everything else (e.g. acquire_dst) produces
+# deprecated-api.  This list is only for deprecations tracked outside the headers.
+# Keys must exist in .github/deprecations.json (checked by the tests).
+deprecated_init_apis: []
+
+# Nested hooks: a rule function that also performs another operation's init/uninit.
+# llk_pack_fast_tilize_uninit re-seats OperationPack with llk_pack_init<Default>
+# (it undo-tilizes the packer), so a later pack_tile does not need another init.
+extra_events:
+  - function: llk_pack_fast_tilize_uninit
+    architectures: [wormhole_b0]
+    kind: init
+    op: pack.tile
+    match: {}
+
+# Constant-folded LLK_ASSERT rules.  The analysis prelude routes LLK_ASSERT
+# through a marker call; the checker evaluates the condition with ExprEval and
+# reports an error only when it folds strictly to false.
+assertion_rules:
+  - id: llk-assert-failed
+    macro: LLK_ASSERT
+    severity: error
+    citation: tt_metal/tt-llk/common/llk_assert.h:19; compile-time LLK_ASSERT contract
+
+# DST/CB window balance.  DST windows are per-thread (MATH acquire/commit,
+# PACK wait/release); CB credits are tracked per CB id and count only when the
+# id and tile count constant-fold through ExprEval.
+balance_rules:
+  - id: dst-balance
+    kind: dst_window
+    thread: MATH
+    open: [tile_regs_acquire]
+    close: [tile_regs_commit]
+    citation: tt_metal/hw/inc/api/compute/reg_api.h:53,92 (MATH DST lock acquire/commit pair)
+  - id: dst-balance
+    kind: dst_window
+    thread: PACK
+    open: [tile_regs_wait]
+    close: [tile_regs_release]
+    citation: tt_metal/hw/inc/api/compute/reg_api.h:60,102 (PACK DST lock wait/release pair)
+  - id: cb-balance
+    kind: cb_credit
+    thread: UNPACK
+    credit: [cb_wait_front]
+    consume: [cb_pop_front]
+    citation: tt_metal/hw/inc/api/compute/cb_api.h:24,63 (consumer wait/pop credit)
+  - id: cb-balance
+    kind: cb_credit
+    thread: PACK
+    credit: [cb_reserve_back]
+    consume: [cb_push_back]
+    citation: tt_metal/hw/inc/api/compute/cb_api.h:92,117 (producer reserve/push credit)
+
+# Kernel-visible shared SFPU state.  Resources are shared registers/address
+# modes; writers update the most recent owner and requirements check that an
+# execute still sees the state its matching init established.
+sfpu_state_rules:
+  resources:
+    vconst0: "SFPU programmable constant register 0 (vConstFloatPrgm0 / vConstIntPrgm0, LREG12)"
+    vconst1: "SFPU programmable constant register 1 (vConstFloatPrgm1 / vConstIntPrgm1, LREG13)"
+    vconst2: "SFPU programmable constant register 2 (vConstFloatPrgm2 / vConstIntPrgm2, LREG14)"
+    sfpu_ctrl: "SFPU control/config register (index-tracking vs generic cleared state)"
+    bcast_col: "SFPLU column-broadcast lane mask LREG6, replay program, shared SFPU config and zero-stride ADDR_MOD_7"
+  functions:
+    - rand_tile
+    - rand_tile_init
+    - rand_keyed_tile
+    - rand_keyed_tile_init
+    - dropout_kernel_init
+    - dropout_keyed_tile
+    - dropout_keyed_tile_init
+    - topk_tile_init
+    - topk_local_sort
+    - topk_merge
+    - topk_rebuild
+    - topk_fuse_tile
+    - topk_defuse_tile
+    - topk_stamp_local_positions
+    - topk_stamp_tile_rank_range
+    - topk_canonicalize_negzero_values
+    - topk_strip_rank_tags
+    - topk_finalize_uint16_indices
+    - topk_uint16_prepare_value_tile_for_pack
+    - topk_uint16_move_dest_tile_to_pack_half
+    - sfpu_bcast_col_init
+    - sfpu_sub_bcast_col_init
+    - sfpu_add_bcast_col_init
+    - sfpu_mul_bcast_col_init
+    - sfpu_sub_bcast_col
+    - sfpu_add_bcast_col
+    - sfpu_mul_bcast_col
+    - sfpu_sub_bcast_col_band
+    - sfpu_add_bcast_col_band
+    - sfpu_mul_bcast_col_band
+    - sfpu_normalize_bcast_col
+    - sfpu_normalize_bcast_col_two_tiles
+    - sfpu_residual_normalize_bcast_col
+    - sfpu_bcast_col_band
+    - sfpu_bcast_row_init
+    - sfpu_sub_bcast_row_init
+    - sfpu_add_bcast_row_init
+    - sfpu_mul_bcast_row_init
+    - sfpu_sub_bcast_row
+    - sfpu_add_bcast_row
+    - sfpu_mul_bcast_row
+    - sfpu_bcast_scalar_init
+    - sfpu_normalize_bcast_scalar_init
+    - sfpu_normalize_bcast_scalar
+    - sfpu_bcast_scalar_load
+    - sfpu_mul_bcast_scalar
+    - sfpu_bcast_init
+    - sfpu_bcast
+  writers:
+    # Generic SFPU inits clear the control register; topk_tile_init is handled
+    # separately because its fused mode leaves index tracking off and its plain
+    # / rank-stamped modes enable it.
+    - function: "*_tile_init"
+      except_functions: [topk_tile_init]
+      resources: [sfpu_ctrl]
+    - function: topk_tile_init
+      unless_template: [[0, 1]]
+      resources: [sfpu_ctrl]
+    - function: "sfpu_*bcast_col_init"
+      resources: [bcast_col, sfpu_ctrl]
+    - function: "sfpu_*bcast_row_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_bcast_scalar_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_normalize_bcast_scalar_init"
+      resources: [sfpu_ctrl]
+    - function: "sfpu_bcast_init"
+      resources: [sfpu_ctrl]
+    - function: "dropout_kernel_init"
+      resources: [sfpu_ctrl]
+    # Shared programmable-constant writers (LREG12..14).
+    - function: exp_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: recip_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: fmod_tile_init
+      resources: [vconst0, vconst1]
+    - function: remainder_tile_init
+      resources: [vconst0, vconst1]
+    - function: i0_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: logsigmoid_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: softplus_tile_init
+      resources: [vconst0, vconst1, vconst2]
+    - function: hardmish_tile_init
+      architectures: [wormhole_b0]
+      resources: [vconst0]
+    - function: expm1_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_expm1.h:193
+    - function: exp2_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_exp2.h:157
+    - function: log_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log.h:584
+    - function: log1p_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log1p.h:162
+    - function: xielu_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_xielu.h:175
+    - function: cbrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_cbrt.h:75
+    - function: erf_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_erf*.h
+    - function: erfc_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_erfc.h:206
+    - function: gelu_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h:206
+    - function: tanh_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_tanh.h:250
+    - function: sqrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_sqrt.h:165
+    - function: rsqrt_tile_init
+      resources: [vconst0, vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_rsqrt.h:24
+    - function: snake_beta_tile_init
+      resources: [vconst1, vconst2]
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_snake_beta.h:96
+    - function: "sfpu_bcast_scalar_load"
+      resources: [vconst2, bcast_col, sfpu_ctrl]
+    - function: "sfpu_normalize_bcast_scalar"
+      resources: [vconst2, bcast_col]
+    - function: "rand_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1]
+    - function: "rand_keyed_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    - function: "dropout_keyed_tile"
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+    # Any other SFPU operation overwrites the persistent column-broadcast state.
+    # Column-broadcast inits/executions preserve it (their own init re-arms it).
+    - function: "*"
+      scope: sfpu
+      resources: [bcast_col]
+      except_functions:
+        - "sfpu_*bcast_col_init"
+        - "sfpu_*bcast_col"
+        - "sfpu_*bcast_col_band"
+        - "sfpu_normalize_bcast_col*"
+        - "sfpu_residual_normalize_bcast_col"
+        - "sfpu_bcast_init"
+        - "sfpu_bcast"
+        - "sfpu_bcast_scalar_init"
+        - "sfpu_bcast_scalar_load"
+  requirements:
+    - function: exp_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/exp.h:73 (other SFPU inits overwrite exp state; re-run exp_tile_init)
+    - function: recip_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/recip.h:25 (other SFPU inits may overwrite the seed)
+    - function: fmod_tile
+      resources: [vconst0, vconst1]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/fmod.h:30 (denominator loaded by fmod_tile_init into vConstFloatPrgm0/1)
+    - function: remainder_tile
+      resources: [vconst0, vconst1]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/remainder.h:30 (divisor loaded by remainder_tile_init)
+    - function: i0_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/i0.h:34 (series coefficients loaded into vConstFloatPrgm0-2)
+    - function: logsigmoid_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0, vconst1, vconst2]
+      owner: allowed
+      owners: [logsigmoid_tile_init]
+      citation: tt_metal/hw/inc/api/compute/logsigmoid.h:43 (coefficients loaded into vConstFloatPrgm0..2)
+    - function: softplus_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/softplus.h:56 (programmable constants loaded by softplus_tile_init)
+    - function: hardmish_tile
+      architectures: [wormhole_b0]
+      resources: [vconst0]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_hardmish.h:32
+    - function: expm1_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_expm1.h:195
+    - function: exp2_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_exp2.h:161
+    - function: log_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log.h:584
+    - function: log1p_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_log1p.h:162
+    - function: xielu_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_xielu.h:172
+    - function: cbrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_cbrt.h:75
+    - function: erf_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_erf*.h
+    - function: erfc_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_sfpu/ckernel_sfpu_erfc.h:206
+    - function: gelu_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_gelu.h:204
+    - function: tanh_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_tanh.h:217
+    - function: sqrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_sqrt.h:165
+    - function: rsqrt_tile
+      resources: [vconst0, vconst1, vconst2]
+      owner: op-init
+      citation: tt_metal/hw/ckernels/*/metal/llk_api/llk_sfpu/ckernel_sfpu_rsqrt.h:24
+    - function: snake_beta_tile
+      resources: [vconst1, vconst2]
+      owner: allowed
+      owners: [snake_beta_tile_init]
+      citation: tt_metal/hw/ckernels/wormhole_b0/metal/llk_api/llk_sfpu/ckernel_sfpu_snake_beta.h:96
+    - function: sfpu_mul_bcast_scalar
+      resources: [vconst2]
+      owner: allowed
+      owners: [sfpu_bcast_scalar_load]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:450 (parked scalar consumed from vConstFloatPrgm2; init overwrites it)
+    - function: rand_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:32 (rand relies on cleared SFPU control register; topk enables index tracking)
+    - function: rand_keyed_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/rand.h:97 (rand_keyed_tile relies on cleared SFPU control register)
+    - function: dropout_keyed_tile
+      resources: [sfpu_ctrl]
+      owner: forbidden
+      owners: [topk_tile_init, topk_local_sort, topk_merge, topk_rebuild, topk_fuse_tile, topk_defuse_tile]
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/eltwise_unary/dropout.h:63 (dropout_keyed_tile relies on cleared SFPU control register)
+    - function: "sfpu_*bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36 (any other SFPU op may overwrite the column-broadcast mask/replay; re-run init)
+    - function: "sfpu_*bcast_col_band"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_normalize_bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_normalize_bcast_col_two_tiles"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
+    - function: "sfpu_residual_normalize_bcast_col"
+      resources: [bcast_col]
+      owner: allowed
+      owners:
+        - sfpu_bcast_col_init
+        - sfpu_sub_bcast_col_init
+        - sfpu_add_bcast_col_init
+        - sfpu_mul_bcast_col_init
+      allow_unowned: true
+      citation: tt_metal/hw/inc/api/compute/sfpu_binary_bcast.h:36
