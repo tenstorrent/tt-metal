@@ -72,6 +72,9 @@ Generates a Factory System Descriptor (FSD) and Cabling Guide from Cabling and D
 - `--deployment, -d`: Path to the deployment descriptor file (.textproto)
 - `--output, -o`: Optional name suffix for output files
 - `--simple, -s`: Generate simple CSV output (hostname-based) instead of detailed location information
+- `--include <path>`: Keep only the node or subgraph matching this slash-delimited instance path, matched as a suffix: `bh_galaxy_sp_1/bh_galaxy_node_2` selects that node, and `bh_galaxy_node_0` selects that node under every parent. The matched instance's whole subtree is kept; only connections with both endpoints in the selection are emitted. Repeatable.
+- `--exclude <path>`: Drop the node or subgraph matching this suffix-matched instance path, together with its whole subtree. Repeatable; applied after `--include` (with no `--include`, keeps everything except the excluded paths).
+- `--aggregate`: Nested aggregation mode: nest each `--child` descriptor as a subgraph under a composite root, wired by `--glue` cabling. Requires `--name`, `--deployment`, and one or more `--child`; `--cabling` is ignored. See `--help` for the related `--name`, `--child`, `--child-fsd`, `--child-deployment`, and `--glue` options.
 
 **Outputs:**
 - `out/scaleout/factory_system_descriptor_<suffix>.textproto` - Factory System Descriptor
@@ -136,6 +139,39 @@ Generates cluster descriptor YAML file(s) from a Factory System Descriptor (FSD)
 # Custom output location and naming
 ./build/tools/scaleout/generate_cluster_descriptor --fsd my_system.textproto --output-dir /tmp/cluster --base-filename my_cluster
 ```
+
+### run_regen_descriptors
+
+Reads `unretrainable_channels.yaml` from `run_cluster_validation` and removes each affected cable from the regenerated FSD. Affected inter-node cables are also removed from the regenerated cabling descriptor. The tool writes fixed filenames (`factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, `deployment_descriptor.textproto`) into `--output-dir` without checking for collisions, so write to a separate directory: an input file with one of those names is overwritten if it is in `--output-dir`.
+
+**Usage:**
+```bash
+./build/tools/scaleout/run_regen_descriptors --cabling <cabling_descriptor.textproto> --deployment <deployment_descriptor.textproto> --unretrainable-channels <unretrainable_channels.yaml> --output-dir <dir>
+```
+
+**Options (all required):**
+- `--cabling, -c`: Path to the original cabling descriptor file (.textproto) or directory of descriptors
+- `--deployment, -d`: Path to the original deployment descriptor (.textproto)
+- `--unretrainable-channels, -u`: Path to `unretrainable_channels.yaml` emitted by `run_cluster_validation`
+- `--output-dir, -o`: Directory to write the regenerated descriptor set into; keep it separate from the input descriptors' directory to preserve the originals
+
+**Outputs** (under `<output-dir>`): `factory_system_descriptor.textproto`, `cabling_descriptor.textproto`, and `deployment_descriptor.textproto` (unchanged).
+
+### 2d_big_mesh_cabling_gen
+
+Generates a cabling descriptor for a 2D big mesh built from Galaxy nodes.
+
+**Usage:**
+```bash
+./build/tools/scaleout/2d_big_mesh_cabling_gen --galaxy-structure <NxM> --topology <00|01|10|11> [--galaxy-type <type>]
+```
+
+**Options:**
+- `--galaxy-structure, -g`: Mesh size as `NxM`; N must be divisible by 4 and M by 8
+- `--topology, -t`: Torus configuration: `00` (mesh), `10` (torus in first dimension), `01` (torus in second dimension), `11` (torus in both)
+- `--galaxy-type, -y`: `WH_GALAXY` (default), `BH_GALAXY_REV_AB`, or `BH_GALAXY_REV_C`
+
+**Output:** `out/scaleout/<galaxy_type>_big_mesh_<N>x<M>_<topology>.textproto`
 
 ## Notes/Warnings
 
