@@ -191,6 +191,8 @@ DB_SCHEMA = [
     Column("reinit_mode", "int64", True, "configuration"),
     Column("reinit_per_row", "bool", True, "configuration"),
     Column("reinit_per_tile", "bool", True, "configuration"),
+    Column("relu_clamp_threshold", "int64", True, "configuration"),
+    Column("relu_clamp_variant", "int64", True, "configuration"),
     Column("relu_config", "int64", True, "configuration"),
     Column("relu_type", "string", True, "configuration"),
     Column("respect_trigger", "bool", True, "configuration"),
