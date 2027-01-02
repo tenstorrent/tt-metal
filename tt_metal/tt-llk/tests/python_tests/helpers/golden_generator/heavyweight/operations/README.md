@@ -376,7 +376,7 @@ output lattice**, which a golden that only casts dtypes is not.
 ## `MatmulGolden` — `pipelines/matmul.py`
 
 ```python
-MatmulGolden(math_fidelity=MathFidelity.HiFi4, arch=None, blocks=None)
+MatmulGolden(math_fidelity=MathFidelity.HiFi4, transpose_srcA=Transpose.No, arch=None, blocks=None)
 ```
 
 A matmul decomposes into fidelity phases exactly as an element-wise multiply
@@ -452,6 +452,16 @@ is still `arg0 @ arg1`. It stops hiding as soon as the `mantissa_split` is
 asymmetric, because the split is indexed by *register*, so the SrcA penalty
 lands on the wrong operand. Wormhole and Blackhole are that case: they split
 `(4, 6)` and their multiplier reaches only 9 of SrcA's 10 mantissa bits.
+
+### Transposed SrcA
+
+`MatmulSpec(math_fidelity, transpose_srcA=Transpose.Yes)` is the kernel's
+`UNPACK_TRANS_FACES`. `_llk_unpack_matmul_` then unpacks every SrcA tile with
+the unpacker's within-face transpose on and the faces in the order 0, 2, 1, 3,
+which transposes each 32x32 tile. SrcA holds B, so each B tile is transposed
+**where it sits** in the grid. That is not `B.T`, and on a non-square grid it
+is not even the same shape. The chain passes `transpose=Transpose.Yes` to B's unpack
+steps and leaves A's alone, because only SrcA can be transposed.
 
 ### Multi-tile operands
 
