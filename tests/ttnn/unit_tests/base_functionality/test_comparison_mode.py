@@ -1080,3 +1080,14 @@ def test_failed_comparison(device, batch_size, h, w, dim, expect_error):
         with ttnn.manage_config("comparison_mode_should_raise_exception", True):
             with expect_error(RuntimeError, r"ttnn\.softmax: Comparing output tensor 0 against CPU locally failed"):
                 run()
+
+
+def test_topk_golden_returns_sorted_values_for_sorted_false():
+    input_tensor = torch.arange(128, dtype=torch.float32).reshape(1, 128).expand(32, 128).contiguous()
+    golden = ttnn.get_golden_function(ttnn.topk)
+
+    for largest in (True, False):
+        values, indices = golden(input_tensor, 32, dim=-1, largest=largest, sorted=False)
+        expected_values, expected_indices = torch.topk(input_tensor, 32, dim=-1, largest=largest, sorted=True)
+        assert torch.equal(values, expected_values)
+        assert torch.equal(indices, expected_indices)

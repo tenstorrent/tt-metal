@@ -103,6 +103,21 @@ def _create_golden_function(torch_function_name):
     return golden_function
 
 
+def _canonicalize_stable_topk_input(input_tensor):
+    """Match the stable topk engines: zeros and bfloat16 denormals sort as +0.0."""
+    import torch
+
+    if input_tensor.dtype == torch.bfloat16:
+        bits = input_tensor.contiguous().view(torch.int16).to(torch.int32) & 0xFFFF
+        exponent = (bits >> 7) & 0xFF
+        bits = torch.where(exponent == 0, torch.zeros_like(bits), bits)
+        return bits.to(torch.uint16).view(torch.bfloat16)
+    if input_tensor.dtype == torch.float32:
+        bits = input_tensor.contiguous().view(torch.int32)
+        return torch.where(bits == -2147483648, torch.zeros_like(bits), bits).view(torch.float32)
+    return input_tensor
+
+
 def _create_golden_function_topk():
     def golden_function(
         input_tensor: ttnn.Tensor,
@@ -118,11 +133,13 @@ def _create_golden_function_topk():
         import torch
 
         if stable:
-            # torch.topk has no tie-breaking guarantee; a stable sort keeps the lowest index first among ties.
-            sorted_values, sorted_indices = torch.sort(input_tensor, dim=dim, descending=largest, stable=True)
+            # Stable engines canonicalize signed zeros and bfloat16 denormals before sorting.
+            stable_input = _canonicalize_stable_topk_input(input_tensor)
+            sorted_values, sorted_indices = torch.sort(stable_input, dim=dim, descending=largest, stable=True)
             values, indices = sorted_values.narrow(dim, 0, k), sorted_indices.narrow(dim, 0, k)
         else:
-            values, indices = torch.topk(input_tensor, k, dim=dim, largest=largest, sorted=sorted)
+            # The device topk always returns sorted values; sorted=False does not change the order.
+            values, indices = torch.topk(input_tensor, k, dim=dim, largest=largest, sorted=True)
         if indices_tensor is not None:
             # indices_tensor supplies the label returned for each position along dim.
             indices = torch.gather(indices_tensor.to(torch.int64), dim, indices)
