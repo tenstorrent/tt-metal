@@ -58,6 +58,8 @@ grid, stock 130 W power limit):
 | 16 | 22.48 | 712  | 364k |
 | 32 | 45.21 | 708  | 362k |
 
+B32 does not fit L1 on a p150a; see [docs/baseline.md](docs/baseline.md).
+
 ## Kernel profiling (`tests/perf/tracy_perf.py`)
 
 `test_bge_m3_tracy_perf` runs one forward (no trace, so Tracy sees each device

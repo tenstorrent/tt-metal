@@ -125,7 +125,10 @@ as the batch grows.
 B1 also runs 98 shard conversions that the larger batches do not, because the
 sharded LayerNorm handoff is B1-only. They cost 194.5 us, about 5.2% of B1.
 
-## B32 does not run
+## B32 does not run on p150a
+
+README.md reports B32 on a Blackhole Galaxy chip; this failure was measured on
+p150a.
 
 B32/S512 fails before the first forward:
 
