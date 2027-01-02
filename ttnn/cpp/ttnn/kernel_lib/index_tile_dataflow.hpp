@@ -39,6 +39,46 @@ FORCE_INLINE void store_index_tile(Ptr ptr, const uint32_t wt) {
         }
     }
 }
+
+#ifdef ARCH_QUASAR
+// store_index_tile's bytes in 64-bit stores (4 x 16-bit or 2 x 32-bit indices); the two face rows are built once.
+// Ptr is a CoreLocalMem of volatile uint64_t.
+template <typename T, typename Ptr>
+FORCE_INLINE void store_index_tile_u64(Ptr ptr, const uint32_t wt) {
+    constexpr uint32_t tile_faces = 2;
+    constexpr uint32_t face_size = 16;
+    constexpr uint32_t per_word = sizeof(uint64_t) / sizeof(T);
+    constexpr uint32_t row_words = face_size / per_word;
+    const uint32_t w = wt << 5;  // wt * 32
+    uint64_t row[tile_faces][row_words];
+#pragma GCC unroll 8
+    for (uint32_t j = 0; j < tile_faces; ++j) {
+#pragma GCC unroll 8
+        for (uint32_t q = 0; q < row_words; ++q) {
+            uint64_t word = 0;
+#pragma GCC unroll 8
+            for (uint32_t e = 0; e < per_word; ++e) {
+                const T index = static_cast<T>(w + face_size * j + per_word * q + e);
+                word |= static_cast<uint64_t>(index) << (e * 8 * sizeof(T));
+            }
+            row[j][q] = word;
+        }
+    }
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < tile_faces; ++i) {
+#pragma GCC unroll 2
+        for (uint32_t j = 0; j < tile_faces; ++j) {
+            for (uint32_t k = 0; k < face_size; ++k) {
+#pragma GCC unroll 8
+                for (uint32_t q = 0; q < row_words; ++q) {
+                    ptr[count] = row[j][q];
+                    count++;
+                }
+            }
+        }
+    }
+}
+#endif
 }  // namespace detail
 
 /**
@@ -58,8 +98,8 @@ FORCE_INLINE void store_index_tile(Ptr ptr, const uint32_t wt) {
  * indices, and 15 NoC read commands, against 1024 16-bit stores. This is the same construction the
  * DeepSeek gate writers already use
  * (experimental/reduction/deepseek_grouped_gate, experimental/deepseek_prefill/moe_grouped_topk).
- * The NoC replication is used only for 16-bit indices on WH/BH. For 32-bit indices, and for every
- * index tile on Quasar, ordinary RISC-V stores write all 1024 entries to SRAM.
+ * The NoC replication is used only for 16-bit indices on WH/BH. For 32-bit indices, ordinary RISC-V
+ * stores write all 1024 entries to SRAM; on Quasar, 64-bit stores write every index tile.
  *
  * T selects the index width, which must match the top-k LLK's dest mode: uint16_t for a 16-bit
  * index tile (UInt16 with UINT16 dest on WH/BH; Int16 with UINT16 dest on Quasar, where tt-metal does
@@ -84,7 +124,7 @@ FORCE_INLINE void generate_index_tile(DFB& dfb, const uint32_t wt) {
     // so consumer sees written data in SRAM.
     {
         auto lock = dfb.scoped_write_lock(one_tile);
-        detail::store_index_tile(lock.template get_ptr<volatile T>(), wt);
+        detail::store_index_tile_u64<T>(lock.template get_ptr<volatile uint64_t>(), wt);
     }
     dfb.push_back(one_tile);
 #else

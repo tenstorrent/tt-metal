@@ -442,4 +442,11 @@ ALWI void topk_uint16_move_dest_tile_to_pack_half(uint32_t idst) {
     MATH((ckernel::sfpu::_topk_uint16_move_dest_tile_to_pack_half_(idst)));
 }
 
+/**
+ * Stalls MATH until every pending SFPU store has landed in DEST. Call it between a topk SFPU stage and
+ * an FPU write (datacopy, transpose) to DEST tiles that stage touched, when no tile_regs_commit separates them.
+ * Quasar only: on other arches it fails to compile when used.
+ */
+ALWI void topk_wait_sfpu_idle() { MATH((ckernel::sfpu::_topk_wait_sfpu_idle_())); }
+
 }  // namespace ckernel

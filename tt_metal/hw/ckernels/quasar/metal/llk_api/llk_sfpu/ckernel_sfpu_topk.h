@@ -1334,5 +1334,8 @@ inline void _topk_uint16_move_dest_tile_to_pack_half_(std::uint32_t /*tile_index
     topk_uint16_dest_tile_is_not_supported_on_quasar();
 }
 
+// Stalls MATH until the SFPU has drained, so a later FPU write to Dest cannot be overtaken by a pending SFPU store.
+inline void _topk_wait_sfpu_idle_() { TTI_STALLWAIT(p_stall::STALL_MATH, 0, 0, p_stall::WAIT_SFPU); }
+
 }  // namespace sfpu
 }  // namespace ckernel
