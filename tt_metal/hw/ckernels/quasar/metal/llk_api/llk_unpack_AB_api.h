@@ -24,7 +24,8 @@
  * has one fixed BFD id (see ckernel_buf_desc.h), so re-init before re-execute whenever the operand
  * changes.
  *
- * Tile shapes: any tile shape, except that MX operands with BType NONE must be 32x32 or 16x16.
+ * Tile shapes: BType NONE takes any tile shape, except that MX operands must be 32x32 or 16x16. The broadcast
+ * types take 32x32 and 16x32 tiles only.
  *
  * @tparam BType: Broadcast type for SrcB; one of {NONE, ROW, COL, SCALAR}.
  * @param operandA: The input operand dataflow buffer for source A
@@ -66,6 +67,12 @@ inline void llk_unpack_AB_init(
             "unpack_AB: MX operands support 32x32 and 16x16 tiles only");
         _llk_unpack_binary_operands_init_(bfd_a, bfd_b, tensor_shape_a, 1);
     } else {
+        // Other tile shapes wait for Metal integration coverage (tt-metal #47597).
+        constexpr ckernel::TensorShape tensor_shape_16x32 =
+            ckernel::tensor_shape_from_tile_dims(ckernel::MAX_FACE_R_DIM, ckernel::MAX_TILE_C_DIM);
+        LLK_ASSERT(
+            tensor_shape_a == ckernel::DEFAULT_TENSOR_SHAPE || tensor_shape_a == tensor_shape_16x32,
+            "eltwise binary broadcast supports 32x32 and 16x32 tiles only");
         _llk_unpack_binary_broadcast_operands_init_<BType>(bfd_a, bfd_b, tensor_shape_a, 1);
     }
 }
