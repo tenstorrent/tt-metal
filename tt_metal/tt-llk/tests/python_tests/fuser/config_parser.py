@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path
 from textwrap import indent
-from typing import Annotated, Dict, List, Optional, Tuple
+from typing import Annotated, Dict, List, Literal, Optional, Tuple
 
 import yaml
 from helpers.format_config import DataFormat
@@ -222,6 +222,49 @@ class OperandDefinition(BaseModel):
         return value
 
 
+# Keys the sweep reads before loading a case; the case schema never sees them.
+ARCH_SUPPORT_KEYS = ("supported_archs", "excluded_archs")
+ArchName = Literal["wormhole", "blackhole", "quasar"]
+
+
+class ArchExclusion(BaseModel):
+    """Why a YAML leaves one architecture out: the ISA lacks the feature (isa),
+    the LLK or fuser support is not ported yet (not_ported), or the author chose
+    not to run it there (author_choice)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: Literal["isa", "not_ported", "author_choice"]
+    detail: str = Field(..., min_length=1)
+
+
+class ArchSupportSchema(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    supported_archs: Optional[List[ArchName]] = None
+    excluded_archs: Dict[ArchName, ArchExclusion] = {}
+
+    @model_validator(mode="after")
+    def validate_exclusions(self) -> "ArchSupportSchema":
+        if self.excluded_archs and self.supported_archs is None:
+            raise ValueError("excluded_archs needs supported_archs")
+        listed = set(self.excluded_archs) & set(self.supported_archs or ())
+        if listed:
+            raise ValueError(
+                f"excluded_archs names supported architectures: {sorted(listed)}"
+            )
+        return self
+
+    @classmethod
+    def load(cls, test_name: str, definition: dict) -> "ArchSupportSchema":
+        try:
+            return cls.model_validate(definition)
+        except ValidationError as e:
+            raise ValueError(
+                f"Validation failed for {test_name}:\n{format_validation_error(e)}"
+            ) from None
+
+
 class FuserConfigSchema(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -374,8 +417,10 @@ class FuserConfigSchema(BaseModel):
 
     @classmethod
     def load(cls, test_name: str, config_dict: dict):
-        # supported_archs is handled by the sweep before loading.
-        config_dict = {k: v for k, v in config_dict.items() if k != "supported_archs"}
+        # The sweep handles the architecture keys before loading.
+        config_dict = {
+            k: v for k, v in config_dict.items() if k not in ARCH_SUPPORT_KEYS
+        }
 
         try:
             schema = cls.model_validate(config_dict)

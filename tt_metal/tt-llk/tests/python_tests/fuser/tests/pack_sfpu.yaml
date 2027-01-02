@@ -5,6 +5,13 @@
 # Each packed output captures a different snapshot of dest.
 
 supported_archs: ["wormhole", "blackhole"]
+excluded_archs:
+  quasar:
+    reason: not_ported
+    detail: >-
+      Pack-thread SFPU is not ported to Quasar: the compute API compiles
+      exp_packthread_tile out under ARCH_QUASAR, and the fuser's pack-thread
+      SFPU sequence (2-argument TTI_STALLWAIT) does not compile for Quasar.
 
 operands:
   - name: "input_A"

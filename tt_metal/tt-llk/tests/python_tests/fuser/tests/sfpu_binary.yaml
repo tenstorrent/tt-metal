@@ -26,6 +26,11 @@ operations:
         block_tiles: [1, 1]
         operation: "SfpuElwadd"
         approximation_mode: false
+        # Explicit so every architecture builds the same kernel: the
+        # Wormhole and Blackhole BinarySfpu default is true, the Quasar one
+        # false. It selects the Int32 add path only, so these float formats
+        # read the same either way.
+        sign_magnitude: false
         iterations: 32
         indexes:
           src0: 0
