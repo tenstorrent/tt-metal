@@ -249,26 +249,13 @@ inline void _llk_pack_fast_untilize_program_output_row_stride_(const std::uint32
     hal::nop::thread(); // WRCFG needs a one-instruction bubble before a consuming PACR
 }
 
-template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim>
-inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
+// Strides for the fast-untilize row/block/phase advance scheme, for an In_data_format datum size in bytes.
+[[gnu::always_inline]] inline void _llk_pack_fast_untilize_program_strides_(const std::uint32_t bytes_per_datum)
 {
     namespace cfg                = hal::cfg;
     namespace sync               = hal::sync;
-    namespace adc                = hal::counters::adc;
     namespace fast_untilize_pack = hal_lib::fast_untilize_pack;
 
-    static_assert(block_ct_dim >= 2 && block_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM, "BH fast untilize supports block_ct_dim 2, 3, or 4");
-
-    hal::scalar::set_low<0x000>(hal::gpr<p_gpr_pack::DEST_OFFSET_LO + 0>());
-    hal::scalar::set_low<DEST_REGISTER_HALF_SIZE>(hal::gpr<p_gpr_pack::DEST_OFFSET_HI + 0>());
-    hal_lib::select_packer_dest_registers<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>();
-
-    adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
-
-    // Strides for our row/block/phase advance scheme.
-    const std::uint32_t bytes_per_datum = (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float32)   ? 4
-                                          : (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float16) ? 2
-                                                                                                                   : 1;
     // y_stride: 1 face-row of 16 datums per y+=1
     const std::uint32_t y_stride = FACE_C_DIM * bytes_per_datum;
     // z_stride: one block of four face-tile-groups per z+=1.
@@ -289,6 +276,52 @@ inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, c
         hal::gpr<p_gpr_pack::TMP0>());
     cfg::write<cfg::Access::TensixCfgUnit, fast_untilize_pack::Ch0.Zstride, cfg::Sec::S0, cfg::GprTransferSize::Bits32, cfg::WrcfgCompletion::Deferred>(
         hal::gpr<p_gpr_pack::TMP1>());
+}
+
+template <std::uint32_t block_ct_dim, std::uint32_t full_ct_dim>
+inline void _llk_pack_fast_untilize_init_(const std::uint32_t pack_src_format, const std::uint32_t pack_dst_format)
+{
+    namespace cfg                = hal::cfg;
+    namespace sync               = hal::sync;
+    namespace adc                = hal::counters::adc;
+    namespace fast_untilize_pack = hal_lib::fast_untilize_pack;
+
+    static_assert(block_ct_dim >= 2 && block_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM, "BH fast untilize supports block_ct_dim 2, 3, or 4");
+
+    hal::scalar::set_low<0x000>(hal::gpr<p_gpr_pack::DEST_OFFSET_LO + 0>());
+    hal::scalar::set_low<DEST_REGISTER_HALF_SIZE>(hal::gpr<p_gpr_pack::DEST_OFFSET_HI + 0>());
+    hal_lib::select_packer_dest_registers<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>();
+
+    adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
+
+    // Strides for our row/block/phase advance scheme. A compile-time Bfp8_b source with a 16-bit Dest is packed with
+    // In_data_format Float16_b, which packs the same output faster: the Dest datums under a Bfp8_b pack source are
+    // BF16 and the early-conversion stage is lossless for them. With a 32-bit Dest that stage would round FP32 to
+    // BF16 instead of E8M6 and change the output, so In_data_format stays Bfp8_b. Read_32b_data, set by
+    // hw-configure/reconfig, tells the two apart (for a Bfp8_b source it is set exactly when Dest is 32-bit). The
+    // packer divides its byte strides by the In_data_format datum size, so the strides follow the same choice. The
+    // uninit restores In_data_format.
+    const std::uint32_t masked_src_format = pack_src_format & 0xfu;
+    if (__builtin_constant_p(masked_src_format) && masked_src_format == to_underlying(DataFormat::Bfp8_b))
+    {
+        if (cfg::read<cfg::Access::MMIO, cfg::PckDestRdCtrl::Read_32b_data, cfg::Sec::S0>() == 0)
+        {
+            sync::wait::stall<sync::StallTarget::Config, sync::StallCondition::PackerIdle>();
+            cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg1].In_data_format, cfg::Sec::S0>(to_underlying(DataFormat::Float16_b));
+            _llk_pack_fast_untilize_program_strides_(2);
+        }
+        else
+        {
+            _llk_pack_fast_untilize_program_strides_(1);
+        }
+    }
+    else
+    {
+        const std::uint32_t bytes_per_datum = (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float32)   ? 4
+                                              : (pack_src_format & 0x3) == ckernel::to_underlying(DataFormat::Float16) ? 2
+                                                                                                                       : 1;
+        _llk_pack_fast_untilize_program_strides_(bytes_per_datum);
+    }
 
     constexpr bool is_strided_row = full_ct_dim > block_ct_dim;
     _llk_pack_fast_untilize_configure_addrmod_<is_strided_row>();
@@ -442,6 +475,12 @@ inline void _llk_pack_fast_untilize_block_strided_(
 
 inline void _llk_pack_fast_untilize_uninit_(const std::uint32_t pack_src_format)
 {
+    // Undo the init's Bfp8_b -> Float16_b In_data_format (a no-op write when the init kept Bfp8_b).
+    if ((pack_src_format & 0xfu) == to_underlying(DataFormat::Bfp8_b))
+    {
+        hal::sync::wait::stall<hal::sync::StallTarget::Config, hal::sync::StallCondition::PackerIdle>();
+        hal::cfg::write<hal::cfg::Access::TensixCfgUnit, hal::cfg::Thcon[hal::cfg::Reg1].In_data_format, hal::cfg::Sec::S0>(to_underlying(DataFormat::Bfp8_b));
+    }
     // set_packer_strides also zeroes the channel-1 Y stride the strided path programs.
     hal_lib::set_packer_strides<PackMode::Default>(pack_src_format, TILE_C_DIM);
     // init owns the X counter and sets it itself; strides are restored just above, so skip them in init.

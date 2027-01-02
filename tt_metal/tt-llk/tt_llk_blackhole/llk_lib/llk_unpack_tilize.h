@@ -91,6 +91,14 @@ inline void add_scratch_to_active_base_address()
     }
 }
 
+// Entry into the unpack-to-dest bracket. Kept inline: an out-of-line call adds a fixed cost to every
+// unpack-to-dest tile, which outweighs the loop-prologue constants GCC hoists for the other tilize paths.
+inline void enter_unpack_to_dest(const std::uint32_t context_id)
+{
+    hal_lib::set_unpack_to_dest_write_addr(context_id);
+    hal_lib::wait_for_dest_available();
+}
+
 } // namespace hal_lib::unpack_tilize
 
 /**
@@ -377,7 +385,7 @@ inline void _llk_unpack_tilize_(
     // SRCA_SET_SetOvrdWithAddr = 1 (letting OutAddr drive the SrcA row directly, without
     // SrcRow being added). Contract: the bit is set to 1 by configure_unpack_AB at unpack
     // init and is the resting state. It is transiently cleared to 0 only by
-    // set_dst_write_addr with a paired restore in unpack_to_dest_tile_done. Because this
+    // set_unpack_to_dest_write_addr with a paired restore in unpack_to_dest_tile_done. Because this
     // path asserts !unpack_to_dest at init, we can never be inside that transient window
     // on entry -- the bit is guaranteed to be 1. NOTE: future FP8 unpack_to_dest support
     // would enter with the bit cleared and must either restore it explicitly or use a
@@ -477,11 +485,10 @@ inline void _llk_unpack_tilize_(
         // Trisc::SEMPOST for context acquire
         sync::semaphore::post<sync::Access::MMIO, hal_lib::UNPACK_SYNC_SEM>();
 
-        if (unpack_to_dest)
+        if (__builtin_expect(unpack_to_dest, 0))
         {
             // Unpack to dest
-            hal_lib::set_dst_write_addr(unp_cfg_context, unpack_src_format);
-            hal_lib::wait_for_dest_available();
+            hal_lib::unpack_tilize::enter_unpack_to_dest(unp_cfg_context);
         }
 
         // Stall unpacker until pending CFG writes from Trisc have completed
@@ -523,11 +530,10 @@ inline void _llk_unpack_tilize_(
             hal::mop::Runner<hal::mop::MopTemplate::Template1>::run();
         }
 
-        if (unpack_to_dest)
+        if (__builtin_expect(unpack_to_dest, 0))
         {
-            // Pair with set_dst_write_addr above (both keyed on unpack_src_format), so the
-            // canonical Z-stride restore matches the value programmed on entry.
-            hal_lib::unpack_to_dest_tile_done(unp_cfg_context, unpack_src_format);
+            // Close the unpack-to-dest section opened by enter_unpack_to_dest above.
+            hal_lib::unpack_to_dest_tile_done(unp_cfg_context);
         }
 
         // T6::SEMGET for context release, after unpack_to_dest_tile_done's config writes so that

@@ -394,8 +394,10 @@ inline __attribute__((noinline)) bool is_pack_reads_per_xy_plane(const std::uint
     return cfg::read<cfg::Access::MMIO, cfg::PackCounters::pack_reads_per_xy_plane, cfg::Sec::S0>() == expected;
 }
 
+// Body of reconfig_packer_data_format, inlined into callers whose formats are compile-time constants (such as the
+// fast-tilize uninit) so the format logic folds away instead of depending on GCC cloning the out-of-line copy.
 template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
-__attribute__((noinline)) inline void reconfig_packer_data_format(
+[[gnu::always_inline]] inline void reconfig_packer_data_format_inline(
     const std::uint32_t pack_src_format,
     const std::uint32_t pack_dst_format,
     const std::uint32_t tile_size,
@@ -489,6 +491,18 @@ __attribute__((noinline)) inline void reconfig_packer_data_format(
     // but reconfig also programs it here: a reconfig is not always followed by an init, and on Blackhole
     // the value is a mode-independent constant (single row, FACE_C_DIM - 1), so it is safe to set here.
     adc::set<adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = FACE_C_DIM - 1}}.for_clients<adc::Client::Packers>()>();
+}
+
+template <bool is_fp32_dest_acc_en, std::uint32_t src_formats = ANY_DATA_FORMAT, std::uint32_t dst_formats = ANY_DATA_FORMAT>
+__attribute__((noinline)) inline void reconfig_packer_data_format(
+    const std::uint32_t pack_src_format,
+    const std::uint32_t pack_dst_format,
+    const std::uint32_t tile_size,
+    const std::uint32_t tile_c_dim,
+    const std::uint32_t num_faces,
+    const bool partial_face)
+{
+    reconfig_packer_data_format_inline<is_fp32_dest_acc_en, src_formats, dst_formats>(pack_src_format, pack_dst_format, tile_size, tile_c_dim, num_faces, partial_face);
 }
 
 inline std::uint8_t get_packer_dest_offset_index()

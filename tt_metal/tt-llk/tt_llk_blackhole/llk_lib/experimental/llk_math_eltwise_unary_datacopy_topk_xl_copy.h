@@ -88,7 +88,7 @@ inline void _llk_math_topk_xl_copy_(const std::uint32_t dst_index, const std::ui
             hal_lib::clear_dst_reg_addr();
         }
         // Waits for the padding writes above: the address below lets the unpacker start writing the same tile.
-        hal_lib::math_unpack_to_dest_math_ready();
+        hal_lib::math_unpack_to_dest_math_ready_blocking();
         hal_lib::set_dst_write_addr<DstTileShape::Tile32x32, UnpackDestination::DestReg>(dst_index);
         hal_lib::math_unpack_to_dest_tile_ready();
 
