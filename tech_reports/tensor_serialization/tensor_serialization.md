@@ -59,7 +59,7 @@ ttnn.dump_tensor("weights.tensorbin", tensor)
 loaded = ttnn.load_tensor("weights.tensorbin")
 
 # Or load directly to device
-device = ttnn.open_device(0)
+device = ttnn.open_device(device_id=0)
 loaded_on_device = ttnn.load_tensor("weights.tensorbin", device=device)
 
 # Use as_tensor for automatic caching
