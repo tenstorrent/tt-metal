@@ -104,7 +104,6 @@
 #include "llk_sfpu/ckernel_sfpu_shift.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid.h"
 #include "llk_sfpu/ckernel_sfpu_sigmoid_appx.h"
-#include "llk_sfpu/ckernel_sfpu_sign.h"
 #include "llk_sfpu/ckernel_sfpu_signbit.h"
 #include "llk_sfpu/ckernel_sfpu_silu.h"
 #ifdef ARCH_BLACKHOLE
@@ -140,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
 #include "sfpu/macro/prelu.h"
+#include "sfpu/macro/sign.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
 // RAND_FROM / RAND_SCALE in sfpu_dispatch_constants.py mirror the interval.
@@ -723,6 +723,10 @@ void call_unary_sfpu_operation_init(std::uint32_t math_format)
     else if constexpr (OPERATION == SfpuType::prelu || OPERATION == SfpuType::lrelu)
     {
         llk::sfpu::Prelu::init();
+    }
+    else if constexpr (OPERATION == SfpuType::sign)
+    {
+        llk::sfpu::Sign::init();
     }
     else if constexpr (OPERATION == SfpuType::xielu)
     {
@@ -1613,7 +1617,14 @@ void call_unary_sfpu_operation(std::uint32_t dst_index, std::uint32_t math_forma
     }
     else if constexpr (OPERATION == SfpuType::sign)
     {
-        SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sign, (APPROX_MODE, ITERATIONS), dst_index, vector_mode, 0u /* exponent_size_8 */);
+        // sign_tile runs on the Sign op class. 32 iterations cover the whole tile in one call, which is RC at 8 per face.
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        constexpr int PER_FACE_ITERATIONS   = 8;
+        constexpr bool WHOLE_TILE           = ITERATIONS == WHOLE_TILE_ITERATIONS;
+        llk::sfpu::detail::with_legacy_shape<WHOLE_TILE ? PER_FACE_ITERATIONS : ITERATIONS>(
+            WHOLE_TILE ? VectorMode::RC : vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::Sign::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index, dst_index + SFPU_INPUT_OFFSET); });
     }
     else if constexpr (OPERATION == SfpuType::tanh_derivative)
     {

@@ -13,6 +13,11 @@
 #include "ckernel_include.h"
 #include "hostdevcommon/kernel_structs.h"
 #include "internal/risc_attribs.h"
+#ifndef ARCH_QUASAR
+// Every TRISC: the out-of-place sign_tile signature names PaddingAgnostic and TensorShape.
+#include "sfpu/padding.h"
+#include "tensor_shape.h"
+#endif
 
 #define ALWI inline __attribute__((always_inline))
 
@@ -40,7 +45,6 @@
 #include "ckernel_sfpu_tanh.h"
 #include "ckernel_sfpu_signbit.h"
 #include "ckernel_sfpu_abs.h"
-#include "ckernel_sfpu_sign.h"
 #include "ckernel_sfpu_square.h"
 #include "ckernel_sfpu_tiled_prod.h"
 #include "ckernel_sfpu_unary_power.h"
@@ -50,6 +54,8 @@
 #include "ckernel_sfpu_unary_max_min.h"
 #include "ckernel_sfpu_reduce.h"
 #include "ckernel_sfpu_alt_complex_rotate90.h"
+// SFPU op classes the entry points below call directly.
+#include "sfpu/macro/sign.h"
 #else
 #include "ckernel_sfpu_sigmoid.h"
 #include "ckernel_sfpu_silu.h"
@@ -579,14 +585,49 @@ ALWI void abs_tile_int32(uint32_t idst) {
  */
 // clang-format on
 ALWI void sign_tile(uint32_t idst) {
+#ifdef ARCH_QUASAR
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sign, (APPROX), idst, VectorMode::RC, 1 /* exponent_size_8 */));
+#else
+    MATH((llk::sfpu::Sign::execute<DST_SYNC_MODE, DEFAULT_TENSOR_SHAPE>(idst, idst)));
+#endif
 }
+
+#ifndef ARCH_QUASAR
+// clang-format off
+/**
+ * Performs element-wise computation of the signum, output = sign(input), on the region *shape* of the tiles in DST
+ * register: 1 where the input is greater than 0, -1 where it is less than 0, and 0 where it is +0.0 or -0.0. Out of
+ * place; pass the same index for output and input to operate in place.
+ * The DST register buffer must be in acquired state via *acquire_dst* call.
+ * This call is blocking and is only available on the compute engine.
+ *
+ * Return value: None
+ *
+ * | Param Type | Name    | Description                                               | Type            | Valid Range                                                             | Required |
+ * |------------|---------|-----------------------------------------------------------|-----------------|-------------------------------------------------------------------------|----------|
+ * | Template   | shape   | Region of the tiles to process                            | TensorShape     | At most 2x2 faces of at most 16x16, on Wormhole at least 2 columns wide | True     |
+ * | Template   | padding | Whether the call may compute on lanes outside *shape*     | PaddingAgnostic | Yes (default) or No                                                     | False    |
+ * | Function   | output  | The index of the tile in DST REG the result is written to | uint32_t        | Must be less than the acquired size of DST REG                          | True     |
+ * | Function   | input   | The index of the tile in DST REG that is read             | uint32_t        | Must be less than the acquired size of DST REG                          | True     |
+ */
+// clang-format on
+template <TensorShape shape, llk::sfpu::PaddingAgnostic padding = llk::sfpu::PaddingAgnostic::Yes>
+ALWI void sign_tile(uint32_t output, uint32_t input) {
+    MATH((llk::sfpu::Sign::execute<DST_SYNC_MODE, shape, padding>(output, input)));
+}
+#endif
 
 /**
  * Please refer to documentation for any_init.
  */
-ALWI void sign_tile_init() { MATH(SFPU_UNARY_INIT(sign)); }
+ALWI void sign_tile_init() {
+#ifdef ARCH_QUASAR
+    MATH(SFPU_UNARY_INIT(sign));
+#else
+    MATH((llk::sfpu::Sign::init()));
+#endif
+}
 
 // clang-format off
 /**

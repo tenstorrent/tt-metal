@@ -3821,7 +3821,7 @@ class UnarySFPUGolden:
             return self._infinite(self._round_once_to_dest(mpmath.besseli(1, x)))
 
     def _sign(self, x):
-        # Matches calculate_sign: -1 for x<0, 0 for x==0, +1 otherwise.
+        # Matches sign_tile: -1 for x<0, 0 for x==0, +1 otherwise.
         return self._elementwise_result(
             torch.sign(torch.as_tensor(x, dtype=torch.float32)), x
         )
