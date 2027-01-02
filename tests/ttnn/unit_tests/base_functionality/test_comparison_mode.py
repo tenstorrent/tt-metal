@@ -909,6 +909,17 @@ def test_complex_tensor_golden_combines_real_and_imag():
     assert torch.equal(output, torch.complex(real, imag))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.int32, torch.uint32, torch.uint16, torch.uint8])
+def test_complex_tensor_golden_accepts_non_float_components(dtype):
+    real = torch.tensor([1, 2], dtype=dtype)
+    imag = torch.tensor([3, 5], dtype=dtype)
+
+    output = ttnn.get_golden_function(ttnn.complex_tensor)(real, imag)
+
+    assert output.dtype == torch.complex64
+    assert torch.equal(output, torch.complex(real.float(), imag.float()))
+
+
 def test_embedding_bw_golden_scatters_output_grad_into_indexed_weight_rows():
     input_tensor = torch.tensor([[0, 2], [0, 1]])
     weight_tensor = torch.randn(3, 4)
