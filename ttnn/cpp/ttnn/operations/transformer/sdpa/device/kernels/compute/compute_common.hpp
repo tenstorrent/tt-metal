@@ -1088,6 +1088,9 @@ void logsigmoid_sub(uint32_t in0_cb, uint32_t in1_cb, uint32_t out_cb, uint32_t 
     cb_out.reserve_back(num_tiles);
     sub_init(in0_cb, in1_cb);
     softplus_tile_init();
+    // negative_tile needs its init; it does not touch the constants softplus_tile_init programs, and the softplus
+    // body does not touch what negative_tile_init programs.
+    negative_tile_init();
     constexpr uint32_t const_1_fp32 = 0x3F800000;
     constexpr uint32_t const_20_fp32 = 0x41A00000;
 
