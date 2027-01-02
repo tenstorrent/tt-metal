@@ -198,8 +198,8 @@ def get_shared_experts_per_device(shared_expert_ids_to_devices: dict[int, list[i
 
     Example:
         >>> mapping = {0: [0, 2], 1: [1, 3]}  # Expert 0 on devices 0,2; Expert 1 on devices 1,3
-        >>> get_shared_experts_per_device(mapping, 4)
-        [1, 1, 1, 1]  # Each device has 1 shared expert
+        >>> get_shared_experts_per_device(mapping, 4)  # Each device has 1 shared expert
+        [1, 1, 1, 1]
     """
     shared_experts_per_device = [0] * devices
     for ds in shared_expert_ids_to_devices.values():
@@ -260,16 +260,21 @@ def add_shared_expert_weights(
           map_shared_experts function (also generally required for shared expert usage).
 
     Example:
+        >>> import torch
         >>> # 4 devices, 8 routed experts (2 per device), 2 shared experts
         >>> routed_w0 = torch.randn(1, 8, 256, 512)
+        >>> routed_w1 = torch.randn(1, 8, 256, 512)
+        >>> routed_w2 = torch.randn(1, 8, 512, 256)
         >>> shared_w0 = {8: torch.randn(1, 1, 256, 512), 9: torch.randn(1, 1, 256, 512)}
+        >>> shared_w1 = {8: torch.randn(1, 1, 256, 512), 9: torch.randn(1, 1, 256, 512)}
+        >>> shared_w2 = {8: torch.randn(1, 1, 512, 256), 9: torch.randn(1, 1, 512, 256)}
         >>> mapping = {8: [0, 2], 9: [1, 3]}  # Each shared expert on 2 devices
         >>> result_w0, _, _ = add_shared_expert_weights(
         ...     routed_w0, routed_w1, routed_w2,
         ...     shared_w0, shared_w1, shared_w2,
         ...     mapping, 4)
-        >>> result_w0.shape
-        torch.Size([1, 12, 256, 512])  # 4 devices * 3 experts/device
+        >>> result_w0.shape  # 4 devices * 3 experts/device
+        torch.Size([1, 12, 256, 512])
     """
     import torch
 
