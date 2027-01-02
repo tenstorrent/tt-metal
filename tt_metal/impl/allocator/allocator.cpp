@@ -14,10 +14,12 @@
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <algorithm>
-#include <limits>
+#include <map>
 #include <mutex>
 #include <numeric>
 #include <optional>
+#include <ranges>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -182,9 +184,18 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
         DeviceAddr alloc_size = buffer->aligned_size_per_bank();
 
         BankedRegion& l1 = region(BufferType::L1);
+        BufferRecord record{
+            .unique_id = buffer->unique_id(),
+            .buffer_type = buffer_type,
+            .per_core = true,
+            .device_id = buffer->device()->id()};
+        record.per_core_addresses.reserve(cores.size());
         std::unordered_map<CoreCoord, DeviceAddr> addrs;
         if (!requested.empty()) {
             this->allocate_per_core_l1_at(*buffer, requested);
+            for (const RequestedRange& range : requested) {
+                record.per_core_addresses.emplace_back(l1.layout.bank_ids(*range.core)->at(0), range.request.begin);
+            }
             // Every core of the grid and no other has its address there, now placed: the request is the result.
             addrs = std::move(buffer->impl().requested_per_core_addresses_);
             buffer->impl().requested_per_core_addresses_.clear();
@@ -196,7 +207,7 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
                 // PrefetcherPipe / persistent L1 sit outside BankManager. Per-core placement
                 // must skip this core's persistent occupancy; lockstep uses the flattened
                 // all-cores list below because it picks one address for every bank.
-                addrs[core] = l1.manager->allocate_buffer(
+                const DeviceAddr core_address = l1.manager->allocate_buffer(
                     alloc_size,
                     page_size,
                     bottom_up,
@@ -204,17 +215,18 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
                     /*num_shards=*/1,
                     AllocatorID{bank_id + 1},
                     persistent_l1_.occupied_ranges(core));
+                addrs[core] = core_address;
+                record.per_core_addresses.emplace_back(bank_id, core_address);
             }
         }
-        for (const auto& [core, core_address] : addrs) {
-            this->record_l1_owner(*buffer, core_address, core);
-        }
         buffer->impl().set_per_core_addresses(std::move(addrs));
-        allocated_buffers_.insert(buffer);
+        address = buffer->impl().per_core_addresses_.at(cores[0]);
+        record.address = address;
+        allocated_buffers_.insert_or_assign(buffer, std::move(record));
         if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
             this->record_allocation_if_unsafe(buffer);
         }
-        return buffer->impl().per_core_addresses_.at(cores[0]);
+        return address;
     }
 
     switch (buffer_type) {
@@ -293,7 +305,6 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
             if (!requested.empty()) {
                 address = this->allocate_lockstep_l1_at(
                     *buffer, requested.front(), additional_ranges, scoped_dependent_allocators);
-                this->record_l1_owner(*buffer, address);
                 break;
             }
             BankManager& l1_manager = *region(BufferType::L1).manager;
@@ -306,7 +317,6 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
                 BankManager::AllocatorDependencies::AllocatorID{0},
                 additional_ranges,
                 scoped_dependent_allocators);
-            this->record_l1_owner(*buffer, address);
             break;
         }
         case BufferType::DRAM: {
@@ -316,7 +326,6 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
                 address = region(BufferType::DRAM)
                               .manager->allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
             }
-            dram_owners_[address] = buffer->unique_id();
             break;
         }
         default: {
@@ -324,7 +333,8 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
             address = manager.allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
         }
     }
-    allocated_buffers_.insert(buffer);
+    allocated_buffers_.insert_or_assign(
+        buffer, BufferRecord{.unique_id = buffer->unique_id(), .address = address, .buffer_type = buffer_type});
     if (tracking_enabled_ && !unsafe_tracked_ids_by_manager_and_trace_.empty()) [[unlikely]] {
         this->record_allocation_if_unsafe(buffer);
     }
@@ -345,7 +355,6 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
             TT_FATAL(bank_ids != nullptr, "No L1 bank exists for core {}", core.str());
             auto bank_id = bank_ids->at(0);
             region(BufferType::L1).manager->deallocate_buffer(addr, AllocatorID{bank_id + 1});
-            this->erase_l1_owner(addr, core);
         }
         allocated_buffers_.erase(buffer);
         if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
@@ -355,11 +364,6 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     }
 
     region(buffer_type).manager->deallocate_buffer(address);
-    if (buffer_type == BufferType::L1) {
-        this->erase_l1_owner(address);
-    } else if (buffer_type == BufferType::DRAM) {
-        dram_owners_.erase(address);
-    }
     allocated_buffers_.erase(buffer);
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_deallocation(buffer->unique_id());
@@ -373,7 +377,7 @@ void AllocatorImpl::deallocate_buffers() {
             banked_region.manager->deallocate_all();
         }
     }
-    this->clear_owners();
+    this->mark_buffers_unplaced();
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }
@@ -434,33 +438,28 @@ void AllocatorImpl::unmirror_lockstep_allocation(DeviceAddr address) {
     l1_mirrors_.erase(address);
 }
 
-void AllocatorImpl::record_l1_owner(const Buffer& buffer, DeviceAddr address, const std::optional<CoreCoord>& core) {
-    if (!core.has_value()) {
-        l1_lockstep_owners_[address] = buffer.unique_id();
-        return;
+void AllocatorImpl::mark_buffers_unplaced() {
+    for (BufferRecord& record : std::views::values(allocated_buffers_)) {
+        record.placed = false;
     }
-    const uint32_t allocator_id = region(BufferType::L1).layout.bank_ids(*core)->front() + 1;
-    l1_per_core_owners_[allocator_id][address] = {.buffer_id = buffer.unique_id(), .device_id = buffer.device()->id()};
-}
-
-void AllocatorImpl::erase_l1_owner(DeviceAddr address, const std::optional<CoreCoord>& core) {
-    if (!core.has_value()) {
-        l1_lockstep_owners_.erase(address);
-        return;
-    }
-    const uint32_t allocator_id = region(BufferType::L1).layout.bank_ids(*core)->front() + 1;
-    const auto owners = l1_per_core_owners_.find(allocator_id);
-    if (owners != l1_per_core_owners_.end()) {
-        owners->second.erase(address);
-    }
-}
-
-void AllocatorImpl::clear_owners() {
-    l1_lockstep_owners_.clear();
-    l1_per_core_owners_.clear();
     l1_mirrors_.clear();
-    dram_owners_.clear();
 }
+
+namespace {
+
+// Those of `ranges`, the lockstep or DRAM allocations of an allocator, that overlap [begin, end), not named yet.
+std::vector<AllocatorImpl::Occupant> lockstep_occupants(
+    const std::vector<std::pair<DeviceAddr, DeviceAddr>>& ranges, DeviceAddr begin, DeviceAddr end) {
+    std::vector<AllocatorImpl::Occupant> found;
+    for (const auto& range : ranges) {
+        if (begin < range.second && range.first < end) {
+            found.push_back({.begin = range.first, .end = range.second});
+        }
+    }
+    return found;
+}
+
+}  // namespace
 
 std::optional<std::vector<CoreCoord>> AllocatorImpl::scoped_cores(const Buffer& buffer) {
     if (!experimental::range_lockstep_allocation::is_range_lockstep_allocation(buffer)) {
@@ -474,10 +473,8 @@ std::vector<AllocatorImpl::RequestedRange> AllocatorImpl::requested_ranges(
     using AllocatorID = BankManager::AllocatorDependencies::AllocatorID;
     const auto add_others = [](RequestedRange& range, const OtherAllocator& other, const std::vector<Occupant>& held) {
         for (const Occupant& occupant : held) {
-            if (occupant.begin < range.request.end && range.request.begin < occupant.end) {
-                range.others.push_back(occupant);
-                range.others.back().mesh_id = other.mesh_id;
-            }
+            range.others.push_back(occupant);
+            range.others.back().mesh_id = other.mesh_id;
         }
     };
     std::vector<RequestedRange> ranges;
@@ -544,16 +541,9 @@ std::vector<AllocatorImpl::RequestedRange> AllocatorImpl::requested_ranges(
         ranges.size());
 
     for (const OtherAllocator& other : other_allocators) {
-        const auto lockstep = other.allocator->get_lockstep_l1_occupants(0, std::numeric_limits<DeviceAddr>::max());
-        for (RequestedRange& range : ranges) {
-            // A lockstep allocation is on the banks of its allocator, which need not have one on this core.
-            if (other.allocator->has_bank(BufferType::L1, *range.core)) {
-                add_others(range, other, lockstep);
-            }
-            add_others(
-                range,
-                other,
-                other.allocator->get_core_l1_occupants(range.request.begin, range.request.end, *range.core));
+        const auto held = other.allocator->get_core_l1_occupants(ranges);
+        for (size_t index = 0; index < ranges.size(); index++) {
+            add_others(ranges[index], other, held[index]);
         }
     }
     return ranges;
@@ -667,15 +657,25 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_l1_occupants(
     return this->own_l1_occupants(begin, end, cores, /*persistent_on_every_core=*/true);
 }
 
-std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const {
+std::vector<std::vector<AllocatorImpl::Occupant>> AllocatorImpl::get_core_l1_occupants(
+    const std::vector<RequestedRange>& ranges) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return this->own_lockstep_l1_occupants(begin, end);
-}
-
-std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_core_l1_occupants(
-    DeviceAddr begin, DeviceAddr end, const CoreCoord& core) const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return this->own_core_l1_occupants(begin, end, std::vector<CoreCoord>{core});
+    const auto lockstep = region(BufferType::L1).manager->get_allocated_ranges();
+    std::vector<std::vector<Occupant>> found;
+    found.reserve(ranges.size());
+    for (const RequestedRange& range : ranges) {
+        const CoreCoord& core = range.core.value();
+        std::vector<Occupant>& held = found.emplace_back();
+        // A lockstep allocation is on the banks of its allocator, which need not have one on this core.
+        if (this->has_bank(BufferType::L1, core)) {
+            held = lockstep_occupants(lockstep, range.request.begin, range.request.end);
+        }
+        const auto on_core =
+            this->find_core_l1_occupants(range.request.begin, range.request.end, std::vector<CoreCoord>{core});
+        held.insert(held.end(), on_core.begin(), on_core.end());
+    }
+    this->name_occupants(found, BufferType::L1);
+    return found;
 }
 
 std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_l1_occupants(
@@ -683,32 +683,15 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_l1_occupants(
     DeviceAddr end,
     const std::optional<std::vector<CoreCoord>>& cores,
     bool persistent_on_every_core) const {
-    std::vector<Occupant> found = this->own_lockstep_l1_occupants(begin, end);
-    const auto on_cores = this->own_core_l1_occupants(begin, end, cores, persistent_on_every_core);
+    std::vector<Occupant> found =
+        lockstep_occupants(region(BufferType::L1).manager->get_allocated_ranges(), begin, end);
+    const auto on_cores = this->find_core_l1_occupants(begin, end, cores, persistent_on_every_core);
     found.insert(found.end(), on_cores.begin(), on_cores.end());
+    this->name_occupants({&found, 1}, BufferType::L1);
     return found;
 }
 
-std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const {
-    // The ranges come from the allocators, which know each allocation's rounded size; the owner records name them.
-    std::vector<Occupant> found;
-    for (const auto& range : region(BufferType::L1).manager->get_allocated_ranges()) {
-        if (range.second <= begin || end <= range.first) {
-            continue;
-        }
-        Occupant occupant{.begin = range.first, .end = range.second};
-        if (const auto owner = l1_lockstep_owners_.find(range.first); owner != l1_lockstep_owners_.end()) {
-            occupant.buffer_id = owner->second;
-        } else if (const auto mirror = l1_mirrors_.find(range.first); mirror != l1_mirrors_.end()) {
-            occupant.kind = Occupant::Kind::Mirrored;
-            occupant.buffer_id = mirror->second;
-        }
-        found.push_back(occupant);
-    }
-    return found;
-}
-
-std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_core_l1_occupants(
+std::vector<AllocatorImpl::Occupant> AllocatorImpl::find_core_l1_occupants(
     DeviceAddr begin,
     DeviceAddr end,
     const std::optional<std::vector<CoreCoord>>& cores,
@@ -739,21 +722,11 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_core_l1_occupants(
         if (!core.has_value()) {
             continue;
         }
-        const auto owners = l1_per_core_owners_.find(bank_id + 1);
         for (const auto& range : l1.manager->get_allocated_ranges(AllocatorID{bank_id + 1})) {
-            if (!overlaps(range)) {
-                continue;
+            if (overlaps(range)) {
+                found.push_back(
+                    {.begin = range.first, .end = range.second, .kind = Occupant::Kind::PerCore, .core = *core});
             }
-            Occupant occupant{
-                .begin = range.first, .end = range.second, .kind = Occupant::Kind::PerCore, .core = *core};
-            if (owners != l1_per_core_owners_.end()) {
-                const auto owner = owners->second.find(range.first);
-                if (owner != owners->second.end()) {
-                    occupant.buffer_id = owner->second.buffer_id;
-                    occupant.device_id = owner->second.device_id;
-                }
-            }
-            found.push_back(occupant);
         }
     }
 
@@ -780,18 +753,62 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_dram_occupants(DeviceAdd
 }
 
 std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_dram_occupants(DeviceAddr begin, DeviceAddr end) const {
-    std::vector<Occupant> found;
-    for (const auto& range : region(BufferType::DRAM).manager->get_allocated_ranges()) {
-        if (range.second <= begin || end <= range.first) {
+    std::vector<Occupant> found =
+        lockstep_occupants(region(BufferType::DRAM).manager->get_allocated_ranges(), begin, end);
+    this->name_occupants({&found, 1}, BufferType::DRAM);
+    return found;
+}
+
+void AllocatorImpl::name_occupants(std::span<std::vector<Occupant>> found, BufferType buffer_type) const {
+    // By allocator id, 0 for a lockstep allocation and the bank id + 1 for a per-core one, and address. One allocation
+    // can be in several of `found`.
+    std::multimap<std::pair<uint32_t, DeviceAddr>, Occupant*> unnamed;
+    for (std::vector<Occupant>& occupants : found) {
+        for (Occupant& occupant : occupants) {
+            if (occupant.kind == Occupant::Kind::Persistent) {
+                continue;
+            }
+            const uint32_t allocator_id =
+                occupant.core.has_value() ? region(buffer_type).layout.bank_ids(*occupant.core)->front() + 1 : 0;
+            unnamed.emplace(std::pair{allocator_id, occupant.begin}, &occupant);
+        }
+    }
+    if (unnamed.empty()) {
+        return;
+    }
+    const auto name = [&](uint32_t allocator_id, DeviceAddr address, const Occupant& holder) {
+        const auto [first, last] = unnamed.equal_range({allocator_id, address});
+        for (auto it = first; it != last; ++it) {
+            Occupant& occupant = *it->second;
+            // Two can share an address: a buffer that outlives deallocate_buffers() or override_state() frees, when
+            // destroyed, whatever has been placed at its address since. The range is then the later one's.
+            if (!occupant.buffer_id.has_value() || *occupant.buffer_id < holder.buffer_id) {
+                occupant.kind = holder.kind;
+                occupant.buffer_id = holder.buffer_id;
+                occupant.device_id = holder.device_id;
+            }
+        }
+    };
+    if (buffer_type == BufferType::L1) {
+        for (const auto& [address, mesh_buffer_id] : l1_mirrors_) {
+            name(0, address, {.kind = Occupant::Kind::Mirrored, .buffer_id = mesh_buffer_id});
+        }
+    }
+    for (const BufferRecord& record : std::views::values(allocated_buffers_)) {
+        if (!record.placed || record.buffer_type != buffer_type) {
             continue;
         }
-        Occupant occupant{.begin = range.first, .end = range.second};
-        if (const auto owner = dram_owners_.find(range.first); owner != dram_owners_.end()) {
-            occupant.buffer_id = owner->second;
+        if (!record.per_core) {
+            name(0, record.address, {.kind = Occupant::Kind::Lockstep, .buffer_id = record.unique_id});
+            continue;
         }
-        found.push_back(occupant);
+        for (const auto& [bank_id, address] : record.per_core_addresses) {
+            name(
+                bank_id + 1,
+                address,
+                {.kind = Occupant::Kind::PerCore, .buffer_id = record.unique_id, .device_id = record.device_id});
+        }
     }
-    return found;
 }
 
 std::string AllocatorImpl::describe_occupants(
@@ -821,7 +838,8 @@ std::string AllocatorImpl::describe_occupants(
 
 std::unordered_set<Buffer*> AllocatorImpl::get_allocated_buffers() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return allocated_buffers_;
+    const auto buffers = std::views::keys(allocated_buffers_);
+    return {buffers.begin(), buffers.end()};
 }
 
 size_t AllocatorImpl::get_num_allocated_buffers() const {
@@ -836,8 +854,8 @@ std::vector<std::pair<DeviceAddr, DeviceAddr>> AllocatorImpl::get_dram_allocatio
 
 bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return std::any_of(allocated_buffers_.begin(), allocated_buffers_.end(), [&](const Buffer* buffer) {
-        return buffer->unique_id() == unique_id && buffer->address() == address;
+    return std::ranges::any_of(std::views::values(allocated_buffers_), [&](const BufferRecord& record) {
+        return record.unique_id == unique_id && record.address == address;
     });
 }
 
@@ -1012,7 +1030,7 @@ void AllocatorImpl::clear() {
             banked_region.manager->clear();
         }
     }
-    this->clear_owners();
+    this->mark_buffers_unplaced();
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }
@@ -1043,8 +1061,8 @@ AllocatorImpl::~AllocatorImpl() {
 
 AllocatorState AllocatorImpl::extract_state() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto* buf : allocated_buffers_) {
-        TT_FATAL(!buf->impl().per_core_allocation_, "extract_state does not yet support per-core L1 allocations");
+    for (const BufferRecord& record : std::views::values(allocated_buffers_)) {
+        TT_FATAL(!record.per_core, "extract_state does not yet support per-core L1 allocations");
     }
 
     std::unordered_map<BufferType, AllocatorState::BufferTypeState> states_per_buffer_type;
@@ -1062,8 +1080,8 @@ AllocatorState AllocatorImpl::extract_state() const {
 
 void AllocatorImpl::override_state(const AllocatorState& state) {
     std::lock_guard<std::mutex> lock(mutex_);
-    for (auto* buf : allocated_buffers_) {
-        TT_FATAL(!buf->impl().per_core_allocation_, "override_state does not yet support per-core L1 allocations");
+    for (const BufferRecord& record : std::views::values(allocated_buffers_)) {
+        TT_FATAL(!record.per_core, "override_state does not yet support per-core L1 allocations");
     }
 
     // Clear all buffer types
@@ -1072,7 +1090,7 @@ void AllocatorImpl::override_state(const AllocatorState& state) {
             banked_region.manager->deallocate_all();
         }
     }
-    this->clear_owners();
+    l1_mirrors_.clear();
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
         this->record_all_deallocations();
     }

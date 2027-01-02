@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -204,9 +205,6 @@ public:
     // core when nullopt) must avoid: the lockstep ones, the per-core ones on `cores`, and persistent L1 on every core.
     std::vector<Occupant> get_l1_occupants(
         DeviceAddr begin, DeviceAddr end, const std::optional<std::vector<CoreCoord>>& cores) const;
-    // The lockstep ones, and the per-core ones and persistent L1 on `core`, for a per-core placement.
-    std::vector<Occupant> get_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const;
-    std::vector<Occupant> get_core_l1_occupants(DeviceAddr begin, DeviceAddr end, const CoreCoord& core) const;
     // The DRAM allocations this allocator holds overlapping [begin, end).
     std::vector<Occupant> get_dram_occupants(DeviceAddr begin, DeviceAddr end) const;
 
@@ -269,6 +267,9 @@ private:
     // Called without mutex_, since it takes the other allocators'.
     std::vector<RequestedRange> requested_ranges(
         const Buffer& buffer, const std::vector<OtherAllocator>& other_allocators) const;
+    // For each of the `ranges` a per-core buffer asks for, the L1 allocations this allocator holds there: the lockstep
+    // ones, and the per-core ones and persistent L1 on its core. Takes mutex_.
+    std::vector<std::vector<Occupant>> get_core_l1_occupants(const std::vector<RequestedRange>& ranges) const;
     // Allocation at the requested ranges. Each places all of the buffer or none of it, and throws naming the occupants
     // when a range is taken. Called with mutex_ held.
     DeviceAddr allocate_lockstep_l1_at(
@@ -285,42 +286,47 @@ private:
         DeviceAddr end,
         const std::optional<std::vector<CoreCoord>>& cores,
         bool persistent_on_every_core = false) const;
-    std::vector<Occupant> own_lockstep_l1_occupants(DeviceAddr begin, DeviceAddr end) const;
-    std::vector<Occupant> own_core_l1_occupants(
+    std::vector<Occupant> own_dram_occupants(DeviceAddr begin, DeviceAddr end) const;
+    // The per-core and persistent ones of own_l1_occupants(), not named yet.
+    std::vector<Occupant> find_core_l1_occupants(
         DeviceAddr begin,
         DeviceAddr end,
         const std::optional<std::vector<CoreCoord>>& cores,
         bool persistent_on_every_core = false) const;
-    std::vector<Occupant> own_dram_occupants(DeviceAddr begin, DeviceAddr end) const;
+    // Fills in which buffers hold the occupants in `found`, with one scan of allocated_buffers_, or none when there is
+    // nothing to name, as when a placement succeeds.
+    void name_occupants(std::span<std::vector<Occupant>> found, BufferType buffer_type) const;
     // What holds a refused range of `buffer_type`, as the refusal names it: this allocator's `occupants` and `others`,
     // each allocation once.
     std::string describe_occupants(
         std::vector<Occupant> occupants, const std::vector<Occupant>& others, BufferType buffer_type) const;
-    // Records who holds an L1 allocation placed for `buffer`, and drops the record when it is freed (mutex_ held).
-    // A per-core allocation is recorded by `core`, a lockstep one with none.
-    void record_l1_owner(const Buffer& buffer, DeviceAddr address, const std::optional<CoreCoord>& core = std::nullopt);
-    void erase_l1_owner(DeviceAddr address, const std::optional<CoreCoord>& core = std::nullopt);
-    void clear_owners();
+    // Marks every recorded buffer as no longer placed, once the regions are emptied under them (mutex_ held).
+    void mark_buffers_unplaced();
 
     mutable std::mutex mutex_;
 
     // One region per buffer type, indexed by the type. Populated during init and not mutated afterwards. A
     // buffer type without a region, such as SYSTEM_MEMORY, has no manager.
     std::array<BankedRegion, enchantum::count<BufferType>> regions_;
-    std::unordered_set<Buffer*> allocated_buffers_;
 
-    // Who holds each L1 and DRAM allocation, recorded under mutex_ where it is placed and dropped where it is freed, so
-    // naming an occupant never reads a Buffer another thread is still publishing. Lockstep and DRAM ones by address;
-    // per-core ones by the core's bank allocator id, then address; MeshBuffer allocations mirrored from a mesh
-    // allocator by address, to the MeshBuffer's id.
-    struct L1Owner {
-        size_t buffer_id = 0;
+    // A buffer this allocator placed, recorded by value under mutex_. No Buffer is read through its key: another thread
+    // may still be publishing it, or it may be gone, since a graph capture hook can skip deallocate_buffer(). Its range
+    // then stays held, and a new Buffer at the same host address takes over the key.
+    struct BufferRecord {
+        size_t unique_id = 0;
+        // Buffer::address(), for a per-core buffer that of its first core.
+        DeviceAddr address = 0;
+        BufferType buffer_type = BufferType::L1;
+        bool per_core = false;
+        // False for a live buffer whose allocation deallocate_buffers() or clear() has released.
+        bool placed = true;
+        // Of a per-core buffer, its device and each core's {bank id, address}.
         ChipId device_id = 0;
+        std::vector<std::pair<uint32_t, DeviceAddr>> per_core_addresses;
     };
-    std::unordered_map<DeviceAddr, size_t> l1_lockstep_owners_;
-    std::unordered_map<uint32_t, std::unordered_map<DeviceAddr, L1Owner>> l1_per_core_owners_;
+    std::unordered_map<Buffer*, BufferRecord> allocated_buffers_;
+    // The MeshBuffer allocations mirrored from a mesh allocator, by address, to the MeshBuffer's id.
     std::unordered_map<DeviceAddr, size_t> l1_mirrors_;
-    std::unordered_map<DeviceAddr, size_t> dram_owners_;
 
     // HYBRID mode: device allocators to query per-bank ranges during lockstep allocation.
     std::vector<AllocatorImpl*> hybrid_device_allocators_;

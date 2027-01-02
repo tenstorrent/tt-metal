@@ -54,6 +54,8 @@
 #include "distributed/multihost/single_host_context.hpp"
 #include "impl/addressed_allocation/cross_allocator_placement.hpp"
 #include "impl/allocator/allocator.hpp"
+#include "impl/allocator/allocator_types.hpp"
+#include "impl/allocator/l1_banking_allocator.hpp"
 #include "impl/buffers/buffer_impl.hpp"
 #include "impl/device/device_impl.hpp"
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
@@ -423,6 +425,71 @@ TEST_F(AddressedAllocationTest, RefusesAnAddressWhenAGraphCaptureHookSkipsAlloca
     EXPECT_TRUE(contains(lockstep_error, "graph capture hook skips allocation")) << lockstep_error;
     EXPECT_TRUE(contains(per_core_error, "graph capture hook skips allocation")) << per_core_error;
     EXPECT_EQ(create(device, lockstep_args, 2)->address(), base);
+}
+
+// A buffer destroyed while a graph capture hook skips its deallocation stays listed in the allocator, its range held.
+// The next one is made at the same host address, in `buffer`.
+TEST_F(AddressedAllocationTest, RefusalsNameTheRightBufferAfterAHookSkippedDeallocation) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    for (const bool per_core_allocation : {false, true}) {
+        std::optional<Buffer> buffer;
+        const auto allocate = [&] {
+            buffer.emplace(BufferImpl(
+                device,
+                kPage,
+                kPage,
+                BufferType::L1,
+                one_core_args(kCore0, per_core_allocation),
+                /*bottom_up=*/std::nullopt,
+                /*sub_device_id=*/std::nullopt,
+                /*owns_data=*/true));
+            buffer->impl().allocate_impl(*buffer);
+            return std::pair{
+                buffer->address(), fmt::format("buffer {} at [{:#x}", buffer->unique_id(), buffer->address())};
+        };
+
+        const auto [destroyed_address, destroyed_name] = allocate();
+        GraphTracker::instance().add_hook(std::make_shared<BlockingGraphHooks>());
+        buffer.reset();
+        GraphTracker::instance().clear_hook();
+        std::string error = error_of([&] { per_core_l1_at(device, kCore0, destroyed_address); });
+        EXPECT_TRUE(contains(error, destroyed_name)) << error;
+
+        const auto [address, name] = allocate();
+        EXPECT_NE(address, destroyed_address);
+        error = error_of([&] { per_core_l1_at(device, kCore0, address); });
+        EXPECT_TRUE(contains(error, name)) << error;
+    }
+}
+
+// L1 and DRAM are recorded together, and a DRAM buffer can have the address of an L1 one where DRAM allocations start
+// below the end of L1. They don't on these chips, so this allocator is given a lower start.
+TEST_F(AddressedAllocationTest, L1RefusalNamesTheL1BufferAtAnAddressDramAlsoHas) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    AllocatorConfig config = device->allocator_impl()->get_config();
+    config.dram_unreserved_base = config.l1_unreserved_base;
+    L1BankingAllocator allocator(config);
+    const auto allocate = [&](BufferType buffer_type, const BufferShardingArgs& args) {
+        auto buffer = std::make_unique<Buffer>(BufferImpl(
+            device,
+            kPage,
+            kPage,
+            buffer_type,
+            args,
+            /*bottom_up=*/std::nullopt,
+            /*sub_device_id=*/std::nullopt,
+            /*owns_data=*/true));
+        buffer->impl().allocator_ = &allocator;
+        buffer->impl().allocate_impl(*buffer);
+        return buffer;
+    };
+    const auto l1_args = one_core_args(kCore0, /*per_core_allocation=*/false);
+
+    const auto l1 = allocate(BufferType::L1, l1_args);
+    const auto dram = allocate(BufferType::DRAM, with_address(BufferShardingArgs(), l1->address()));
+    ASSERT_EQ(dram->address(), l1->address());
+    const std::string error = error_of([&] { allocate(BufferType::L1, with_address(l1_args, l1->address())); });
+    EXPECT_TRUE(contains(error, fmt::format("buffer {} at [{:#x}", l1->unique_id(), l1->address()))) << error;
 }
 
 // A buffer over memory it does not own takes the address it is given, and sharding args that ask for one are refused,
