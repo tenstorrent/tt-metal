@@ -4,10 +4,13 @@
 from typing import List
 
 import pytest
+from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
-from helpers.golden_generators import (
-    DataCopyGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    DataCopySpec,
+    FoldLayout,
+    get_golden,
 )
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
@@ -35,6 +38,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     COPY_BLOCK,
     DATA_COPY_TYPE,
@@ -57,6 +64,7 @@ from helpers.tile_constants import (
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
+from helpers.ulp import has_ulp_gate
 from helpers.utils import passed_test, result_tensor
 
 # The shared sizes run on the tiles the WH/BH sweep uses (the 1-row tiles would make them 1000+ tiles),
@@ -296,17 +304,44 @@ def test_eltwise_unary_datacopy_quasar(
         BlocksCalculationAlgorithm.Standard,
     )
 
-    golden_src = src_B if data_copy_type == DataCopyType.B2D else src_A
-    generate_golden = get_golden_generator(DataCopyGolden)
-    golden_tensor = generate_golden(
-        golden_src,
-        formats.output_format,
-        num_faces=num_faces,
-        face_r_dim=tile_shape.face_r_dim,
-        input_dimensions=input_dimensions,
-        input_format=formats.input_format,
-        tile_shape=tile_shape,
-    )
+    # What the StimuliConfig below writes to L1: the tensors, unless the golden
+    # has already packed them.
+    stimuli_A, stimuli_B = src_A, src_B
+    # Bound either way, so a run mode that reaches the comparison without a
+    # golden fails on the assert instead of a NameError.
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight datacopy golden")
+    if not is_perf and should_compute_direct_golden():
+        unpack_dst = data_formats(
+            input_format=formats.input_format,
+            input_format_B=formats.input_format,
+            output_format=formats.output_format,
+            is_fp32_dest_acc_en=dest_acc,
+            num_iterations=1,
+            unpacking_to_dest=False,
+        )[0].unpack_A_dst
+        generate_golden = get_golden(DataCopySpec(data_copy_type), QUASAR)
+        # Both packed, so the device reads the bytes the golden read whichever
+        # operand it copies.
+        stimuli_A, stimuli_B = generate_golden.pack_stimuli(
+            [src_A, src_B],
+            formats.input_format,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+        )
+        golden_tensor = generate_golden.run(
+            stimuli_B if data_copy_type == DataCopyType.B2D else stimuli_A,
+            formats.input_format,
+            formats.output_format,
+            dest_acc=(dest_acc == DestAccumulation.Yes),
+            # A Float32 input does not name its own register family, so a
+            # 16-bit Dest needs the format the harness configured.
+            dest_format=None if dest_acc == DestAccumulation.Yes else unpack_dst,
+            num_faces=num_faces,
+            face_r_dim=tile_shape.face_r_dim,
+            layout=FoldLayout(),
+        )
 
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
@@ -339,9 +374,9 @@ def test_eltwise_unary_datacopy_quasar(
             ),
         ],
         "variant_stimuli": StimuliConfig(
-            src_A,
+            stimuli_A,
             formats.input_format,
-            src_B,
+            stimuli_B,
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
@@ -375,6 +410,8 @@ def test_eltwise_unary_datacopy_quasar(
         golden_tensor,
         res_tensor,
         formats.output_format,
+        # The golden matches the device bit for bit. Integers have no ULP gate.
+        max_ulp=0 if has_ulp_gate(formats.output_format) else None,
     ), "Assert against golden failed"
 
 

@@ -142,9 +142,15 @@ class DataTransferBlocks:
         values: torch.Tensor,
         dest_format: DataFormat = DataFormat.Float32,
         current: Optional[torch.Tensor] = None,
+        *,
+        mov: bool = False,
     ) -> torch.Tensor:
-        """Write a math result into Dest, replacing or accumulating."""
-        return self.arch.fpu.src_to_dest(values, dest_format, current)
+        """Write a math result into Dest, replacing or accumulating.
+
+        `mov` marks the write as a MOV, which truncates on an architecture
+        whose FPU says so.
+        """
+        return self.arch.fpu.src_to_dest(values, dest_format, current, mov=mov)
 
     def dest_to_srcA(
         self,
