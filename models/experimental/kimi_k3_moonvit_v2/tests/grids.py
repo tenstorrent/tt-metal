@@ -24,9 +24,9 @@ import pytest
 from models.experimental.kimi_k3_moonvit_v2.tests.common import GALAXY_SHAPE, LOUDBOX_SHAPE
 from models.experimental.kimi_k3_moonvit_v2.tt.bucket_config import (
     BUCKETS,
-    MEDIUM_BUCKET_LENGTH,
-    LONG_BUCKET_LENGTH,
-    SHORT_BUCKET_LENGTH,
+    LONGEST_BUCKET_LENGTH,
+    MAX_FRAME_PATCHES,
+    MAX_PROCESSOR_PATCHES,
     BucketConfig,
 )
 
@@ -46,8 +46,19 @@ def _grid_params(grids: list[tuple[int, int, int]]):
     return pytest.mark.parametrize("grid", [[grid] for grid in grids], ids=grid_id)
 
 
-# Every bucket of the model, for tests that take `bucket`. A test names the bucket, so a small image also runs in
-# the longer ones, where it is mostly padding.
+def _bucket_grid_params(grids: list[tuple[int, int, int]]):
+    """Parametrizes `bucket` and `grid`, as `grid_thws` rows, over every bucket and those of `grids` it holds, ids
+    `<padded_length>-<grid>`."""
+    cases = [
+        pytest.param(bucket, [grid], id=f"{bucket_id(bucket)}-{grid_id([grid])}")
+        for bucket in BUCKETS
+        for grid in grids
+        if bucket.holds(*grid)
+    ]
+    return pytest.mark.parametrize(("bucket", "grid"), cases)
+
+
+# Every bucket of the model, for tests that take `bucket`.
 EACH_BUCKET = pytest.mark.parametrize("bucket", BUCKETS, ids=bucket_id)
 
 # The grids of each bucket, by frame count: {padded length: {t: {name: (h, w)}}}. The tests that run bucket by bucket
@@ -55,30 +66,99 @@ EACH_BUCKET = pytest.mark.parametrize("bucket", BUCKETS, ids=bucket_id)
 # t = 1. On one P150 a test runs one ring chip's quarter of the grid (`ChipRows`).
 # The model picks this bucket for all but the small ones (`test_buckets.py`).
 #   full:      fills the bucket exactly; real rows on every ring chip, no padding
-#   max_side:  also fills it, with the longest side the processor allows (512); in the longest bucket, a little over the
-#              largest grid the processor makes (510x132) and the largest video chunk (71,424 patches)
-#   large:     too large for a shorter bucket, and a grid the processor makes, so the service does not resize it. For an
-#              image the real rows end inside a tile (not a multiple of 32) on the last chip. In the longest bucket,
-#              t = 4 is the largest chunk (MAX_CHUNK_PATCHES)
+#   max_side:  also fills it, with the longest side the processor allows (512)
+#   large:     too large for a shorter bucket that serves t, with real rows on every ring chip. For an image they end
+#              inside a tile (not a multiple of 32) on the last chip. The service's resize leaves it in this bucket,
+#              where the processor makes grids that go there (`processor_reaches`). In the longest bucket, t = 4 is the
+#              largest chunk (MAX_CHUNK_PATCHES)
 #   small:     mostly padding, all real rows on the first chip; a shorter bucket may hold it, so only tests that name
 #              the bucket use it
 BUCKET_GRIDS = {
-    SHORT_BUCKET_LENGTH: {
+    1024: {
+        1: {"full": (16, 64), "max_side": (512, 2), "large": (26, 38), "small": (10, 14)},
+        2: {"large": (18, 26), "small": (8, 12)},
+    },
+    2048: {
+        1: {"full": (32, 64), "max_side": (512, 4), "large": (38, 52), "small": (16, 20)},
+        2: {"large": (28, 34), "small": (8, 12)},
+        4: {"large": (20, 24)},
+    },
+    4096: {
+        1: {"full": (32, 128), "max_side": (512, 8), "large": (62, 62), "small": (22, 30)},
+        2: {"large": (44, 46), "small": (8, 12)},
+        4: {"large": (30, 34)},
+    },
+    6144: {
         1: {"full": (64, 96), "max_side": (512, 12), "large": (70, 86), "small": (16, 20)},
         2: {"large": (48, 64), "small": (8, 12)},
         3: {"large": (40, 44)},
         4: {"large": (32, 46)},
     },
-    MEDIUM_BUCKET_LENGTH: {
+    8192: {
+        1: {"full": (64, 128), "max_side": (512, 16), "large": (90, 86), "small": (30, 34)},
+        2: {"large": (60, 66), "small": (8, 12)},
+        4: {"large": (40, 50)},
+    },
+    10240: {
+        1: {"full": (80, 128), "max_side": (512, 20), "large": (98, 102), "small": (30, 50)},
+        2: {"large": (70, 72), "small": (8, 12)},
+        4: {"large": (36, 62)},
+    },
+    12288: {
+        1: {"full": (96, 128), "max_side": (512, 24), "large": (78, 138), "small": (40, 40)},
+        2: {"large": (72, 84), "small": (8, 12)},
+        3: {"large": (60, 66)},
+        4: {"large": (54, 56)},
+    },
+    16384: {
+        1: {"full": (64, 256), "max_side": (512, 32), "large": (126, 126), "small": (40, 60)},
+        2: {"large": (86, 94), "small": (8, 12)},
+        4: {"large": (60, 68)},
+    },
+    20480: {
+        1: {"full": (128, 160), "max_side": (512, 40), "large": (138, 138), "small": (40, 80)},
+        2: {"large": (96, 104), "small": (8, 12)},
+        4: {"large": (92, 52)},
+    },
+    24576: {
         1: {"full": (128, 192), "max_side": (512, 48), "large": (150, 150), "small": (40, 40)},
         2: {"large": (96, 128), "small": (8, 12)},
         3: {"large": (84, 90)},
-        4: {"large": (92, 52)},
+        4: {"large": (74, 82)},
     },
-    LONG_BUCKET_LENGTH: {
-        1: {"full": (256, 288), "max_side": (512, 144), "large": (250, 250), "small": (40, 100)},
+    30720: {
+        1: {"full": (160, 192), "max_side": (512, 60), "large": (170, 174), "small": (40, 100)},
         2: {"large": (128, 100), "small": (8, 12)},
         3: {"large": (100, 94)},
+        4: {"large": (84, 90)},
+    },
+    36864: {
+        1: {"full": (144, 256), "max_side": (512, 72), "large": (186, 190), "small": (40, 100)},
+        2: {"large": (128, 126), "small": (8, 12)},
+        3: {"large": (108, 112)},
+        4: {"large": (94, 96)},
+    },
+    45056: {
+        1: {"full": (176, 256), "max_side": (512, 88), "large": (156, 276), "small": (40, 100)},
+        2: {"large": (148, 150), "small": (8, 12)},
+        4: {"large": (78, 138)},
+    },
+    55296: {
+        1: {"full": (216, 256), "max_side": (512, 108), "large": (230, 234), "small": (40, 100)},
+        2: {"large": (160, 170), "small": (8, 12)},
+        3: {"large": (126, 130)},
+        4: {"large": (112, 120)},
+    },
+    67584: {
+        1: {"full": (256, 264), "max_side": (512, 132), "large": (250, 250), "small": (40, 100)},
+        2: {"large": (180, 184), "small": (8, 12)},
+        3: {"large": (148, 150)},
+        4: {"large": (122, 124)},
+    },
+    LONGEST_BUCKET_LENGTH: {
+        1: {"full": (256, 288), "max_side": (512, 144), "large": (266, 266), "small": (40, 100)},
+        2: {"large": (190, 192), "small": (8, 12)},
+        3: {"large": (152, 158)},
         4: {"large": (496, 36)},
     },
 }
@@ -89,11 +169,22 @@ def bucket_grid(bucket: BucketConfig, size: str, t: int = 1) -> list[tuple[int, 
     return [(t, *BUCKET_GRIDS[bucket.padded_length][t][size])]
 
 
+def processor_reaches(bucket: BucketConfig, t: int) -> bool:
+    """Whether the processor makes images (t = 1) or video chunks of t frames that go to `bucket`: whether its largest
+    is too large for every shorter bucket that serves t."""
+    largest = MAX_PROCESSOR_PATCHES if t == 1 else t * MAX_FRAME_PATCHES
+    shorter = [
+        other.padded_length
+        for other in BUCKETS
+        if t in other.frame_counts and other.padded_length < bucket.padded_length
+    ]
+    return t in bucket.frame_counts and largest > max(shorter, default=0)
+
+
 def alternating_grids() -> list[list[tuple[int, int, int]]]:
     """The cases of `test_replay_alternates_buckets`: in each, the "large" grid of every bucket, in BUCKETS order, at
     a frame count that moves on by one from bucket to bucket and from case to case, so over the cases every bucket
-    gets every frame count it serves. With three buckets of 1 to 4 frames, the frame counts are (1, 2, 3), (2, 3, 4),
-    (3, 4, 1) and (4, 1, 2)."""
+    gets every frame count it serves."""
     cases = []
     for case in range(max(len(bucket.frame_counts) for bucket in BUCKETS)):
         grids = []
@@ -135,23 +226,26 @@ BUCKET_IMAGES_ON_EVERY_CHIP = _bucket_image_params("full", "max_side", "large")
 
 # The grids that belong to no one bucket: attention, block and full model tests run each in every bucket that holds it,
 # and check every row. Their CPU golden builds L x L scores per head, which rules out the longest bucket's length here.
-# All but 4x70x68 fit in every bucket. Grouped by the tests that run them.
+# A test names the bucket, so a small grid also runs in the longer ones, where it is mostly padding. Every bucket holds
+# one of each frame count it serves. Grouped by the tests that run them.
 SHARED_GRIDS = {
     # test_vision_attention.py, test_vision_block.py and `test_vision_model`
-    "attention_block_model": [(1, 64, 64), (1, 40, 100)],
-    # `test_vision_model_small_image`: 2,304 patches, 576 after the 2x2 merge
-    "model_small_image": [(1, 48, 48)],
+    "attention_block_model": [(1, 28, 32), (1, 64, 64), (1, 40, 100)],
+    # `test_vision_model_small_image`: 896 patches, which every bucket holds, and 2,304
+    "model_small_image": [(1, 28, 32), (1, 48, 48)],
     # `test_vision_model_video`: a chunk of every t, then one of 19,040 rows, which has real rows on every chip of the
-    # medium bucket and on two chips of the longest
-    "model_video": [(2, 24, 24), (3, 16, 20), (4, 24, 24), (4, 70, 68)],
+    # 20,480 and 24,576 buckets and on two chips of the longest
+    "model_video": [(2, 20, 24), (3, 16, 20), (4, 20, 24), (4, 70, 68)],
 }
 ATTENTION_GRIDS = _grid_params(SHARED_GRIDS["attention_block_model"])
+BUCKET_ATTENTION_GRIDS = _bucket_grid_params(SHARED_GRIDS["attention_block_model"])
 MODEL_SMALL_IMAGE_GRIDS = _grid_params(SHARED_GRIDS["model_small_image"])
 MODEL_VIDEO_GRIDS = _grid_params(SHARED_GRIDS["model_video"])
 
 # test_media_encoder.py, compared with the CPU reference. In pixels, since the tests also cover the padding to whole
-# patches and the split of a video into chunks. All run in the short bucket (`test_buckets.py`); the tests also run the
-# "large" grids of every bucket (BUCKET_GRIDS), compared with the untraced forward only.
+# patches and the split of a video into chunks. Each runs in the shortest bucket that serves its frame count
+# (`test_buckets.py`); the tests also run the "large" grids of every bucket and frame count the processor reaches
+# (`processor_reaches`), compared with the untraced forward only.
 SERVICE_INPUTS = {
     # `test_load_encode_close`, (height, width): 4 x 6 and 10 x 4 patches after the padding, so the second image has a
     # grid the trace was not captured with; then the first again, which must not keep any of the second's rows.
@@ -166,10 +260,10 @@ SERVICE_INPUTS = {
 # The frame rate of the videos: every frame is sampled.
 SERVICE_VIDEO_FPS = 8.0
 
-# test_full_size.py: images, (h, w), all in the longest bucket (`test_buckets.py`), with real rows on every chip, each
-# checked against its own saved outputs (`goldens.case_dir`).
+# test_full_size.py: images, (h, w), the first two in the 67,584 bucket and the last in the longest (`test_buckets.py`),
+# with real rows on every chip, each checked against its own saved outputs (`goldens.case_dir`).
 FULL_SIZE_IMAGES = {
-    "256x256": (256, 256),  # 65,536 of the 73,728 padded rows real
+    "256x256": (256, 256),  # 65,536 real rows, the processor's `in_patch_limit`
     "510x132": (510, 132),  # 67,320 real rows, the largest grid the processor makes (`MAX_PROCESSOR_PATCHES`)
     "144x496": (144, 496),  # 71,424 real rows, the patch count of the largest video chunk, as one image
 }
@@ -184,23 +278,76 @@ class PerfCase(NamedTuple):
     limits_ms: dict[tuple[int, int], tuple[float, float]]
 
 
-# `test_model_trace_perf`: an image and a 4-frame video chunk of each bucket, {padded length: {name: case}}, with real
-# rows on every chip. A new bucket needs both, and the model must pick that bucket for them (`test_buckets.py`).
+# `test_model_trace_perf`: an image and a video chunk of each bucket, {padded length: {name: case}}, with real rows on
+# every chip, the chunk at the most frames the bucket serves. A new bucket needs both, and the model must pick that
+# bucket for them (`test_buckets.py`).
 # CI runs that test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the 14 kW
 # pool, `bh_sc1_high_power`.
 PERF_CASES = {
-    SHORT_BUCKET_LENGTH: {
-        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (35, 47)}),
-        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (37, 49)}),
+    1024: {
+        "image": PerfCase((1, 16, 64), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (13, 17)}),
+        "video": PerfCase((2, 18, 26), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (13, 17)}),
     },
-    MEDIUM_BUCKET_LENGTH: {
-        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (390, 435)}),
-        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (330, 365)}),
+    2048: {
+        "image": PerfCase((1, 32, 64), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (16, 22)}),
+        "video": PerfCase((4, 20, 24), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (17, 23)}),
+    },
+    4096: {
+        "image": PerfCase((1, 32, 128), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (32, 43)}),
+        "video": PerfCase((4, 30, 34), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (32, 44)}),
+    },
+    6144: {
+        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (36, 49), GALAXY_SHAPE: (51, 69)}),
+        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (39, 52), GALAXY_SHAPE: (47, 64)}),
+    },
+    8192: {
+        "image": PerfCase((1, 64, 128), {LOUDBOX_SHAPE: (83, 92), GALAXY_SHAPE: (95, 105)}),
+        "video": PerfCase((4, 40, 50), {LOUDBOX_SHAPE: (79, 88), GALAXY_SHAPE: (95, 105)}),
+    },
+    10240: {
+        "image": PerfCase((1, 80, 128), {LOUDBOX_SHAPE: (93, 103), GALAXY_SHAPE: (122, 134)}),
+        "video": PerfCase((4, 36, 62), {LOUDBOX_SHAPE: (90, 100), GALAXY_SHAPE: (113, 125)}),
+    },
+    12288: {
+        "image": PerfCase((1, 96, 128), {LOUDBOX_SHAPE: (117, 129), GALAXY_SHAPE: (157, 173)}),
+        "video": PerfCase((4, 54, 56), {LOUDBOX_SHAPE: (120, 133), GALAXY_SHAPE: (156, 172)}),
+    },
+    16384: {
+        "image": PerfCase((1, 64, 256), {LOUDBOX_SHAPE: (203, 225), GALAXY_SHAPE: (265, 293)}),
+        "video": PerfCase((4, 60, 68), {LOUDBOX_SHAPE: (203, 224), GALAXY_SHAPE: (260, 288)}),
+    },
+    20480: {
+        "image": PerfCase((1, 128, 160), {LOUDBOX_SHAPE: (267, 295), GALAXY_SHAPE: (340, 376)}),
+        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (257, 284), GALAXY_SHAPE: (329, 364)}),
+    },
+    24576: {
+        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (379, 418), GALAXY_SHAPE: (492, 544)}),
+        "video": PerfCase((4, 74, 82), {LOUDBOX_SHAPE: (376, 416), GALAXY_SHAPE: (489, 541)}),
+    },
+    30720: {
+        "image": PerfCase((1, 160, 192), {LOUDBOX_SHAPE: (573, 633), GALAXY_SHAPE: (737, 814)}),
+        "video": PerfCase((4, 84, 90), {LOUDBOX_SHAPE: (565, 624), GALAXY_SHAPE: (731, 808)}),
+    },
+    36864: {
+        "image": PerfCase((1, 144, 256), {LOUDBOX_SHAPE: (796, 880), GALAXY_SHAPE: (1010, 1120)}),
+        "video": PerfCase((4, 94, 96), {LOUDBOX_SHAPE: (777, 858), GALAXY_SHAPE: (1000, 1110)}),
+    },
+    45056: {
+        "image": PerfCase((1, 176, 256), {LOUDBOX_SHAPE: (1140, 1270), GALAXY_SHAPE: (1430, 1580)}),
+        "video": PerfCase((4, 78, 138), {LOUDBOX_SHAPE: (1090, 1210), GALAXY_SHAPE: (1390, 1530)}),
+    },
+    55296: {
+        "image": PerfCase((1, 216, 256), {LOUDBOX_SHAPE: (1610, 1770), GALAXY_SHAPE: (1950, 2160)}),
+        "video": PerfCase((4, 112, 120), {LOUDBOX_SHAPE: (1540, 1700), GALAXY_SHAPE: (1900, 2100)}),
+    },
+    67584: {
+        "image": PerfCase((1, 256, 264), {LOUDBOX_SHAPE: (2390, 2640), GALAXY_SHAPE: (2910, 3220)}),
+        "video": PerfCase((4, 122, 124), {LOUDBOX_SHAPE: (2140, 2370), GALAXY_SHAPE: (2650, 2920)}),
     },
     # As many patches as the largest video chunk, and that chunk (`MAX_CHUNK_PATCHES`).
-    LONG_BUCKET_LENGTH: {
-        "image": PerfCase((1, 144, 496), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
-        "video": PerfCase((4, 496, 36), {LOUDBOX_SHAPE: (2830, 3130), GALAXY_SHAPE: (3410, 3770)}),
+    LONGEST_BUCKET_LENGTH: {
+        "image": PerfCase((1, 144, 496), {LOUDBOX_SHAPE: (2740, 3030), GALAXY_SHAPE: (3410, 3770)}),
+        "video": PerfCase((4, 496, 36), {LOUDBOX_SHAPE: (2730, 3010), GALAXY_SHAPE: (3410, 3770)}),
     },
 }
 

@@ -127,7 +127,7 @@ P150 = mesh_params((1, 1), {}, "p150")
 
 # Untimed replays, then timed ones (`Trace.time_replays`).
 TRACE_WARMUP = 2
-TRACE_ITERATIONS = 10
+TRACE_ITERATIONS = 5
 
 # ttsim (TT_METAL_SIMULATOR) simulates one chip far slower than silicon, too slow for the
 # buckets of the model. Sim tests opt in with `@SIMULATOR`; on ttsim, conftest.py

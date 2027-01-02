@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 # DRAM to set aside (`trace_region_size` when opening the mesh) for the captured commands of all of `ModelTraces`'
 # traces: per bucket, the encoder's and the small merger and projector ones.
-TRACE_REGION_SIZE = 25_000_000
+TRACE_REGION_SIZE = 100_000_000
 
 
 class Trace:

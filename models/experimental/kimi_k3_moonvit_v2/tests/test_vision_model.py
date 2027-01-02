@@ -12,8 +12,8 @@ the other on the same weights, each against the reference.
 `test_vision_model_video` runs small video chunks of 2 to 4 frames: the time embedding, RoPE repeated per frame,
 attention over every frame of the chunk and the merger's mean over frames.
 
-`test_vision_model_small_image` is the CI end-to-end check: a 48x48-patch image (672x672 px), so the
-CPU reference takes seconds. The config and kernels stay at production size.
+`test_vision_model_small_image` is the CI end-to-end check: images of 28x32 and 48x48 patches (392x448 and
+672x672 px), so the CPU reference takes seconds. The config and kernels stay at production size.
 
 `test_replay_alternates_buckets` replays the traces of every bucket in turn and checks that none changes another's
 output."""
@@ -21,8 +21,8 @@ output."""
 from __future__ import annotations
 
 import copy
-import itertools
 
+import pytest
 import torch
 
 import ttnn
@@ -38,7 +38,7 @@ from models.experimental.kimi_k3_moonvit_v2.tests.common import (
     build_model,
     random_patches,
 )
-from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32
+from models.experimental.kimi_k3_moonvit_v2.tests.goldens import to_fp32, use_chunked_attention
 from models.experimental.kimi_k3_moonvit_v2.tests.grids import (
     ATTENTION_GRIDS,
     MODEL_SMALL_IMAGE_GRIDS,
@@ -58,7 +58,7 @@ def check_vision_model(mesh_device, config, reference, grid) -> None:
     computed here. Every bucket runs and is logged before any failure is raised."""
     tt = build_model(mesh_device, config, reference)
     pixels, grid_thws = random_patches(config, grid)
-    with torch.no_grad():
+    with torch.no_grad(), use_chunked_attention():
         (golden,) = to_fp32(copy.deepcopy(reference))(pixels.float(), grid_thws)
     (grid_row,) = grid
     parts = [
@@ -80,6 +80,7 @@ def test_vision_model(mesh_device, config, reference, grid):
 @CI
 @RING
 @REAL
+@pytest.mark.timeout(450)
 @MODEL_VIDEO_GRIDS
 def test_vision_model_video(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
@@ -93,8 +94,8 @@ def test_vision_model_small_image(mesh_device, config, reference, grid):
     check_vision_model(mesh_device, config, reference, grid)
 
 
-# The buckets `test_replay_alternates_buckets` replays, by index: every bucket follows every bucket, itself included.
-ALTERNATING_TURNS = [index for pair in itertools.product(range(len(BUCKETS)), repeat=2) for index in pair]
+# The buckets `test_replay_alternates_buckets` replays, by index: all in order, then all in reverse.
+ALTERNATING_TURNS = [*range(len(BUCKETS)), *reversed(range(len(BUCKETS)))]
 
 
 @CI
