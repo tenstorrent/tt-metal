@@ -2,95 +2,84 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cstddef>
 #include <cstdint>
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/dataflow_buffer.h"
+#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
 #include "api/socket_api.h"
-#include "api/tensor/tensor_accessor.h"
-///////////////////////////////////////////////////
-// COMPILE TIME ARGS
-///////////////////////////////////////////////////
-constexpr uint32_t fabric_packet_header_cb_id = get_compile_time_arg_val(0);
-constexpr uint32_t scratch_buffer_cb_id = get_compile_time_arg_val(1);
-constexpr uint32_t socket_block_size = get_compile_time_arg_val(2);  // This is assumed to be aligned
-constexpr uint32_t socket_page_size = get_compile_time_arg_val(3);
-constexpr bool is_dram = get_compile_time_arg_val(4);
+#include "experimental/kernel_args.h"
+#include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
+#include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 
-template <uint32_t page_size, bool is_dram>
-FORCE_INLINE void read_data_from_remote_core(
-    Noc& noc_obj,
-    CircularBuffer& cb,
+// Reads one socket block from this core's DRAM FIFO bank.
+template <typename ScratchDfb>
+FORCE_INLINE void read_data_from_socket(
+    const Noc& noc,
+    ScratchDfb& scratch,
     SocketReceiverInterface& receiver_socket,
     tt::tt_fabric::WorkerToFabricEdmSender& fabric_connection,
     uint32_t bank_id,
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* socket_packet_header_addr,
-    uint32_t num_pages_per_block) {
-    uint32_t block_size = num_pages_per_block * page_size;
+    volatile tt_l1_ptr PACKET_HEADER_TYPE* socket_packet_header,
+    uint32_t num_pages,
+    uint32_t page_size) {
     socket_wait_for_pages(receiver_socket, 1);
-    cb.reserve_back(num_pages_per_block);
-    auto remote_read_addr = get_noc_addr_from_bank_id<is_dram>(bank_id, receiver_socket.read_ptr);
-    auto l1_write_addr = cb.get_write_ptr();
-    noc_async_read(remote_read_addr, l1_write_addr, block_size);
-    noc_obj.async_read_barrier();
-    cb.push_back(num_pages_per_block);
+    scratch.reserve_back(num_pages);
+    noc.async_read(
+        AllocatorBank<AllocatorBankType::DRAM>{},
+        scratch,
+        num_pages * page_size,
+        {.bank_id = bank_id, .addr = receiver_socket.read_ptr},
+        {});
+    noc.async_read_barrier();
+    scratch.push_back(num_pages);
     socket_pop_pages(receiver_socket, 1);
-    fabric_socket_notify_sender(receiver_socket, fabric_connection, socket_packet_header_addr);
+    fabric_socket_notify_sender(receiver_socket, fabric_connection, socket_packet_header);
 }
 
 void kernel_main() {
-    ///////////////////////////////////////////////////
-    // ARGS
-    ///////////////////////////////////////////////////
+    constexpr uint32_t socket_block_size = get_arg(args::socket_block_size);  // This is assumed to be aligned
+    constexpr uint32_t socket_page_size = get_arg(args::socket_page_size);
+    constexpr uint32_t num_pages_per_block = get_arg(args::num_pages_per_block);
 
-    // Setup Fabric Headers and Connections
-    size_t rt_args_idx = 0;
-    uint32_t socket_config_addr = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t bank_id = get_arg_val<uint32_t>(rt_args_idx++);
-    uint32_t num_blocks = get_arg_val<uint32_t>(rt_args_idx++);             // blocks for this core
-    uint32_t num_pages_per_block = get_arg_val<uint32_t>(rt_args_idx++);    // pages per block
-    uint32_t block_remainder_pages = get_arg_val<uint32_t>(rt_args_idx++);  // remainder pages for this core
+    // This core's share of the tensor, and the DRAM bank that holds its socket FIFO
+    const uint32_t bank_id = get_arg(args::bank_id);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t block_remainder_pages = get_arg(args::block_remainder_pages);
 
-    tt::tt_fabric::WorkerToFabricEdmSender fabric_connection =
-        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(rt_args_idx);
+    Noc noc;
+    DataflowBuffer scratch(dfb::scratch);
 
-    Noc noc_obj;
-    CircularBuffer cb_fabric_packet_header(fabric_packet_header_cb_id);
-    CircularBuffer cb_scratch_buffer(scratch_buffer_cb_id);
-
-    // This kernel relies on two fabric headers stored in fabric_packet_header_cb:
-    //  - data_packet_header: Used for issuing reads from upstream data cores
-    //  - socket_packet_header: Used by socket APIs for control flow
-    volatile tt_l1_ptr PACKET_HEADER_TYPE* socket_packet_header_addr =
-        reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(cb_fabric_packet_header.get_write_ptr());
+    auto fabric_connection = tt::tt_fabric::WorkerToFabricEdmSender::build_from_binding(fabric::to_sender);
+    auto* socket_packet_header = PacketHeaderPool::allocate_header();
     fabric_connection.open();
 
-    // Create Socket Interface
-    SocketReceiverInterface receiver_socket = create_receiver_socket_interface(socket_config_addr);
+    SocketReceiverInterface receiver_socket = create_receiver_socket_interface(mesh_socket::from_sender);
     set_receiver_socket_page_size(receiver_socket, socket_block_size);
 
     for (uint32_t i = 0; i < num_blocks; ++i) {
-        read_data_from_remote_core<socket_page_size, is_dram>(
-            noc_obj,
-            cb_scratch_buffer,
+        read_data_from_socket(
+            noc,
+            scratch,
             receiver_socket,
             fabric_connection,
             bank_id,
-            socket_packet_header_addr,
-            num_pages_per_block);
+            socket_packet_header,
+            num_pages_per_block,
+            socket_page_size);
     }
 
     if (block_remainder_pages > 0) {
-        read_data_from_remote_core<socket_page_size, is_dram>(
-            noc_obj,
-            cb_scratch_buffer,
+        read_data_from_socket(
+            noc,
+            scratch,
             receiver_socket,
             fabric_connection,
             bank_id,
-            socket_packet_header_addr,
-            block_remainder_pages);
+            socket_packet_header,
+            block_remainder_pages,
+            socket_page_size);
     }
     update_socket_config(receiver_socket);
     fabric_connection.close();

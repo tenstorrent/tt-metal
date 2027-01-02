@@ -23,6 +23,9 @@ void SendAsyncD2HDeviceOperation::validate_on_program_cache_miss(
         d2h_socket->get_mesh_device() != nullptr,
         "send_async_d2h: D2HSocket has no MeshDevice; this op requires the owner-side socket, not a "
         "cross-process connector");
+    TT_FATAL(
+        d2h_socket->get_mesh_device() == input_tensor.device(),
+        "send_async_d2h: D2HSocket and input tensor must be on the same MeshDevice");
 
     const auto active_cores = d2h_socket->get_active_cores();
     TT_FATAL(
@@ -30,7 +33,7 @@ void SendAsyncD2HDeviceOperation::validate_on_program_cache_miss(
         "send_async_d2h: expected D2HSocket to have exactly one active sender core, found {}",
         active_cores.size());
 
-    // create_descriptor emits a program only on the socket's device coordinate, so that coordinate
+    // The program factory builds a program only on the socket's device coordinate, so that coordinate
     // must be one the input tensor lives on.
     const auto tensor_coords = input_tensor.device_storage().get_coords();
     TT_FATAL(
@@ -71,13 +74,9 @@ ttsl::hash::hash_t SendAsyncD2HDeviceOperation::compute_program_hash(
         active_cores.size() == 1,
         "send_async_d2h: expected D2HSocket to have exactly one active sender core, found {}",
         active_cores.size());
-    // The active sender core selects the mesh coordinate that gets a program and the core the
-    // reader kernel runs on, and the config buffer address is a compile-time arg of that kernel;
-    // all of them are structural and must stay in the key. The config address is core-local, so
-    // it does not identify the socket on its own. The input tensor address is a Buffer* binding in
-    // create_descriptor and is patched by the framework on every cache hit.
-    return tt::tt_metal::operation::hash_operation<SendAsyncD2HDeviceOperation>(
-        active_cores.front(), args.d2h_socket->get_config_buffer_address(), input_tensor);
+    // The active sender core selects the mesh coordinate that gets a program and the core the reader kernel runs on.
+    // The socket and the tensor are rebound on every cache hit, so their addresses stay out of the key.
+    return tt::tt_metal::operation::hash_operation<SendAsyncD2HDeviceOperation>(active_cores.front(), input_tensor);
 }
 
 }  // namespace ttnn::experimental::prim

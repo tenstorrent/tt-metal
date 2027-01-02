@@ -27,6 +27,9 @@ void RecvAsyncH2DDeviceOperation::validate_on_program_cache_miss(
         h2d_socket->get_mesh_device() != nullptr,
         "recv_async_h2d: H2DSocket has no MeshDevice; this op requires the owner-side socket, not a "
         "cross-process connector");
+    TT_FATAL(
+        h2d_socket->get_mesh_device() == output_tensor.device(),
+        "recv_async_h2d: H2DSocket and output tensor must be on the same MeshDevice");
 
     const auto active_cores = h2d_socket->get_active_cores();
     TT_FATAL(
@@ -34,7 +37,7 @@ void RecvAsyncH2DDeviceOperation::validate_on_program_cache_miss(
         "recv_async_h2d: expected H2DSocket to have exactly one active receiver core, found {}",
         active_cores.size());
 
-    // create_descriptor emits a program only on the socket's device coordinate, so that coordinate
+    // The program factory builds a program only on the socket's device coordinate, so that coordinate
     // must be one the output tensor lives on.
     const auto tensor_coords = output_tensor.device_storage().get_coords();
     TT_FATAL(
@@ -73,16 +76,10 @@ ttsl::hash::hash_t RecvAsyncH2DDeviceOperation::compute_program_hash(
         active_cores.size() == 1,
         "recv_async_h2d: expected H2DSocket to have exactly one active receiver core, found {}",
         active_cores.size());
-    // The active receiver core selects the mesh coordinate that gets a program and the core the
-    // writer kernel runs on, and the config buffer address is a compile-time arg of that kernel;
-    // all of them are structural and must stay in the key. The config address is core-local, so
-    // it does not identify the socket on its own. The output tensor address is a Buffer* binding
-    // in create_descriptor and is patched by the framework on every cache hit.
+    // The active receiver core selects the mesh coordinate that gets a program and the core the writer kernel runs on.
+    // The socket and the tensor are rebound on every cache hit, so their addresses stay out of the key.
     return tt::tt_metal::operation::hash_operation<RecvAsyncH2DDeviceOperation>(
-        active_cores.front(),
-        args.h2d_socket->get_config_buffer_address(),
-        static_cast<uint8_t>(args.h2d_socket->get_h2d_mode()),
-        output_tensor);
+        active_cores.front(), static_cast<uint8_t>(args.h2d_socket->get_h2d_mode()), output_tensor);
 }
 
 }  // namespace ttnn::experimental::prim
