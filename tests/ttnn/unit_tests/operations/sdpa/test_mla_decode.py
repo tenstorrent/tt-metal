@@ -100,3 +100,32 @@ def test_flash_mla_decode_column_groups(device, batch, nh, use_paged_attention, 
         reuse_k=True,
         q_column_groups=True,
     )
+
+
+@pytest.mark.parametrize("stale_value", [float("inf"), float("nan")], ids=["inf", "nan"])
+@pytest.mark.parametrize("use_paged_attention", [True, False])
+def test_flash_mla_decode_column_groups_stale_kv(
+    device, use_paged_attention, stale_value, function_level_defaults, reset_seeds
+):
+    """Column groups multicast K; inf or NaN in the cache rows past cur_pos must not reach the output."""
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("needs an 8x8 compute grid")
+    run_flash_mla_decode_impl(
+        device,
+        4,
+        1024,
+        128,
+        1,
+        512,
+        64,
+        64,
+        ttnn.bfloat16,
+        None,
+        ttnn.bfloat8_b,
+        use_paged_attention=use_paged_attention,
+        block_size=64,
+        reuse_k=True,
+        q_column_groups=True,
+        stale_value=stale_value,
+    )

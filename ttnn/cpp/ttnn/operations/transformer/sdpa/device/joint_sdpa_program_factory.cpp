@@ -281,6 +281,8 @@ ProgramDescriptor JointSDPADeviceOperation::JointSDPAProgramFactory::create_desc
         receiver_semaphore_id,
         valid_semaphore_id,
         static_cast<uint32_t>(blackhole),  // K/V chain
+        N,                                 // unpadded lengths: K rows past them are zeroed
+        L,
     };
     TensorAccessorArgs(input_tensor_q.mesh_tensor()).append_to(reader_compile_time_args);
     TensorAccessorArgs(input_tensor_k.mesh_tensor()).append_to(reader_compile_time_args);

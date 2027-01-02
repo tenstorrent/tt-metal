@@ -124,8 +124,11 @@ void kernel_main() {
     // the first Q chunk of its segment and forwards it once; causal prefix chains are off under retention.
     constexpr uint32_t kv_retain_group = get_compile_time_arg_val(38);
     static_assert(!(causal_chain && kv_retain_group != 0), "causal K/V chains do not combine with K/V retention");
+    // Unpadded K and Q lengths in tokens. K rows at or past the valid K length are zeroed after they land.
+    constexpr uint32_t valid_Sk = get_compile_time_arg_val(39);
+    constexpr uint32_t valid_Sq = get_compile_time_arg_val(40);
 
-    constexpr auto q_args = TensorAccessorArgs<39>();
+    constexpr auto q_args = TensorAccessorArgs<41>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
     constexpr auto v_args = TensorAccessorArgs<k_args.next_compile_time_args_offset()>();
     constexpr auto mask_args = TensorAccessorArgs<v_args.next_compile_time_args_offset()>();
@@ -348,6 +351,7 @@ void kernel_main() {
     uint32_t v_slot_fwd_seq[kv_slots] = {};
 
     uint32_t chunked_q_chunk_offset = 0;
+    uint32_t chunk_start_tokens = 0;
     if constexpr (is_chunked) {
         if (chunk_start_idx_addr != 0) {
             CircularBuffer cb_chunk_compute(cb_id_chunk_start_idx_compute);
@@ -368,6 +372,7 @@ void kernel_main() {
             cb_chunk_writer.push_back(1);
 
             const uint32_t q_chunk_size = Sq_chunk_t * tt::constants::TILE_HEIGHT;
+            chunk_start_tokens = chunk_start_idx;
             chunked_q_chunk_offset_phase_1_local = chunk_start_idx / q_chunk_size;
             if (num_phases == 2) {
                 chunked_q_chunk_offset_phase_2_local = chunked_q_chunk_offset_phase_1_local;
@@ -406,9 +411,11 @@ void kernel_main() {
             read_offset = read_offset_phase_2;
         }
         uint32_t valid_Skt_bound;
+        uint32_t valid_Sk_bound = valid_Sk;
         if (chunk_start_idx_addr != 0) {
             // Flexible or ring: cap at valid_Skt so we never read past K/V extent.
             valid_Skt_bound = std::min(chunked_q_chunk_offset * Sq_chunk_t + valid_Sqt, valid_Skt);
+            valid_Sk_bound = std::min(chunk_start_tokens + valid_Sq, valid_Sk);
         } else {
             // Scalar-offset factories already include the prefix in valid_Skt.
             // Adding it again can resolve page-table entries beyond the valid KV
@@ -699,7 +706,7 @@ void kernel_main() {
                     if constexpr (is_chunked) {
                         // Use page table to read K chunk (forwarding not supported for paged mode)
                         const uint32_t k_chunk_start_row_num = k_chunk * Sk_chunk_t;
-                        read_paged_chunk_with_padding<NKH, block_size_t, DHt>(
+                        read_paged_chunk_with_padding<NKH, block_size_t, DHt, false>(
                             k_reader,
                             cb_k_in,
                             k_head,
@@ -713,6 +720,9 @@ void kernel_main() {
                             page_table_ptr,
                             true  // transpose=true for K reads
                         );
+                        zero_k_rows_from<k_tile_bytes, DHt>(
+                            cb_k.get_write_ptr(), Sk_chunk_t, k_chunk_start_row_num, valid_Sk_bound);
+                        cb_k.push_back(k_chunk_tiles);
                     } else {
                         if (should_forward) {
                             cb_k.reserve_back(k_chunk_tiles);
@@ -726,8 +736,10 @@ void kernel_main() {
                                 DHt,
                                 Sk_chunk_t,
                                 DHt);
+                            zero_k_rows_from<k_tile_bytes, DHt>(
+                                cb_k_start_address, Sk_chunk_t, k_chunk * Sk_chunk_t, valid_Sk_bound);
                         } else {
-                            read_chunk_with_padding<k_tile_bytes>(
+                            read_chunk_with_padding<k_tile_bytes, decltype(k_reader), false>(
                                 k_reader,
                                 cb_k_in,
                                 k_start_tile_id,
@@ -738,6 +750,9 @@ void kernel_main() {
                                 barrier_threshold,
                                 true  // transpose=true for K reads
                             );
+                            zero_k_rows_from<k_tile_bytes, DHt>(
+                                cb_k.get_write_ptr(), Sk_chunk_t, k_chunk * Sk_chunk_t, valid_Sk_bound);
+                            cb_k.push_back(k_chunk_tiles);
                         }
                     }
                 }

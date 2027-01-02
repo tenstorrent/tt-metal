@@ -332,7 +332,8 @@ void kernel_main() {
                     barrier_threshold,
                     is_page_table_sharded,
                     use_k_mcast,
-                    capacity_t>(
+                    capacity_t,
+                    is_causal>(
                     k_chunk_tiles,
                     cur_head,
                     Sk_chunk_t_dynamic,
@@ -341,7 +342,8 @@ void kernel_main() {
                     page_table_ptr_u16,
                     page_table_ptr_u32,
                     barrier_count,
-                    k_mcast_params);
+                    k_mcast_params,
+                    cur_pos);
 
                 if constexpr (use_attention_mask) {
                     mask_start_tile_id = read_mask_chunk<cb_mask_in, mask_tile_bytes, barrier_threshold, PNHt>(
@@ -394,7 +396,8 @@ void kernel_main() {
                 cb_k_in,
                 cb_v_in,
                 cb_mask_in,
-                reuse_k>(
+                reuse_k,
+                is_causal>(
                 k_chunk_start,
                 k_chunk_end,
                 k_start_tile_id,
@@ -409,7 +412,8 @@ void kernel_main() {
                 mask_reader,
                 k_tile_bytes,
                 v_tile_bytes,
-                PSt);
+                PSt,
+                cur_pos);
         }
     }
 }
