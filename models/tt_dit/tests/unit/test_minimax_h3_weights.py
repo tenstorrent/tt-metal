@@ -157,7 +157,10 @@ def test_partial_cached_snapshot_without_always_assets_is_completed_by_download(
 
     assert len(fake_download) == 1
     assert resolved.name == "downloaded"
-    assert weights._missing_always_assets(resolved) == []
+    h3_repo = weights._Repo(
+        weights.MINIMAX_H3_REPO_ID, weights.MODEL_PATH_ENV, weights._ALWAYS_FILES, weights._ALWAYS_DIRS, None, {}
+    )
+    assert weights._missing_always_assets(h3_repo, resolved) == []
 
 
 def test_partial_cached_snapshot_without_always_assets_fails_when_downloads_are_off(isolated_env, expect_error):
@@ -246,7 +249,8 @@ def test_download_fetches_only_required_partitions_plus_always_assets(isolated_e
 
     (call,) = fake_download
     assert call["repo_id"] == weights.MINIMAX_H3_REPO_ID
-    assert call["allow_patterns"] == [*weights._ALWAYS_PATTERNS, "transformer/*", "vae/*"]
+    always_patterns = [*weights._ALWAYS_FILES, *(f"{name}/*" for name in weights._ALWAYS_DIRS)]
+    assert call["allow_patterns"] == [*always_patterns, "transformer/*", "vae/*"]
     assert "text_encoder/*" not in call["allow_patterns"]
     assert resolved.name == "downloaded"
 
