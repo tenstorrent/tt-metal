@@ -202,6 +202,49 @@ def test_generate_reports_writes_multicast_noc_util_column(tmp_path):
         assert row["MULTICAST NOC UTIL (%)"] == "25.0"
 
 
+LOG_CSVS = (
+    "tracy_ops_times.csv",
+    "tracy_ops_data.csv",
+    "dram_traffic.csv",
+    "dram_idle.csv",
+    "eth_traffic.csv",
+    "eth_run.csv",
+    "eth_idle.csv",
+)
+
+
+def _generate_host_report(log_folder, report_folder):
+    process_ops_logs.generate_reports(
+        ops={},
+        deviceOps={},
+        traceOps={},
+        signposts={},
+        logFolder=log_folder,
+        outputFolder=report_folder,
+        date=False,
+        nameAppend=None,
+    )
+
+
+def _generate_device_only_report(log_folder, report_folder):
+    process_ops_logs.get_device_data_generate_report(log_folder, report_folder, False, None)
+
+
+@pytest.mark.parametrize("generate", [_generate_host_report, _generate_device_only_report])
+@pytest.mark.parametrize("written", [LOG_CSVS, LOG_CSVS[:2], ()], ids=["all", "tracy_only", "none"])
+def test_report_folder_holds_the_log_csvs_the_run_wrote(tmp_path, generate, written):
+    log_folder = tmp_path / "logs"
+    report_folder = tmp_path / "reports"
+    log_folder.mkdir()
+    for name in written:
+        (log_folder / name).write_bytes(f"header\n{name}\n".encode())
+
+    generate(log_folder, report_folder)
+
+    copied = {path.name: path.read_bytes() for path in report_folder.iterdir() if path.name in LOG_CSVS}
+    assert copied == {name: (log_folder / name).read_bytes() for name in written}
+
+
 def _host_op(op_id, trace_id):
     return {
         "global_call_count": op_id,
