@@ -218,7 +218,7 @@ void gelu_init() {
         sfpi::l_reg[sfpi::LRegs::LReg2] = sfpi::vLut16ss(0.5402f, 0.5f);
         sfpi::l_reg[sfpi::LRegs::LReg6] = sfpi::vLut16ii(-0.1194f, 0.0f);
     } else if constexpr (is_fp32_dest_acc_en) {
-        // FP32 accurate mode: rational erf evaluation requires reciprocal init
+        // FP32 accurate mode: calculate_gelu_fp32 uses sfpu_reciprocal
         sfpu_reciprocal_init<false>();
     } else {
         // BF16 accurate mode: no reciprocal; Prgm1/2 hold exp_21f's c0 and c1 for calculate_gelu_piecewise
@@ -257,80 +257,148 @@ inline void calculate_gelu_appx() {
     sfpi::l_reg[sfpi::LRegs::LReg6] = i45;
 }
 
-// FP32 erf: n16/d16 parity rational coefficients, MaxULP=1 vs FP64.
-// Split from ERF_LUT (ckernel_sfpu_erf.h INP_FLOAT32 branch) entries [2..18] (num) and [19..35] (den).
-// piecewise_rational_eval_parity_numer_denom() takes const float* — no std::array needed.
-constexpr float GELU_ERF_NUM[17] = {  // odd powers only (c0=0, c2=0, ..., c16=0)
-    0.0f,
-    1.1283791065e+00f,
-    0.0f,
-    2.1477432549e-01f,
-    0.0f,
-    6.2133435160e-02f,
-    0.0f,
-    5.6230435148e-03f,
-    0.0f,
-    6.1307044234e-04f,
-    0.0f,
-    1.7678321456e-05f,
-    0.0f,
-    2.7384647439e-08f,
-    0.0f,
-    -2.8632063387e-10f,
-    0.0f};
-constexpr float GELU_ERF_DEN[17] = {  // even powers only (c1=0, c3=0, ..., c15=0)
-    1.0f,
-    0.0f,
-    5.2367275953e-01f,
-    0.0f,
-    1.2961706519e-01f,
-    0.0f,
-    1.9642570987e-02f,
-    0.0f,
-    1.9545555115e-03f,
-    0.0f,
-    1.3179056987e-04f,
-    0.0f,
-    1.3156344494e-06f,
-    0.0f,
-    -3.5153888689e-09f,
-    0.0f,
-    -6.7350725691e-12f};
+// =============================================================================
+// FP32 accurate GELU (fp32 Dest). GELU(x) = x * Phi(x), against the true function (float64), not torch.
+// The former form x * (0.5 + 0.5 * erf(x / sqrt2)) cancels for x < -3.8 (1 + erf -> 0), which left up to
+// 1.7e8 ULP and a non-monotone tail (#56490). Here Phi is never formed as 1 + erf on the negative side:
+//  - core, -0.5 <= x <= 1: GELU = x/2 + u R(u), u = x^2 (odd part of Phi, degree-7 fit in u);
+//  - otherwise, a = |x| and Phi(-a) = erfc(a / sqrt2) / 2 is computed directly in the
+//    Shepherd & Laframboise (1981) form also used by Juffa's erfcf:
+//        Phi(-a) = exp(-a^2/2) * T / (2a + c2),   T = 1 + d P(d),   d = (2a + c4) / (2a + c2),
+//    T = erfcx(a / sqrt2) / 2 * (2a + c2) stays within [0.88, 1.34], so P only adds a correction.
+//    exp(-a^2/2) = 2^n (1 + e2): a is split so that a_hi^2 is exact, then a Cody-Waite reduction and a
+//    degree-7 Taylor polynomial. x / (2a + c2) is kept as xr + xl (xl takes the rounding of x * rk and,
+//    through the residual 1 - (2a + c2) rk, the reciprocal's own error), and both "1 +" are merged into
+//    the last SFPMADs, so that only the last rounding counts in full:
+//        x < 0:  GELU = 2^n (xr + xl)(1 + z),   x >= 0:  GELU = x - 2^n (xr + xl)(1 + z),
+//    with 1 + z = T (1 + e2), so -|m| 2^n + max(x, 0) covers both signs (m has the sign of x).
+//  - x <= -13.25: |GELU| < 2^-126, flushed: x - x gives 0, and NaN for NaN and -inf (as before).
+// The steps where two products meet go through gelu_fp32_mad(), one SFPMAD each, and the residual
+// does not reuse x * rk, so that the compiled code matches the bit-exact model the error figures
+// come from.
+constexpr float GELU_FP32_TAIL_END = -13.25f;
+constexpr float GELU_FP32_CORE_LO = -0.5f;
+constexpr float GELU_FP32_CORE_HI = 1.0f;
+constexpr float GELU_FP32_C2 = 2.8284270763397217f;  // 2 sqrt2
+constexpr float GELU_FP32_C4 = -9.17741870880127f;   // T(a) = 1 at a = -c4/2
+constexpr float GELU_FP32_NEG_LOG2E = -1.44269504f;
+constexpr float GELU_FP32_ROUND = 12582912.0f;               // 1.5 * 2^23: rounds to an integer, kept in the mantissa
+constexpr float GELU_FP32_NEG_LN2_HI = -0.693145751953125f;  // 16 bits: n * ln2_hi is exact
+constexpr float GELU_FP32_NEG_LN2_LO = -1.42860677e-6f;
+// T = 1 + d P(d), P(d) = sum P[k] d^k
+constexpr float GELU_FP32_P[10] = {
+    -0.2061682492494583f,
+    -0.007150455843657255f,
+    0.01119319163262844f,
+    0.0011088321916759014f,
+    -0.0009243203094229102f,
+    -0.0002816914930008352f,
+    4.9176320317201316e-05f,
+    5.127296390128322e-05f,
+    1.3451865015667863e-05f,
+    1.3184690033085644e-06f};
+// Phi(x) = 1/2 + x R(x^2) on the core
+constexpr float GELU_FP32_R[8] = {
+    0.3989422917366028f,
+    -0.06649038195610046f,
+    0.009973556734621525f,
+    -0.0011873256880789995f,
+    0.00011542669381015003f,
+    -9.430228601559065e-06f,
+    6.507834768854082e-07f,
+    -3.246868729434027e-08f};
+// exp(r) = 1 + r Q(r), Taylor
+constexpr float GELU_FP32_Q[7] = {1.0f, 0.5f, 0.16666667f, 0.041666668f, 0.008333334f, 0.0013888889f, 0.00019841270f};
+
+sfpi_inline sfpi::vFloat gelu_fp32_mad(sfpi::vFloat a, sfpi::vFloat b, sfpi::vFloat c) {
+    return __builtin_rvtt_sfpmad(a.get(), b.get(), c.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+}
+
+// Reads the input from dst_reg[0] where it needs it and writes the result there, rather than keeping
+// either in an LReg: with the reciprocal's own temporaries there is none to spare across the sequence.
+sfpi_inline void calculate_gelu_fp32() {
+    sfpi::vFloat x = sfpi::dst_reg[0];
+    v_if(x > GELU_FP32_TAIL_END) {
+        sfpi::vFloat a = sfpi::min(sfpi::abs(x), -GELU_FP32_TAIL_END);
+
+        // exp(-a^2/2) = 2^n (1 + e2), with -a^2/2 - n ln2 = r1 + rl and r1 exact
+        sfpi::vFloat ah = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vUInt>(a) & 0xFFFFF000u);
+        sfpi::vFloat al = a - ah;                 // exact
+        sfpi::vFloat hh = ah * (ah * 0.5f);       // exact
+        sfpi::vFloat hl = al * (al * 0.5f + ah);  // a^2/2 = hh + hl
+        sfpi::vFloat q = hh * GELU_FP32_NEG_LOG2E + GELU_FP32_ROUND;
+        sfpi::vFloat nf = q - GELU_FP32_ROUND;
+        // n in [-127, 0] sits in the low mantissa bits of q: its 9 low bits + 127, shifted into the
+        // exponent field, are 2^n (n = -127 gives +0, as the result flushes there anyway).
+        sfpi::vFloat s = sfpi::as<sfpi::vFloat>((sfpi::as<sfpi::vInt>(q) + 127) << 23);
+        sfpi::vFloat r1 = nf * GELU_FP32_NEG_LN2_HI - hh;
+        sfpi::vFloat rl = nf * GELU_FP32_NEG_LN2_LO - hl;
+        sfpi::vFloat r = r1 + rl;
+        sfpi::vFloat qp = GELU_FP32_Q[6] * r + GELU_FP32_Q[5];
+        qp = qp * r + GELU_FP32_Q[4];
+        qp = qp * r + GELU_FP32_Q[3];
+        qp = qp * r + GELU_FP32_Q[2];
+        qp = qp * r + GELU_FP32_Q[1];
+        qp = qp * r + GELU_FP32_Q[0];
+        sfpi::vFloat e2 = gelu_fp32_mad(r1, qp, rl * qp);
+
+        // d = (2a + c4) / (2a + c2), x / (2a + c2) = xr + xl
+        sfpi::vFloat sk = a * 2.0f + GELU_FP32_C2;
+        sfpi::vFloat rk = sfpu_reciprocal<false>(sk);
+        sfpi::vFloat t = gelu_fp32_mad(-sk, rk, sfpi::vFloat(1.0f));  // 1 - sk rk, one rounding
+        sfpi::vFloat d = (a * 2.0f + GELU_FP32_C4) * rk;
+        // min(x, 13.25): x is above -13.25 here; for x > 13.25 the product below is far under x anyway, and
+        // +inf would turn the residual into inf - inf.
+        sfpi::vFloat xi = sfpi::min(sfpi::dst_reg[0], -GELU_FP32_TAIL_END);
+        sfpi::vFloat xr = xi * rk;
+        sfpi::vFloat xl = xr * t + gelu_fp32_mad(xi, rk, -xr);
+        sfpi::vFloat p = GELU_FP32_P[9] * d + GELU_FP32_P[8];
+        p = p * d + GELU_FP32_P[7];
+        p = p * d + GELU_FP32_P[6];
+        p = p * d + GELU_FP32_P[5];
+        p = p * d + GELU_FP32_P[4];
+        p = p * d + GELU_FP32_P[3];
+        p = p * d + GELU_FP32_P[2];
+        p = p * d + GELU_FP32_P[1];
+        p = p * d + GELU_FP32_P[0];
+        sfpi::vFloat e1 = d * p;  // T - 1
+
+        sfpi::vFloat z = e1 * e2 + (e1 + e2);                     // T (1 + e2) - 1
+        sfpi::vFloat m = gelu_fp32_mad(xr, z, xl * z + xl) + xr;  // (xr + xl)(1 + z)
+        sfpi::vFloat xc = sfpi::dst_reg[0];
+        sfpi::vFloat result = sfpi::setsgn(m, 1) * s + sfpi::max(xc, 0.0f);
+
+        v_if(xc >= GELU_FP32_CORE_LO && xc <= GELU_FP32_CORE_HI) {
+            sfpi::vFloat u = xc * xc;
+            sfpi::vFloat rp = GELU_FP32_R[7] * u + GELU_FP32_R[6];
+            rp = rp * u + GELU_FP32_R[5];
+            rp = rp * u + GELU_FP32_R[4];
+            rp = rp * u + GELU_FP32_R[3];
+            rp = rp * u + GELU_FP32_R[2];
+            rp = rp * u + GELU_FP32_R[1];
+            rp = rp * u + GELU_FP32_R[0];
+            result = gelu_fp32_mad(u, rp, xc * 0.5f);
+        }
+        v_endif;
+        sfpi::dst_reg[0] = result;
+    }
+    v_else {
+        // |GELU| < 2^-126 (flushed): x - x is 0, and NaN for NaN and -inf.
+        sfpi::vFloat xs = sfpi::dst_reg[0];
+        sfpi::dst_reg[0] = xs - xs;
+    }
+    v_endif;
+}
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu() {
     if constexpr (APPROXIMATION_MODE) {
         calculate_gelu_appx<ITERATIONS>();
     } else if constexpr (is_fp32_dest_acc_en) {
-        // FP32 accurate mode: GELU(x) = x * 0.5 * (1 + erf(x/√2))
-        // using the n16/d16 piecewise rational erf (MaxULP=1 vs FP64).
-        // unroll 8 fills the SFPU pipeline across 8 independent dst-tile chains.
-        constexpr float INV_SQRT2 = 0.7071067811865475f;
-        constexpr float GELU_SAT = -5.54259443f;  // 0xc0b15cef: first x where libm erff=-1.0
+        // FP32 accurate mode: see calculate_gelu_fp32 above.
 #pragma GCC unroll 0
         for (int d = 0; d < ITERATIONS; d++) {
-            sfpi::vFloat x = sfpi::dst_reg[0];
-            // Default for lanes that fail `x > GELU_SAT` below. x - x is 0 for finite x and NaN for
-            // NaN, so a negative NaN (which also fails the compare) still propagates (#59247).
-            sfpi::vFloat result = x - x;
-            v_if(x > GELU_SAT) {
-                sfpi::vFloat scaled = x * INV_SQRT2;
-                scaled = sfpi::min(scaled, 10.0f);
-                sfpi::vFloat x2 = scaled * scaled;
-                sfpi::vFloat erf_n, erf_d;
-                piecewise_rational_eval_parity_numer_denom<16, 16>(
-                    GELU_ERF_NUM, GELU_ERF_DEN, scaled, x2, erf_n, erf_d);
-                sfpi::vFloat erf_val = erf_n * sfpu_reciprocal<false>(erf_d);
-                erf_val = sfpi::clamp(erf_val, -1.0f, 1.0f);
-                result = x * (0.5f + 0.5f * erf_val);
-                // Stuck-erff guard: when rational rounds erf to -1.0 inside computation zone,
-                // glibc/torch overestimates erfc → first stuck level = x * 2^-25.
-                constexpr float HALF_ULP_AT_1 = 2.9802322387695313e-08f;  // 2^-25
-                v_if(erf_val == -1.0f) { result = x * HALF_ULP_AT_1; }
-                v_endif;
-            }
-            v_endif;
-            sfpi::dst_reg[0] = result;
+            calculate_gelu_fp32();
             sfpi::dst_reg++;
         }
     } else {
