@@ -1023,6 +1023,13 @@ unit_tests_llk:
     env:
       TT_METAL_SLOW_DISPATCH_MODE: 1
 
+  # Int32 gcd and lcm after an FPU binary init, with both operands unpacked to a 32-bit Dest.
+  - filter: "SfpuBinaryInt32AfterFpuInit/*"
+    config: 1x3
+    back2back: true
+    env:
+      TT_METAL_SLOW_DISPATCH_MODE: 1
+
   # Exact exp on the columns of a Float32 tile unpacked straight into a 32-bit dest.
   - filter: "LLKMeshDeviceFixture.TensixSfpuExpExactColumnFp32"
     config: 1x3
