@@ -664,18 +664,18 @@ ttnn::device_operation::ProgramArtifacts UnaryDeviceOperation::ProgramFactory::c
     // that, which holds whenever R and W divide C (static_assert below). Only the thread-splitting kernels and the
     // plain interleaved TILE walk are threaded: the kernels' sharded, ROW_MAJOR and DRAM-flow branches walk every
     // page on each thread, so those programs (and temporary-buffer ones) keep one thread each.
-    constexpr uint32_t kReaderThreads = 4;
-    constexpr uint32_t kComputeThreads = 4;
+    // Readers and compute run on kMaxThreads threads, or on 2 with ThreadPlan::TwoOwnIds.
+    constexpr uint32_t kMaxThreads = 4;
     constexpr uint32_t kWriterThreads = 2;
-    static_assert(kComputeThreads % kReaderThreads == 0 && kComputeThreads % kWriterThreads == 0);
-    // Threaded hardswish readers and writers each take a transaction ID of their own, 1 to R + W; writer_unary.cpp
-    // asserts that they fit the kernels' pool.
+    static_assert(kMaxThreads % kWriterThreads == 0 && 2 % kWriterThreads == 0);
+    // With own IDs the reader and writer threads take transaction IDs 1 to R + W; writer_unary.cpp asserts that they
+    // fit the kernels' pool.
+    const ThreadPlan thread_plan = get_thread_plan(ops_chain, input, output.tensor_spec(), all_device_cores);
     const bool threaded = arch == tt::ARCH::QUASAR && thread_split_kernel && !has_sharding && !rm_interleaved &&
-                          !dram_flow && !needs_tmp0 &&
-                          !keeps_one_thread(ops_chain, input, output.tensor_spec(), all_device_cores);
-    const bool thread_trids = threaded && ops_chain[0].type() == unary::UnaryOpType::HARDSWISH;
-    const uint32_t reader_threads = threaded ? kReaderThreads : 1;
-    const uint32_t compute_threads = threaded ? kComputeThreads : 1;
+                          !dram_flow && !needs_tmp0 && thread_plan != ThreadPlan::One;
+    const bool thread_trids = threaded && thread_plan != ThreadPlan::FourSharedId;
+    const uint32_t compute_threads = !threaded ? 1 : thread_plan == ThreadPlan::TwoOwnIds ? 2 : kMaxThreads;
+    const uint32_t reader_threads = compute_threads;
     const uint32_t writer_threads = threaded ? kWriterThreads : 1;
     // A ring's depth is per thread: num_entries = entries per thread * max(producers, consumers). Two entries per
     // thread keep the next tile in flight while the last is worked on.
