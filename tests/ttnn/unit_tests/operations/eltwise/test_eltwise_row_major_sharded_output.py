@@ -164,3 +164,48 @@ def test_row_major_height_shards_wider_than_row(device, dst):
         )
     out = ttnn.add(a_t, b_t, memory_config=out_config)
     assert_close(ttnn.to_torch(a_t).double() + ttnn.to_torch(b_t).double(), ttnn.to_torch(out))
+
+
+def uneven_width_config(h, shard_w, cores):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(cores - 1, 0))})
+    return ttnn.MemoryConfig(
+        TML.WIDTH_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(grid, (h, shard_w), ttnn.ShardOrientation.ROW_MAJOR)
+    )
+
+
+UNEVEN_WIDTH_CASES = [
+    # h, w, shard width, cores: the last shard holds fewer columns than its page.
+    (8, 96, 64, 2),
+    (8, 100, 32, 4),
+    (16, 80, 32, 3),
+]
+
+
+# Binary ops tilize a sharded row-major input, which needs tile-sized shards, so only the unary op reads from one.
+UNEVEN_WIDTH_OPS = [("neg", "to_sharded"), ("neg", "from_sharded"), ("add", "to_sharded"), ("add_scalar", "to_sharded")]
+
+
+@pytest.mark.parametrize("h, w, shard_w, cores", UNEVEN_WIDTH_CASES, ids=["96by64", "100by32", "80by32"])
+@pytest.mark.parametrize("op, direction", UNEVEN_WIDTH_OPS, ids=["-".join(c) for c in UNEVEN_WIDTH_OPS])
+def test_row_major_uneven_width_shards(device, h, w, shard_w, cores, op, direction):
+    torch.manual_seed(0)
+    shape = (1, 1, h, w)
+    a = torch.randn(shape, dtype=torch.bfloat16)
+    b = torch.randn(shape, dtype=torch.bfloat16)
+    sharded = uneven_width_config(h, shard_w, cores)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    out_config = sharded if direction == "to_sharded" else dram
+    rm = dict(dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=dram)
+    a_t = ttnn.from_torch(a, **rm)
+    b_t = ttnn.from_torch(b, **rm)
+    if direction == "from_sharded":
+        # Reshard on device: this test is about the eltwise op, not the host write into a partial shard.
+        a_t = ttnn.to_memory_config(a_t, sharded)
+        b_t = ttnn.to_memory_config(b_t, sharded)
+    if op == "neg":
+        out, expected = ttnn.neg(a_t, memory_config=out_config), -a.double()
+    elif op == "add":
+        out, expected = ttnn.add(a_t, b_t, memory_config=out_config), a.double() + b.double()
+    else:
+        out, expected = ttnn.add(a_t, 1.5, memory_config=out_config), a.double() + 1.5
+    assert_close(expected, ttnn.to_torch(out))
