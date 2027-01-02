@@ -1142,7 +1142,7 @@ def _assert_same_bits(res_tensor, golden_tensor, formats):
     )
 
 
-def _relu_probe_spec(threshold, formats, dest_acc, subnormals=True):
+def _relu_probe_spec(threshold, formats, dest_acc):
     """The probe values for one (threshold, pipeline), as a per-face custom spec.
 
     Each group is added only where the pipeline delivers it intact, on the same rules the
@@ -1180,8 +1180,6 @@ def _relu_probe_spec(threshold, formats, dest_acc, subnormals=True):
             _FP32_MAX_SUBNORMAL,
             -_FP32_MAX_SUBNORMAL,
         ]
-    if not subnormals:
-        values = [v for v in values if not 0 < abs(v) < 2.0**-126]
     return StimuliSpec.custom(values=values, seed=0)
 
 
@@ -1466,13 +1464,7 @@ def test_eltwise_unary_sfpu_relu_min_threshold(
         MathOperation.ReluMin,
         FastMode.No,
         input_dimensions,
-        # Blackhole's relu_min does not store the lanes it keeps, so a subnormal stays in Dest.
-        spec_A=_relu_probe_spec(
-            threshold,
-            formats,
-            dest_acc,
-            subnormals=TestConfig.CHIP_ARCH != ChipArchitecture.BLACKHOLE,
-        ),
+        spec_A=_relu_probe_spec(threshold, formats, dest_acc),
         relu_min_threshold=threshold,
         return_golden=True,
     )
@@ -2413,7 +2405,12 @@ def test_eltwise_unary_sfpu_vector_mode(
 
 
 # The ops that run on llk::sfpu op classes, which can read one Dest tile and write another.
-_OUT_OF_PLACE_OPS = [MathOperation.Lrelu, MathOperation.Prelu]
+_OUT_OF_PLACE_OPS = [
+    MathOperation.Lrelu,
+    MathOperation.Prelu,
+    MathOperation.ReluMax,
+    MathOperation.ReluMin,
+]
 
 # As in sources/eltwise_unary_sfpu_test.cpp.
 _OUT_OF_PLACE_TILE = 2
