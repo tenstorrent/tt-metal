@@ -37,6 +37,9 @@ struct EmbeddingBackwardDeviceOperation {
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
 };
 
+// The one-hot path requires a BFLOAT16 gradient and buckets that fit in L1.
+bool embedding_backward_uses_onehot(const Tensor& index_tensor, const Tensor& grad_tensor, uint32_t num_embeddings);
+
 ttnn::Tensor embedding_backward(
     const Tensor& index_tensor,
     const Tensor& grad_tensor,
