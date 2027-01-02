@@ -326,7 +326,11 @@ GroupNormDeviceOperation::GroupNormNoMcastProgramFactory::create_program_artifac
         TT_FATAL(num_batches != 0, "num_batches should not equal 0");
         TT_FATAL(num_shards_r % num_batches == 0, "number of cores in a full column must be divisible by num_batches");
     }
-    if (num_groups >= num_shards_c) {
+    // Non-aligned C split across cores: every core holds the same whole groups, so num_groups need not divide.
+    const bool non_aligned_split = num_virtual_cols > 1 && C % tile_width != 0;
+    if (non_aligned_split) {
+        TT_FATAL(num_shards_c != 0, "num_shards_c should not equal 0");
+    } else if (num_groups >= num_shards_c) {
         TT_FATAL(num_shards_c != 0, "num_shards_c should not equal 0");
         TT_FATAL(num_groups % num_shards_c == 0, "num_groups must be divisible by number of cores in a full row");
     } else {
