@@ -9,12 +9,18 @@ from datetime import datetime
 import pytest
 import torch
 from loguru import logger
+from models.common.sampling import SamplingParams
+from models.demos.utils.llm_demo_utils import create_benchmark_data, verify_perf
+from models.demos.utils.model_targets import resolve_perf_targets
+from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM
+from models.perf.benchmarking_utils import BenchmarkProfiler
+from models.tt_transformers.tt.generator import create_submeshes
+from models.tt_transformers.tt.model_config import DecodersPrecision, parse_decoder_json
 from qwen_vl_utils import process_vision_info
 from transformers import AutoProcessor
 from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import Qwen2_5_VLForConditionalGeneration
 
 import ttnn
-from models.common.sampling import SamplingParams
 from models.demos.qwen25_vl.tt.common import (
     PagedAttentionConfig,
     merge_vision_tokens,
@@ -30,12 +36,7 @@ from models.demos.qwen25_vl.tt.model_config import (
     default_data_parallel,
     qwen25_vl_mesh_shape,
 )
-from models.demos.utils.llm_demo_utils import create_benchmark_data, verify_perf
-from models.demos.utils.model_targets import resolve_perf_targets
-from models.demos.utils.trace_region_sizes import TRACE_MODEL_KEY_PARAM
-from models.perf.benchmarking_utils import BenchmarkProfiler
-from models.tt_transformers.tt.generator import create_submeshes
-from models.tt_transformers.tt.model_config import DecodersPrecision, parse_decoder_json
+from models.demos.qwen25_vl.vision_inputs import reject_video_inputs
 
 
 def _qwen25_vl_model_key() -> str:
@@ -504,6 +505,7 @@ def test_demo(
         profiler.start(f"preprocess_prefill_inputs", iteration=batch_idx)
         text = processor.apply_chat_template(input_prompts, tokenize=False, add_generation_prompt=True)
         image_inputs, video_inputs = process_vision_info(input_prompts)
+        reject_video_inputs(video_inputs)
         inputs = processor(
             text=text,
             images=image_inputs,
