@@ -60,6 +60,25 @@ class ReduceUnpacker(Unpacker):
             f"_perf_math_loop_clear_valid<{self.scaler_valid}>(1);\n"
         )
 
+    def perf_prime(self, operation, config, compute_unit) -> str:
+        # GMPOOL needs a SrcB of ones (0 or 1.0 only); MATH_ISOLATE would leave in SrcB whatever
+        # the run unpacked last. Unpack the scaler for real into both SrcB banks.
+        if self.reduce_pool != ReducePool.Max:
+            return ""
+        block = BlockData(1, 1, tile_id_src_a=0, tile_id_src_b=0)
+        unpack = self.unpack(operation, config, compute_unit, block)
+        return (
+            compute_unit.configure_unpack(config, None)
+            + self.init(operation, config, compute_unit, block)
+            + unpack
+            + unpack
+        )
+
+    def perf_prime_consume(self, operation, config, compute_unit) -> str:
+        if self.reduce_pool != ReducePool.Max:
+            return ""
+        return 2 * self.perf_clear_valid(operation, config, compute_unit, None)
+
     def init(
         self,
         operation: L1Operation,
