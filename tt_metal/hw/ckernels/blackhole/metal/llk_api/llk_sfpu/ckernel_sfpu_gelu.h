@@ -398,6 +398,13 @@ inline void gelu_tanh_init() {
     if constexpr (is_fp32_dest_acc_en) {
         // initialise constants for _sfpu_tanh_fp32_accurate_
         tanh_init<false, true>();
+    } else {
+        // The bf16-dest kernel (ckernel_sfpu_gelu_tanh_bf16.h) owns Prgm0..2: its most
+        // expensive per-row literals move here. C0/C1 of the input_g fold and the largest
+        // w-poly coefficient; each costs a SFPLOADI pair per row as a literal.
+        sfpi::vConstFloatPrgm0 = -2.302208185195923f;
+        sfpi::vConstFloatPrgm1 = -0.10294324159622192f;
+        sfpi::vConstFloatPrgm2 = 8.286510677635306e-08f;
     }
 }
 
