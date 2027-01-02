@@ -80,13 +80,17 @@ void py_module_types(nb::module_& mod) {
 
 void py_module(nb::module_& mod) {
     auto py_core_coord = static_cast<nb::class_<ttnn::CoreGrid>>(mod.attr("CoreGrid"));
-    py_core_coord
-        .def(nb::init<std::size_t, std::size_t>(),
-             nb::kw_only(),
-             nb::arg("x"), nb::arg("y"))
+    py_core_coord.def(nb::init<std::size_t, std::size_t>(), nb::kw_only(), nb::arg("x"), nb::arg("y"))
         .def_prop_ro("x", [](const ttnn::CoreGrid& self) { return self.x; })
         .def_prop_ro("y", [](const ttnn::CoreGrid& self) { return self.y; })
         .def_prop_ro("num_cores", [](const ttnn::CoreGrid& self) { return self.x * self.y; })
+        .def(
+            "__eq__",
+            [](const ttnn::CoreGrid& self, const ttnn::CoreGrid& other) {
+                return self.x == other.x && self.y == other.y;
+            },
+            nb::is_operator())
+        .def("__hash__", [](const ttnn::CoreGrid& self) { return std::hash<std::size_t>{}((self.x << 32) ^ self.y); })
         .def("__repr__", [](const ttnn::CoreGrid& self) -> std::string {
             std::stringstream ss;
             ss << self;
