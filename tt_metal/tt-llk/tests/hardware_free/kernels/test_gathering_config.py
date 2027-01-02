@@ -206,9 +206,9 @@ DISABLE_WINDOW_WORDS = 16
 # scheduled among them) and follows unconditional jumps (GCC cross-jumps common body tails).
 BODY_WALK_LIMIT_WORDS = 512
 TT_OPCODE_REPLAY = 0x04
-# _calculate_where_'s plain-SFPLOAD path (DISABLE_SFPLOADMACRO) records 6 instructions: three
-# SFPLOADs, SFPSETCC, SFPENCC, SFPSTORE. Its SFPLOADMACRO paths record 3 and 4, so the length
-# tells the site under test apart from the two that were already bracketed.
+# llk::sfpu::Where's plain-SFPLOAD row (DISABLE_SFPLOADMACRO) records 6 instructions: three
+# SFPLOADs, SFPSETCC, SFPENCC, SFPSTORE. Its SFPLOADMACRO rows record 3 and 4, so the length
+# tells the site under test apart from the other two.
 WHERE_PLAIN_SFPLOAD_RECORD_LEN = 6
 
 
@@ -459,7 +459,7 @@ def test_welfords_replay_record_is_gathering_bracketed():
 
 @blackhole_only
 def test_where_without_sfploadmacro_replay_record_is_gathering_bracketed():
-    """With ENABLE_GATHERING and DISABLE_SFPLOADMACRO, _calculate_where_'s plain-SFPLOAD
+    """With ENABLE_GATHERING and DISABLE_SFPLOADMACRO, llk::sfpu::Where's plain-SFPLOAD
     record must sit inside disable_gathering()/enable_gathering() like its two siblings.
     """
     from helpers.llk_params import (
@@ -536,7 +536,7 @@ def test_where_without_sfploadmacro_replay_record_is_gathering_bracketed():
     assert any(length == WHERE_PLAIN_SFPLOAD_RECORD_LEN for _, length in records), (
         f"no replay record of length {WHERE_PLAIN_SFPLOAD_RECORD_LEN} in the where math ELF "
         f"(record lengths found: {[length for _, length in records]}); DISABLE_SFPLOADMACRO no "
-        "longer selects the plain-SFPLOAD path of _calculate_where_, so this test is not "
+        "longer selects the plain-SFPLOAD row of llk::sfpu::Where, so this test is not "
         "covering it"
     )
 
