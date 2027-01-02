@@ -37,8 +37,25 @@ class TtSegformerMixFFN:
             mm_f_x = 8
             do_reshard = 0
 
-        hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
+        else:
+            hidden_states = ttnn.to_memory_config(hidden_states, ttnn.L1_MEMORY_CONFIG)
+            hidden_states = ttnn.linear(
+                ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT),
+                parameters.dense1.weight,
+                bias=parameters.dense1.bias,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                dtype=ttnn.bfloat8_b,
+            )
+            hidden_states, _, _ = self.dwconv(device, hidden_states, height, width)
+            return ttnn.linear(
+                ttnn.to_memory_config(hidden_states, ttnn.L1_MEMORY_CONFIG),
+                parameters.dense2.weight,
+                bias=parameters.dense2.bias,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+                dtype=ttnn.bfloat8_b,
+            )
 
+        hidden_states = ttnn.to_layout(hidden_states, ttnn.TILE_LAYOUT)
         if do_reshard:
             hidden_states = ttnn.to_memory_config(
                 hidden_states,
