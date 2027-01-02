@@ -551,6 +551,26 @@ TEST(GroupNormPlanner, RaggedRowMajorShardStagesTheSplitTileRow) {
     EXPECT_THROW(planner::solve_plan(with_budget(in, plan.footprint + out_shard - 1)), PlanNotImplemented);
 }
 
+// The one image fills whole tile rows of a shard one row taller, so only the shard height rules streaming out: below
+// the resident footprint the plan is refused, while the 1024-row shard streams.
+TEST(GroupNormPlanner, ShardOfFractionalTileRowsIsNotStreamed) {
+    auto rm_shard = [](uint32_t shard_h) {
+        planner::PlanInputs in = sharded(1, 1024, 128, 8, true, shard_h, 128, 1, 1, 2 * MiB);
+        in.is_rm = true;
+        in.in_place = true;
+        return in;
+    };
+    const planner::PlanInputs whole = rm_shard(1024);
+    const planner::Plan resident = planner::solve_plan(whole);
+    ASSERT_TRUE(resident.ops_path);
+    EXPECT_FALSE(planner::solve_plan(with_budget(whole, resident.footprint / 2)).ops_path);
+
+    const planner::PlanInputs ragged = rm_shard(1025);
+    const planner::Plan ragged_resident = planner::solve_plan(ragged);
+    ASSERT_TRUE(ragged_resident.ops_path);
+    EXPECT_THROW(planner::solve_plan(with_budget(ragged, ragged_resident.footprint / 2)), PlanNotImplemented);
+}
+
 TEST(GroupNormPlanner, NoL1IsRefused) {
     EXPECT_THROW(planner::solve_plan(interleaved(0)), PlanNotImplemented);
     EXPECT_FALSE(planner::try_solve_plan(interleaved(0)).has_value());

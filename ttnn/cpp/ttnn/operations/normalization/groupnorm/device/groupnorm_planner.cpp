@@ -99,7 +99,7 @@ struct Footprint {
 // Each term and the args header cb:: ids it pays for:
 //   in_tile * in_pages     INPUT_RM (interleaved RM, D_RM * T) + the input ring INPUT_TILES / INPUT_KEEP / INPUT_F32
 //                          (one allocation; zero on a TILE shard) + RM_STAGE_IN / RM_STAGE_OUT (stage_pages)
-//   bf16 1 + W             NEG_ONE + GROUP_MAP (W; zero when map_aliased puts the map in GAMMA_ROWS)
+//   bf16 W                 GROUP_MAP (W; zero when map_aliased puts the map in GAMMA_ROWS)
 //   pilot_bytes            PILOT_ROWS (W pages, Float32 under the SFPU shift)
 //   amap_tile * amap_pages GAMMA_ROWS (W pages per affine tensor)
 //   out_ring               interleaved only: OUTPUT_TILES + OUTPUT_B (D_OUT chunks, one each) + OUT_SEQ_A + OUT_SEQ_B
@@ -122,7 +122,7 @@ int64_t footprint_bytes(const Footprint& f, const Formats& fmt) {
         ring = gn_input_ring_pages(f.T, f.K_alloc, f.stream, f.is_rm, f.in_depth);
     }
     const int64_t in_pages = ((f.is_rm && !f.sharded) ? D_RM * f.T : 0) + ring + f.stage_pages;
-    const int64_t bf16_pages = 1 + (f.map_aliased ? 0 : f.W);  // -1, group map
+    const int64_t bf16_pages = f.map_aliased ? 0 : f.W;  // group map
     const int64_t pilot_bytes = f.W * pilot_tile_bytes(f.sfpu_shift);
     const int64_t amap_pages = f.W * (hg + hb);
     const int64_t out_ring = f.sharded ? 0 : (D_OUT * f.T * fmt.in_tile) + OUT_SEQ_BYTES;
@@ -666,7 +666,8 @@ Plan plan_sharded(const PlanInputs& in, int64_t gather_rows, bool sfpu_shift, bo
         f.stream = false;
         footprint = footprint_bytes(f, fmt);
         ops_path = true;
-    } else if (s.simple && fp_ops > l1_budget) {
+    } else if (s.simple && s.sh % s.tr == 0 && fp_ops > l1_budget) {
+        // The streamed chunks span the borrowed shard buffers exactly, so the shard height must be whole tile rows.
         // The largest chunk height that divides the shard's tile rows and leaves room for the static CBs.
         Footprint f = common;
         f.K_alloc = 0;

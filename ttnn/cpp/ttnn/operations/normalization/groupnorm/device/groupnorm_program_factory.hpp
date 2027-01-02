@@ -22,11 +22,14 @@ namespace ttnn::operations::normalization::group_norm {
 uint64_t l1_budget_before_output(const Tensor& input);
 
 // The plan inputs of a call (tensor geometry, formats, attributes, the entry's L1 budget). Shared by
-// compute_program_hash and validation.
+// compute_program_hash, validation and create_program_artifacts.
 planner::PlanInputs plan_inputs(const GroupNormParams& attrs, const GroupNormInputs& t);
 
-// The planned op's kernels are not in the tree yet, so both entry points throw. The helpers above are live: they
-// feed the device op's program key and validation and the entry's L1 checks.
+// One program for every variant (interleaved DRAM / L1, block / height sharded, TILE / RM).
+//   create_program_artifacts   cache miss: looks the plan up (solve_plan), builds the work list, dataflow buffers,
+//                              kernels, the gather semaphore and the stats Mcast.
+//   override_runtime_arguments cache hit: rebinds every tensor of the call (the custom path does not refresh
+//                              bindings) and rewrites compute's eps_bits. The key pins every other argument.
 struct GroupNormProgramFactory {
     static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const GroupNormParams& attrs, const GroupNormInputs& t, Tensor& output);
