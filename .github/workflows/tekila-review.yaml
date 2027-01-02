@@ -1,0 +1,206 @@
+name: Tekila review
+run-name: "Tekila review — PR #${{ github.event.pull_request.number }}"
+
+# Experiment: Copilot-style AI review of a pull request by Tekila, the
+# Tenstorrent agent harness. Port of the GitLab CI/CD component
+# yyz-gitlab blozano/tekila-review to GitHub Actions.
+#
+# Runs on an internal runner because the Tekila release lives on the internal
+# GitLab (yyz-gitlab). Tekila reads the change and the repository, posts its
+# findings as one review with inline comments plus one summary comment, and on
+# later pushes resolves the threads that were fixed.
+#
+# Opt-in per PR: add the `tekila-review` label. Only PRs from branches of this
+# repository run (no forks): the agent runs shell commands on an internal runner
+# and fork PRs get no secrets anyway.
+#
+# Repository secret:
+#   TEKILA_REVIEW_LLM_API_KEY  LiteLLM key (https://litellm.cloud.tenstorrent.com)
+# Without it the job only runs the reachability probe.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+concurrency:
+  group: tekila-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  TEKILA_VERSION: 0.1.0-beta.18
+  TEKILA_SHA256: 463156787023054c4e871df7f218bc296fd9776bad930d54a61b809b9cbfb356
+  TEKILA_GITLAB: https://yyz-gitlab.local.tenstorrent.com
+  TEKILA_REVIEW_MODEL: anthropic/claude-opus-5-5
+  TEKILA_REVIEW_EFFORT: xhigh
+  TEKILA_REVIEW_MAX_COMMENTS: 10
+  LITELLM_BASE: https://litellm.cloud.tenstorrent.com
+
+jobs:
+  review:
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'tekila-review') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'tekila-review')
+    runs-on: tt-ubuntu-2204-medium-stable
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: write # post the review, resolve fixed threads, keep the summary comment
+    steps:
+      - name: Probe internal GitLab and LiteLLM
+        run: |
+          set -uo pipefail
+          for t in bash git curl tar sha256sum python3; do
+              printf '%-10s %s\n' "$t" "$(command -v "$t" || echo MISSING)"
+          done
+          curl -sS -o /dev/null -w 'yyz-gitlab package registry: HTTP %{http_code}\n' --max-time 20 \
+              "$TEKILA_GITLAB/api/v4/projects/1999/packages?package_name=tekila&per_page=1" || echo "yyz-gitlab: unreachable"
+          curl -sS -o /dev/null -w 'yyz-gitlab without proxy: HTTP %{http_code}\n' --max-time 20 --noproxy '*' \
+              "$TEKILA_GITLAB/api/v4/projects/1999/packages?package_name=tekila&per_page=1" || echo "yyz-gitlab without proxy: unreachable"
+          curl -sS -o /dev/null -w 'yyz-gitlab without proxy, by IP: HTTP %{http_code}\n' --max-time 20 --noproxy '*' \
+              --resolve yyz-gitlab.local.tenstorrent.com:443:10.220.22.151 \
+              "$TEKILA_GITLAB/api/v4/projects/1999/packages?package_name=tekila&per_page=1" || echo "yyz-gitlab without proxy, by IP: unreachable"
+          curl -sS -o /dev/null -w 'litellm: HTTP %{http_code}\n' --max-time 20 \
+              "$LITELLM_BASE/health/liveliness" || echo "litellm: unreachable"
+
+      - name: Check out PR head
+        uses: tenstorrent/tt-github-actions/.github/actions/cachew-checkout@789ec8278160fa0da06b8f2c0a397e5dd6ca6462 # cachew checkout
+        timeout-minutes: 20
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Review
+        env:
+          LLM_API_KEY: ${{ secrets.TEKILA_REVIEW_LLM_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${LLM_API_KEY:-}" ]]; then
+              echo "::notice::TEKILA_REVIEW_LLM_API_KEY is not set; probe only."
+              exit 0
+          fi
+
+          # Keys go to files in a private directory, never onto a command line.
+          umask 077
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          printf '%s\n' "$LLM_API_KEY" > "$work/litellm.key"
+          unset LLM_API_KEY
+
+          curl -fsSL -o "$work/t.tgz" \
+              "$TEKILA_GITLAB/api/v4/projects/1999/packages/generic/tekila/$TEKILA_VERSION/tekila-$TEKILA_VERSION-x86_64-linux.tar.gz"
+          echo "$TEKILA_SHA256  $work/t.tgz" | sha256sum -c --quiet
+          tar -xzf "$work/t.tgz" -C "$work"
+          rm "$work/t.tgz"
+          tekila="$work/tekila-$TEKILA_VERSION-x86_64-linux/tekila"
+
+          # Inputs for the agent: the change and its context.
+          base="$(git merge-base "$BASE_SHA" "$HEAD_SHA")"
+          in=.tekila-review
+          rm -rf "$in" && mkdir -p "$in"
+          git log --format='commit %H%n%n%B' "$base..$HEAD_SHA" > "$in/commits.txt"
+          git diff "$base" "$HEAD_SHA" > "$in/diff.patch"
+          printf '# %s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > "$in/pr.md"
+
+          mkdir -p "$work/profile"
+          cat > "$work/profile/agent.yaml" <<'YAML'
+          name: tekila-review
+          description: Pull request reviewer that posts its own comments
+          tools:
+            builtin: [bash, read_file, grep, glob, list_dir]
+            mcp: {}
+            skills: []
+            scripts: []
+            slash_commands: []
+          YAML
+
+          short="${HEAD_SHA:0:9}"
+          label="$TEKILA_REVIEW_MODEL, effort $TEKILA_REVIEW_EFFORT"
+          api="$GITHUB_API_URL/repos/$GITHUB_REPOSITORY"
+          cat > "$work/prompt.md" <<PROMPT
+          You are reviewing pull request #$PR_NUMBER of $GITHUB_REPOSITORY and
+          posting the review on it yourself. The checkout is the pull request's head
+          ($short). Don't change any files.
+
+          Review against the repository's own rules: its \`AGENTS.md\` and \`CLAUDE.md\`
+          files (as in this checkout) and any review guidelines they point to.
+
+          Start by reading what the CI job prepared under \`$in/\`:
+          - \`$in/pr.md\`: the pull request's title and description.
+          - \`$in/commits.txt\`: the commits under review, with their messages.
+          - \`$in/diff.patch\`: the change, against the merge base ($base).
+          Then read whatever else in the checkout you need to judge the change: the
+          surrounding code, its callers and callees, the specs and tests. Submodules
+          are not checked out.
+
+          Report only real defects the change introduces: bugs, broken invariants,
+          violations of the repository's rules, wrong or misleading text, missing tests
+          the rules require. For each, say what is wrong and why it matters, with
+          evidence from the code. Verify each finding before you report it; drop any you
+          cannot support. No style nits, no speculative suggestions, no praise.
+
+          ## Posting
+
+          Post with \`curl\` to the GitHub API. Keep the token off the command line:
+          authenticate with
+          \`curl -K <(printf 'header = "Authorization: Bearer %s"\\n' "\$GH_TOKEN")\`,
+          and never print it. REST base: \`$api\`. GraphQL: \`$GITHUB_GRAPHQL_URL\`.
+          End every comment you post with the line \`<!-- tekila-review -->\`.
+
+          Earlier reviews may already be on this pull request. First list the review
+          threads with GraphQL
+          (\`repository(owner, name) { pullRequest(number: $PR_NUMBER) { reviewThreads(first: 100) { nodes { id isResolved comments(first: 1) { nodes { body } } } } } }\`)
+          and find the earlier review threads: those whose first comment contains
+          \`<!-- tekila-review -->\`.
+
+          1. For each unresolved earlier review thread: if the current code fixes it,
+             reply "Fixed in \`$short\`." (GraphQL \`addPullRequestReviewThreadReply\`)
+             and resolve it (\`resolveReviewThread\`). If it still applies, leave it as
+             it is and don't post it again.
+          2. Post the new findings (at most $TEKILA_REVIEW_MAX_COMMENTS) as one review:
+             \`POST $api/pulls/$PR_NUMBER/reviews\` with \`commit_id\` \`$HEAD_SHA\`,
+             \`event\` \`COMMENT\`, an empty \`body\`, and \`comments\`, each with
+             \`path\`, \`line\`, \`side\` (\`RIGHT\` for an added or context line,
+             \`LEFT\` for a removed one) and \`body\`. Skip this if there are no new
+             findings. If GitHub rejects a comment's position (HTTP 422), drop that
+             comment from the review and put the finding in the summary instead.
+          3. Keep one summary comment. If an earlier one exists (an issue comment from
+             \`GET $api/issues/$PR_NUMBER/comments\`, all pages, containing
+             \`<!-- tekila-review -->\`), replace its body
+             (\`PATCH $api/issues/comments/<id>\`); otherwise post one
+             (\`POST $api/issues/$PR_NUMBER/comments\`). It holds a one-paragraph
+             summary of the change, the open findings (new and still present) as
+             one-line entries, the threads you resolved, or "No issues found.", and
+             ends with \`<sub>Tekila review of $short · $label · advisory</sub>\`.
+
+          Post nothing else. Finally, print the summary comment's text as your answer.
+          PROMPT
+
+          # A private Tekila home: the runner's config, hooks and plugins don't apply.
+          # --anonymous: no Entra sign-in in CI. --yolo: no one is there to approve
+          # commands.
+          export TEKILA_HOME="$work/home"
+          echo "tekila-review: tekila $TEKILA_VERSION, $label, $(git rev-list --count "$base..$HEAD_SHA") commits, $(wc -l < "$in/diff.patch") diff lines"
+          "$tekila" -p --anonymous --yolo --no-mcp --agent-dir "$work/profile" \
+              -m "$TEKILA_REVIEW_MODEL" --effort "$TEKILA_REVIEW_EFFORT" \
+              --api-base "$LITELLM_BASE" --api-key-file "$work/litellm.key" \
+              --dump "$in/transcript.txt" --prompt < "$work/prompt.md" | tee "$in/review.md"
+
+      - name: Upload transcript
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: tekila-review-${{ github.event.pull_request.number }}
+          path: |
+            .tekila-review/transcript.txt
+            .tekila-review/review.md
+            .tekila-review/diff.patch
+          if-no-files-found: ignore
+          retention-days: 14
