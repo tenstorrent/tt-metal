@@ -52,7 +52,9 @@ bool rm_leg_fits_in_l1(
     const tt::tt_metal::TensorSpec& leg_output,
     uint64_t committed_l1) {
     const uint32_t slot = ttnn::prim::rm_slot_bytes(
-        ttnn::prim::spec_aligned_page_bytes(input, leg_input), ttnn::prim::spec_aligned_page_bytes(input, leg_output));
+        ttnn::prim::spec_aligned_page_bytes(input, leg_input),
+        ttnn::prim::spec_aligned_page_bytes(input, leg_output),
+        input.device()->allocator()->get_alignment(leg_input.memory_config().buffer_type()));
     const uint64_t window = ttnn::operations::data_movement::get_static_l1_space(input);
     return committed_l1 < window && ttnn::prim::rm_slot_routable(slot, window - committed_l1);
 }
@@ -372,7 +374,8 @@ bool row_major_cbs_fit_free_l1(
         [&](const auto& leg_in, const auto& leg_out, uint64_t pending) {
             const uint32_t slot = ttnn::prim::rm_slot_bytes(
                 ttnn::prim::spec_aligned_page_bytes(input, leg_in),
-                ttnn::prim::spec_aligned_page_bytes(input, leg_out));
+                ttnn::prim::spec_aligned_page_bytes(input, leg_out),
+                input.device()->allocator()->get_alignment(leg_in.memory_config().buffer_type()));
             return pending < free_l1 && ttnn::prim::plan_rm_cb(slot, free_l1 - pending).has_value();
         });
 }

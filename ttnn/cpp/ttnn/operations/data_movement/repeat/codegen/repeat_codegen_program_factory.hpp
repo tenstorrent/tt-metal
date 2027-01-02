@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <optional>
 
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/metal_v2_artifacts.hpp"
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
@@ -45,9 +46,10 @@ inline bool rm_slot_routable(uint64_t slot_bytes, uint64_t l1_budget) {
     return slot_bytes != 0 && 2 * slot_bytes <= l1_budget;
 }
 
-// DRAM and L1 align differently, so the slot holds the larger aligned page.
-inline uint32_t rm_slot_bytes(uint32_t in_aligned_page, uint32_t out_aligned_page) {
-    return std::max(in_aligned_page, out_aligned_page);
+// DRAM and L1 align differently, so the slot holds the larger aligned page. Every slot is also the destination of an
+// input page read, so its size is a multiple of the input alignment.
+inline uint32_t rm_slot_bytes(uint32_t in_aligned_page, uint32_t out_aligned_page, uint32_t in_alignment) {
+    return tt::round_up(std::max(in_aligned_page, out_aligned_page), in_alignment);
 }
 
 // For buffers not yet allocated; once a buffer exists, read its aligned_page_size() instead.
