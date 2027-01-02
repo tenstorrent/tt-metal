@@ -74,3 +74,112 @@ The library uses the following fallback order to locate runtime artifacts:
 
      export TT_METAL_RUNTIME_ROOT=/opt/tt-metalium-runtime
      /usr/local/bin/my_cpp_app
+
+TT_METAL_CACHE
+--------------
+
+**Optional**
+
+**Description:**
+
+Base path for the JIT cache. With an explicit override, the runtime appends
+``tt-metal-cache`` to the supplied path and currently concatenates the build key
+without a separator. The example below stores artifacts under
+``/path/to/cache/tt-metal-cache<build-key>/``, in its ``kernels/`` and
+``firmware/`` subdirectories.
+
+**Default:** ``$XDG_CACHE_HOME/tt-metal-cache``, else ``~/.cache/tt-metal-cache``, else ``${TMPDIR:-/tmp}/tt-metal-cache-<uid>``.
+
+**Usage:**
+
+.. code-block:: bash
+
+   export TT_METAL_CACHE=/path/to/cache
+
+TT_METAL_KERNEL_PATH
+--------------------
+
+**Optional**
+
+**Description:**
+
+Path to kernel source files. Relative kernel paths are resolved in this order: the current working directory, this directory (when set), the system kernel directory, then the runtime root (see ``TT_METAL_RUNTIME_ROOT`` above). Absolute paths are used as-is.
+
+**Usage:**
+
+.. code-block:: bash
+
+   export TT_METAL_KERNEL_PATH=/path/to/kernels
+
+TT_METAL_LOGS_PATH
+------------------
+
+**Optional**
+
+**Description:**
+
+Directory for generated logs and debug output (device print, watcher, etc.).
+The device profiler does not use this variable. Its logs go to
+``$TT_METAL_PROFILER_DIR/.logs/`` if set, or to ``generated/profiler/.logs/``
+under ``TT_METAL_HOME`` if set and under the current working directory otherwise.
+See :doc:`/tools/device_program_profiler`.
+
+**Default:** the current working directory.
+
+**Usage:**
+
+.. code-block:: bash
+
+   export TT_METAL_LOGS_PATH=/path/to/logs
+
+TT_METAL_SIMULATOR
+------------------
+
+**Optional**
+
+**Description:**
+
+Path to the simulator to target instead of hardware: a simulator build directory for RTL emulation, or a ttsim ``.so`` library (the runtime selects ttsim when the path ends in ``.so``). If ``TT_METAL_MOCK_CLUSTER_DESC_PATH`` is also set, the simulator takes precedence.
+
+**Default:** not set (hardware mode).
+
+**Usage:**
+
+.. code-block:: bash
+
+   export TT_METAL_SIMULATOR=/path/to/simulator/build_dir
+
+TT_METAL_OPERATION_TIMEOUT_SECONDS
+----------------------------------
+
+**Optional**
+
+**Description:**
+
+Inactivity timeout, in seconds, for command-queue waits. A wait that sees no dispatch progress for this long runs ``TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE`` (if set) and throws; a wait that keeps making progress is not aborted, so this is not a total execution deadline. ``0`` disables the timeout.
+
+**Default:** ``0`` (no timeout).
+
+**Usage:**
+
+.. code-block:: bash
+
+   export TT_METAL_OPERATION_TIMEOUT_SECONDS=30.0
+
+Debug and Tool Variables
+------------------------
+
+Variables that control debug and profiling tools are documented on the page for each tool:
+
+- :doc:`/tools/checkpoint`
+- :doc:`/tools/watcher`
+- :doc:`/tools/device_print`
+- :doc:`/tools/tracy_profiler`
+- :doc:`/tools/device_program_profiler`
+- :doc:`/tools/lightweight_kernel_asserts`
+- :doc:`/tools/llk_asserts`
+- :doc:`/tools/inspector`
+- :doc:`/tools/noc_debug_dump`
+- :doc:`/tools/triage`
+
+The ``EnvVarID`` enum in ``tt_metal/llrt/rtoptions.cpp`` lists variables handled by the runtime options parser. Some variables, including ``TT_METAL_PROFILER_DIR``, are read separately.
