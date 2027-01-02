@@ -45,7 +45,8 @@ def pytest_addoption(parser):
     parser.addoption(
         "--prefill_profile",
         action="store",
-        default=False,
-        type=bool,
+        default=None,
+        type=str.lower,
+        choices=("true", "false", "1", "0"),
         help="Whether to enable prefill profile mode",
     )
