@@ -4,8 +4,8 @@
 
 // Writer for indexer_score: drains compute's output and scatters it row-major (page = row; future keys
 // pre-stamped -inf). Loops num_out_groups planes (page offset g*Sq). block_size==0: scatter each untilized
-// KC strip's 32 rows. block_size>0: extract per-query block maxes from the pooled tiles' col 0, force each
-// query's own block to +inf, scatter (forced-local block / sparse_local_block).
+// KC strip's 32 rows. With pooling, gather the per-query maxima, force the current block to +inf,
+// and write -inf for future strips skipped by compute.
 
 #include "indexer_score_runtime_args.hpp"
 
@@ -154,15 +154,15 @@ inline void write_shard_major_strip(
 }
 
 // ---- block-max-pool output (block_size>0) -----------------------------------------------------------
-// Compute pushes blocks_per_unit tiles per q-tile-row, each tile's COLUMN 0 holding that block's per-query
-// max. A 32x32 bf16 tile is four 16x16 faces; col 0 is in the left faces, so row R's col-0 datum is at
-// (R/16)*POOL_FACE_ROW_STRIDE + (R%16)*FACE_WIDTH (uint16 elements).
+// A whole-tile block has one maximum in column 0. Four-key blocks have eight maxima
+// per tile, in columns 2, 6, ... 30. A 32x32 bf16 tile is four 16x16 faces.
 constexpr uint32_t POOL_FACE_ROWS = tt::constants::TILE_HEIGHT / tt::constants::FACE_HEIGHT;
 constexpr uint32_t POOL_FACE_ROW_STRIDE =
     (tt::constants::TILE_WIDTH / tt::constants::FACE_WIDTH) * tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH;
 constexpr uint32_t POOL_TILE_HW = tt::constants::TILE_HEIGHT * tt::constants::TILE_WIDTH;
-constexpr uint16_t POOL_POS_INF_BF16 = 0x7F80;                                                  // +inf in bf16
-constexpr uint32_t POOL_BLOCK_KEYS = block_pool ? block_tiles * tt::constants::TILE_WIDTH : 1;  // 1: avoid /0 codegen
+constexpr uint16_t POOL_POS_INF_BF16 = 0x7F80;
+constexpr uint16_t POOL_NEG_INF_BF16 = 0xFF80;
+constexpr uint32_t POOL_BLOCK_TOKENS = block_pool ? block_keys * key_compression_ratio : 1;
 // Each query row's pooled run is one NoC write from its own scratch row. A NoC write keeps each byte at its offset
 // within the write-alignment word, so every scratch row must start at the same offset modulo that alignment as its
 // destination (an aligned row page + col_off_bytes, a multiple of the unit width). The scratch row stride is
@@ -177,7 +177,7 @@ static_assert(
     !block_pool || tt::constants::TILE_HEIGHT * POOL_SCRATCH_ROW_BYTES <= POOL_TILE_HW * sizeof(uint16_t),
     "indexer_score: pooled-output scratch rows exceed the one-tile scratch CB");
 
-/** Gather each pooled tile's col-0 into a query-major [TILE_HEIGHT][POOL_SCRATCH_ROW_BYTES] scratch, force each
+/** Gather pooled scores into a query-major [TILE_HEIGHT][POOL_SCRATCH_ROW_BYTES] scratch, force each
  *  query's own block to +inf (forced-local / sparse_local_block), then write each query row's run once.
  *  `q_seq_row0` = sequence-local index of this tile-row's query 0 (within Sq). */
 template <typename OutAcc>
@@ -188,39 +188,49 @@ inline void write_pooled_strip(
     uint32_t q_seq_row0,
     uint32_t col_off_blocks,
     uint32_t valid_blocks,
-    uint32_t chunk_start_keys,
-    uint32_t straddle_q_keys,
-    uint32_t straddle_jump_keys) {
+    uint32_t chunk_start_tokens,
+    uint32_t straddle_q_tokens,
+    uint32_t straddle_jump_tokens,
+    bool future) {
     CircularBuffer cb(cb_out_strip);
-    cb.wait_front(blocks_per_unit);
-    volatile tt_l1_ptr uint16_t* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_read_ptr());
 
     CircularBuffer scratch_cb(cb_pool_scratch);
     const uint32_t scratch_addr = scratch_cb.get_write_ptr();
     uint16_t* scratch = reinterpret_cast<uint16_t*>(scratch_addr);  // query-major, POOL_SCRATCH_ROW_BYTES per row
     constexpr uint32_t row_stride = blocks_per_unit;
 
-    for (uint32_t b = 0; b < valid_blocks; ++b) {
-        volatile tt_l1_ptr uint16_t* tile = src + b * POOL_TILE_HW;
-        uint32_t qrow = 0;
-        for (uint32_t fr = 0; fr < POOL_FACE_ROWS; ++fr) {
-            const uint32_t face_base = fr * POOL_FACE_ROW_STRIDE;
-            for (uint32_t rr = 0; rr < tt::constants::FACE_HEIGHT; ++rr) {
-                scratch[qrow * row_stride + b] = tile[face_base + rr * tt::constants::FACE_WIDTH];  // col 0, row qrow
-                ++qrow;
+    if (future) {
+        for (uint32_t i = 0; i < tt::constants::TILE_HEIGHT * row_stride; ++i) {
+            scratch[i] = POOL_NEG_INF_BF16;
+        }
+    } else {
+        cb.wait_front(pooled_tiles_per_row);
+        auto* src = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_read_ptr());
+        for (uint32_t b = 0; b < valid_blocks; ++b) {
+            const uint32_t tile_idx = pool_four ? b / 8 : b;
+            const uint32_t col = pool_four ? 4 * (b % 8) + 2 : 0;
+            const uint32_t face = col / tt::constants::FACE_WIDTH;
+            auto* tile = src + tile_idx * POOL_TILE_HW +
+                         face * (tt::constants::FACE_HEIGHT * tt::constants::FACE_WIDTH) +
+                         col % tt::constants::FACE_WIDTH;
+            uint32_t qrow = 0;
+            for (uint32_t fr = 0; fr < POOL_FACE_ROWS; ++fr) {
+                const uint32_t face_base = fr * POOL_FACE_ROW_STRIDE;
+                for (uint32_t rr = 0; rr < tt::constants::FACE_HEIGHT; ++rr) {
+                    scratch[qrow * row_stride + b] = tile[face_base + rr * tt::constants::FACE_WIDTH];
+                    ++qrow;
+                }
             }
         }
+        cb.pop_front(pooled_tiles_per_row);
     }
 
-    // Forced-local block (sparse_local_block=1): force each query's own block to +inf so top-k always
-    // keeps it. Query (q_seq_row0 + rr)'s block = q_pos / POOL_BLOCK_KEYS, where q_pos is the diagonal key
-    // position -- causal_diag_tile evaluated in KEYS (all args key units; the straddle jump is applied for
-    // the mid-slab boundary chip, 0 otherwise so the common case is unchanged). Stamp only when it lands in
-    // this unit's [col_off_blocks, +valid).
+    // Query geometry is in original tokens, including the jump across a rotated slab.
     for (uint32_t rr = 0; rr < tt::constants::TILE_HEIGHT; ++rr) {
         const uint32_t q_seq = q_seq_row0 + rr;
-        const uint32_t q_pos = iscore::causal_diag_tile(q_seq, chunk_start_keys, straddle_q_keys, straddle_jump_keys);
-        const uint32_t local_block = q_pos / POOL_BLOCK_KEYS;
+        const uint32_t q_pos =
+            iscore::causal_diag_tile(q_seq, chunk_start_tokens, straddle_q_tokens, straddle_jump_tokens);
+        const uint32_t local_block = q_pos / POOL_BLOCK_TOKENS;
         if (local_block >= col_off_blocks && local_block < col_off_blocks + valid_blocks) {
             scratch[rr * row_stride + (local_block - col_off_blocks)] = POOL_POS_INF_BF16;
         }
@@ -238,7 +248,6 @@ inline void write_pooled_strip(
             {.page_id = page_row_start + rr, .offset_bytes = col_off_bytes});
     }
     noc.async_writes_flushed<out_opts>();  // sent before scratch / the CB page is reused
-    cb.pop_front(blocks_per_unit);
 }
 
 // ---- block maxima output (block_max_out) --------------------------------------------------------------------
@@ -356,9 +365,9 @@ void kernel_main() {
         straddle_jump_tiles_rt = bounds->straddle_jump_tiles;
         wmeta.pop_front(1);
     }
-    const uint32_t chunk_start_keys = chunk_start_tiles * tt::constants::TILE_WIDTH;
-    const uint32_t straddle_q_keys = straddle_q_tiles * tt::constants::TILE_WIDTH;
-    const uint32_t straddle_jump_keys = straddle_jump_tiles_rt * tt::constants::TILE_WIDTH;
+    const uint32_t chunk_start_tokens = chunk_start_tiles * tt::constants::TILE_WIDTH;
+    const uint32_t straddle_q_tokens = straddle_q_tiles * tt::constants::TILE_WIDTH;
+    const uint32_t straddle_jump_tokens = straddle_jump_tiles_rt * tt::constants::TILE_WIDTH;
 
     const auto out_acc = TensorAccessor(out_args, out_addr, page_bytes);
     // The maxima tensor's accessor follows the output's (which stands in for it without block maxima).
@@ -461,9 +470,10 @@ void kernel_main() {
             if (valid_w == 0) {
                 continue;
             }
-            // block-pool: this band's slice starts at block-column k_tile0/block_tiles, width valid_blocks.
-            const uint32_t col_off_blocks = block_pool ? (k_tile0 / block_tiles) : 0;
-            const uint32_t valid_blocks = block_pool ? (valid_w / block_tiles) : 0;  // == blocks_per_unit (no partial)
+            const uint32_t col_off_blocks = block_pool ? (k_tile0 * tt::constants::TILE_WIDTH / block_keys) : 0;
+            const uint32_t valid_blocks = block_pool ? (valid_w * tt::constants::TILE_WIDTH / block_keys) : 0;
+            const bool future =
+                pool_four && span.wholly_future(chunk_start_tiles, straddle_q_tiles, straddle_jump_tiles_rt);
             // The unit's runs of consecutive logical k-tiles (one plane when block_max_out).
             LogicalRuns runs;
             if constexpr (fused_ring_enabled && shard_block_cyclic) {
@@ -496,9 +506,10 @@ void kernel_main() {
                             q_seq_row0,
                             col_off_blocks,
                             valid_blocks,
-                            chunk_start_keys,
-                            straddle_q_keys,
-                            straddle_jump_keys);
+                            chunk_start_tokens,
+                            straddle_q_tokens,
+                            straddle_jump_tokens,
+                            future);
                     } else {
                         if constexpr (fused_ring_enabled && shard_block_cyclic) {
                             write_shard_major_strip(noc, out_acc, page_row_start, runs, valid_w);

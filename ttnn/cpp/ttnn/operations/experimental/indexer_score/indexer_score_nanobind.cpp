@@ -123,14 +123,13 @@ void bind_indexer_score(nb::module_& mod) {
     ttnn::bind_function<"indexer_score_msa", "ttnn.experimental.">(
         mod,
         R"doc(
-        MiniMax-M3 MSA lightning-indexer scorer.
+        MSA lightning-indexer scorer.
 
         score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale
 
-        Raw dot product (no ReLU), no learned gates -- only a 1/sqrt(d) ``scale``
-        (applied as a constant gate). The Hi index heads are partitioned into
-        ``num_groups`` GQA groups and summed WITHIN each group only, giving one
-        output plane per group (no cross-group sum) for per-group selection.
+        The op scales each raw dot product and sums the heads within each
+        group by default. Set ``reduce_max=True`` to keep the largest scaled
+        score per group. Both reductions produce one output plane per group.
         For DeepSeek-V3.2 / GLM-5's relu + gated + head-summed indexer, use
         ``indexer_score_dsa`` instead.
 
@@ -138,19 +137,24 @@ void bind_indexer_score(nb::module_& mod) {
             q: [B, Hi, Sq, D] bf16 or bfp8_b tiled (post non-interleaved RoPE)
             k: [B, 1, T, D] bf16, bfp8_b or bfp4_b tiled, single shared head
             chunk_start_idx: absolute global position of rank 0's query row 0
-                (causality: key t visible to query s iff t <= chunk_start + s).
-                OMIT on a mesh -> deduced as T - sp_ring*Sq; single device: set to
-                history + rank*Sq per rank (same semantics as indexer_score_dsa).
-            scale: constant gate applied to every head (e.g. 1/sqrt(d))
-            num_groups: REQUIRED (no default). 1 sums all Hi heads into one plane
-                (the TP=4 group-aligned deployment, Hi=1/device). G>1 partitions the heads into G groups
-                of Hi/G and sums within each group -> output [B, G, Sq, T] (multiple
-                GQA groups on one chip).
+                in query tokens. Key t is visible at position p when
+                (t + 1) * key_compression_ratio <= p + 1. If neither start
+                argument is supplied, the chunk ends at T * key_compression_ratio.
+            chunk_start_idx_tensor: optional device UINT32 scalar (row-major,
+                interleaved DRAM) in place of chunk_start_idx. Update it before
+                replay. The value must be tile-aligned and inside the valid
+                prefix. It does not change kv_len.
+            key_compression_ratio: query tokens per key row, 1 (default) or 4.
+            scale: constant gate applied to every head (default 1.0).
+            reduce_max: if True, use max instead of sum over the heads in each group.
+            num_groups: required number of output planes. Each plane reduces
+                Hi / num_groups consecutive heads.
             block_size: 0 (default) = no pooling -> score [B, G, Sq, T]. >0 =
                 block-max-pool over block_size keys -> score [B, G, Sq, T/block_size]
                 (block selection; the downstream topk then picks per-group top-k
-                blocks). Requires block_size a multiple of 32, T % block_size == 0,
-                and k_chunk_size % block_size == 0.
+                blocks). Use 4 for groups of four keys (effective key chunk
+                capped at 128), or a multiple of 32 that divides T and the
+                effective key chunk. At ratio 4, block_size=4 spans 16 tokens.
             program_config: work-unit knobs (q_chunk_size, k_chunk_size;
                 elements, tile-aligned). All heads stay resident in L1.
             compute_kernel_config: optional DeviceComputeKernelConfig. Only
@@ -162,24 +166,23 @@ void bind_indexer_score(nb::module_& mod) {
                 banks). Re-applied each dispatch, so switching slots does not
                 recompile. Same semantics as indexer_score_dsa.
             kv_len: optional int. Valid prefix of a k allocated at its full T;
-                the rest is masked out. Tile-aligned, in (0, T], with
-                chunk_start_idx < kv_len -- the chunk must BEGIN inside the valid
-                prefix, but its causal window MAY end past kv_len (and past T).
+                only this prefix is written. Tile-aligned, in (0, T]. The
+                query start must be below kv_len * key_compression_ratio.
+                The query window may extend beyond that prefix.
                 When block-max-pooling
                 (block_size > 0) it must also be a multiple of block_size (whole
                 blocks are written). Re-applied each dispatch (a serving loop
-                growing kv_len reuses one program). Only columns/blocks within
-                the valid prefix are written.
+                growing kv_len reuses one program).
             seq_shard_axes: the mesh axes the query seq is sharded over. MSA has no
                 TP sub-shard, so at most one axis: [] = linear device order, [sp] = SP
                 ring (device r along it uses chunk_start = chunk_start_idx + r*Sq).
-            block_cyclic_sp_axis / block_cyclic_chunk_local: same semantics as
-                indexer_score_dsa. block_cyclic_sp_axis = the MESH AXIS the K cache
-                was striped over (sp derived from the mesh shape on that axis) and
-                block_cyclic_chunk_local = the per-shard chunk length; the reader
-                reads the permuted cache back in natural token order so the per-group
-                scores (and the block-max-pool, which pools token-contiguous blocks)
-                come out correct. Unset = contiguous K.
+            block_cyclic_sp_axis / block_cyclic_chunk_local: the mesh axis the
+                K cache was striped over and the per-shard chunk in query tokens.
+                The reader restores natural key order before scoring and pooling.
+                For one stripe per device across the full mesh, pass only
+                block_cyclic_chunk_local=Sq, leave seq_shard_axes empty and keep
+                block_cyclic_cache_tp_sharded=False. Query ownership then rotates
+                in row-major mesh order. Unset both arguments for contiguous K.
             block_cyclic_cache_tp_sharded: optional bool (default False). KV dedup, same
                 semantics as indexer_score_dsa: the index-key cache is striped across ALL
                 sp*tp devices (linear chip = sp_coord*tp + tp_coord), so only the key remap
@@ -188,7 +191,8 @@ void bind_indexer_score(nb::module_& mod) {
                 quotient.
 
         Returns: score [B, num_groups, Sq, T_out] bf16 row-major (T_out = T, or
-            T/block_size when block-max-pooling); future/pad columns/blocks -inf.
+            T/block_size when block-max-pooling). The causal mask sets future
+            scores to -inf. Causal pooling forces the query's own block to +inf.
         )doc",
         &ttnn::experimental::indexer_score_msa,
         nb::arg("q"),
@@ -205,7 +209,10 @@ void bind_indexer_score(nb::module_& mod) {
         nb::arg("seq_shard_axes") = std::nullopt,
         nb::arg("block_cyclic_sp_axis") = std::nullopt,
         nb::arg("block_cyclic_chunk_local") = std::nullopt,
-        nb::arg("block_cyclic_cache_tp_sharded") = false);
+        nb::arg("block_cyclic_cache_tp_sharded") = false,
+        nb::arg("reduce_max") = false,
+        nb::arg("key_compression_ratio") = 1,
+        nb::arg("chunk_start_idx_tensor") = nb::none());
 
     ttnn::bind_function<"ring_indexer_score_dsa", "ttnn.experimental.">(
         mod,

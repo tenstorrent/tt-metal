@@ -229,7 +229,7 @@ ProgramDescriptor build_ring_program_descriptor(
     };
     const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
     make_indexer_cbs(
-        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, /*apply_relu=*/true, /*block_tiles=*/0u, args.key_compression_ratio});
+        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, /*apply_relu=*/true, /*block_size=*/0u, args.key_compression_ratio});
 
     // The reader publishes one copy of the derived geometry to each single-consumer mailbox. Allocate these
     // after the shared CB slots so the classic factory's indices remain unchanged.
@@ -240,12 +240,12 @@ ProgramDescriptor build_ring_program_descriptor(
         const auto make_meta_cb = [&](uint32_t& slot) {
             slot = next_cb_index++;
             desc.cbs.push_back(CBDescriptor{
-                .total_size = 64,
+                .total_size = metadata_page_bytes,
                 .core_ranges = core_ranges,
                 .format_descriptors = {{CBFormatDescriptor{
                     .buffer_index = static_cast<uint8_t>(slot),
                     .data_format = tt::DataFormat::UInt32,
-                    .page_size = 64}}}});
+                    .page_size = metadata_page_bytes}}}});
         };
         if (has_meta) {
             make_meta_cb(cb_meta_derived);
@@ -341,7 +341,7 @@ ProgramDescriptor build_ring_program_descriptor(
 
     // Compile-time args (common dims + CB indices).
     const std::vector<uint32_t> common_ct =
-        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, /*block_tiles=*/0u, args.key_compression_ratio);
+        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, /*block_size=*/0u, args.key_compression_ratio);
 
     // Positional args after the common ones are the TensorAccessors (placeholder q accessors when unused).
     const bool has_valid_end = tensors.has_valid_end_metadata();

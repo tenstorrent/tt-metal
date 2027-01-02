@@ -8,14 +8,16 @@ Tests for the two lightning-indexer scorers that share one device op:
       score[b, 0, s, t] = sum_h relu(q[b,h,s,:] . k[b,t,:]) * w[b,0,s,h]
       ReLU + learned per-head gates, ALL heads summed into one row [B,1,Sq,T].
 
-  indexer_score_msa - MiniMax M3 MSA:
+  indexer_score_msa - MSA:
       score[b, g, s, t] = sum_{h in group g} (q[b,h,s,:] . k[b,t,:]) * scale
-      Raw dot, no learned gates (just a 1/sqrt(d) ``scale``), Hi heads partitioned into
+      Raw dot, no learned gates (just a constant ``scale``), Hi heads partitioned into
       ``num_groups`` GQA groups summed within each group (one plane per group), optionally
       block-max-pooled (``block_size>0``) to [B,G,Sq,T/block_size] for the block top-k.
+      With reduce_max, each group keeps the largest scaled head score. Four-key blocks
+      with key_compression_ratio=4 cover 16 original tokens.
 
-Both share the factory + kernels (the flavour is compile-time args). Causality: key ``t``
-visible to query ``s`` iff ``t <= chunk_start + s``; future columns/blocks are -inf.
+Both share the factory + kernels (the flavour is compile-time args). Key ``t`` becomes
+visible when its last token is causal. Future columns/blocks are -inf.
 
 Deployments are Galaxy chunked prefill (50K history + 5K chunk = 55K keys; the chunk is SP=8
 -> 640 q/device): GLM5 (8h), M3 (MSA per-GQA-group, block-max-pooled). These tests run on one
@@ -737,6 +739,246 @@ def test_indexer_score_msa_compute_paths(device, q_chunk, k_chunk):
     w_scale = torch.full((1, heads, sq, 1), scale, dtype=torch.bfloat16)  # MSA's constant gate = scale
     ref = indexer_score_msa_ref(q, k, w_scale, chunk_start)
     assert_indexer_match(out, ref, sq, t)
+
+
+@pytest.mark.parametrize(
+    "heads, groups, q_chunk, k_chunk",
+    [(16, 1, 64, 128), (6, 2, 32, 256), (4, 2, 64, 128), (1, 1, 64, 32), (6, 2, 96, 160), (4, 4, 32, 256)],
+)
+def test_indexer_score_msa_head_max(device, heads, groups, q_chunk, k_chunk):
+    """Compare grouped max and sum, including partial bands, odd passes and a negative scale."""
+    sq, t, scale = 192, 352, -0.5
+    q, k, _ = make_inputs(heads, GLX_DIM, sq, t)
+    q_dev, k_dev = to_device(q, device), to_device(k, device)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
+    dots = (q.float() @ k.float().transpose(-2, -1) * scale).reshape(1, groups, heads // groups, sq, t)
+    device.clear_program_cache()
+    for maximum, start in [(True, 0), (True, 160), (False, 160)]:
+        out = ttnn.experimental.indexer_score_msa(
+            q_dev, k_dev, num_groups=groups, scale=scale, program_config=cfg, chunk_start_idx=start, reduce_max=maximum
+        )
+        scores = dots.amax(dim=2) if maximum else dots.sum(dim=2)
+        future = torch.arange(t) > start + torch.arange(sq)[:, None]
+        assert_grouped_match(ttnn.to_torch(out), scores.masked_fill(future, -torch.inf), groups, sq, t)
+        assert device.num_program_cache_entries() == (1 if maximum else 2)
+
+
+@pytest.mark.parametrize("block_size", [0, 32])
+def test_indexer_score_msa_compressed_head_max(device, block_size):
+    """The last token of a compressed key determines visibility, including within a tile."""
+    sq, t, start = 128, 256, 544
+    q, k, _ = make_inputs(4, GLX_DIM, sq, t)
+    out = ttnn.experimental.indexer_score_msa(
+        to_device(q, device),
+        to_device(k, device),
+        num_groups=1,
+        chunk_start_idx=start,
+        key_compression_ratio=4,
+        block_size=block_size,
+        reduce_max=True,
+    )
+    scores = (q.float() @ k.float().transpose(-2, -1)).amax(dim=1, keepdim=True)
+    visible = (torch.arange(t) + 1) * 4 <= start + torch.arange(sq)[:, None] + 1
+    ref = scores.masked_fill(~visible, -torch.inf)
+    if block_size:
+        ref = ref.reshape(1, 1, sq, -1, block_size).amax(-1)
+        local = (start + torch.arange(sq)) // (4 * block_size)
+        ref[0, 0, torch.arange(sq), local] = torch.inf
+        assert_pooled_match(ttnn.to_torch(out), ref, 1, sq, t // block_size)
+    else:
+        assert_grouped_match(ttnn.to_torch(out), ref, 1, sq, t)
+
+
+def test_indexer_score_msa_rejects_both_positions(device, expect_error):
+    q, k, _ = make_inputs(4, GLX_DIM, 128, 256)
+    position = to_device(torch.zeros(1, 1, 1, 1), device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+    with expect_error(RuntimeError, "mutually exclusive"):
+        ttnn.experimental.indexer_score_msa(
+            to_device(q, device), to_device(k, device), num_groups=1, chunk_start_idx=0, chunk_start_idx_tensor=position
+        )
+
+
+def _compressed_msa_ref(q, k, positions, *, groups=1, maximum=True):
+    """Four compressed keys per block. Only complete historical blocks compete for top-k."""
+    _, heads, sq, _ = q.shape
+    dots = (q.float() @ k.float().transpose(-2, -1)).reshape(1, groups, heads // groups, sq, -1)
+    scores = dots.amax(dim=2) if maximum else dots.sum(dim=2)
+    blocks = scores.reshape(1, groups, sq, -1, 4).amax(dim=-1)
+    local = positions[:, None] // 16
+    ids = torch.arange(blocks.shape[-1])
+    return blocks.masked_fill(ids > local, -torch.inf).masked_fill(ids == local, torch.inf)
+
+
+def test_indexer_score_msa_compressed_prefix(device, expect_error):
+    """The last aligned start is valid even when the query window extends past the prefix."""
+    sq, t = 128, 512
+    q, k, _ = make_inputs(4, GLX_DIM, sq, t)
+    q_dev, k_dev = to_device(q, device), to_device(k, device)
+    kwargs = dict(num_groups=1, reduce_max=True, block_size=4, key_compression_ratio=4)
+    device.clear_program_cache()
+    for length in (256, 384, 256):
+        start = length * 4 - 32
+        position = to_device(torch.tensor([[[[start]]]]), device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+        ref = _compressed_msa_ref(q, k[:, :, :length], start + torch.arange(sq))
+        for args in (dict(chunk_start_idx=start, chunk_start_idx_tensor=None), dict(chunk_start_idx_tensor=position)):
+            out = ttnn.experimental.indexer_score_msa(q_dev, k_dev, kv_len=length, **kwargs, **args)
+            assert_pooled_match(ttnn.to_torch(out)[..., : length // 4], ref, 1, sq, length // 4)
+        # Scalar and device starts each reuse their program as the prefix and position change.
+        assert device.num_program_cache_entries() == 2
+    with expect_error(RuntimeError, "starts at or past kv_len"):
+        ttnn.experimental.indexer_score_msa(q_dev, k_dev, kv_len=256, chunk_start_idx=1024, **kwargs)
+
+
+def test_indexer_score_msa_rejects_bad_position_after_warmup(device, expect_error):
+    """Reject malformed position tensors even after a valid launch."""
+    q, k, _ = make_inputs(4, GLX_DIM, 128, 256)
+    q_dev, k_dev = to_device(q, device), to_device(k, device)
+
+    def score(position):
+        return ttnn.experimental.indexer_score_msa(q_dev, k_dev, num_groups=1, chunk_start_idx_tensor=position)
+
+    scalar = torch.zeros(1, 1, 1, 1)
+    score(to_device(scalar, device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))
+    with expect_error(RuntimeError, "chunk_start_idx_tensor must be UINT32"):
+        score(to_device(scalar, device, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT))
+    with expect_error(RuntimeError, "chunk_start_idx_tensor must hold exactly 1 element"):
+        score(to_device(torch.zeros(1, 1, 1, 2), device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT))
+    with expect_error(RuntimeError, "chunk_start_idx_tensor must be in DRAM"):
+        score(
+            ttnn.from_torch(
+                scalar,
+                device=device,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                memory_config=ttnn.L1_MEMORY_CONFIG,
+            )
+        )
+
+
+@pytest.mark.parametrize("q_chunk", [32, 64])
+@pytest.mark.parametrize("k_chunk", [32, 64, 96, 128])
+def test_indexer_score_msa_head_max_negative(device, q_chunk, k_chunk):
+    """Exact negative maxima with a different winning head per key and a changing KV prefix."""
+    heads, sq, t = 16, 192, 160
+    row_offset = torch.arange(sq) // 32
+    q = torch.full((1, heads, sq, 32), -32.0, dtype=torch.bfloat16)
+    for h in range(heads):
+        q[:, h, :, h] = -(h + 1 + row_offset)
+    k = torch.eye(32, dtype=torch.bfloat16)[torch.arange(t) % heads].reshape(1, 1, t, 32)
+    q_dev, k_dev = to_device(q, device), to_device(k, device, dtype=ttnn.bfloat8_b)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk, k_chunk_size=k_chunk)
+    for length, start in [(32, 96), (t, 448), (t, 0)]:
+        out = ttnn.experimental.indexer_score_msa(
+            q_dev,
+            k_dev,
+            num_groups=1,
+            chunk_start_idx=start,
+            kv_len=length,
+            program_config=cfg,
+            key_compression_ratio=4,
+            block_size=4,
+            reduce_max=True,
+        )
+        expected = _compressed_msa_ref(q, k[:, :, :length], start + torch.arange(sq))
+        assert torch.equal(ttnn.to_torch(out)[..., : length // 4], expected)
+
+
+def test_indexer_score_msa_compressed_odd_passes(device):
+    """Three query tiles leave an unpaired pass at the handoff from head max to four-key pooling."""
+    sq, t, dim, start = 288, 1024, 64, 960
+    row = torch.arange(sq)[:, None] // 32
+    col = torch.arange(dim)[None, :]
+    q = torch.stack([(row + 2 * col + 7 * h) % 23 - 11 + h // 3 * 4 for h in range(6)])[None].bfloat16()
+    keys = torch.arange(t)
+    k = torch.eye(dim)[(keys * 9 + keys // 32) % dim][None, None].bfloat16()
+    q_dev, k_dev = to_device(q, device), to_device(k, device, dtype=ttnn.bfloat8_b)
+    cfg = ttnn.IndexerScoreProgramConfig(q_chunk_size=96, k_chunk_size=128)
+    expected = _compressed_msa_ref(q * -0.5, k, start + torch.arange(sq), groups=2)
+    for _ in range(16):
+        out = ttnn.experimental.indexer_score_msa(
+            q_dev,
+            k_dev,
+            num_groups=2,
+            scale=-0.5,
+            chunk_start_idx=start,
+            kv_len=t,
+            program_config=cfg,
+            key_compression_ratio=4,
+            block_size=4,
+            reduce_max=True,
+        )
+        assert torch.equal(ttnn.to_torch(out), expected)
+
+
+@pytest.mark.parametrize("groups, maximum", [(1, True), (2, True), (4, True), (2, False)])
+def test_indexer_score_msa_compressed_pool(device, groups, maximum):
+    """Check all four key positions and both faces, including future-only bands in a padded bucket."""
+    sq, t = 128, 512
+    q, k, _ = make_inputs(4, GLX_DIM, sq, t)
+    q_dev, k_dev = to_device(q, device), to_device(k, device)
+
+    def score(keys, start):
+        out = ttnn.experimental.indexer_score_msa(
+            q_dev,
+            keys,
+            num_groups=groups,
+            chunk_start_idx=start,
+            key_compression_ratio=4,
+            block_size=4,
+            reduce_max=maximum,
+        )
+        return ttnn.to_torch(out)
+
+    for start in [32, 1472]:
+        ref = _compressed_msa_ref(q, k, start + torch.arange(sq), groups=groups, maximum=maximum)
+        actual = score(k_dev, start)
+        assert_pooled_match(actual, ref, groups, sq, t // 4)
+        if start == 32:
+            # Through position 37, only the first nine keys are complete.
+            perturbed = k.clone()
+            perturbed[:, :, 9:] *= -100
+            changed = score(to_device(perturbed, device), start)
+            assert torch.equal(actual[:, :, :6], changed[:, :, :6])
+
+
+@pytest.mark.parametrize("device_params", [{"trace_region_size": 1048576}], indirect=True)
+def test_indexer_score_msa_compressed_trace(device):
+    """A later start followed by an earlier start must overwrite every stale score on replay."""
+    sq, t = 128, 512
+    q, k, _ = make_inputs(16, GLX_DIM, sq, t)
+    q_dev, k_dev = to_device(q, device), to_device(k, device)
+    starts = [0, 1536, 96, 0]
+    host = [ttnn.from_torch(torch.tensor([[[[s]]]]), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for s in starts]
+    position = ttnn.to_device(host[0], device)
+
+    def dispatch(pos):
+        return ttnn.experimental.indexer_score_msa(
+            q_dev,
+            k_dev,
+            num_groups=1,
+            reduce_max=True,
+            block_size=4,
+            key_compression_ratio=4,
+            chunk_start_idx_tensor=pos,
+            program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=128),
+        )
+
+    # Rebind a different scalar buffer on a cache hit before capture.
+    other = ttnn.to_device(host[1], device)
+    ref = _compressed_msa_ref(q, k, starts[1] + torch.arange(sq))
+    assert_pooled_match(ttnn.to_torch(dispatch(other)), ref, 1, sq, t // 4)
+    warm = ttnn.to_torch(dispatch(position))
+    assert_pooled_match(warm, _compressed_msa_ref(q, k, torch.arange(sq)), 1, sq, t // 4)
+    trace = ttnn.begin_trace_capture(device, cq_id=0)
+    out = dispatch(position)
+    ttnn.end_trace_capture(device, trace, cq_id=0)
+    try:
+        for start, value in zip(starts, host):
+            ttnn.copy_host_to_device_tensor(value, position)
+            ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
+            assert_pooled_match(ttnn.to_torch(out), _compressed_msa_ref(q, k, start + torch.arange(sq)), 1, sq, t // 4)
+    finally:
+        ttnn.release_trace(device, trace)
 
 
 def test_indexer_score_dsa_msa_differ(device):
@@ -1713,7 +1955,7 @@ def test_indexer_score_block_pool_large_blocks_per_unit(device, num_groups, bloc
     "block_size, k_chunk_size, t, match",
     [
         # bs=48 is not a multiple of 32 -> rejected before the divisibility checks
-        (48, 1024, 2048, "block_size 48 must be a multiple of 32"),
+        (48, 1024, 2048, "block_size 48 must be 4 or a multiple of 32"),
         # bs=128, KC=16 -> blocks_per_unit=4, not a multiple of 8 (16 B output-slice alignment)
         (128, 512, 2048, "to be a multiple of 8 so each unit"),
         # Tt=80 not divisible by KC=32 -> a partial last work unit
@@ -1958,3 +2200,38 @@ def test_indexer_score_compressed_key_ratio4_block_cyclic(mesh_device):
         )
     ref = torch.cat(refs, dim=2)
     assert_indexer_match(out_t, ref, query_chunk, total_keys, check_neg=True)
+
+
+@pytest.mark.parametrize("mesh_device", [(4, 1), (4, 2)], ids=["sp4", "full-mesh"], indirect=True)
+def test_indexer_score_msa_compressed_key_ratio4_block_cyclic(mesh_device):
+    """A rotated chunk crosses a slab on one rank. Both scalar and tensor starts use token positions."""
+    sp, local = mesh_device.get_num_devices(), 256
+    keys = 3 * sp * local // 4
+    chunk = sp * local
+    q, k, _ = _global_inputs(16, chunk, keys, seed=92)
+    layout = dict(seq_shard_axes=[0], block_cyclic_sp_axis=0) if mesh_device.shape[1] == 1 else {}
+    replicate = ttnn.ReplicateTensorToMesh(mesh_device)
+    q_dev = _to_mesh(mesh_device, q, ttnn.bfloat16, ttnn.shard_tensor_to_mesh_mapper(mesh_device, 2))
+    k_dev = _to_mesh(mesh_device, _to_slab(k, sp, chunk // 4), ttnn.bfloat16, replicate)
+    for start in (384, chunk):
+        rows = torch.arange(start, start + chunk)
+        positions = torch.cat([rows[rows // local % sp == rank] for rank in range(sp)])
+        ref = _compressed_msa_ref(q, k, positions)
+        position = to_device(
+            torch.tensor([[[[start]]]]), mesh_device, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=replicate
+        )
+        for kwargs in (dict(chunk_start_idx=start), dict(chunk_start_idx_tensor=position)):
+            out = ttnn.experimental.indexer_score_msa(
+                q_dev,
+                k_dev,
+                num_groups=1,
+                reduce_max=True,
+                key_compression_ratio=4,
+                block_size=4,
+                block_cyclic_chunk_local=local,
+                program_config=ttnn.IndexerScoreProgramConfig(q_chunk_size=64, k_chunk_size=128),
+                **layout,
+                **kwargs,
+            )
+            actual = ttnn.to_torch(out, mesh_composer=ttnn.concat_mesh_to_tensor_composer(mesh_device, 2))
+            assert_pooled_match(actual, ref, 1, chunk, keys // 4)

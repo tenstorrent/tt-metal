@@ -63,13 +63,9 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // Work-unit knobs, converted from elements to tiles / heads.
     const auto& cfg = args.program_config;
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
-    const uint32_t KC = k_chunk_tiles(cfg, Tt);
-    // num_groups: G==1 sums all heads (DSA/GLM); G>1 sums Hi/G heads per group into G planes (M3).
+    const uint32_t KC = k_chunk_tiles(cfg, Tt, args.block_size);
+    // Each of the G output planes reduces Hi/G heads.
     const uint32_t G = args.num_groups;
-
-    // block-max-pool: 0 = off; >0 = max over each block_size-key block -> [.,.,Sq,T/block_size] (M3).
-    // block_tiles k-tiles per block.
-    const uint32_t block_tiles = args.block_size ? args.block_size / tt::constants::TILE_WIDTH : 0;
 
     // Compute knobs from the resolved config (validate guarantees fp32_dest_acc_en / dst_full_sync_en false).
     const auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
@@ -128,13 +124,16 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     // The whole array is forwarded to the kernels (CbArg = shared slot order), so indices can't drift.
     std::array<uint32_t, num_cb_args> cb_id{};
     uint32_t next_cb_index = tt::CBIndex::c_0;
-    auto make_cb = [&](uint32_t slot, uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
+    auto allocate_cb = [&](uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
         const uint32_t idx = next_cb_index++;
-        cb_id[slot] = idx;
         tt::tt_metal::CreateCircularBuffer(
             program,
             core_ranges,
             tt::tt_metal::CircularBufferConfig(ntiles * tile_bytes, {{idx, fmt}}).set_page_size(idx, tile_bytes));
+        return idx;
+    };
+    auto make_cb = [&](uint32_t slot, uint32_t ntiles, tt::DataFormat fmt, uint32_t tile_bytes) {
+        cb_id[slot] = allocate_cb(ntiles, fmt, tile_bytes);
     };
 
     // One-line schedule/mcast summary (per cache miss) for profiling.
@@ -154,11 +153,12 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         k_mcast_on,
         q_mcast_on);
 
-    const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC);
-    make_indexer_cbs(make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, args.apply_relu, block_tiles, args.key_compression_ratio});
+    const uint32_t k_cols_per_pass = k_cols_per_pass_for(KC, args.reduce_max && Hi > G);
+    make_indexer_cbs(
+        make_cb, {Hi, QC, KC, Dt, q_fmt, k_fmt, args.apply_relu, args.block_size, args.key_compression_ratio});
     // chunk_t stays a runtime arg.
     const std::vector<uint32_t> common_ct =
-        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, block_tiles, args.key_compression_ratio);
+        common_compile_args(cb_id, Hi, Sqt, Tt, Dt, QC, KC, G, args.block_size, args.key_compression_ratio);
 
     // MSA synthesizes the constant gate in-kernel (no weights tensor / no fill op): the reader fills cb_w
     // with `gate_scale` instead of reading DRAM, and the weights accessor below is the unused q placeholder.
@@ -171,7 +171,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(k.mesh_tensor()).append_to(reader_ct);
     tt::tt_metal::TensorAccessorArgs(w.mesh_tensor()).append_to(reader_ct);  // q placeholder when synthesize_gate
-    for (int unused = 0; unused < 4; ++unused) {  // local K shard, chunk-start, cache-slot, real-token end
+    const bool has_meta = tensors.has_chunk_start_metadata();
+    tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);  // local K placeholder
+    tt::tt_metal::TensorAccessorArgs(has_meta ? tensors.chunk_start_idx_tensor->mesh_tensor() : q.mesh_tensor())
+        .append_to(reader_ct);
+    for (int unused = 0; unused < 2; ++unused) {  // cache-slot, real-token end
         tt::tt_metal::TensorAccessorArgs(q.mesh_tensor()).append_to(reader_ct);
     }
     std::vector<uint32_t> writer_ct = common_ct;
@@ -180,15 +184,25 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
     const std::vector<uint32_t>& compute_ct = common_ct;
 
     IndexerKernelArgs kernel_args;
+    if (has_meta) {
+        kernel_args.metadata_mode = true;
+        kernel_args.meta_rt_base = indexer_common::reader::ChunkMetadata;
+        kernel_args.cb_meta_derived = allocate_cb(1, tt::DataFormat::UInt32, metadata_page_bytes);
+        kernel_args.cb_meta_writer = allocate_cb(1, tt::DataFormat::UInt32, metadata_page_bytes);
+        kernel_args.meta_sq = Sq;
+        kernel_args.meta_rotation_exact = rotation_exact_sp_geometry(args);
+        kernel_args.meta_key_stripe_split = args.key_stripe_split;
+    }
     kernel_args.schedule_blocks = num_blocks;
     kernel_args.schedule_group_rows = group_rows;
     kernel_args.schedule_groups = group_phases;
     kernel_args.schedule_units = band_count;
     kernel_args.schedule_cols = cols_used;
     kernel_args.apply_relu = args.apply_relu;
+    kernel_args.reduce_max = args.reduce_max;
     kernel_args.k_cols_per_pass = k_cols_per_pass;
     // row-major page = one output row: T scores, or T / block_size block-scores when pooling.
-    kernel_args.out_page_bytes = (block_tiles ? Tt / block_tiles : T) * out.element_size();
+    kernel_args.out_page_bytes = (args.block_size ? T / args.block_size : T) * out.element_size();
     kernel_args.k_mcast = k_mcast_on;
     kernel_args.q_mcast = q_mcast_on;
     kernel_args.k_send_sem = k_send_sem;
@@ -237,6 +251,11 @@ IndexerScoreProgramFactory::cached_program_t IndexerScoreProgramFactory::create_
         k_batch_page_offset,
         kv_len_tiles};
     std::copy(reader_prefix.begin(), reader_prefix.end(), reader_values.begin());
+    if (has_meta) {
+        reader_values[indexer_common::reader::ChunkMetadata] = tensors.chunk_start_idx_tensor->mesh_buffer().address();
+        reader_values[indexer_common::reader::DeviceIndex] = device_index;
+        reader_values[indexer_common::reader::TpIndex] = tp_index;
+    }
     append_multicast_axes(reader_values, phys);
     tt::tt_metal::SetCommonRuntimeArgs(program, reader_id, reader_values);
     tt::tt_metal::SetCommonRuntimeArgs(
@@ -301,14 +320,16 @@ void IndexerScoreProgramFactory::override_runtime_arguments(
     const uint32_t Sq = tensors.q.logical_shape()[2];
     const auto [k_batch_page_offset, kv_len_tiles] = persistent_cache_args(args, tensors.k);
     // Refresh the uniform reader block once per dispatch, then copy it to each program.
-    // Fused-only slots stay zero on the single-chip/unfused path.
-    const std::array<uint32_t, indexer_common::reader::Count> reader_values = {
+    // Copy only the prefix. DeviceIndex and TpIndex are per-coordinate constants.
+    const std::array<uint32_t, indexer_common::reader::DeviceIndex> reader_values = {
         tensors.q.mesh_buffer().address(),
         tensors.k.mesh_buffer().address(),
         tensors.weights.mesh_buffer().address(),
         0u,
         k_batch_page_offset,
-        kv_len_tiles};
+        kv_len_tiles,
+        0u,
+        tensors.has_chunk_start_metadata() ? tensors.chunk_start_idx_tensor->mesh_buffer().address() : 0u};
     const uint32_t out_address = out.mesh_buffer().address();
     for (auto& [range, shared] : cached.shared_variables) {
         auto& program = cached.workload.get_programs().at(range);

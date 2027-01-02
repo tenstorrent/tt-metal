@@ -145,11 +145,7 @@ void validate_runtime_values(const operation_attributes_t& attrs, const tensor_a
 // is that the chunk STARTS inside the prefix, else nothing is scored at all.
 void validate_chunk_start(const operation_attributes_t& attrs, const tensor_args_t& t) {
     if (t.has_chunk_start_metadata()) {
-        // Metadata path: attrs.chunk_start_idx is an inert placeholder -- the real value lives in device
-        // memory, so the host cannot evaluate the alignment or the causal-window bounds below. Checking the
-        // placeholder would be worse than not checking: it would always pass and read as coverage. The
-        // caller owns the invariant (chunk_start tile-aligned, window within T), the same way the metadata
-        // path of ring_mla demotes its host logical_n to a capacity placeholder.
+        // The reader checks the device value on replay. The host only has a placeholder.
         return;
     }
     const uint32_t T = t.k.logical_shape()[2];
@@ -261,15 +257,13 @@ void validate_fused_runtime_values(const operation_attributes_t& attrs, const te
     }
 }
 
-// Structural checks shared by every 1-element metadata tensor the fused reader consumes
+// Structural checks shared by every 1-element metadata tensor the reader consumes
 // (chunk_start_idx_tensor, valid_end_tensor, cache_batch_idx_tensor). Their VALUES are read
 // on-device, so only the container can be checked here -- and all three must satisfy the same
 // contract, so keep it in one place rather than three drifting copies.
 //
-// The DRAM pin is load-bearing, not style: the reader bakes each buffer's TensorAccessorArgs in as
-// COMPILE-TIME args while the program hash records only that the metadata is present, so an L1
-// tensor on one dispatch and a DRAM one on the next would cache-hit a binary built for the other
-// address space and resolve the address against the wrong accessor.
+// The reader compiles a DRAM accessor for each scalar. The tensor spec contributes to the program
+// hash, while the buffer address is refreshed on each dispatch.
 void validate_scalar_metadata_tensor(const Tensor& m, const Tensor& q, std::string_view name) {
     TT_FATAL(
         m.storage_type() == StorageType::DEVICE && m.is_allocated(),
@@ -293,11 +287,12 @@ void validate_chunk_start_metadata(const operation_attributes_t& attrs, const te
     if (!t.has_chunk_start_metadata()) {
         return;
     }
-    // Fused-only for now: the classic (unfused) factory still bakes the causal fields as host runtime args.
-    TT_FATAL(
-        attrs.has_fused_ring(),
-        "indexer_score: chunk_start_idx_tensor is supported only on the fused ring path "
-        "(ring_indexer_score_dsa); the classic factory has no on-device metadata read");
+    if (!attrs.has_fused_ring()) {
+        // MSA uses the same position mailbox but keeps the explicit key prefix (or full capacity).
+        TT_FATAL(!attrs.apply_relu, "chunk_start_idx_tensor requires MSA or fused ring DSA");
+        validate_scalar_metadata_tensor(*t.chunk_start_idx_tensor, t.q, "chunk_start_idx_tensor");
+        return;
+    }
     // kv_len is derived from chunk_start_idx_tensor on-device.
     TT_FATAL(
         !attrs.kv_len.has_value(),
@@ -322,10 +317,7 @@ void validate_valid_end_metadata(const operation_attributes_t& attrs, const tens
     if (!t.has_valid_end_metadata()) {
         return;
     }
-    TT_FATAL(
-        attrs.has_fused_ring(),
-        "indexer_score: valid_end_tensor is supported only on the fused ring path "
-        "(ring_indexer_score_dsa); the classic factory has no on-device metadata read");
+    TT_FATAL(attrs.has_fused_ring(), "indexer_score: valid_end_tensor is supported only on ring_indexer_score_dsa");
     TT_FATAL(
         t.has_chunk_start_metadata(),
         "indexer_score: valid_end_tensor requires chunk_start_idx_tensor -- it only CAPS the bound the "
@@ -437,9 +429,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
     // Hash what shapes the binary, NOT the runtime values: chunk_start_idx is EXCLUDED, cache_batch_idx /
     // kv_len contribute only has_value() (so distinct slot / kv_len / chunk_start reuse one program).
     // The seq-shard axes ARE hashed (they shape the causal geometry); tensor_args cover dtype + shape.
-    // apply_relu / num_groups / block_size pick the compile-time kernel path, so they MUST be hashed (else
-    // DSA vs MSA, or pooled vs unpooled, would collide). Hash via the SP/TP accessors so the key is identical
-    // to the pre-consolidation (cluster_axis, seq_subshard_axis) form.
+    // Activation, head reduction, grouping and pooling select different kernel binaries.
     // The fused descriptor embeds the AG semaphore addresses in worker runtime arguments, but the cache-hit
     // override re-applies them to all four AG worker kernels. Semaphore identity therefore does not shape the
     // program and is deliberately excluded from the cache key (matching ExpRingJointSDPA). num_links,
@@ -470,6 +460,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
 
     return tt::tt_metal::operation::hash_operation<IndexerScoreDeviceOperation>(
         attrs.apply_relu,
+        attrs.reduce_max,
         attrs.key_compression_ratio,
         attrs.num_groups,
         attrs.block_size,
@@ -500,6 +491,7 @@ ttsl::hash::hash_t IndexerScoreDeviceOperation::compute_program_hash(
         // The block-cyclic layout bakes invP divisors into the reader as compile-time arguments, so sp/chunk_local
         // must be hashed (a contiguous vs block-cyclic read, or a different layout shape, is a different binary).
         attrs.has_block_cyclic(),
+        attrs.msa_full_mesh,
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->sp : 0u,
         attrs.block_cyclic.has_value() ? attrs.block_cyclic->chunk_local : 0u,
         // Fused ring selects a different program factory and compile-time kernel paths, so it MUST be hashed
@@ -558,6 +550,12 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     validate_static(attrs, tensor_args);
     validate_runtime_values(attrs, tensor_args);
     validate_block_cyclic(attrs, tensor_args);
+    if (attrs.msa_full_mesh) {
+        TT_FATAL(
+            ttnn::operations::ccl::common::has_row_major_mesh_coordinates(q) &&
+                ttnn::operations::ccl::common::has_row_major_mesh_coordinates(k),
+            "indexer_score_msa full-mesh mode requires row-major coordinates across the entire mesh");
+    }
     validate_fused_runtime_values(attrs, tensor_args);
     validate_metadata_mode(attrs, tensor_args);
     validate_cache_slot_metadata(attrs, tensor_args);
@@ -701,9 +699,6 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         "indexer_score key_compression_ratio must be 1 or 4 (got {})",
         attrs.key_compression_ratio);
     TT_FATAL(
-        attrs.apply_relu || attrs.key_compression_ratio == 1,
-        "indexer_score_msa supports key_compression_ratio=1 only");
-    TT_FATAL(
         Sq % tt::constants::TILE_HEIGHT == 0 && T % tt::constants::TILE_WIDTH == 0 &&
             D % tt::constants::TILE_WIDTH == 0,
         "Sq {}, T {}, D {} must be tile-aligned",
@@ -723,7 +718,7 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
     const uint32_t QC = cfg.q_chunk_size / tt::constants::TILE_HEIGHT;
     // Units never cross an SP shard on the fused ring, so k_chunk is capped at the shard there.
     const uint32_t ring_shards = attrs.has_fused_ring() ? program::ring_size_for(attrs, q) : 1u;
-    const uint32_t KC = program::k_chunk_tiles(cfg, T / tt::constants::TILE_WIDTH / ring_shards);
+    const uint32_t KC = program::k_chunk_tiles(cfg, T / tt::constants::TILE_WIDTH / ring_shards, attrs.block_size);
     const uint32_t k_chunk = KC * tt::constants::TILE_WIDTH;  // effective k_chunk_size
     TT_FATAL(
         QC > 0 && (Sq / tt::constants::TILE_HEIGHT) % QC == 0,
@@ -732,17 +727,20 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
         Sq);
     TT_FATAL(KC > 0, "k_chunk_size must be > 0");
     // KC need not divide Tt: the last unit is then partial (compute runs a full KC strip, writer clips).
-    // num_groups: 1 sums all heads (DSA/GLM); G>1 emits G per-group planes (M3).
+    // Each output plane reduces an equal number of heads.
     const uint32_t G = attrs.num_groups;
     TT_FATAL(G >= 1 && Hi % G == 0, "num_groups {} must be >= 1 and divide Hi {}", G, Hi);
 
     // block_size: 0 = no pooling; >0 = block-max-pool -> [B,G,Sq,T/block_size] (M3). Guards fire only when
     // pooling. A block must align to T and the k-chunk boundary, and blocks-per-unit must fit TILE_HEIGHT.
     const uint32_t bs = attrs.block_size;
-    if (bs > 0) {
+    if (bs == 4) {
+        // Eight blocks per tile. The final band may be short, but always contains whole tiles.
+        TT_FATAL(!attrs.apply_relu, "Four-key block pooling requires indexer_score_msa");
+    } else if (bs > 0) {
         TT_FATAL(
             bs % tt::constants::TILE_WIDTH == 0,
-            "block_size {} must be a multiple of {}",
+            "block_size {} must be 4 or a multiple of {}",
             bs,
             tt::constants::TILE_WIDTH);
         TT_FATAL(T % bs == 0, "block_size {} must divide T {}", bs, T);
@@ -803,8 +801,11 @@ void IndexerScoreDeviceOperation::validate_on_program_cache_miss(
          program::matmul_input_format(q),
          program::matmul_input_format(k),
          attrs.apply_relu,
-         bs / tt::constants::TILE_WIDTH,
+         bs,
          attrs.key_compression_ratio});
+    if (tensor_args.has_chunk_start_metadata() && !attrs.has_fused_ring()) {
+        cb_bytes += 2 * program::metadata_page_bytes;
+    }
     const uint64_t l1_bytes = program::l1_bytes_for_cbs(q);
     TT_FATAL(
         cb_bytes < l1_bytes,
@@ -847,9 +848,10 @@ IndexerScoreDeviceOperation::create_op_performance_model(
     const auto& k = tensor_args.k;
     const tt::tt_metal::operation::Tensors input_tensors = {q, k, tensor_args.weights};
 
-    // Matmul throughput model is Blackhole-specific (the only validated arch).
+    // A trace can replay at different positions. The host cannot count causal tiles from the
+    // placeholder start, so leave compute cycles unspecified and retain the bandwidth estimate.
     const tt::ARCH arch = q.device()->arch();
-    if (arch != tt::ARCH::BLACKHOLE) {
+    if (arch != tt::ARCH::BLACKHOLE || tensor_args.has_chunk_start_metadata()) {
         return tt::tt_metal::operation::OpPerformanceModelGeneral<tensor_return_value_t>(input_tensors, output, 0);
     }
 
@@ -885,7 +887,7 @@ IndexerScoreDeviceOperation::create_op_performance_model(
     const uint32_t QC = attrs.program_config.q_chunk_size / tt::constants::TILE_HEIGHT;
     // The fused ring schedules ceil(shard/KC) units per SP shard; the classic path ceil(Tt/KC).
     const uint32_t ring_shards = attrs.has_fused_ring() ? program::ring_size_for(attrs, q) : 1u;
-    const uint32_t KC = program::k_chunk_tiles(attrs.program_config, Tt / ring_shards);
+    const uint32_t KC = program::k_chunk_tiles(attrs.program_config, Tt / ring_shards, attrs.block_size);
     const uint32_t group_count = Sqt / QC;
     const uint32_t band_count = ring_shards * units_in_group(KC, Tt / ring_shards);
     const auto grid = q.device()->compute_with_storage_grid_size();
@@ -996,12 +998,12 @@ ttnn::Tensor launch_indexer_score(
     std::optional<uint32_t> block_cyclic_sp_axis,
     std::optional<uint32_t> block_cyclic_chunk_local,
     bool block_cyclic_cache_tp_sharded = false,  // KV dedup key remap; both DSA and MSA frontends pass it through
+    bool reduce_max = false,
     // Fused ring (all-gather subsumed): k is the gathered [B,1,T,D] persistent output buffer, k_local is this
     // chip's SP shard = the all-gather INPUT, fused_ring carries the AG config. Both nullopt = the classic path.
     std::optional<ttnn::Tensor> k_local = std::nullopt,
     std::optional<ttnn::operations::experimental::indexer_score::FusedRingConfig> fused_ring = std::nullopt,
-    // Trace-safe metadata: 1-element uint32 chunk_start_idx read on-device (see tensor_args_t). nullopt =
-    // the host-scalar path, byte-identical to before.
+    // Optional device position for trace replay. Mutually exclusive with chunk_start_idx.
     std::optional<ttnn::Tensor> chunk_start_idx_tensor = std::nullopt,
     // Real-token end (actual_end) read on-device, capping the derived kv_len at ceil32(valid_end) so the
     // metadata bound matches the scalar one on a partial chunk. nullopt = uncapped (padded-window end).
@@ -1023,25 +1025,28 @@ ttnn::Tensor launch_indexer_score(
         key_compression_ratio == 1 || key_compression_ratio == 4,
         "indexer_score: key_compression_ratio must be 1 or 4 (got {})",
         key_compression_ratio);
-    const bool full_mesh = fused_ring.has_value() && fused_ring->full_mesh;
+    // MSA with only a local chunk length uses one query and key stripe per device, in row-major order.
+    const bool msa_full_mesh =
+        synthesize_gate && block_cyclic_chunk_local.has_value() && !block_cyclic_sp_axis.has_value();
+    const bool full_mesh = msa_full_mesh || (fused_ring.has_value() && fused_ring->full_mesh);
 
     // Block-cyclic (per-SP-shard) K layout -- interface matches ttnn.transformer.sparse_sdpa: the caller
     // names the MESH AXIS the cache was striped over (block_cyclic_sp_axis) and passes the per-shard chunk
     // length (block_cyclic_chunk_local); `sp` is DERIVED from the mesh shape on that axis, so a caller cannot
-    // pass an sp that disagrees with the device. Both set together or neither. sp == 1 (single chip / size-1
+    // pass an sp that disagrees with the device. Outside full-mesh mode set both or neither. sp == 1 (size-1
     // axis) is the identity permutation, represented as no block-cyclic layout.
     if (full_mesh) {
         TT_FATAL(
             !cluster_axis.has_value() && !seq_subshard_axis.has_value(),
-            "indexer_score fused full-mesh mode requires empty sequence-axis roles");
+            "indexer_score full-mesh mode requires empty sequence-axis roles");
         TT_FATAL(
             !block_cyclic_sp_axis.has_value(),
-            "indexer_score fused full-mesh mode takes block_cyclic_chunk_local without block_cyclic_sp_axis");
+            "indexer_score full-mesh mode takes block_cyclic_chunk_local without block_cyclic_sp_axis");
         // Complete-mesh mode expresses the sp*tp striping through sp = mesh_size directly, so the TP-dedup
         // flag is redundant here and would double-apply the split in the reader's invP divisors.
         TT_FATAL(
             !block_cyclic_cache_tp_sharded,
-            "indexer_score fused full-mesh mode already stripes the key cache across every device; "
+            "indexer_score full-mesh mode already stripes the key cache across every device; "
             "block_cyclic_cache_tp_sharded must be unset");
     } else {
         TT_FATAL(
@@ -1079,7 +1084,7 @@ ttnn::Tensor launch_indexer_score(
         const uint32_t query_chunk_local = *block_cyclic_chunk_local;
         TT_FATAL(
             query_chunk_local == Sq,
-            "indexer_score fused full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
+            "indexer_score full-mesh block_cyclic_chunk_local ({}) must equal q_isl ({})",
             query_chunk_local,
             Sq);
         TT_FATAL(
@@ -1166,14 +1171,14 @@ ttnn::Tensor launch_indexer_score(
     //   * block-cyclic: the gathered chunk IS the global chunk (sp*chunk_local) -> base = T - chunk.
     //   * contiguous: the gathered chunk is seq_ring*Sq. Normally seq_ring is the SP ring; for the identity
     //     block-cyclic SP=1 + TP sub-shard it is the TP ring instead.
-    // The deduced window ends at T (incompatible with a growing kv_len < T -- pass chunk_start_idx there).
+    // Without either start argument, the window ends at T * key_compression_ratio query tokens.
     TT_FATAL(
         !(chunk_start_idx.has_value() && chunk_start_idx_tensor.has_value()),
         "indexer_score: chunk_start_idx and chunk_start_idx_tensor are mutually exclusive");
     uint32_t base = 0;
     if (chunk_start_idx.has_value()) {
         base = *chunk_start_idx;
-    } else {
+    } else if (!chunk_start_idx_tensor.has_value()) {
         const uint32_t T = k.logical_shape()[2];
         if (block_cyclic.has_value()) {
             const uint32_t query_chunk = block_cyclic->sp * block_cyclic->chunk_local * key_compression_ratio;
@@ -1235,6 +1240,8 @@ ttnn::Tensor launch_indexer_score(
         std::move(seq_shard_axes),
         block_cyclic,
         key_stripe_split);
+    operation_attributes.reduce_max = reduce_max;
+    operation_attributes.msa_full_mesh = msa_full_mesh;
     // Attach the fused-ring config + local shard (both nullopt on the classic path -> byte-identical behavior).
     operation_attributes.fused_ring = std::move(fused_ring);
     tensor_args.k_local = std::move(k_local);
@@ -1301,8 +1308,11 @@ ttnn::Tensor indexer_score_msa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes,
     std::optional<uint32_t> block_cyclic_sp_axis,
     std::optional<uint32_t> block_cyclic_chunk_local,
-    bool block_cyclic_cache_tp_sharded) {
-    // M3 has no learned gates, only a 1/sqrt(d) scale. Rather than materialize a constant [B,Hi,Sq,1] gate
+    bool block_cyclic_cache_tp_sharded,
+    bool reduce_max,
+    uint32_t key_compression_ratio,
+    const std::optional<ttnn::Tensor>& chunk_start_idx_tensor) {
+    // MSA has no learned gates, only a constant scale. Rather than materialize a constant [B,Hi,Sq,1] gate
     // tensor (an extra fill op dispatched every call), the reader fills cb_w with `scale` in L1 in-kernel
     // (synthesize_gate); q is passed as the unused weights placeholder so the op infra still has a valid
     // on-device tensor. MSA fixes apply_relu=false; num_groups/block_size are selection knobs. The
@@ -1314,7 +1324,7 @@ ttnn::Tensor indexer_score_msa(
         k,
         /*weights=*/q,
         chunk_start_idx,
-        /*key_compression_ratio=*/1,
+        key_compression_ratio,
         /*apply_relu=*/false,
         num_groups,
         block_size,
@@ -1328,7 +1338,11 @@ ttnn::Tensor indexer_score_msa(
         /*allow_subshard=*/false,  // MSA has no TP sub-shard (queries); the KEY cache may still be TP-deduped
         block_cyclic_sp_axis,
         block_cyclic_chunk_local,
-        block_cyclic_cache_tp_sharded);
+        block_cyclic_cache_tp_sharded,
+        reduce_max,
+        /*k_local=*/std::nullopt,
+        /*fused_ring=*/std::nullopt,
+        chunk_start_idx_tensor);
 }
 
 ttnn::Tensor ring_indexer_score_dsa(
@@ -1464,6 +1478,7 @@ ttnn::Tensor ring_indexer_score_dsa(
         block_cyclic_sp_axis,
         block_cyclic_chunk_local,
         block_cyclic_cache_tp_sharded,
+        /*reduce_max=*/false,
         k_local,
         fused_ring,
         chunk_start_idx_tensor,

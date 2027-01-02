@@ -62,10 +62,9 @@ struct FusedRingConfig {
 };
 
 struct operation_attributes_t {
-    // Absolute chunk_start of rank 0. Rank r uses chunk_start_idx + r*Sq; the per-device value is derived
-    // host-side and passed to compute as a RUNTIME arg (hash-excluded), so distinct values reuse one program.
+    // Rank 0's absolute query position. Runtime only, ignored when chunk_start_idx_tensor is present.
     uint32_t chunk_start_idx{0};  // elements, tile-aligned
-    // Query tokens represented by one K-cache row. DSA supports 1 (legacy) and 4 (compressed keys). Query
+    // Query tokens represented by one K-cache row. DSA and MSA support 1 or 4. Query
     // placement remains in token units; K shape, kv_len, and block_cyclic.chunk_local are compressed-row units.
     // Compile-time + hashed because it changes causal mask generation and geometry.
     uint32_t key_compression_ratio{1};
@@ -84,14 +83,15 @@ struct operation_attributes_t {
     // ReLU on each per-head q.kT before the gate. true = DSA/GLM (relu(q.k)*w); false = raw dot (M3 MSA).
     // Compile-time.
     bool apply_relu{true};
-    // Output groups. 1 = sum ALL Hi heads -> [B,1,Sq,T] (DSA/GLM). G>1 = partition into G groups of Hi/G,
-    // sum within each -> [B,G,Sq,T] (M3 per-GQA-group). Compile-time.
+    // MSA can take the maximum of the scaled dots in each group instead of the sum.
+    bool reduce_max{false};
+    // Reduce Hi/G contiguous heads per output plane -> [B,G,Sq,T]. DSA always has one group.
     uint32_t num_groups{1};
     // Block-max-pool width in keys. 0 = no pooling -> [B,G,Sq,T]. >0 = max over each block -> [B,G,Sq,T/bs]
-    // (M3 block selection). Compile-time (block_tiles = block_size/TILE_WIDTH; bs==0 byte-identical). >0 needs
-    // bs % TILE_WIDTH == 0, T % bs == 0, k_chunk_size % bs == 0, and blocks-per-unit <= TILE_HEIGHT.
+    // A block spans four keys or a whole number of tiles. The effective k chunk contains at most
+    // TILE_HEIGHT blocks and both the chunk and T must contain whole blocks.
     uint32_t block_size{0};
-    // MSA has no learned gates, only a constant 1/sqrt(d) scale: when true the reader fills cb_w with
+    // MSA has no learned gates, only a constant scale: when true the reader fills cb_w with
     // gate_scale in L1 (no weights tensor, no extra fill op) instead of reading DRAM. The weights handle in
     // tensor_args is then an unused placeholder (the caller passes q). Compile-time + hashed (changes the
     // reader binary); gate_scale is hashed too so distinct scales get distinct programs. DSA: false (reads
@@ -126,6 +126,7 @@ struct operation_attributes_t {
     // shape the reader binary via compile-time arguments). nullopt == contiguous K.
     std::optional<BlockCyclicLayout> block_cyclic{std::nullopt};
     bool has_block_cyclic() const { return block_cyclic.has_value(); }
+    bool msa_full_mesh{false};  // Rotate query positions over all chips, one stripe per chip.
     // Ring-fused all-gather config (see FusedRingConfig). nullopt = the classic unfused path (caller pre-gathers
     // K), which selects the classic program factory and stays byte-identical.
     std::optional<FusedRingConfig> fused_ring{std::nullopt};
@@ -146,8 +147,8 @@ struct tensor_args_t {
     const Tensor& weights;
     // Fused only: per-chip LOCAL K [B,1,sll,D], interleaved or ND-sharded. nullopt unfused.
     std::optional<Tensor> k_local{std::nullopt};
-    // Optional 1-element UINT32 row-major DRAM tensor used for trace-safe chunk positions. The kernel also
-    // derives kv_len from this value so the causal position and valid prefix remain consistent.
+    // Optional 1-element UINT32 DRAM tensor for trace-safe chunk positions. Only fused DSA also
+    // derives the valid prefix from this value. MSA retains kv_len or the full key capacity.
     std::optional<Tensor> chunk_start_idx_tensor{std::nullopt};
     bool has_chunk_start_metadata() const { return chunk_start_idx_tensor.has_value(); }
     std::optional<Tensor> valid_end_tensor{std::nullopt};
