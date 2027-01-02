@@ -14,7 +14,9 @@
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <vector>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/program_utils.hpp"
+#include "metal/common/sdpa_item_math.hpp"
 #include "sdpa_fw_config.hpp"
 #include "sdpa_fw_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/sdpa_subblock_utils.hpp"
@@ -36,8 +38,8 @@ constexpr uint32_t kIntermediateBufferIdx = 1U;
 constexpr uint32_t kWriterAddressArgs = kIntermediateBufferIdx + 1U;
 
 // Kernel handles in the built Program: the push order of ProgramDescriptor::kernels. One compute kernel serves every
-// core, which reads its item runs from the runtime args; override_runtime_arguments() touches only the reader and the
-// writer.
+// core, which reads its item runs from the runtime args; override_runtime_arguments() touches the reader and the
+// writer, and the compute kernel's key ranges.
 constexpr uint32_t kReaderKernel = 0U;
 constexpr uint32_t kWriterKernel = 1U;
 constexpr uint32_t kComputeKernel = 2U;
@@ -53,6 +55,7 @@ const std::string kHasGateDefKey = "HAS_GATE";
 namespace ttml::metal::ops::sdpa_fw::device {
 
 TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPAForwardDeviceOperation, SDPAForwardProgramFactory);
+TTML_ASSERT_DESCRIPTOR_OVERRIDE(SDPAForwardDeviceOperation, SDPAForwardPerDeviceProgramFactory);
 
 namespace {
 
@@ -91,8 +94,52 @@ SDPAForwardPlan plan_of(const operation_attributes_t& args, const tensor_args_t&
         .num_cores_y = static_cast<uint32_t>(grid.y)};
 }
 
-// Runtime args: the buffer addresses (reader, writer), then the core's item runs for all three kernels:
-// num_runs, (first_item, num_items) per run.
+// Key-tile ranges (KV_RANGES): after the reader's buffer addresses and at the start of the compute kernel's args, the
+// core's item count, then per item in work-list order the reader's two K/V step ranges (4 values) and the compute
+// kernel's step count (their length). A Q chunk's steps cover the key ranges of all its query tile rows. The values
+// change per call and are not in the program hash: override_runtime_arguments() rewrites them in place.
+constexpr uint32_t kReaderRangeArgsBase = kReaderAddressArgs;  // the item count, then 4 values per item
+constexpr uint32_t kComputeRangeArgsBase = 0U;                 // the item count, then 1 value per item
+
+uint32_t num_items_of(const CoreItemRuns& runs) {
+    uint32_t n = 0U;
+    for (const auto& run : runs) {
+        n += run.num_items;
+    }
+    return n;
+}
+
+// Writes one core's range args: the item count, then each item's (see above). Args is a vector on a program cache miss
+// and the program's RuntimeArgsData on a hit.
+template <typename ReaderArgs, typename ComputeArgs>
+void write_step_range_args(
+    const std::vector<uint32_t>& key_tile_ranges,
+    const SDPAForwardPlan& plan,
+    const CoreItemRuns& runs,
+    ReaderArgs& reader_args,
+    uint32_t reader_base,
+    ComputeArgs& compute_args,
+    uint32_t compute_base) {
+    const uint32_t q_num_chunks = plan.shape.St / plan.chunks.Sq_chunk_t;
+    const uint32_t num_steps = plan.shape.Kt / plan.chunks.Sk_chunk_t;
+    const uint32_t num_items = num_items_of(runs);
+    reader_args[reader_base++] = num_items;
+    compute_args[compute_base++] = num_items;
+    for (const auto& run : runs) {
+        for (uint32_t item = run.first_item; item < run.first_item + run.num_items; ++item) {
+            const uint32_t first_row = sdpa_items::first_row_tile_of(item, q_num_chunks, plan.chunks.Sq_chunk_t);
+            const auto c = ttml::metal::row_block_step_ranges(
+                key_tile_ranges, first_row, plan.chunks.Sq_chunk_t, plan.chunks.Sk_chunk_t, num_steps);
+            for (const uint32_t value : c) {
+                reader_args[reader_base++] = value;
+            }
+            compute_args[compute_base++] = ttml::metal::range_length(c);
+        }
+    }
+}
+
+// Runtime args: the buffer addresses (reader, writer), then with key ranges their args (see above), then the core's
+// item runs for all three kernels: num_runs, (first_item, num_items) per run.
 void assign_per_core_runtime_args(
     tt::tt_metal::ProgramDescriptor& desc,
     tt::tt_metal::Buffer* query_buffer,
@@ -102,8 +149,9 @@ void assign_per_core_runtime_args(
     tt::tt_metal::Buffer* gate_buffer,
     tt::tt_metal::Buffer* output_buffer,
     tt::tt_metal::Buffer* intermediates_buffer,
-    uint32_t num_cores_y,
-    const std::vector<CoreItemRuns>& per_core_runs) {
+    const SDPAForwardPlan& plan,
+    const std::vector<CoreItemRuns>& per_core_runs,
+    const std::vector<uint32_t>& key_tile_ranges) {
     // The address slots are laid out by the same indices override_runtime_arguments() patches. An absent
     // optional tensor's buffer is null: RTArgList writes 0 for it, with no binding.
     std::array<tt::tt_metal::Buffer*, kReaderAddressArgs> reader_addresses{};
@@ -117,18 +165,36 @@ void assign_per_core_runtime_args(
     writer_addresses[kIntermediateBufferIdx] = intermediates_buffer;
 
     for_each_core(
-        static_cast<uint32_t>(per_core_runs.size()), num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
+        static_cast<uint32_t>(per_core_runs.size()),
+        plan.num_cores_y,
+        [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
             const auto& runs = per_core_runs[i];
             std::vector<uint32_t> work_args{static_cast<uint32_t>(runs.size())};
             for (const auto& run : runs) {
                 work_args.push_back(run.first_item);
                 work_args.push_back(run.num_items);
             }
+            std::vector<uint32_t> reader_range_args;
+            std::vector<uint32_t> compute_args;
+            if (!key_tile_ranges.empty()) {
+                const uint32_t num_items = num_items_of(runs);
+                reader_range_args.resize(1U + ttml::metal::kRangeValuesPerRow * num_items);
+                compute_args.resize(1U + num_items);
+                write_step_range_args(
+                    key_tile_ranges,
+                    plan,
+                    runs,
+                    reader_range_args,
+                    /*reader_base=*/0U,
+                    compute_args,
+                    kComputeRangeArgsBase);
+            }
 
             tt::tt_metal::KernelDescriptor::RTArgList reader_args;
             for (tt::tt_metal::Buffer* buffer : reader_addresses) {
                 reader_args.push_back(buffer);
             }
+            reader_args.append(reader_range_args);
             reader_args.append(work_args);
             desc.kernels[kReaderKernel].emplace_runtime_args(core, reader_args);
 
@@ -139,14 +205,26 @@ void assign_per_core_runtime_args(
             writer_args.append(work_args);
             desc.kernels[kWriterKernel].emplace_runtime_args(core, writer_args);
 
-            desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(work_args));
+            compute_args.insert(compute_args.end(), work_args.begin(), work_args.end());
+            desc.kernels[kComputeKernel].runtime_args.emplace_back(core, std::move(compute_args));
         });
 }
 
 }  // namespace
 
-tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
-    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
+bool SDPAForwardProgramFactory::fits_tile_ranges(const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    const SDPAForwardPlan plan = plan_of(args, tensor_args);
+    const auto per_core_runs = split_work(plan.shape, plan.chunks, plan.num_cores, plan.num_available_cores);
+    return std::all_of(per_core_runs.begin(), per_core_runs.end(), [](const CoreItemRuns& runs) {
+        return num_items_of(runs) <= ttml::metal::kMaxRangeRows;
+    });
+}
+
+tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_with_ranges(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const std::vector<uint32_t>& key_tile_ranges) {
     // -------------------------------------------------------------------------
     // 1) Setup device, data formats, tile sizes, and compute split
     // -------------------------------------------------------------------------
@@ -307,6 +385,10 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         defines[kHasGateDefKey] = "1";
     }
 
+    if (!key_tile_ranges.empty()) {
+        defines["KV_RANGES"] = "1";
+    }
+
     // Per-arch math fidelity. Wormhole has HW bug TT #38306: HiFi4 + fp32_dest_acc + matmul_block
     // corrupts FP32 dest accumulation, so we use HiFi3 there. Blackhole is unaffected and uses HiFi4.
     const auto math_fidelity = (device->arch() == tt::ARCH::WORMHOLE_B0) ? tt::tt_metal::MathFidelity::HiFi3
@@ -398,7 +480,8 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     // 5) Assign runtime args for each core
     // -------------------------------------------------------------------------
     // On a cache hit override_runtime_arguments() rewrites the buffer addresses (the kReaderArg* and k*BufferIdx
-    // slots) on the reader and the writer. The item runs follow from the plan, which the program hash keys on.
+    // slots) on the reader and the writer, and the key ranges. The item runs follow from the plan, which the program
+    // hash keys on.
     assign_per_core_runtime_args(
         desc,
         query_buffer,
@@ -408,8 +491,9 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
         gate_buffer,
         output_buffer,
         intermediates_buffer,
-        plan.num_cores_y,
-        per_core_runs);
+        plan,
+        per_core_runs,
+        key_tile_ranges);
 
     // -------------------------------------------------------------------------
     // 6) Return the program descriptor
@@ -417,12 +501,12 @@ tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
     return desc;
 }
 
-void SDPAForwardProgramFactory::override_runtime_arguments(
+void SDPAForwardProgramFactory::override_with_ranges(
     tt::tt_metal::Program& program,
     const operation_attributes_t& operation_attributes,
     const tensor_args_t& tensor_args,
     tensor_return_value_t& tensor_return_value,
-    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    const std::vector<uint32_t>& key_tile_ranges) {
     const auto* query_buffer = tensor_args.query.buffer();
     const auto* key_buffer = tensor_args.key.buffer();
     const auto* value_buffer = tensor_args.value.buffer();
@@ -435,8 +519,7 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
     // The item runs stay as create_descriptor() wrote them; plan_of() gives the same cores with work.
     const SDPAForwardPlan plan = plan_of(operation_attributes, tensor_args);
 
-    // Only address arguments need updating here; tile counts remain the same as in create_descriptor().
-    // No runtime args to update for compute kernels.
+    // The address arguments, and below the key ranges; tile counts remain the same as in create_descriptor().
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
 
@@ -460,6 +543,65 @@ void SDPAForwardProgramFactory::override_runtime_arguments(
             runtime_args[kIntermediateBufferIdx] = get_address_or_zero(intermediates_buffer);
         }
     });
+
+    // Key ranges change per call (they are not in the program hash): validate them and rewrite each core's range
+    // args. The plan, and so each core's items, is the one create_with_ranges() used.
+    if (!key_tile_ranges.empty()) {
+        ttml::metal::validate_tile_ranges(key_tile_ranges, plan.shape.St, plan.shape.Kt, "SDPAForward");
+        const std::vector<CoreItemRuns> per_core_runs =
+            split_work(plan.shape, plan.chunks, plan.num_cores, plan.num_available_cores);
+        auto& compute_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kComputeKernel);
+        for_each_core(plan.num_cores, plan.num_cores_y, [&](const tt::tt_metal::CoreCoord& core, uint32_t i) {
+            write_step_range_args(
+                key_tile_ranges,
+                plan,
+                per_core_runs[i],
+                reader_runtime_args[core.x][core.y],
+                kReaderRangeArgsBase,
+                compute_runtime_args[core.x][core.y],
+                kComputeRangeArgsBase);
+        });
+    }
+}
+
+tt::tt_metal::ProgramDescriptor SDPAForwardProgramFactory::create_descriptor(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args, tensor_return_value_t& output) {
+    return create_with_ranges(args, tensor_args, output, ttml::metal::shared_tile_ranges(args.key_tile_ranges));
+}
+
+void SDPAForwardProgramFactory::override_runtime_arguments(
+    tt::tt_metal::Program& program,
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& /*mesh_coordinate*/) {
+    override_with_ranges(program, args, tensor_args, output, ttml::metal::shared_tile_ranges(args.key_tile_ranges));
+}
+
+tt::tt_metal::ProgramDescriptor SDPAForwardPerDeviceProgramFactory::create_descriptor(
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    return SDPAForwardProgramFactory::create_with_ranges(
+        args,
+        tensor_args,
+        output,
+        ttml::metal::tile_ranges_of_device(args.key_tile_ranges, mesh_coordinate, tensor_args.query.device()->shape()));
+}
+
+void SDPAForwardPerDeviceProgramFactory::override_runtime_arguments(
+    tt::tt_metal::Program& program,
+    const operation_attributes_t& args,
+    const tensor_args_t& tensor_args,
+    tensor_return_value_t& output,
+    const std::optional<ttnn::MeshCoordinate>& mesh_coordinate) {
+    SDPAForwardProgramFactory::override_with_ranges(
+        program,
+        args,
+        tensor_args,
+        output,
+        ttml::metal::tile_ranges_of_device(args.key_tile_ranges, mesh_coordinate, tensor_args.query.device()->shape()));
 }
 
 }  // namespace ttml::metal::ops::sdpa_fw::device

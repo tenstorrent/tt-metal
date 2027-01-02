@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <nanobind/nanobind.h>
+#include <nanobind/ndarray.h>
 #include <nanobind/stl/array.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
@@ -16,6 +17,7 @@
 #include <string>
 #include <ttnn/distributed/distributed_tensor.hpp>
 
+#include "autograd/auto_context.hpp"
 #include "autograd/autocast_tensor.hpp"
 #include "autograd/tensor.hpp"
 #include "metal/ops/chunk_gated_delta_rule_bw/chunk_gated_delta_rule_bw.hpp"
@@ -59,6 +61,7 @@
 #include "ops/rope_op.hpp"
 #include "ops/sampling_op.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
+#include "ops/span_mask.hpp"
 #include "ops/swiglu_op.hpp"
 #include "ops/swiglu_packed_op.hpp"
 #include "ops/unary_ops.hpp"
@@ -464,6 +467,33 @@ void py_module(nb::module_& m) {
 
     {
         auto py_attention = static_cast<nb::module_>(m.attr("attention"));
+        nb::class_<ttml::ops::SpanMask>(
+            py_attention,
+            "SpanMask",
+            "A block-sparse attention mask given as the keys each query row sees: at most two half-open spans, 4 "
+            "values "
+            "[start0, end0, start1, end1) with start0 <= end0 <= start1 <= end1. Building one writes the mask to the "
+            "device: build it once per step and pass it to every layer.")
+            .def(
+                "__init__",
+                [](ttml::ops::SpanMask* self,
+                   nb::ndarray<const uint32_t, nb::numpy, nb::c_contig, nb::device::cpu> key_spans,
+                   uint32_t num_keys) {
+                    const size_t ndim = key_spans.ndim();
+                    TT_FATAL(
+                        (ndim == 2U || ndim == 3U) && key_spans.shape(ndim - 1U) == ttml::metal::kRangeValuesPerRow,
+                        "SpanMask: key_spans must have shape (queries, 4) or (devices, queries, 4)");
+                    new (self) ttml::ops::SpanMask(
+                        std::span<const uint32_t>(key_spans.data(), key_spans.size()),
+                        static_cast<uint32_t>(key_spans.shape(ndim - 2U)),
+                        num_keys,
+                        &autograd::ctx().get_device());
+                },
+                nb::arg("key_spans"),
+                nb::arg("num_keys"),
+                "key_spans: uint32 array of shape (queries, 4) for every device, or (devices, queries, 4) in row-major "
+                "mesh order. The queries and num_keys are multiples of 32.")
+            .def_prop_ro("mask", &ttml::ops::SpanMask::mask, "The (1, 1, queries, num_keys) mask, 1 where visible.");
         // Overload 1: mask as ttml.autograd.Tensor (or None)
         py_attention.def(
             "scaled_dot_product_attention",
@@ -495,6 +525,20 @@ void py_module(nb::module_& m) {
             nb::arg("key"),
             nb::arg("value"),
             nb::arg("mask") = std::nullopt);
+        // Overload 3: mask as key spans
+        py_attention.def(
+            "scaled_dot_product_attention",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const ttml::ops::SpanMask& mask) -> autograd::TensorPtr {
+                return ttml::ops::scaled_dot_product_attention(query, key, value, mask);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask"),
+            "With a SpanMask the kernels skip the key tiles a query tile does not see.");
 
         py_attention.def(
             "scaled_dot_product_attention_composite",

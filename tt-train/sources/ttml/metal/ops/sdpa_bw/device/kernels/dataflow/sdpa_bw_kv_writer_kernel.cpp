@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // Which outputs to write. A skipped output has no CB and placeholder accessor args.
 #ifdef COMPUTE_GRAD_KEY
@@ -32,12 +33,13 @@ void kernel_main() {
     constexpr uint32_t cb_grad_value = tt::CBIndex::c_16;  // Output: grad_V
 
     // Get compile-time arguments
-    constexpr uint32_t kWt = get_compile_time_arg_val(0);              // key width in tiles (grad_K)
-    constexpr uint32_t vWt = get_compile_time_arg_val(1);              // value width in tiles (grad_V)
-    constexpr uint32_t Kt = get_compile_time_arg_val(2);               // key/value sequence length in tiles
-    constexpr uint32_t q_heads = get_compile_time_arg_val(3);          // number of query heads
-    constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);  // heads per group
+    constexpr uint32_t kWt = get_compile_time_arg_val(0);                       // key width in tiles (grad_K)
+    constexpr uint32_t vWt = get_compile_time_arg_val(1);                       // value width in tiles (grad_V)
+    constexpr uint32_t Kt = get_compile_time_arg_val(2);                        // key/value sequence length in tiles
+    [[maybe_unused]] constexpr uint32_t q_heads = get_compile_time_arg_val(3);  // number of query heads
+    [[maybe_unused]] constexpr uint32_t heads_per_group = get_compile_time_arg_val(4);   // heads per group
     [[maybe_unused]] constexpr uint32_t kv_rows_per_item = get_compile_time_arg_val(5);  // 1 unless balanced
+    [[maybe_unused]] constexpr uint32_t slots = get_compile_time_arg_val(6);  // partial slots per KV head (KV_RANGES)
 
 #ifdef CAUSAL_MASK
     // Generate causal mask tile ONCE - will be reused for every diagonal
@@ -49,30 +51,21 @@ void kernel_main() {
     const uint32_t tile_bytes_v = compute_grad_value ? get_tile_size(cb_grad_value) : 0U;
 
     // TensorAccessor definitions with chained offsets
-    constexpr auto grad_key_args = TensorAccessorArgs<6>();
+    constexpr auto grad_key_args = TensorAccessorArgs<7>();
     constexpr auto grad_value_args = TensorAccessorArgs<grad_key_args.next_compile_time_args_offset()>();
 
     // Create TensorAccessor generators for output gradients
     const auto grad_key_addr_generator = TensorAccessor(grad_key_args, grad_key_addr, tile_bytes_k);
     const auto grad_value_addr_generator = TensorAccessor(grad_value_args, grad_value_addr, tile_bytes_v);
 
-    const uint32_t num_of_groups = q_heads / heads_per_group;
-
-    // Writes grad_V and grad_K for one global row of the (B, num_of_groups, Kt) grid of K/V tile rows; each output has
-    // the same shape as its input, (B, kNH, Sk, kEmbd) and (B, vNH, Sk, vEmbd).
-    auto write_row = [&](const uint32_t global_row_idx) {
-        const uint32_t batch_idx = global_row_idx / (num_of_groups * Kt);
-        const uint32_t s_tile_idx = global_row_idx % Kt;                   // position in sequence (tile idx)
-        const uint32_t group_idx = (global_row_idx / Kt) % num_of_groups;  // which group of K and V we are processing
-
+    // Writes grad_V and grad_K for tile row `row` of their (B, heads, Kt) grid: the key row, or with partial sums the
+    // key row's slot row.
+    auto write_row = [&](const uint32_t row) {
         if constexpr (compute_grad_value) {
-            const uint32_t grad_v_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * vWt;
-            write_tiles_by_row(cb_grad_value, grad_value_addr_generator, grad_v_row_base_tiles, vWt, tile_bytes_v, vWt);
+            write_tiles_by_row(cb_grad_value, grad_value_addr_generator, row * vWt, vWt, tile_bytes_v, vWt);
         }
-
         if constexpr (compute_grad_key) {
-            const uint32_t grad_k_row_base_tiles = ((batch_idx * num_of_groups + group_idx) * Kt + s_tile_idx) * kWt;
-            write_tiles_by_row(cb_grad_key, grad_key_addr_generator, grad_k_row_base_tiles, kWt, tile_bytes_k, kWt);
+            write_tiles_by_row(cb_grad_key, grad_key_addr_generator, row * kWt, kWt, tile_bytes_k, kWt);
         }
     };
 
@@ -99,6 +92,47 @@ void kernel_main() {
         write_item(seq_idx, items_per_seq - 1 - pair_in_seq);
         write_item(seq_idx, pair_in_seq);
     }
+#elif defined(KV_RANGES)
+    // Units (first key row, key rows, query heads [h0, h1)). With one slot a unit writes its rows' gradients. With
+    // more, the outputs are fp32 partial sums, [B, groups * slots, Kt, D]: each row goes to slot h0 * slots /
+    // heads_per_group of its KV head and zeros to the further slots [h0, h1) covers, so every slot of every row is
+    // written once.
+    uint32_t zero_l1 = 0U;
+    uint32_t zero_tile_bytes = 0U;
+    if constexpr (slots > 1U) {
+        constexpr uint32_t cb_zero = tt::CBIndex::c_17;
+        zero_tile_bytes = get_tile_size(cb_zero);  // fp32, like both partial-sum outputs
+        zero_l1 = get_write_ptr(cb_zero);
+        fill_tile_zeros(zero_l1, zero_tile_bytes);
+        noc_async_read_barrier();
+    }
+    auto write_zero_row = [&](const auto& addr_generator, const uint32_t first_tile, const uint32_t num_tiles) {
+        for (uint32_t t = 0; t < num_tiles; ++t) {
+            noc_async_write(zero_l1, addr_generator.get_noc_addr(first_tile + t), zero_tile_bytes);
+        }
+    };
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        const uint32_t unit_arg = sdpa_range_args::kKVWriterFixedArgs + sdpa_range_args::kKVWriterUnitArgs * i;
+        const uint32_t first_row = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t end_row = first_row + get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t h0 = get_arg_val<uint32_t>(unit_arg + 2U);
+        const uint32_t h1 = get_arg_val<uint32_t>(unit_arg + 3U);
+        for (uint32_t r = first_row; r < end_row; ++r) {
+            const uint32_t first_slot = r / Kt * slots;  // of the row's KV head, over the batch
+            const uint32_t slot = first_slot + h0 * slots / heads_per_group;
+            const uint32_t slot_end = first_slot + h1 * slots / heads_per_group;
+            write_row(slot * Kt + r % Kt);
+            for (uint32_t z = slot + 1U; z < slot_end; ++z) {
+                if constexpr (compute_grad_value) {
+                    write_zero_row(grad_value_addr_generator, (z * Kt + r % Kt) * vWt, vWt);
+                }
+                if constexpr (compute_grad_key) {
+                    write_zero_row(grad_key_addr_generator, (z * Kt + r % Kt) * kWt, kWt);
+                }
+            }
+        }
+    }
+    noc_async_write_barrier();
 #else
     const uint32_t end_row = start_row + num_rows_to_process;
     for (uint32_t r = start_row; r < end_row; r++) {

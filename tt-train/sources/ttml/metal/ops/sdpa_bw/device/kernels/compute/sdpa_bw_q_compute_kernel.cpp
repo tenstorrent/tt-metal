@@ -28,6 +28,7 @@
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
 #include "sdpa_bw_compute_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // ----------------------------------------------------------------------
 // SDPA Backward Compute Kernel for Query Gradient (dQ)
@@ -174,8 +175,9 @@ static_assert(heads_per_item == 1U || compute_grad_query, "Several heads per ite
  * dO in cb_gated_grad_output_local) fronted, and pops them.
  *
  * @param q_row_tile The item's query row within the sequence
+ * @param local_row  KV_RANGES: the row's index on this core (its key tile count is a runtime argument)
  */
-FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
+FORCE_INLINE void process_kv_loop(uint32_t q_row_tile, [[maybe_unused]] uint32_t local_row) {
     constexpr uint32_t q_tiles_per_item = heads_per_item * qk_tiles;
     constexpr uint32_t v_tiles_per_item = heads_per_item * v_tiles;
     constexpr uint32_t interm_tiles_per_item = heads_per_item * num_of_interm_tiles;
@@ -191,6 +193,9 @@ FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
 
 #ifdef CAUSAL_MASK
     const uint32_t num_kv_tiles_to_process = q_row_tile + 1;
+#elif defined(KV_RANGES)
+    // The reader sends only this row's key tile ranges; their length is a runtime argument after the start row.
+    const uint32_t num_kv_tiles_to_process = get_arg_val<uint32_t>(sdpa_range_args::kQComputeFixedArgs + local_row);
 #else
     const uint32_t num_kv_tiles_to_process = Kt;
 #endif
@@ -294,8 +299,9 @@ FORCE_INLINE void process_kv_loop(uint32_t q_row_tile) {
  * outputs, then the K/V loop for grad_Q, each only when requested.
  *
  * @param q_row_tile The item's query row within the sequence
+ * @param local_row  The row's index on this core (unpaired layout only; see process_kv_loop)
  */
-FORCE_INLINE void process_item(uint32_t q_row_tile) {
+FORCE_INLINE void process_item(uint32_t q_row_tile, [[maybe_unused]] uint32_t local_row = 0U) {
     for (uint32_t j = 0; j < heads_per_item; ++j) {
         // Y and G stream one head row at a time; dY does too unless it is the dP operand.
         const uint32_t grad_output_tile_base = keep_grad_output ? j * v_tiles : 0U;
@@ -341,7 +347,7 @@ FORCE_INLINE void process_item(uint32_t q_row_tile) {
     }
 
     if constexpr (compute_grad_query) {
-        process_kv_loop(q_row_tile);
+        process_kv_loop(q_row_tile, local_row);
     }
 }
 
@@ -394,7 +400,7 @@ void kernel_main() {
     static_assert(heads_per_item == 1U, "Several heads per item need light/heavy pairing");
     for (uint32_t row = 0; row < num_rows_per_core; ++row) {
         const uint32_t global_row_idx = start_idx + row;
-        process_item(global_row_idx % Ht);
+        process_item(global_row_idx % Ht, row);
     }
 #endif
 

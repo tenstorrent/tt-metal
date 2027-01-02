@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
@@ -21,6 +22,8 @@ std::vector<std::optional<ttnn::Tensor>> sdpa_fw(
     // Gate tensor for gated attention mechanism (optional). It contains pre-sigmoid values.
     // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, Hq, S, Dv)
     const std::optional<ttnn::Tensor>& gate = std::nullopt,
-    const SDPAForwardProgramConfig& program_config = {});
+    const SDPAForwardProgramConfig& program_config = {},
+    // Key-tile ranges per query tile (see SDPAForwardParams::key_tile_ranges); empty visits every key tile.
+    const DeviceTileRanges& key_tile_ranges = {});
 
 }  // namespace ttml::metal

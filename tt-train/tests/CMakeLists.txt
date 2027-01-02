@@ -69,6 +69,7 @@ set(SOURCES
     ops/distributed/ring_sdpa_schedule_test.cpp
     ops/distributed/ring_attention_merge_test.cpp
     ops/distributed/ring_sdpa_chunk_test.cpp
+    ops/distributed/sdpa_span_mask_mesh_test.cpp
     ops/distributed/mesh_workload_cache_hit_test.cpp
     ops/distributed/gumbel_sample_mesh_test.cpp
     ops/distributed/concat_slice_mesh_test.cpp
@@ -207,6 +208,15 @@ target_link_libraries(
         TTNN::TTNN
 )
 tt_reuse_precompile_headers(sdpa_bw_benchmark ttml_pch)
+
+add_executable(sdpa_span_mask_benchmark benchmark/sdpa_span_mask_benchmark.cpp)
+target_link_libraries(
+    sdpa_span_mask_benchmark
+    PUBLIC
+        ttml
+        TTNN::TTNN
+)
+tt_reuse_precompile_headers(sdpa_span_mask_benchmark ttml_pch)
 
 add_executable(swiglu_packed_benchmark benchmark/swiglu_packed_benchmark.cpp)
 target_link_libraries(

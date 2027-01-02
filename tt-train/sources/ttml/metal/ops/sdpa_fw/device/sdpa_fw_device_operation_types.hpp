@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
@@ -16,6 +17,11 @@ struct SDPAForwardParams {
     float dropout_probability{0.0F};
     bool has_gate{false};
     SDPAForwardProgramConfig program_config{};
+    // Optional key tiles each query tile visits: 4 values per query tile, [start0, end0, start1, end1) in key tiles,
+    // one list for the mesh or one per device (kv_tile_ranges.hpp). The kernels still apply the mask to every visited
+    // tile, so the ranges must cover every key tile the mask leaves visible. Empty: every key tile. The values are
+    // runtime arguments: compute_program_hash keys only on whether ranges are given and whether they are per device.
+    DeviceTileRanges key_tile_ranges{};
 };
 
 struct SDPAForwardInputs {

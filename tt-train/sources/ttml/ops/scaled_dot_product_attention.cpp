@@ -239,22 +239,18 @@ autograd::TensorPtr scaled_dot_product_attention_composite(
     return out;
 }
 
-autograd::TensorPtr scaled_dot_product_attention(
+namespace {
+
+autograd::TensorPtr fused_scaled_dot_product_attention(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
-    const std::optional<autograd::TensorPtr>& mask,
+    ttml::metal::AttentionMaskType mask_type,
+    const std::optional<ttnn::Tensor>& mask_tensor,
+    const ttml::metal::DeviceTileRanges& key_tile_ranges,
     float dropout_probability,
     const std::optional<autograd::TensorPtr>& gate) {
     validate_qkv_shapes(query, key, value);
-
-    // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
-    std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
-    ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
-    if (mask.has_value() && mask.value()) {
-        mask_tensor = mask.value()->get_value();
-        mask_type = ttml::metal::AttentionMaskType::Arbitrary;
-    }
 
     // Optional output gate: out = sdpa(Q, K, V) * sigmoid(gate), gate shaped like the output (B, H, S, Dv).
     // The kernels validate the gate shape.
@@ -273,7 +269,9 @@ autograd::TensorPtr scaled_dot_product_attention(
         mask_tensor,
         dropout_probability,
         /*return_intermediates=*/true,  // Need intermediates for backward pass
-        gate_tensor);
+        gate_tensor,
+        /*program_config=*/{},
+        key_tile_ranges);
 
     auto attn_output = fw_result[0].value();    // (B, H, S, D), gated when a gate is given
     auto intermediates = fw_result[1].value();  // (B, H, S, 32) FP32 logsumexp per row for softmax
@@ -293,7 +291,8 @@ autograd::TensorPtr scaled_dot_product_attention(
                                          saved_attn_output = std::optional<ttnn::Tensor>(attn_output),
                                          intermediates,
                                          dropout_probability,
-                                         gate_ptr]() mutable {
+                                         gate_ptr,
+                                         key_tile_ranges]() mutable {
         const bool compute_grad_q = query->get_requires_grad();
         const bool compute_grad_k = key->get_requires_grad();
         const bool compute_grad_v = value->get_requires_grad();
@@ -331,7 +330,9 @@ autograd::TensorPtr scaled_dot_product_attention(
             gate_ptr ? std::make_optional(gate_ptr->get_value()) : std::nullopt,
             /*preallocated_grad_gate=*/compute_grad_gate ? std::make_optional(attn_output) : std::nullopt,
             ttml::metal::SDPABackwardGrads{
-                .query = compute_grad_q, .key = compute_grad_k, .value = compute_grad_v, .gate = compute_grad_gate});
+                .query = compute_grad_q, .key = compute_grad_k, .value = compute_grad_v, .gate = compute_grad_gate},
+            /*program_config=*/{},
+            key_tile_ranges);
 
         if (compute_grad_q) {
             query->add_grad(dL_dQ.value());
@@ -352,6 +353,44 @@ autograd::TensorPtr scaled_dot_product_attention(
         std::move(grad), out, std::vector<autograd::TensorPtr>{query, key, value, gate_ptr}));
 
     return out;
+}
+
+}  // namespace
+
+autograd::TensorPtr scaled_dot_product_attention(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const std::optional<autograd::TensorPtr>& mask,
+    float dropout_probability,
+    const std::optional<autograd::TensorPtr>& gate) {
+    // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
+    std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
+    ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
+    if (mask.has_value() && mask.value()) {
+        mask_tensor = mask.value()->get_value();
+        mask_type = ttml::metal::AttentionMaskType::Arbitrary;
+    }
+    return fused_scaled_dot_product_attention(
+        query, key, value, mask_type, mask_tensor, /*key_tile_ranges=*/{}, dropout_probability, gate);
+}
+
+autograd::TensorPtr scaled_dot_product_attention(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const SpanMask& mask,
+    float dropout_probability,
+    const std::optional<autograd::TensorPtr>& gate) {
+    return fused_scaled_dot_product_attention(
+        query,
+        key,
+        value,
+        ttml::metal::AttentionMaskType::Arbitrary,
+        mask.mask(),
+        mask.key_tile_ranges(),
+        dropout_probability,
+        gate);
 }
 
 autograd::TensorPtr scaled_sigmoid_dot_product_attention(

@@ -4,7 +4,10 @@
 
 #pragma once
 
+#include <optional>
+
 #include "autograd/tensor.hpp"
+#include "ops/span_mask.hpp"
 
 namespace ttml::ops {
 
@@ -20,6 +23,16 @@ autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask = std::nullopt,
+    float dropout_probability = 0.0F,
+    const std::optional<autograd::TensorPtr>& gate = std::nullopt);
+
+// The same with a mask given as key spans: the kernels skip the key tiles that every row of a query tile masks, and the
+// backward balances the uneven work over the cores. The result matches the call above with `mask.mask()`.
+autograd::TensorPtr scaled_dot_product_attention(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const SpanMask& mask,
     float dropout_probability = 0.0F,
     const std::optional<autograd::TensorPtr>& gate = std::nullopt);
 

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/program_utils.hpp"
 #include "metal/common/tensor_validation.hpp"
 #include "ttnn/device_operation.hpp"
@@ -15,6 +16,14 @@ namespace ttml::metal::ops::sdpa_bw::device {
 
 using namespace tt::tt_metal;
 using namespace ttnn;
+
+SDPABackwardQDeviceOperation::program_factory_t SDPABackwardQDeviceOperation::select_program_factory(
+    const operation_attributes_t& args, const tensor_args_t&) {
+    if (args.key_tile_ranges.size() > 1U) {
+        return SDPABackwardQPerDeviceProgramFactory{};
+    }
+    return SDPABackwardQProgramFactory{};
+}
 
 void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
@@ -194,6 +203,18 @@ void SDPABackwardQDeviceOperation::validate_on_program_cache_miss(
             kS);
     }
 
+    if (!operation_attributes.key_tile_ranges.empty()) {
+        TT_FATAL(
+            operation_attributes.mask_type == AttentionMaskType::Arbitrary,
+            "key_tile_ranges need an arbitrary mask: the kernels mask every visited tile with it");
+        ttml::metal::validate_device_tile_ranges(
+            operation_attributes.key_tile_ranges,
+            tensor_args.query.device()->num_devices(),
+            qS / tt::constants::TILE_HEIGHT,
+            kS / tt::constants::TILE_HEIGHT,
+            "SDPABackwardQ");
+    }
+
     // Validate mask type and mask tensor consistency
     TT_FATAL(
         !(operation_attributes.mask_type == AttentionMaskType::Arbitrary && !tensor_args.attn_mask.has_value()),
@@ -320,6 +341,14 @@ SDPABackwardQDeviceOperation::spec_return_value_t SDPABackwardQDeviceOperation::
     return {grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec};
 }
 
+// Every attribute and tensor spec except the range values, which are runtime arguments of the cached program.
+ttsl::hash::hash_t SDPABackwardQDeviceOperation::compute_program_hash(
+    const operation_attributes_t& args, const tensor_args_t& tensor_args) {
+    auto keyed = args;
+    keyed.key_tile_ranges = ttml::metal::hashed_tile_ranges(args.key_tile_ranges);
+    return tt::tt_metal::operation::hash_operation<SDPABackwardQDeviceOperation>(keyed, tensor_args);
+}
+
 SDPABackwardQDeviceOperation::tensor_return_value_t SDPABackwardQDeviceOperation::create_output_tensors(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     auto [grad_query_spec, u_scaler_spec, grad_gate_spec, gated_grad_output_spec] =
@@ -353,7 +382,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
     const std::optional<ttnn::Tensor>& preallocated_u_scaler,
     const std::optional<ttnn::Tensor>& gate,
     const std::optional<ttnn::Tensor>& preallocated_grad_gate,
-    uint32_t heads_per_item) {
+    uint32_t heads_per_item,
+    const ttml::metal::DeviceTileRanges& key_tile_ranges) {
     using OperationType = ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation;
     using Outputs = ttml::metal::ops::sdpa_bw::device::q::SDPABackwardQOutputs;
 
@@ -369,7 +399,8 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
             .u_scaler = true,
             .grad_gate = gate.has_value(),
             .gated_grad_output = gate.has_value()}),
-        .heads_per_item = heads_per_item};
+        .heads_per_item = heads_per_item,
+        .key_tile_ranges = key_tile_ranges};
 
     auto tensor_args = OperationType::tensor_args_t{
         .grad_output = grad_output,
@@ -384,6 +415,14 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardQDeviceOperation::tensor_return_v
         .gate = gate,
         .preallocated_grad_gate = preallocated_grad_gate,
     };
+    // With more query tile rows per core than the runtime arguments hold, visit every key tile: the mask gives the same
+    // gradient.
+    const auto& query_shape = query_tensor.padded_shape();
+    const auto grid = query_tensor.device()->compute_with_storage_grid_size();
+    const uint32_t rows = query_shape[0] * query_shape[1] * (query_shape[2] / tt::constants::TILE_HEIGHT);
+    if (tt::div_up(rows, static_cast<uint32_t>(grid.x * grid.y)) > ttml::metal::kMaxRangeRows) {
+        operation_attributes.key_tile_ranges.clear();
+    }
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

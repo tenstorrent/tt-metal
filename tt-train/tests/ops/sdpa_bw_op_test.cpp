@@ -15,12 +15,17 @@
 #include "autograd/tensor.hpp"
 #include "core/system_utils.hpp"
 #include "core/tt_tensor_utils.hpp"
+#include "metal/common/kv_tile_ranges.hpp"
 #include "metal/common/sdpa_bw_grouping.hpp"
+#include "metal/common/sdpa_kv_units.hpp"
 #include "metal/operations.hpp"
+#include "metal/ops/sdpa_bw/device/sdpa_bw_kv_device_operation.hpp"
 #include "metal/ops/sdpa_bw/device/sdpa_bw_q_device_operation.hpp"
 #include "ops/scaled_dot_product_attention.hpp"
+#include "ops/span_mask.hpp"
 #include "test_utils/program_cache.hpp"
 #include "test_utils/random_data.hpp"
+#include "test_utils/relative_l2.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
 #include "ttnn/operations/data_movement/repeat/repeat.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
@@ -2605,4 +2610,621 @@ TEST_F(SDPABackwardTest, Validation_UnequalSeqLenRejectsCausalAndMismatchedMask)
         },
         rejects_mask_shape)
         << "sdpa_bw should reject a mask that is not (1, 1, Sq, Sk)";
+}
+
+// Key spans of query rows that see a sliding window of a shared context, the `window` context keys before an anchor
+// that grows by `stride` per 64-row block, and the keys of their own block. The keys are the context, then the blocks.
+std::vector<uint32_t> window_and_block_spans(
+    uint32_t num_queries, uint32_t context, uint32_t window, uint32_t first_anchor, uint32_t stride) {
+    constexpr uint32_t block = 64U;
+    std::vector<uint32_t> spans;
+    for (uint32_t row = 0; row < num_queries; ++row) {
+        const uint32_t b = row / block;
+        const uint32_t anchor = std::min(context, first_anchor + b * stride);
+        const uint32_t start = anchor > window ? anchor - window : 0U;
+        spans.insert(spans.end(), {start, anchor, context + b * block, context + (b + 1U) * block});
+    }
+    return spans;
+}
+
+// A forward and backward on one set of device inputs: {output, LSE, dQ, dK, dV}.
+struct SpanMaskInputs {
+    ttnn::Tensor query, key, value, grad_output;
+};
+
+SpanMaskInputs make_span_mask_inputs(
+    const std::array<std::size_t, 4>& query_shape, const std::array<std::size_t, 4>& key_shape, uint32_t seed) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto uniform = [&](const std::array<std::size_t, 4>& shape, uint32_t tensor_seed) {
+        return ttml::core::from_xtensor(
+            ttml::test_utils::make_uniform_xarray<float>(shape, -1.0F, 1.0F, tensor_seed), device);
+    };
+    return {
+        .query = uniform(query_shape, seed),
+        .key = uniform(key_shape, seed + 1U),
+        .value = uniform(key_shape, seed + 2U),
+        .grad_output = uniform(query_shape, seed + 3U)};
+}
+
+std::array<ttnn::Tensor, 5> run_masked_sdpa(
+    const SpanMaskInputs& in,
+    const ttnn::Tensor& mask,
+    const ttml::metal::DeviceTileRanges& key_tile_ranges,
+    const ttml::metal::SDPAForwardProgramConfig& fw_config = {}) {
+    using namespace ttml;
+    constexpr auto mask_type = metal::AttentionMaskType::Arbitrary;
+    const auto fw = metal::sdpa_fw(
+        in.query,
+        in.key,
+        in.value,
+        mask_type,
+        mask,
+        0.0F,
+        /*return_intermediates=*/true,
+        /*gate=*/std::nullopt,
+        fw_config,
+        key_tile_ranges);
+    const auto [dQ, dK, dV, dG] = metal::sdpa_bw(
+        in.grad_output,
+        fw[0].value(),
+        in.query,
+        in.key,
+        in.value,
+        fw[1].value(),
+        mask_type,
+        mask,
+        0.0F,
+        /*gate=*/std::nullopt,
+        /*preallocated_grad_gate=*/std::nullopt,
+        /*grads=*/{},
+        /*program_config=*/{},
+        key_tile_ranges);
+    return {fw[0].value(), fw[1].value(), dQ.value(), dK.value(), dV.value()};
+}
+
+constexpr std::array<const char*, 5> kMaskedSdpaOutputs = {"output", "LSE", "dQ", "dK", "dV"};
+// Skipping masked tiles changes neither the inputs nor the order of the additions much, so runs with and without the
+// ranges agree far more closely than either does with a float reference. Relative, so small gradients count too.
+constexpr float kSpanMaskRelL2 = 1e-2F;
+
+// Slots per KV head the dK/dV op writes for these inputs and ranges.
+uint32_t kv_partial_slots_of(const SpanMaskInputs& in, const ttml::metal::DeviceTileRanges& key_tile_ranges) {
+    const auto& q = in.query.logical_shape();
+    const auto& k = in.key.logical_shape();
+    const uint32_t St = q[2] / 32U;
+    const uint32_t Kt = k[2] / 32U;
+    ttml::metal::DeviceTileRanges transposed;
+    for (const auto& ranges : key_tile_ranges) {
+        transposed.push_back(ttml::metal::transpose_tile_ranges(ranges, St, Kt));
+    }
+    return ttml::metal::pick_kv_partial_slots(
+        transposed, {k[0] * k[1] * Kt, Kt, St, q[1] / k[1], ttml::test_utils::num_worker_cores()});
+}
+
+// Several items, rows and units per core, two core groups in the dQ op, a batch, and key rows split over the query
+// heads. The second pass changes the spans at the same shapes: the cached programs must take the new ranges and units.
+TEST_F(SDPABackwardTest, SpanMaskMatchesDenseMaskAndReassignsOnCacheHit) {
+    using namespace ttml;
+    using ttml::test_utils::CacheExpectation;
+    using ttml::test_utils::relative_l2;
+    constexpr uint32_t kB = 2U, kQHeads = 8U, kKVHeads = 2U, kSq = 512U, kSk = 1024U, kD = 64U;
+    auto& device = ttml::test_utils::device_with_empty_program_cache();
+
+    const std::array<std::vector<uint32_t>, 2> span_sets = {
+        window_and_block_spans(kSq, kSk - kSq, /*window=*/160U, /*first_anchor=*/40U, /*stride=*/24U),
+        window_and_block_spans(kSq, kSk - kSq, /*window=*/300U, /*first_anchor=*/200U, /*stride=*/40U)};
+    std::vector<SpanMaskInputs> inputs;
+    std::vector<ops::SpanMask> masks;
+    for (uint32_t pass = 0; pass < 2U; ++pass) {
+        inputs.push_back(make_span_mask_inputs({kB, kQHeads, kSq, kD}, {kB, kKVHeads, kSk, kD}, 501U + 10U * pass));
+        masks.emplace_back(span_sets[pass], kSq, kSk, &device);
+        // The same slot count, so that the second pass reuses the dK/dV program, with heads split over cores.
+        ASSERT_EQ(kv_partial_slots_of(inputs[pass], masks[pass].key_tile_ranges()), 4U) << "pass " << pass;
+    }
+    ASSERT_NE(masks[0].key_tile_ranges(), masks[1].key_tile_ranges());
+
+    // The default pick; items of two rows of two heads; the pick at 8 query heads per KV head.
+    const std::array<std::pair<const char*, metal::SDPAForwardProgramConfig>, 3> fw_configs = {{
+        {"default", {}},
+        {"2 heads, 2 rows, 2-tile steps", {.q_chunk_size = 64U, .k_chunk_size = 64U, .heads_per_item = 2U}},
+        {"4 heads, 1 row, 4-tile steps", {.q_chunk_size = 32U, .k_chunk_size = 128U, .heads_per_item = 4U}},
+    }};
+    for (const auto& [name, config] : fw_configs) {
+        SCOPED_TRACE(name);
+        std::vector<std::array<ttnn::Tensor, 5>> kept;
+        for (uint32_t pass = 0; pass < 2U; ++pass) {
+            SCOPED_TRACE(fmt::format("pass {}", pass));
+            const auto entries = device.num_program_cache_entries();
+            kept.push_back(run_masked_sdpa(inputs[pass], masks[pass].mask(), masks[pass].key_tile_ranges(), config));
+            if (pass == 1U) {
+                ttml::test_utils::expect_cache(entries, CacheExpectation::Hit, "new spans at the same shapes");
+                ttml::test_utils::expect_new_buffers(
+                    {inputs[0].query, inputs[0].key, kept[0][0], kept[0][1], kept[0][2], kept[0][3], kept[0][4]},
+                    {inputs[1].query, inputs[1].key, kept[1][0], kept[1][1], kept[1][2], kept[1][3], kept[1][4]},
+                    "new spans at the same shapes");
+            }
+        }
+        for (uint32_t pass = 0; pass < 2U; ++pass) {
+            const auto dense = run_masked_sdpa(inputs[pass], masks[pass].mask(), /*key_tile_ranges=*/{}, config);
+            for (std::size_t i = 0; i < dense.size(); ++i) {
+                const auto expected = core::to_xtensor(dense[i]);
+                ASSERT_GT(xt::amax(xt::abs(expected))(), 0.0F) << kMaskedSdpaOutputs[i];
+                EXPECT_LT(relative_l2(core::to_xtensor(kept[pass][i]), expected), kSpanMaskRelL2)
+                    << kMaskedSdpaOutputs[i] << ", pass " << pass;
+            }
+        }
+    }
+
+    // Each grad alone: the Q op only restricts grad_Q's K/V loop, and the KV op writes only the grads requested.
+    const auto& in = inputs[0];
+    const auto& mask = masks[0];
+    const auto dense = run_masked_sdpa(in, mask.mask(), /*key_tile_ranges=*/{});
+    for (uint32_t which = 0U; which < 3U; ++which) {
+        SCOPED_TRACE(kMaskedSdpaOutputs[2U + which]);
+        const metal::SDPABackwardGrads grads{
+            .query = which == 0U, .key = which == 1U, .value = which == 2U, .gate = false};
+        const auto grads_out = metal::sdpa_bw(
+            in.grad_output,
+            dense[0],
+            in.query,
+            in.key,
+            in.value,
+            dense[1],
+            metal::AttentionMaskType::Arbitrary,
+            mask.mask(),
+            0.0F,
+            std::nullopt,
+            std::nullopt,
+            grads,
+            /*program_config=*/{},
+            mask.key_tile_ranges());
+        const std::array<std::optional<ttnn::Tensor>, 3> got{
+            std::get<0>(grads_out), std::get<1>(grads_out), std::get<2>(grads_out)};
+        for (uint32_t g = 0U; g < 3U; ++g) {
+            ASSERT_EQ(got[g].has_value(), g == which);
+        }
+        EXPECT_LT(
+            relative_l2(core::to_xtensor(got[which].value()), core::to_xtensor(dense[2U + which])), kSpanMaskRelL2);
+    }
+}
+
+// The autograd overload: the same values and gradients as the dense mask it stands for.
+TEST_F(SDPABackwardTest, SpanMaskAutogradMatchesDenseMask) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    const auto in = make_span_mask_inputs({1U, 4U, 128U, 64U}, {1U, 2U, 256U, 64U}, 701U);
+    const ops::SpanMask spans(window_and_block_spans(128U, 128U, 48U, 32U, 64U), 128U, 256U, device);
+    const auto run = [&](const auto& mask) {
+        const auto q = autograd::create_tensor(in.query, /*requires_grad=*/true);
+        const auto k = autograd::create_tensor(in.key, /*requires_grad=*/true);
+        const auto v = autograd::create_tensor(in.value, /*requires_grad=*/true);
+        const auto out = ops::scaled_dot_product_attention(q, k, v, mask);
+        out->set_grad(in.grad_output);
+        out->backward();
+        const std::array result{
+            core::to_xtensor(out->get_value()),
+            core::to_xtensor(q->get_grad()),
+            core::to_xtensor(k->get_grad()),
+            core::to_xtensor(v->get_grad())};
+        autograd::ctx().reset_graph();
+        return result;
+    };
+    const auto got = run(spans);
+    const auto expected =
+        run(std::optional<autograd::TensorPtr>(autograd::create_tensor(spans.mask(), /*requires_grad=*/false)));
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        ASSERT_GT(xt::amax(xt::abs(expected[i]))(), 0.0F) << i;
+        EXPECT_LT(ttml::test_utils::relative_l2(got[i], expected[i]), kSpanMaskRelL2) << i;
+    }
+}
+
+// The kernels skip the tiles outside the ranges rather than masking them: with a mask that keeps every key and one-tile
+// K steps, the result is the reference under a mask cut to the ranges.
+TEST_F(SDPABackwardTest, KeyTileRangesSkipVisibleTiles) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr uint32_t kSq = 64U, kSk = 96U;
+    const auto in = make_span_mask_inputs({1U, 4U, kSq, 64U}, {1U, 2U, kSk, 64U}, 801U);
+    const std::vector<uint32_t> ranges = {0U, 1U, 2U, 3U, 1U, 2U, 2U, 2U};  // query tile 0: key tiles 0 and 2; 1: 1
+    xt::xarray<float> cut = xt::zeros<float>({1U, 1U, kSq, kSk});
+    xt::view(cut, 0, 0, xt::range(0, 32), xt::range(0, 32)) = 1.0F;
+    xt::view(cut, 0, 0, xt::range(0, 32), xt::range(64, 96)) = 1.0F;
+    xt::view(cut, 0, 0, xt::range(32, 64), xt::range(32, 64)) = 1.0F;
+    const xt::xarray<float> all_visible = xt::ones<float>({1U, 1U, kSq, kSk});
+
+    const auto got = run_masked_sdpa(
+        in,
+        core::from_xtensor(all_visible, device),
+        {ranges},
+        {.q_chunk_size = 32U, .k_chunk_size = 32U, .heads_per_item = 1U});
+    // {dQ, dK, dV, LSE, output} from the reference; the kernels return {output, LSE, dQ, dK, dV}.
+    const auto reference = [&](const xt::xarray<float>& mask) {
+        return float_sdpa_backward(
+            core::to_xtensor(in.query),
+            core::to_xtensor(in.key),
+            core::to_xtensor(in.value),
+            core::to_xtensor(in.grad_output),
+            mask);
+    };
+    const auto cut_ref = reference(cut);
+    const auto full_ref = reference(all_visible);
+    constexpr std::array<std::size_t, 5> kRefIndex = {4U, 3U, 0U, 1U, 2U};
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        SCOPED_TRACE(kMaskedSdpaOutputs[i]);
+        const auto actual = core::to_xtensor(got[i]);
+        EXPECT_TRUE(xt::allclose(actual, cut_ref[kRefIndex[i]], 3e-2F, 3e-2F));
+        EXPECT_FALSE(xt::allclose(actual, full_ref[kRefIndex[i]], 3e-2F, 3e-2F)) << "the cut mask must matter";
+    }
+}
+
+// More key rows than the dK/dV op's cores hold as one-row units: long keys, several KV heads and a batch. Consecutive
+// key rows then share a unit, whose query tile ranges cover all of theirs. No block is split, so the op writes bf16
+// gradients directly.
+TEST_F(SDPABackwardTest, SpanMaskMoreKeyRowsThanUnits) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr uint32_t kB = 2U, kQHeads = 8U, kKVHeads = 4U, kSq = 128U, kContext = 64U;
+    const uint32_t num_cores = ttml::test_utils::num_worker_cores();
+    const uint32_t block = tt::div_up(6U * num_cores, kSq / 32U) * 32U;  // keys only one query tile sees
+    const uint32_t Sk = kContext + kSq / 32U * block;
+    ASSERT_GT(kB * kKVHeads * Sk / 32U, metal::kMaxUnitsPerCore * num_cores);
+
+    std::vector<uint32_t> spans;
+    for (uint32_t row = 0; row < kSq; ++row) {
+        const uint32_t start = kContext + row / 32U * block;
+        spans.insert(spans.end(), {0U, kContext, start, start + block});
+    }
+    const ops::SpanMask mask(spans, kSq, Sk, device);
+    const auto in = make_span_mask_inputs({kB, kQHeads, kSq, 64U}, {kB, kKVHeads, Sk, 64U}, 601U);
+    ASSERT_EQ(kv_partial_slots_of(in, mask.key_tile_ranges()), 1U);
+    const auto got = run_masked_sdpa(in, mask.mask(), mask.key_tile_ranges());
+    const auto dense = run_masked_sdpa(in, mask.mask(), {});
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto expected = core::to_xtensor(dense[i]);
+        ASSERT_GT(xt::amax(xt::abs(expected))(), 0.0F) << kMaskedSdpaOutputs[i];
+        EXPECT_LT(ttml::test_utils::relative_l2(core::to_xtensor(got[i]), expected), kSpanMaskRelL2)
+            << kMaskedSdpaOutputs[i];
+    }
+}
+
+// More query tile rows per core than the range arguments hold: the forward and dQ ops visit every key tile instead.
+TEST_F(SDPABackwardTest, SpanMaskFallsBackWithTooManyQueryRows) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    constexpr uint32_t kB = 4U, kQHeads = 32U, kKVHeads = 8U, kSk = 64U, kD = 32U;
+    const uint32_t St = metal::kMaxRangeRows * ttml::test_utils::num_worker_cores() / (kB * kQHeads) + 1U;
+    const uint32_t Sq = St * 32U;
+    std::vector<uint32_t> spans;
+    for (uint32_t row = 0; row < Sq; ++row) {
+        const uint32_t start = row / 32U % 2U * 32U;
+        spans.insert(spans.end(), {start, start + 32U, start + 32U, start + 32U});
+    }
+    const ops::SpanMask mask(spans, Sq, kSk, device);
+    const auto in = make_span_mask_inputs({kB, kQHeads, Sq, kD}, {kB, kKVHeads, kSk, kD}, 901U);
+    // One row per item, so the forward has too many items as well.
+    const metal::SDPAForwardProgramConfig config{.q_chunk_size = 32U, .k_chunk_size = 32U, .heads_per_item = 1U};
+    const auto got = run_masked_sdpa(in, mask.mask(), mask.key_tile_ranges(), config);
+    const auto dense = run_masked_sdpa(in, mask.mask(), {}, config);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto expected = core::to_xtensor(dense[i]);
+        ASSERT_GT(xt::amax(xt::abs(expected))(), 0.0F) << kMaskedSdpaOutputs[i];
+        EXPECT_LT(ttml::test_utils::relative_l2(core::to_xtensor(got[i]), expected), kSpanMaskRelL2)
+            << kMaskedSdpaOutputs[i];
+    }
+}
+
+TEST(SDPAKeyTileRanges, FromKeySpansCoverEveryRowOfAQueryTile) {
+    using namespace ttml::metal;
+    constexpr uint32_t kKeys = 256U;
+    std::vector<uint32_t> spans;
+    // Query tile 0: unaligned windows that move by one key per row, and an empty second span at an unaligned end.
+    for (uint32_t row = 0; row < 32U; ++row) {
+        spans.insert(spans.end(), {33U + row, 70U + row, 70U + row, 70U + row});
+    }
+    // Query tile 1: an empty first span, then keys 200 to 209.
+    for (uint32_t row = 0; row < 32U; ++row) {
+        spans.insert(spans.end(), {5U, 5U, 200U, 210U});
+    }
+    // Query tile 2: one fully masked row, so every key tile.
+    for (uint32_t row = 0; row < 32U; ++row) {
+        const uint32_t end = row == 7U ? 0U : 32U;
+        spans.insert(spans.end(), {0U, end, end, end});
+    }
+    const auto ranges = tile_ranges_from_key_spans(spans, 96U, kKeys);
+    EXPECT_EQ(ranges, (std::vector<uint32_t>{1U, 4U, 4U, 4U, 6U, 7U, 7U, 7U, 0U, 8U, 8U, 8U}));
+    EXPECT_NO_THROW(validate_tile_ranges(ranges, 3U, kKeys / 32U, "from_key_spans"));
+}
+
+TEST(SDPAKeyTileRanges, KVUnitsCoverEveryRowAndHeadOnce) {
+    using namespace ttml::metal;
+    constexpr KVUnitShape shape{.num_rows = 24U, .Kt = 12U, .St = 16U, .heads_per_group = 4U, .num_cores = 8U};
+    // Even work: nothing to split. One key row that every query tile visits: split over the heads.
+    std::vector<uint32_t> even;
+    for (uint32_t k = 0; k < shape.Kt; ++k) {
+        even.insert(even.end(), {k, k + 1U, k + 1U, k + 1U});
+    }
+    std::vector<uint32_t> heavy = even;
+    heavy[1] = heavy[2] = heavy[3] = shape.St;
+    EXPECT_EQ(pick_kv_partial_slots({even}, shape), 1U);
+    EXPECT_EQ(pick_kv_partial_slots({heavy}, shape), 4U);
+    EXPECT_EQ(pick_kv_partial_slots({even, heavy}, shape), 4U) << "the most any device needs";
+
+    for (const auto& ranges : {even, heavy}) {
+        std::vector<uint32_t> covered(shape.num_rows * shape.heads_per_group, 0U);
+        for (const auto& units : assign_kv_units(ranges, shape, /*slots=*/4U)) {
+            EXPECT_LE(units.size(), kMaxUnitsPerCore);
+            for (const auto& u : units) {
+                for (uint32_t row = u.row; row < u.row + u.rows; ++row) {
+                    for (uint32_t h = u.h0; h < u.h1; ++h) {
+                        ++covered[row * shape.heads_per_group + h];
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(covered, std::vector<uint32_t>(covered.size(), 1U));
+    }
+}
+
+TEST(SDPAKeyTileRanges, TransposeKeepsEmptySecondRangeOrdered) {
+    using namespace ttml::metal;
+    // Query tiles 0-3 all visit key tile 0 (one contiguous run); query tiles 0 and 2 visit key tile 1 (two runs).
+    const std::vector<uint32_t> q_ranges = {
+        0U,
+        2U,
+        2U,
+        2U,  // q0 -> k0, k1
+        0U,
+        1U,
+        1U,
+        1U,  // q1 -> k0
+        0U,
+        2U,
+        2U,
+        2U,  // q2 -> k0, k1
+        0U,
+        1U,
+        1U,
+        1U,  // q3 -> k0
+    };
+    const auto kv_ranges = transpose_tile_ranges(q_ranges, /*q_tiles=*/4U, /*k_tiles=*/2U);
+    EXPECT_EQ(kv_ranges, (std::vector<uint32_t>{0U, 4U, 4U, 4U, 0U, 1U, 2U, 3U}));
+    EXPECT_NO_THROW(validate_tile_ranges(kv_ranges, /*num_rows=*/2U, /*max_tiles=*/4U, "transpose_tile_ranges"));
+}
+
+TEST(SDPAKeyTileRanges, TransposeWidensOverGapsAndCoversUnvisitedKeyTiles) {
+    using namespace ttml::metal;
+    // Query tiles 0, 2 and 4 visit key tile 0, query tiles 1 and 3 key tile 1, and none visits key tile 2.
+    const std::vector<uint32_t> even = {0U, 1U, 1U, 1U};
+    const std::vector<uint32_t> odd = {1U, 2U, 2U, 2U};
+    std::vector<uint32_t> q_ranges;
+    for (uint32_t q = 0; q < 5U; ++q) {
+        const auto& row = q % 2U == 0U ? even : odd;
+        q_ranges.insert(q_ranges.end(), row.begin(), row.end());
+    }
+    const std::vector<uint32_t> expected = {
+        0U,
+        1U,
+        2U,
+        5U,  // three runs: the second widens over query tile 3
+        1U,
+        2U,
+        3U,
+        4U,  // two runs, exact
+        0U,
+        1U,
+        1U,
+        1U,  // unvisited: query tile 0 stands in, masked
+    };
+    const auto kv_ranges = transpose_tile_ranges(q_ranges, /*q_tiles=*/5U, /*k_tiles=*/3U);
+    EXPECT_EQ(kv_ranges, expected);
+    EXPECT_NO_THROW(validate_tile_ranges(kv_ranges, /*num_rows=*/3U, /*max_tiles=*/5U, "transpose_tile_ranges"));
+}
+
+TEST(SDPAKeyTileRanges, RowBlockRangesCoverTheUnionOfTheirRows) {
+    using namespace ttml::metal;
+    using Ranges = std::array<uint32_t, 4>;
+    // Row 0 visits key tiles 0 and 2, row 1 key tile 4: three runs together.
+    const std::vector<uint32_t> ranges = {0U, 1U, 2U, 3U, 4U, 5U, 5U, 5U};
+    EXPECT_EQ(row_block_step_ranges(ranges, 0U, 1U, /*step=*/1U, /*num_steps=*/6U), (Ranges{0U, 1U, 2U, 3U}));
+    EXPECT_EQ(row_block_step_ranges(ranges, 0U, 2U, /*step=*/1U, /*num_steps=*/6U), (Ranges{0U, 1U, 2U, 5U}));
+    // Two-tile steps round every run outwards, and the runs then touch.
+    EXPECT_EQ(row_block_step_ranges(ranges, 0U, 2U, /*step=*/2U, /*num_steps=*/3U), (Ranges{0U, 3U, 3U, 3U}));
+    // Rows 1 and 2 of two-row sequences: the block spans the boundary, and row 2 uses row 0's ranges.
+    EXPECT_EQ(
+        union_chunk_ranges(ranges, 1U, 2U, /*rows_per_sequence=*/2U, /*step=*/1U, /*num_steps=*/6U),
+        (Ranges{0U, 1U, 2U, 5U}));
+}
+
+TEST_F(SDPABackwardTest, Validation_KeyTileRangesRejectsMalformedSpans) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+
+    const auto q = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 64U}, -1.0F, 1.0F, 1U),
+        device);
+    const auto k = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 2U),
+        device);
+    const auto v = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 64U, 64U}, -1.0F, 1.0F, 3U),
+        device);
+    const auto mask = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, 32U, 64U}, 1.0F, 1.0F, 4U),
+        device);
+    const auto interm = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 2U, 32U, 32U}, 0.0F, 1.0F, 5U),
+        device);
+    const auto u_scaler = core::from_xtensor<float, ttnn::DataType::FLOAT32>(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, 64U, 32U}, 0.0F, 1.0F, 6U),
+        device);
+
+    const auto rejects = [](const std::string& message) {
+        return ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(message));
+    };
+    using metal::AttentionMaskType;
+    using metal::DeviceTileRanges;
+    const auto forward = [&](const DeviceTileRanges& ranges, AttentionMaskType type = AttentionMaskType::Arbitrary) {
+        const auto type_mask = type == AttentionMaskType::Arbitrary ? std::optional(mask) : std::nullopt;
+        static_cast<void>(metal::sdpa_fw(q, k, v, type, type_mask, 0.0F, true, std::nullopt, {}, ranges));
+    };
+    const auto q_backward = [&](const DeviceTileRanges& ranges, AttentionMaskType type = AttentionMaskType::Arbitrary) {
+        const auto type_mask = type == AttentionMaskType::Arbitrary ? std::optional(mask) : std::nullopt;
+        static_cast<void>(ttnn::prim::ttml_sdpa_q_bw(
+            q,
+            q,
+            q,
+            k,
+            v,
+            type,
+            type_mask,
+            interm,
+            0.0F,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            /*heads_per_item=*/0U,
+            ranges));
+    };
+    // grad_V alone skips the Q op, so sdpa_bw itself must reject the ranges before it transposes them.
+    const auto grad_v = [&](const DeviceTileRanges& ranges) {
+        static_cast<void>(metal::sdpa_bw(
+            q,
+            q,
+            q,
+            k,
+            v,
+            interm,
+            AttentionMaskType::Arbitrary,
+            mask,
+            0.0F,
+            std::nullopt,
+            std::nullopt,
+            metal::SDPABackwardGrads{.query = false, .key = false, .value = true, .gate = false},
+            {},
+            ranges));
+    };
+    const auto kv_backward = [&](const DeviceTileRanges& ranges,
+                                 AttentionMaskType type = AttentionMaskType::Arbitrary,
+                                 uint32_t partial_slots = 1U) {
+        const auto type_mask = type == AttentionMaskType::Arbitrary ? std::optional(mask) : std::nullopt;
+        static_cast<void>(ttnn::prim::ttml_sdpa_kv_bw(
+            q,
+            q,
+            k,
+            v,
+            type,
+            type_mask,
+            interm,
+            u_scaler,
+            0.0F,
+            {},
+            std::nullopt,
+            std::nullopt,
+            /*kv_rows_per_item=*/0U,
+            ranges,
+            partial_slots));
+    };
+
+    const std::array<std::vector<uint32_t>, 3> bad_key_ranges = {{
+        {0U, 3U, 3U, 3U},  // endpoint > k_tiles (2)
+        {2U, 1U, 2U, 2U},  // reversed span
+        {1U, 1U, 1U, 1U},  // both spans empty
+    }};
+    for (const auto& bad : bad_key_ranges) {
+        EXPECT_THAT([&] { forward({bad}); }, rejects("SDPAForward: row tile 0: tile_ranges"));
+        EXPECT_THAT([&] { q_backward({bad}); }, rejects("SDPABackwardQ: row tile 0: tile_ranges"));
+        EXPECT_THAT([&] { grad_v({bad}); }, rejects("sdpa_bw: row tile 0: tile_ranges"));
+    }
+    const std::vector<uint32_t> key_ranges = {0U, 2U, 2U, 2U};
+    const std::vector<uint32_t> query_ranges = {0U, 1U, 1U, 1U, 0U, 1U, 1U, 1U};
+    // Valid ranges pass, so each malformed case below throws on its ranges alone.
+    EXPECT_NO_THROW(kv_backward({query_ranges}));
+    const std::array<std::vector<uint32_t>, 3> bad_query_ranges = {{
+        {0U, 2U, 2U, 2U, 0U, 1U, 1U, 1U},  // endpoint > q_tiles (1)
+        {1U, 0U, 1U, 1U, 0U, 1U, 1U, 1U},  // reversed span
+        {0U, 0U, 0U, 0U, 0U, 1U, 1U, 1U},  // both spans empty
+    }};
+    for (const auto& bad : bad_query_ranges) {
+        EXPECT_THAT([&] { kv_backward({bad}); }, rejects("SDPABackwardKV: row tile 0: tile_ranges"));
+    }
+
+    // Value count, list count (this mesh has one device) and mask type.
+    const std::vector<uint32_t> short_list = {0U, 1U, 1U};
+    const std::string value_count = "tile_ranges must hold 4 values per row tile";
+    EXPECT_THAT([&] { forward({short_list}); }, rejects(value_count));
+    EXPECT_THAT([&] { q_backward({short_list}); }, rejects(value_count));
+    EXPECT_THAT([&] { grad_v({short_list}); }, rejects(value_count));
+    EXPECT_THAT([&] { kv_backward({short_list}); }, rejects(value_count));
+    const std::string list_count = "tile_ranges must be one list or one per device (1), got 2";
+    EXPECT_THAT([&] { forward({key_ranges, key_ranges}); }, rejects(list_count));
+    EXPECT_THAT([&] { q_backward({key_ranges, key_ranges}); }, rejects(list_count));
+    EXPECT_THAT([&] { grad_v({key_ranges, key_ranges}); }, rejects(list_count));
+    EXPECT_THAT([&] { kv_backward({query_ranges, query_ranges}); }, rejects(list_count));
+    EXPECT_THAT(
+        [&] { forward({key_ranges}, AttentionMaskType::None); }, rejects("key_tile_ranges need an arbitrary mask"));
+    EXPECT_THAT(
+        [&] { q_backward({key_ranges}, AttentionMaskType::None); }, rejects("key_tile_ranges need an arbitrary mask"));
+    EXPECT_THAT(
+        [&] { kv_backward({query_ranges}, AttentionMaskType::None); },
+        rejects("query_tile_ranges need an arbitrary mask"));
+
+    // Partial slots: only with ranges, at most the query heads per KV head, and not into preallocated gradients.
+    EXPECT_THAT(
+        [&] { kv_backward({}, AttentionMaskType::Arbitrary, 2U); },
+        rejects("partial_slots must divide 1 for this call"));
+    EXPECT_THAT(
+        [&] { kv_backward({query_ranges}, AttentionMaskType::Arbitrary, 2U); },
+        rejects("partial_slots must divide 1 for this call"));
+    const auto four_heads = core::from_xtensor(
+        ttml::test_utils::make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 4U, 32U, 64U}, -1.0F, 1.0F, 7U),
+        device);
+    const auto four_heads_interm = core::zeros(ttnn::Shape({1U, 4U, 32U, 32U}), device, ttnn::DataType::FLOAT32);
+    const auto four_heads_u_scaler = core::zeros(ttnn::Shape({1U, 1U, 128U, 32U}), device, ttnn::DataType::FLOAT32);
+    EXPECT_THAT(
+        [&] {
+            static_cast<void>(ttnn::prim::ttml_sdpa_kv_bw(
+                four_heads,
+                four_heads,
+                k,
+                v,
+                AttentionMaskType::Arbitrary,
+                mask,
+                four_heads_interm,
+                four_heads_u_scaler,
+                0.0F,
+                {},
+                /*preallocated_grad_key=*/k,
+                std::nullopt,
+                /*kv_rows_per_item=*/0U,
+                {query_ranges},
+                /*partial_slots=*/2U));
+        },
+        rejects("fp32 partial sums (summed by sdpa_bw), not into preallocated gradients"));
+}
+
+TEST_F(SDPABackwardTest, Validation_SpanMaskRejectsMalformedSpans) {
+    using namespace ttml;
+    auto* device = &autograd::ctx().get_device();
+    const auto rejects = [](const std::string& message) {
+        return ::testing::ThrowsMessage<std::runtime_error>(::testing::HasSubstr(message));
+    };
+    const auto spans_with = [](const std::array<uint32_t, 4>& third_row) {
+        std::vector<uint32_t> spans(4U * 32U, 0U);
+        std::copy(third_row.begin(), third_row.end(), spans.begin() + 8);
+        return spans;
+    };
+    const auto build = [&](const std::vector<uint32_t>& spans, uint32_t queries = 32U, uint32_t keys = 64U) {
+        const ops::SpanMask mask(spans, queries, keys, device);
+    };
+    EXPECT_NO_THROW(build(spans_with({3U, 10U, 20U, 64U})));
+    const std::string malformed = "SpanMask: row 2: key spans";
+    EXPECT_THAT([&] { build(spans_with({0U, 65U, 65U, 65U})); }, rejects(malformed));  // past the last key
+    EXPECT_THAT([&] { build(spans_with({5U, 4U, 5U, 5U})); }, rejects(malformed));     // reversed
+    EXPECT_THAT([&] { build(spans_with({0U, 10U, 9U, 20U})); }, rejects(malformed));   // overlapping
+    EXPECT_THAT([&] { build(std::vector<uint32_t>(4U * 31U, 0U)); }, rejects("key_spans must hold 4 values"));
+    EXPECT_THAT([&] { build(std::vector<uint32_t>(8U * 32U, 0U)); }, rejects("key_spans must hold 4 values"));
+    EXPECT_THAT([&] { build(spans_with({}), 32U, 60U); }, rejects("must be positive multiples of 32"));
+    EXPECT_THAT([&] { build(std::vector<uint32_t>(4U * 30U, 0U), 30U); }, rejects("must be positive multiples of 32"));
 }

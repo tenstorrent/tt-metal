@@ -15,7 +15,10 @@ struct SDPAForwardDeviceOperation {
     using tensor_args_t = ttml::metal::ops::sdpa_fw::device::tensor_args_t;
     using tensor_return_value_t = ttml::metal::ops::sdpa_fw::device::tensor_return_value_t;
     using spec_return_value_t = ttml::metal::ops::sdpa_fw::device::spec_return_value_t;
-    using program_factory_t = std::variant<SDPAForwardProgramFactory>;
+    using program_factory_t = std::variant<SDPAForwardProgramFactory, SDPAForwardPerDeviceProgramFactory>;
+
+    // One program for the mesh, or one per device when the tile ranges are per device.
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&);
 
     static void validate_on_program_cache_miss(const operation_attributes_t&, const tensor_args_t&);
 
@@ -23,6 +26,8 @@ struct SDPAForwardDeviceOperation {
 
     static tensor_return_value_t create_output_tensors(
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t&, const tensor_args_t&);
 };
 
 }  // namespace ttml::metal::ops::sdpa_fw::device
@@ -40,6 +45,7 @@ ttml::metal::ops::sdpa_fw::device::SDPAForwardDeviceOperation::tensor_return_val
     const ttml::metal::SDPAForwardProgramConfig& program_config = {},
     const std::optional<ttnn::Tensor>& preallocated_intermediate = std::nullopt,
     const std::optional<ttnn::Tensor>& preallocated_output = std::nullopt,
-    const std::optional<ttnn::Tensor>& gate = std::nullopt);
+    const std::optional<ttnn::Tensor>& gate = std::nullopt,
+    const ttml::metal::DeviceTileRanges& key_tile_ranges = {});
 
 }  // namespace ttnn::prim

@@ -6,6 +6,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/sdpa_range_args.hpp"
 
 // V (for dP = dO @ V^T) and u_scaler are only read for grad_K; grad_V only needs Q, K, the mask, lse and dO.
 #ifdef COMPUTE_GRAD_KEY
@@ -143,9 +144,12 @@ void kernel_main() {
         read_item(seq_idx, pair_in_seq);
     }
 #else
-    // process rows of K and V assigned to this core
-    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
-        const uint32_t global_row_idx = start_row + i;
+    // One K/V row: K (and V), then the Q-side rows of query heads [head_begin, head_end) that visit it. KV_RANGES:
+    // the query tile ranges are the 4 runtime arguments from range_arg on.
+    auto read_row = [&](const uint32_t global_row_idx,
+                        const uint32_t head_begin,
+                        const uint32_t head_end,
+                        [[maybe_unused]] const uint32_t range_arg) {
         const uint32_t k_start_idx = global_row_idx * kWt;
         const uint32_t v_start_idx = global_row_idx * vWt;
 
@@ -175,14 +179,13 @@ void kernel_main() {
         const uint32_t mask_offset = k_row_tile;
 #endif
 
-        uint32_t intermediates_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * num_of_interm_tiles;
+        uint32_t intermediates_offset =
+            (batch_idx * q_heads + first_q_head_idx + head_begin) * Ht * num_of_interm_tiles;
 
-        for (uint32_t q_head_idx = 0; q_head_idx < heads_per_group; ++q_head_idx) {
+        for (uint32_t q_head_idx = head_begin; q_head_idx < head_end; ++q_head_idx) {
             const uint32_t u_scaler_head_offset = (batch_idx * q_heads + first_q_head_idx + q_head_idx) * Ht;
 
-            for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_read; ++q_idx) {
-                const uint32_t h = q_start_tile + q_idx;
-
+            auto read_q_tile = [&](const uint32_t h) {
                 const uint32_t q_start_idx = q_offset + (q_head_idx * Ht + h) * qWt;
                 read_tiles_by_row(cb_query, query_address_generator, q_start_idx, qWt, tile_bytes, qWt);
 
@@ -205,9 +208,41 @@ void kernel_main() {
                 if constexpr (compute_grad_key) {
                     read_one_tile(cb_u_scalar_row, u_scaler_address_generator, u_scaler_head_offset + h);
                 }
+            };
+#ifdef KV_RANGES
+            // Only this key row's query tile ranges.
+            for (uint32_t r = 0; r < 2U; ++r) {
+                const uint32_t tile_end = get_arg_val<uint32_t>(range_arg + 2U * r + 1U);
+                for (uint32_t h = get_arg_val<uint32_t>(range_arg + 2U * r); h < tile_end; ++h) {
+                    read_q_tile(h);
+                }
             }
+#else
+            for (uint32_t q_idx = 0; q_idx < num_q_tiles_to_read; ++q_idx) {
+                read_q_tile(q_start_tile + q_idx);
+            }
+#endif
             intermediates_offset += Ht * num_of_interm_tiles;
         }
+    };
+
+#ifdef KV_RANGES
+    // Units: first key row, key rows, query heads [head_begin, head_end), the rows' query tile ranges.
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        const uint32_t unit_arg = sdpa_range_args::kKVReaderFixedArgs + sdpa_range_args::kKVReaderUnitArgs * i;
+        const uint32_t first_row = get_arg_val<uint32_t>(unit_arg);
+        const uint32_t end_row = first_row + get_arg_val<uint32_t>(unit_arg + 1U);
+        const uint32_t head_begin = get_arg_val<uint32_t>(unit_arg + 2U);
+        const uint32_t head_end = get_arg_val<uint32_t>(unit_arg + 3U);
+        for (uint32_t row = first_row; row < end_row; ++row) {
+            read_row(row, head_begin, head_end, unit_arg + 4U);
+        }
     }
+#else
+    // process rows of K and V assigned to this core
+    for (uint32_t i = 0; i < num_rows_to_process; ++i) {
+        read_row(start_row + i, 0U, heads_per_group, 0U);
+    }
+#endif
 #endif
 }
