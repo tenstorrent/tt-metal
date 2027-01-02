@@ -659,9 +659,24 @@ inline void calculate_acos() {
     }
 }
 
+// Constants of _sfpu_quarter_exp_abs_ that calculate_cosh keeps in LRegs across its row loop (sfpi 8.7.0 does not
+// hoist a literal out of a loop: each fp32 literal is an SFPLOADI pair per row). On an fp32 Dest they are
+// EXP_FP32_NEG_LN2_LO, EXP_FP32_P1 and EXP_FP32_C2 of ckernel_sfpu_exp.h; on a 16-bit Dest the two below. The
+// rest are loaded in the row (on an fp32 Dest EXP_FP32_P0 and EXP_FP32_C3 of ckernel_sfpu_exp.h among them),
+// placed where the row needs a word between two dependent SFPMADs anyway.
+constexpr float COSH_BF16_C0 = 0.038877178f;
+constexpr float COSH_BF16_C1 = 0.168174848f;
+
 // computes exp(abs(x))/4 without overflow
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
+//
+// k0, k1 and k2 are the constants above, held by the caller: on an fp32 Dest -ln(2)_lo and the two polynomial
+// coefficients, on a 16-bit Dest the two leading polynomial coefficients (k2 is not read).
+//
+// Statement order is instruction order (sfpi 8.7.0). An SFPMAD result can be read two instructions later, so each
+// statement that does not depend on the SFPMAD before it (the |x| copy, a constant, the exponent bias, the overflow
+// value) sits between two SFPMADs that do.
+template <bool is_fp32_dest_acc_en, typename K0, typename K1, typename K2>
+sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x, K0 k0, K1 k1, K2 k2) {
     // j = x * log2(e); i = round(abs(j)); j = (float)i;
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;
     sfpi::vFloat a = sfpi::setsgn(x, 0);
@@ -670,32 +685,34 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
     j = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
     sfpi::vInt i = m;
 
-    sfpi::vFloat r, f;
+    sfpi::vFloat r, f, y;
 
     if constexpr (!is_fp32_dest_acc_en) {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
-        r = 0.038877178f;
-        r = r * f + 0.168174848f;
         i += 125;
+        r = k0 * f + k1;
+        // Handle a * log2(e) >= 130, while propagating NaN.
+        y = a * std::numeric_limits<float>::infinity();
         r = r * f + sfpi::vConstFloatPrgm2;
-        r = r * f + 0.999963462f;
-
+        sfpi::vFloat c3 = 0.999963462f;
+        r = r * f + c3;
     } else {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        f = j * -1.42860677e-6f + f;         // f = f - j * ln(2)_lo
+        r = EXP_FP32_P0;
+        f = j * k0 + f;  // f = f - j * ln(2)_lo
 
-        r = 1.37805939e-3f;
-        r = r * f + 8.37312452e-3f;
-        r = r * f + 4.16695364e-2f;
-        r = r * f + 1.66664720e-1f;
-        r = r * f + sfpi::vConstFloatPrgm2;
+        sfpi::vFloat c3 = EXP_FP32_C3;
+        r = r * f + k1;
         i += 125;
+        r = r * f + k2;
+        // Handle a * log2(e) >= 130, while propagating NaN.
+        y = a * std::numeric_limits<float>::infinity();
+        r = r * f + c3;
+        r = r * f + sfpi::vConstFloatPrgm2;
         r = r * f + 1.0f;
     }
 
-    // Handle a * log2(e) >= 130, while propagating NaN.
-    sfpi::vFloat y = a * std::numeric_limits<float>::infinity();
     r = r * f + 1.0f;
 
     v_if(i < 255) {
@@ -711,14 +728,29 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_exp_abs_(sfpi::vFloat x) {
 // t = exp(|x|); cosh(x) = 0.5 * (t + 1/t)
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_cosh() {
+    // Loaded once per call and kept in LRegs for the whole loop. Not const: see HoistedIf in ckernel_sfpu_exp.h.
+    sfpi::vFloat k0 = is_fp32_dest_acc_en ? EXP_FP32_NEG_LN2_LO : COSH_BF16_C0;
+    sfpi::vFloat k1 = is_fp32_dest_acc_en ? EXP_FP32_P1 : COSH_BF16_C1;
+    HoistedIf<is_fp32_dest_acc_en> k2 = EXP_FP32_C2;
+
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         // _sfpu_quarter_exp_abs_ takes |x| itself; no setsgn needed here.
-        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x);
-        sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(q);
+        sfpi::vFloat q = _sfpu_quarter_exp_abs_<is_fp32_dest_acc_en>(x, k0, k1, k2);
+
+        // r = 1 / q: the Newton steps of _sfpu_reciprocal_gt0_, written out so that y = 2q and the exponent of q,
+        // which do not depend on them, sit between the dependent SFPMADs.
+        sfpi::vFloat r = sfpi::approx_recip(q);
+        sfpi::vFloat e = -q * r + 1.0f;
         sfpi::vFloat y = q + q;
-        r *= 0.125f;
+        r = r * e + r;
         sfpi::vInt q_exp = sfpi::exexp(q);
+        if constexpr (is_fp32_dest_acc_en) {
+            e = -q * r + 1.0f;
+            r = r * e + r;
+        }
+
+        r *= 0.125f;
         v_if(q_exp < 24) { y += r; }
         v_endif;
 
@@ -726,14 +758,26 @@ inline void calculate_cosh() {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = y;
-        sfpi::dst_reg++;
+        // The store steps Dest (ADDR_MOD_6: dest += 2), so the row needs no counter instruction.
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = y;
     }
 }
 
+// Constants of _sfpu_quarter_expm1_abs_ that calculate_sinh keeps in LRegs across its row loop; see the
+// cosh constants above.
+constexpr float SINH_FP32_C4 = 1.393107930e-3f;
+constexpr float SINH_FP32_C0 = 4.999999702e-1f;
+constexpr float SINH_BF16_C2 = 4.177856445e-02f;
+constexpr float SINH_QUARTER = 0.25f;
+
 // computes expm1(abs(x))/4 without overflow
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
+//
+// k0 and k1 are held by the caller: on an fp32 Dest SINH_FP32_C4 and SINH_FP32_C0, on a 16-bit Dest SINH_BF16_C2
+// and SINH_QUARTER. Statement order is instruction order (sfpi 8.7.0), as in _sfpu_quarter_exp_abs_: the statements
+// that do not depend on the SFPMAD before them (literals, f * f, the overflow value, the scale) sit between two
+// SFPMADs that do.
+template <bool is_fp32_dest_acc_en, typename K0, typename K1>
+sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x, K0 k0, K1 k1) {
     sfpi::vFloat j = x * sfpi::vConstFloatPrgm0;  // j = x * log2(e)
     sfpi::vFloat a = sfpi::setsgn(x, 0);
     // Rounds the absolute value of j, clamped to [0, 255].
@@ -741,40 +785,49 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
     j = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
     sfpi::vInt i = m;
 
-    sfpi::vFloat r, s, f, w, y, scale, bias, c0;
+    sfpi::vFloat r, s, f, y, scale, bias;
 
     if constexpr (!is_fp32_dest_acc_en) {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
 
         r = 8.361816406e-03f;
-        r = r * f + 4.177856445e-02f;
-        s = f * f;  // hide SFPMAD latency
+        r = r * f + k0;
+        s = f * f;
         r = r * f + sfpi::vConstFloatPrgm2;
-        c0 = 0.5f;
+        sfpi::vFloat c0 = 0.5f;
         r = __builtin_rvtt_sfpmad(r.get(), f.get(), c0.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
+        // Handle a * log2(e) >= 130, while propagating NaN.
+        y = a * std::numeric_limits<float>::infinity();
+        r = r * s + f;
 
+        // Keep reconstruction quarter-scaled: scale is 0.25 * 2**i. Avoids
+        // materialising 2**i directly near overflow boundary.
+        scale = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(k1));
     } else {
         f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)_hi
-        f = j * -1.42860677e-6f + f;         // f = f - j * ln(2)_lo
+        f = j * EXP_FP32_NEG_LN2_LO + f;     // f = f - j * ln(2)_lo
 
         r = 1.974105835e-04f;
-        r = r * f + 1.393107930e-3f;
-        r = r * f + 8.333439939e-3f;
-        r = r * f + 4.166680202e-2f;
-        s = f * f;  // hide SFPMAD latency
+        r = r * f + k0;
+        sfpi::vFloat c3 = 8.333439939e-3f;
+        r = r * f + c3;
+        sfpi::vFloat c2 = 4.166680202e-2f;
+        r = r * f + c2;
+        s = f * f;
         r = r * f + sfpi::vConstFloatPrgm2;
-        r = r * f + 4.999999702e-1f;
+        // Handle a * log2(e) >= 130, while propagating NaN.
+        y = a * std::numeric_limits<float>::infinity();
+        r = r * f + k1;
+        sfpi::vInt shifted = i << 23;
+        r = r * s + f;
+
+        // Keep reconstruction quarter-scaled: scale is 0.25 * 2**i. Avoids
+        // materialising 2**i directly near overflow boundary.
+        sfpi::vFloat w = SINH_QUARTER;
+        scale = sfpi::as<sfpi::vFloat>(shifted + sfpi::as<sfpi::vInt>(w));
     }
 
-    w = 0.25f;
-    r = r * s + f;
-
-    // Keep reconstruction quarter-scaled: scale is 0.25 * 2**i. Avoids
-    // materialising 2**i directly near overflow boundary.
-    scale = sfpi::as<sfpi::vFloat>((i << 23) + sfpi::as<sfpi::vInt>(w));
-    bias = scale - w;
-    // Handle a * log2(e) >= 130, while propagating NaN.
-    y = a * std::numeric_limits<float>::infinity();
+    bias = scale - SINH_QUARTER;
 
     v_if(i < 130) { y = r * scale + bias; }
     v_endif;
@@ -783,40 +836,49 @@ sfpi_inline sfpi::vFloat _sfpu_quarter_expm1_abs_(sfpi::vFloat x) {
 }
 
 // a = abs(x); t = expm1(a); sinh(a) = 0.5 * (t + t / (t + 1))
-template <bool is_fp32_dest_acc_en>
-sfpi_inline sfpi::vFloat _sfpu_sinh_(sfpi::vFloat x) {
-    sfpi::vFloat q = _sfpu_quarter_expm1_abs_<is_fp32_dest_acc_en>(x);
-    sfpi::vFloat e = 4.0f * q + 1.0f;
-
-    sfpi::vFloat r = _sfpu_reciprocal_gt0_<is_fp32_dest_acc_en>(e);
-
-    // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x. Since q = t / 4, this is q < 2^-27.
-    sfpi::vFloat y = x;
-    sfpi::vInt q_exp = sfpi::exexp(q);
-    v_if(q_exp >= -27) {
-        // t >= 2^25: t + 1 rounds to t, so sinh(abs(x)) = expm1(abs(x)) / 2 = 2q.
-        y = q + q;
-        v_if(q_exp < 23) {
-            // Middle range: sinh(abs(x)) = 0.5t + 0.5t/(t+1), with t = 4q.
-            y = y * r + y;
-        }
-        v_endif;
-    }
-    v_endif;
-    return sfpi::copysgn(y, x);
-}
-
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS>
 inline void calculate_sinh() {
+    // Loaded once per call and kept in LRegs for the whole loop. Not const: see HoistedIf in ckernel_sfpu_exp.h.
+    sfpi::vFloat k0 = is_fp32_dest_acc_en ? SINH_FP32_C4 : SINH_BF16_C2;
+    sfpi::vFloat k1 = is_fp32_dest_acc_en ? SINH_FP32_C0 : SINH_QUARTER;
+
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat y = _sfpu_sinh_<is_fp32_dest_acc_en>(sfpi::dst_reg[0]);
+        // The input is read again below, so its LReg is free while the polynomial runs.
+        sfpi::vFloat q = _sfpu_quarter_expm1_abs_<is_fp32_dest_acc_en>(sfpi::dst_reg[0], k0, k1);
+        sfpi::vFloat e = 4.0f * q + 1.0f;
+
+        // r = 1 / e: the Newton steps of _sfpu_reciprocal_gt0_, written out so that the exponent of q and the two
+        // reads of the input, which do not depend on them, sit between the dependent SFPMADs.
+        sfpi::vInt q_exp = sfpi::exexp(q);
+        sfpi::vFloat r = sfpi::approx_recip(e);
+        sfpi::vFloat err = -e * r + 1.0f;
+        sfpi::vFloat y = sfpi::dst_reg[0];
+        r = r * err + r;
+        sfpi::vFloat x = sfpi::dst_reg[0];
+        if constexpr (is_fp32_dest_acc_en) {
+            err = -e * r + 1.0f;
+            r = r * err + r;
+        }
+
+        // t < 2^-25: t + 1 rounds to 1, so sinh(x) rounds to x (y holds x). Since q = t / 4, this is q < 2^-27.
+        v_if(q_exp >= -27) {
+            // t >= 2^25: t + 1 rounds to t, so sinh(abs(x)) = expm1(abs(x)) / 2 = 2q.
+            y = q + q;
+            v_if(q_exp < 23) {
+                // Middle range: sinh(abs(x)) = 0.5t + 0.5t/(t+1), with t = 4q.
+                y = y * r + y;
+            }
+            v_endif;
+        }
+        v_endif;
+        y = sfpi::copysgn(y, x);
 
         if constexpr (!is_fp32_dest_acc_en) {
             y = sfpi::convert<sfpi::vFloat16b>(y, sfpi::RoundMode::Nearest);
         }
 
-        sfpi::dst_reg[0] = y;
-        sfpi::dst_reg++;
+        // The store steps Dest (ADDR_MOD_6: dest += 2), so the row needs no counter instruction.
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = y;
     }
 }
 
