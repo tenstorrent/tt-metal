@@ -17,6 +17,7 @@
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
 #include "ring_attention_all_gather_metadata.hpp"
 #include "ring_attention_balance.hpp"
+#include "ring_attention_input_page_sizes.hpp"
 #include "ring_attention_rank_mapping.hpp"
 #include <algorithm>
 #include <cstdint>
@@ -33,7 +34,7 @@ enum CompileTimeArg : uint32_t {
     kReservedPacketHeaderCbId,
     kCbOutputId,
     kPacketSizeInPages,
-    kOutputPageSize,
+    kCbPageSize,
     kNumTargetsForwardDirection,
     kNumTargetsBackwardDirection,
     kFuseOp,
@@ -63,7 +64,6 @@ uint32_t my_transport_rank;  // common arg 0
 constexpr uint32_t reserved_packet_header_cb_id = get_compile_time_arg_val(kReservedPacketHeaderCbId);
 constexpr uint32_t cb_output_id = get_compile_time_arg_val(kCbOutputId);
 constexpr uint32_t packet_size_in_pages = get_compile_time_arg_val(kPacketSizeInPages);
-constexpr uint32_t output_page_size = get_compile_time_arg_val(kOutputPageSize);
 uint32_t num_targets_forward_direction;   // common arg 1
 uint32_t num_targets_backward_direction;  // common arg 2
 constexpr bool fuse_op = get_compile_time_arg_val(kFuseOp);
@@ -100,6 +100,12 @@ static_assert(
     !partial_readiness_enabled || !split_forwarding_enabled,
     "partial readiness and split forwarding are mutually exclusive");
 
+// Input i's page size (compile-time arg kNumFixedCompileTimeArgs + i). The reader packs its pages back to back
+// from the start of each packet slot.
+FORCE_INLINE uint32_t get_output_page_size(uint32_t input_idx) {
+    return ring_attention_all_gather::input_page_size<kNumFixedCompileTimeArgs, num_inputs>(input_idx);
+}
+
 // poll() runs after every packet (the load-balancing exchange's sends interleave with the gather's).
 template <typename AddrGenType, typename FabricSender, typename Poll>
 FORCE_INLINE void write_bank_owned_slices(
@@ -107,6 +113,7 @@ FORCE_INLINE void write_bank_owned_slices(
     AddrGenType& output_addrgen,
     volatile PACKET_HEADER_TYPE* pkt_hdr,
     FabricSender& fabric_direction_connection,
+    uint32_t output_page_size,
     uint32_t output_page_base,
     uint32_t valid_pages,
     uint32_t first_bank,
@@ -340,6 +347,7 @@ void kernel_main() {
          * to remove startup latency from the fused op.
          */
 
+        const uint32_t output_page_size = get_output_page_size(input_idx);
         const uint32_t input_pages_per_batch_head = input_tensor_Wt[input_idx] * input_tensor_Ht[input_idx];
         const uint32_t output_pages_per_batch_head = output_tensor_Wt[input_idx] * output_tensor_Ht[input_idx];
         if constexpr (output_bank_owned_schedule) {
@@ -355,6 +363,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base,
                             first_pages,
                             worker_link[input_idx],
@@ -366,6 +375,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base + first_pages,
                             input_valid_pages[input_idx] - first_pages,
                             worker_link[input_idx],
@@ -377,6 +387,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base,
                             input_valid_pages[input_idx],
                             worker_link[input_idx],
@@ -528,6 +539,7 @@ void kernel_main() {
             ttnn::ring_attention_all_gather::tensor_rank_from_transport_rank<full_mesh_rank_mapping>(
                 slice_transport_rank, mesh_rows, mesh_cols, snake_orientation);
         for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
+            const uint32_t output_page_size = get_output_page_size(input_idx);
             const uint32_t input_pages_per_batch_head = input_tensor_Wt[input_idx] * input_tensor_Ht[input_idx];
             const uint32_t output_pages_per_batch_head = output_tensor_Wt[input_idx] * output_tensor_Ht[input_idx];
             if constexpr (output_bank_owned_schedule) {
@@ -546,6 +558,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base,
                             first_pages,
                             first_bank,
@@ -557,6 +570,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base + first_pages,
                             input_valid_pages[input_idx] - first_pages,
                             first_bank,
@@ -568,6 +582,7 @@ void kernel_main() {
                             output_addrgens[input_idx],
                             pkt_hdr,
                             *fabric_direction_connection,
+                            output_page_size,
                             output_page_base,
                             input_valid_pages[input_idx],
                             first_bank,
