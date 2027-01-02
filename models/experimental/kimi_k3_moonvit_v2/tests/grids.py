@@ -284,66 +284,65 @@ class PerfCase(NamedTuple):
 # CI runs that test on `bh_sc1`, the 8 kW (power-capped) Galaxy pool; the ring joint SDPA perf job runs on the 14 kW
 # pool, `bh_sc1_high_power`.
 PERF_CASES = {
-    # The Galaxy limits are estimates in every bucket but the longest.
     1024: {
-        "image": PerfCase((1, 16, 64), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (12, 21)}),
-        "video": PerfCase((2, 18, 26), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (12, 21)}),
+        "image": PerfCase((1, 16, 64), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (13, 17)}),
+        "video": PerfCase((2, 18, 26), {LOUDBOX_SHAPE: (12, 17), GALAXY_SHAPE: (13, 17)}),
     },
     2048: {
-        "image": PerfCase((1, 32, 64), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (15, 25)}),
-        "video": PerfCase((4, 20, 24), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (15, 25)}),
+        "image": PerfCase((1, 32, 64), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (16, 22)}),
+        "video": PerfCase((4, 20, 24), {LOUDBOX_SHAPE: (15, 20), GALAXY_SHAPE: (17, 23)}),
     },
     4096: {
-        "image": PerfCase((1, 32, 128), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (26, 44)}),
-        "video": PerfCase((4, 30, 34), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (26, 44)}),
+        "image": PerfCase((1, 32, 128), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (32, 43)}),
+        "video": PerfCase((4, 30, 34), {LOUDBOX_SHAPE: (26, 35), GALAXY_SHAPE: (32, 44)}),
     },
     6144: {
-        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (36, 49), GALAXY_SHAPE: (36, 61)}),
-        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (39, 52), GALAXY_SHAPE: (39, 65)}),
+        "image": PerfCase((1, 64, 96), {LOUDBOX_SHAPE: (36, 49), GALAXY_SHAPE: (51, 69)}),
+        "video": PerfCase((4, 32, 46), {LOUDBOX_SHAPE: (39, 52), GALAXY_SHAPE: (47, 64)}),
     },
     8192: {
-        "image": PerfCase((1, 64, 128), {LOUDBOX_SHAPE: (83, 92), GALAXY_SHAPE: (83, 115)}),
-        "video": PerfCase((4, 40, 50), {LOUDBOX_SHAPE: (79, 88), GALAXY_SHAPE: (79, 110)}),
+        "image": PerfCase((1, 64, 128), {LOUDBOX_SHAPE: (83, 92), GALAXY_SHAPE: (95, 105)}),
+        "video": PerfCase((4, 40, 50), {LOUDBOX_SHAPE: (79, 88), GALAXY_SHAPE: (95, 105)}),
     },
     10240: {
-        "image": PerfCase((1, 80, 128), {LOUDBOX_SHAPE: (93, 103), GALAXY_SHAPE: (93, 129)}),
-        "video": PerfCase((4, 36, 62), {LOUDBOX_SHAPE: (90, 100), GALAXY_SHAPE: (90, 125)}),
+        "image": PerfCase((1, 80, 128), {LOUDBOX_SHAPE: (93, 103), GALAXY_SHAPE: (122, 134)}),
+        "video": PerfCase((4, 36, 62), {LOUDBOX_SHAPE: (90, 100), GALAXY_SHAPE: (113, 125)}),
     },
     12288: {
-        "image": PerfCase((1, 96, 128), {LOUDBOX_SHAPE: (117, 129), GALAXY_SHAPE: (117, 162)}),
-        "video": PerfCase((4, 54, 56), {LOUDBOX_SHAPE: (120, 133), GALAXY_SHAPE: (120, 166)}),
+        "image": PerfCase((1, 96, 128), {LOUDBOX_SHAPE: (117, 129), GALAXY_SHAPE: (157, 173)}),
+        "video": PerfCase((4, 54, 56), {LOUDBOX_SHAPE: (120, 133), GALAXY_SHAPE: (156, 172)}),
     },
     16384: {
-        "image": PerfCase((1, 64, 256), {LOUDBOX_SHAPE: (203, 225), GALAXY_SHAPE: (203, 281)}),
-        "video": PerfCase((4, 60, 68), {LOUDBOX_SHAPE: (203, 224), GALAXY_SHAPE: (203, 281)}),
+        "image": PerfCase((1, 64, 256), {LOUDBOX_SHAPE: (203, 225), GALAXY_SHAPE: (265, 293)}),
+        "video": PerfCase((4, 60, 68), {LOUDBOX_SHAPE: (203, 224), GALAXY_SHAPE: (260, 288)}),
     },
     20480: {
-        "image": PerfCase((1, 128, 160), {LOUDBOX_SHAPE: (267, 295), GALAXY_SHAPE: (267, 368)}),
-        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (257, 284), GALAXY_SHAPE: (257, 354)}),
+        "image": PerfCase((1, 128, 160), {LOUDBOX_SHAPE: (267, 295), GALAXY_SHAPE: (340, 376)}),
+        "video": PerfCase((4, 92, 52), {LOUDBOX_SHAPE: (257, 284), GALAXY_SHAPE: (329, 364)}),
     },
     24576: {
-        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (379, 418), GALAXY_SHAPE: (379, 523)}),
-        "video": PerfCase((4, 74, 82), {LOUDBOX_SHAPE: (376, 416), GALAXY_SHAPE: (376, 520)}),
+        "image": PerfCase((1, 128, 192), {LOUDBOX_SHAPE: (379, 418), GALAXY_SHAPE: (492, 544)}),
+        "video": PerfCase((4, 74, 82), {LOUDBOX_SHAPE: (376, 416), GALAXY_SHAPE: (489, 541)}),
     },
     30720: {
-        "image": PerfCase((1, 160, 192), {LOUDBOX_SHAPE: (573, 633), GALAXY_SHAPE: (573, 791)}),
-        "video": PerfCase((4, 84, 90), {LOUDBOX_SHAPE: (565, 624), GALAXY_SHAPE: (565, 780)}),
+        "image": PerfCase((1, 160, 192), {LOUDBOX_SHAPE: (573, 633), GALAXY_SHAPE: (737, 814)}),
+        "video": PerfCase((4, 84, 90), {LOUDBOX_SHAPE: (565, 624), GALAXY_SHAPE: (731, 808)}),
     },
     36864: {
-        "image": PerfCase((1, 144, 256), {LOUDBOX_SHAPE: (796, 880), GALAXY_SHAPE: (796, 1100)}),
-        "video": PerfCase((4, 94, 96), {LOUDBOX_SHAPE: (777, 858), GALAXY_SHAPE: (777, 1070)}),
+        "image": PerfCase((1, 144, 256), {LOUDBOX_SHAPE: (796, 880), GALAXY_SHAPE: (1010, 1120)}),
+        "video": PerfCase((4, 94, 96), {LOUDBOX_SHAPE: (777, 858), GALAXY_SHAPE: (1000, 1110)}),
     },
     45056: {
-        "image": PerfCase((1, 176, 256), {LOUDBOX_SHAPE: (1140, 1270), GALAXY_SHAPE: (1140, 1580)}),
-        "video": PerfCase((4, 78, 138), {LOUDBOX_SHAPE: (1090, 1210), GALAXY_SHAPE: (1090, 1510)}),
+        "image": PerfCase((1, 176, 256), {LOUDBOX_SHAPE: (1140, 1270), GALAXY_SHAPE: (1430, 1580)}),
+        "video": PerfCase((4, 78, 138), {LOUDBOX_SHAPE: (1090, 1210), GALAXY_SHAPE: (1390, 1530)}),
     },
     55296: {
-        "image": PerfCase((1, 216, 256), {LOUDBOX_SHAPE: (1610, 1770), GALAXY_SHAPE: (1610, 2220)}),
-        "video": PerfCase((4, 112, 120), {LOUDBOX_SHAPE: (1540, 1700), GALAXY_SHAPE: (1540, 2130)}),
+        "image": PerfCase((1, 216, 256), {LOUDBOX_SHAPE: (1610, 1770), GALAXY_SHAPE: (1950, 2160)}),
+        "video": PerfCase((4, 112, 120), {LOUDBOX_SHAPE: (1540, 1700), GALAXY_SHAPE: (1900, 2100)}),
     },
     67584: {
-        "image": PerfCase((1, 256, 264), {LOUDBOX_SHAPE: (2390, 2640), GALAXY_SHAPE: (2390, 3300)}),
-        "video": PerfCase((4, 122, 124), {LOUDBOX_SHAPE: (2140, 2370), GALAXY_SHAPE: (2140, 2960)}),
+        "image": PerfCase((1, 256, 264), {LOUDBOX_SHAPE: (2390, 2640), GALAXY_SHAPE: (2910, 3220)}),
+        "video": PerfCase((4, 122, 124), {LOUDBOX_SHAPE: (2140, 2370), GALAXY_SHAPE: (2650, 2920)}),
     },
     # As many patches as the largest video chunk, and that chunk (`MAX_CHUNK_PATCHES`).
     LONGEST_BUCKET_LENGTH: {

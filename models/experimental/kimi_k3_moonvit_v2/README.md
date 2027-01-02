@@ -97,8 +97,8 @@ Two other choices were made for speed:
   each chip's whole padded K and V on every call, and larger packets make it faster, most of all at small images.
 - **Merger reshape** (`tt/patch_merger.py`): on row-major rows, which is faster than a reshape of the tiled tensor.
 
-The LoudBox time limits in `PERF_CASES` (`tests/grids.py`) leave about 15% either side of the expected time in the
-buckets up to 6,144, and about 5% in the longer ones: short replays vary more.
+The time limits in `PERF_CASES` (`tests/grids.py`) leave about 15% either side of the expected time in the buckets up
+to 6,144, and about 5% in the longer ones: short replays vary more.
 
 ## Structure
 
