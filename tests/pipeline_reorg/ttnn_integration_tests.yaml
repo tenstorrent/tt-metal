@@ -34,8 +34,10 @@
       timeout: 30
     bh_p100:
       timeout: 30
+      mock_warm: true
     bh_p150b_civ2_viommu:
       timeout: 30
+      mock_warm: true
   owner_id: U09AWQGLN77 # Konstantinos Fragkiadakis
   team: ttnn
   budget_type: integration
