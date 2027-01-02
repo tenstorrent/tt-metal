@@ -109,7 +109,8 @@ void bind_reduction_sampling_operation(nb::module_& mod) {
             - The overall shape of :attr:`input_values_tensor` must match that of :attr:`input_indices_tensor`.
             - :attr:`k`: Must be a 1D tensor of shape ``[num_users]`` (one value per user), in the range '(0,32]'.
             - :attr:`p`, :attr:`temp`: Must be 1D tensors of shape ``[num_users]`` (one value per user);
-              :attr:`p` values must be in the range `[0.0, 1.0]`.
+              :attr:`p` values must be in the range `[0.0, 1.0]`, and :attr:`temp` values (1/T) must be finite
+              and greater than 0.0.
             - :attr:`sub_core_grids` (if provided): must supply at least ``num_users`` cores (1 to 32);
               only the first ``num_users`` cores are used and any extras are ignored.
         )doc";
