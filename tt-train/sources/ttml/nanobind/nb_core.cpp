@@ -39,6 +39,7 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 #include "core/distributed/distributed.hpp"
 #include "core/distributed/socket_manager.hpp"
 #include "core/parameter_dtype.hpp"
+#include "core/sub_devices.hpp"
 #include "core/tt_profiler.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn_fixed/distributed/tt_metal.hpp"
@@ -48,6 +49,33 @@ NB_MAKE_OPAQUE(ttml::serialization::NamedParameters)
 namespace ttml::nanobind::core {
 
 namespace {
+
+// Backs `with ttml.core.sub_device(i):`. An open scope can't be entered again.
+class SubDeviceScopeContext {
+public:
+    explicit SubDeviceScopeContext(tt::tt_metal::SubDeviceId sub_device) : m_sub_device(sub_device) {
+    }
+
+    void enter() {
+        if (m_scope) {
+            throw std::runtime_error("This sub-device scope is already open. Call ttml.core.sub_device for another.");
+        }
+        m_scope = std::make_unique<ttml::core::SubDeviceScope>(m_sub_device);
+    }
+
+    // Closes the scope. If it wasn't the innermost one, raises, unless an exception is already on its way out: the
+    // split fails either way, and says why at its next op.
+    void exit(bool exception_in_flight) {
+        auto scope = std::move(m_scope);
+        if (scope && !exception_in_flight) {
+            scope->close();
+        }
+    }
+
+private:
+    tt::tt_metal::SubDeviceId m_sub_device;
+    std::unique_ptr<ttml::core::SubDeviceScope> m_scope;
+};
 
 // `placements` as a list of ttnn's Python placement objects (ttnn.PlacementShard / ttnn.PlacementReplicate).
 nb::list placements_list(const ttsl::SmallVector<tt::tt_metal::distributed::MeshMapperConfig::Placement>& placements) {
@@ -82,6 +110,30 @@ void py_module_types(nb::module_& m) {
 
     // TTProfiler binding
     nb::class_<ttml::core::TTProfiler>(m, "TTProfiler");
+
+    nb::enum_<ttml::core::SubDeviceOrdering>(
+        m, "SubDeviceOrdering", "How a sub-device split orders work on different sub-devices.")
+        .value(
+            "IN_ORDER",
+            ttml::core::SubDeviceOrdering::InOrder,
+            "Every switch of sub-device waits for the work issued on the others, so nothing overlaps.")
+        .value(
+            "EXPLICIT",
+            ttml::core::SubDeviceOrdering::Explicit,
+            "The split adds no waits: wait_for_sub_device orders the work, and work left unordered may overlap.");
+
+    nb::class_<SubDeviceScopeContext>(m, "SubDeviceScope")
+        .def(
+            "__enter__",
+            [](SubDeviceScopeContext& self) -> SubDeviceScopeContext& {
+                self.enter();
+                return self;
+            },
+            nb::rv_policy::reference)
+        .def("__exit__", [](SubDeviceScopeContext& self, const nb::args& exc_info) {
+            self.exit(exc_info.size() > 0U && !exc_info[0].is_none());
+            return false;
+        });
 
     // Utils submodule for memory tracking
     m.def_submodule("utils");
@@ -193,6 +245,56 @@ void py_module(nb::module_& m) {
         "Replace every fp32 gradient of parameters with its bf16 cast; bf16 and missing gradients stay as they are. "
         "With reduce_dtype float32 a gradient can be fp32 when the step starts: an optimizer whose math takes bf16 "
         "gradients, such as one registered from Python, calls this first.");
+
+    // Sub-device scopes, and where work runs under them; see core/sub_devices.hpp.
+    m.def(
+        "sub_device",
+        [](tt::tt_metal::SubDeviceId sub_device) { return SubDeviceScopeContext(sub_device); },
+        nb::arg("sub_device"),
+        "A context manager that runs this thread's work on a sub-device of the loaded split, given as a "
+        "ttnn.SubDeviceId (as current_sub_device returns it) or a number. Scopes nest, the innermost one wins, and "
+        "they close innermost first, on the loading thread: closing one while a scope opened after it is still open, "
+        "or on another thread, raises and fails the split, which then refuses work until it is unloaded.");
+    m.def(
+        "sub_device",
+        [](uint8_t sub_device) { return SubDeviceScopeContext(tt::tt_metal::SubDeviceId{sub_device}); },
+        nb::arg("sub_device"));
+    m.def(
+        "wait_for_sub_device",
+        &ttml::core::wait_for_sub_device,
+        nb::arg("device"),
+        nb::arg("sub_device"),
+        "Make later work on `device` wait until the work issued so far on `sub_device` is done; the host doesn't "
+        "wait. Takes a ttnn.SubDeviceId or a number. Needed only with SubDeviceOrdering.EXPLICIT, between ops on "
+        "different sub-devices when one writes memory the other reads or writes; when one frees memory the other is "
+        "given, including temporaries an op frees as it returns; when one uses an L1 tensor on the other's cores; and "
+        "when both use the fabric, as collectives do. See tt-train/docs/SUB_DEVICES.md. Does nothing if `device` "
+        "isn't split.");
+    m.def(
+        "wait_for_sub_device",
+        [](const tt::tt_metal::distributed::MeshDevice& device, uint8_t sub_device) {
+            ttml::core::wait_for_sub_device(device, tt::tt_metal::SubDeviceId{sub_device});
+        },
+        nb::arg("device"),
+        nb::arg("sub_device"));
+    m.def(
+        "current_cores",
+        &ttml::core::current_cores,
+        nb::arg("device"),
+        "The cores this thread's work runs on, or None if `device` isn't split. Pass them as sub_core_grids to ttnn "
+        "ops.");
+    m.def(
+        "current_sub_device",
+        &ttml::core::current_sub_device,
+        nb::arg("device"),
+        "The sub-device this thread's work runs on, or None if `device` isn't split. Pass it as subdevice_id to "
+        "ttnn collectives.");
+    m.def(
+        "current_grid_size",
+        &ttml::core::current_grid_size,
+        nb::arg("device"),
+        "The grid size for ops that take one: the current sub-device's if `device` is split, or else the device's "
+        "compute grid. Raises unless the sub-device is a rectangle starting at core (0, 0).");
 
     {
         auto py_distributed = static_cast<nb::module_>(m.attr("distributed"));

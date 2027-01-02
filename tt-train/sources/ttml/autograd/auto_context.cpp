@@ -4,9 +4,12 @@
 
 #include "auto_context.hpp"
 
+#include <yaml-cpp/yaml.h>
+
 #include <optional>
 #include <sstream>
-#include <yaml-cpp/yaml.h>
+#include <stdexcept>
+#include <utility>
 
 #include "core/distributed/distributed.hpp"
 #include "core/tt_profiler.hpp"
@@ -106,6 +109,8 @@ void AutoContext::close_device() {
     // Its axes and sizes were derived from the mesh being closed.
     m_parallelism_context.reset();
     m_gradient_reduce_dtype = std::nullopt;
+    // Destroying the split unloads it. The destructor doesn't throw, so closing always finishes.
+    m_sub_device_split = nullptr;
     m_device = nullptr;
     // Drop the process-global fabric config that open_device_mesh may have
     // installed via enable_fabric(). Without this, fabric stays armed for
@@ -169,6 +174,31 @@ core::TTProfiler& AutoContext::get_profiler() {
         m_profiler = std::make_unique<core::TTProfiler>();
     }
     return *m_profiler;
+}
+
+void AutoContext::load_sub_devices(std::vector<tt::tt_metal::CoreRangeSet> cores, core::SubDeviceOrdering ordering) {
+    if (!m_device) {
+        throw std::runtime_error("load_sub_devices needs an open device.");
+    }
+    if (m_sub_device_split) {
+        throw std::runtime_error("A sub-device split is already loaded. Unload it first.");
+    }
+    // The split's constructor is private to AutoContext, so make_unique can't reach it.
+    m_sub_device_split.reset(new core::SubDeviceSplit(m_device->get_device(), std::move(cores), ordering));
+}
+
+void AutoContext::unload_sub_devices() {
+    if (!m_sub_device_split) {
+        return;
+    }
+    m_sub_device_split->check_unloadable();
+    // A split that fails to unload stays loaded in Metal, so AutoContext keeps it, and the call can be retried.
+    m_sub_device_split->unload();
+    m_sub_device_split = nullptr;
+}
+
+core::SubDeviceSplit* AutoContext::get_sub_device_split() {
+    return m_sub_device_split.get();
 }
 
 [[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources(std::optional<uint32_t> cluster_axis) {

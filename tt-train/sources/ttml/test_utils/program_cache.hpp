@@ -173,16 +173,24 @@ inline void expect_unchanged(const ttnn::Tensor& tensor, const xt::xarray<float>
         << label << " changed after a later launch";
 }
 
-// A suite that opens the device once for all of its tests.
-class DeviceSuiteTest : public ::testing::Test {
+// A suite that opens the device once for all of its tests, with `CommandQueues` command queues.
+template <std::size_t CommandQueues>
+class BasicDeviceSuiteTest : public ::testing::Test {
 public:
     static void SetUpTestSuite() {
-        ttml::autograd::ctx().open_device();
+        open_device();
     }
     static void TearDownTestSuite() {
         ttml::autograd::ctx().close_device();
     }
+
+protected:
+    static void open_device() {
+        ttml::autograd::ctx().open_device(tt::tt_metal::distributed::MeshShape(1, 1), {}, CommandQueues);
+    }
 };
+
+using DeviceSuiteTest = BasicDeviceSuiteTest<1>;
 
 // A suite that opens the device once and starts every test from an empty program cache.
 class ProgramCacheSuiteTest : public DeviceSuiteTest {
