@@ -553,6 +553,7 @@ Transformer
    ttnn.transformer.sparse_ring_sdpa
    ttnn.transformer.sparse_sdpa
    ttnn.transformer.sparse_sdpa_msa
+   ttnn.transformer.sparse_sdpa_two_source
    ttnn.transformer.split_query_key_value_and_split_heads
    ttnn.experimental.indexer_score_dsa
    ttnn.experimental.indexer_score_msa

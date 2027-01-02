@@ -10,6 +10,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <bit>
+#include <limits>
 
 namespace ttnn::prim {
 
@@ -88,6 +89,40 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
         expected_kv_width,
         kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
+    TT_FATAL(
+        !attrs.stage_history || (t.history && K_DIM == 512),
+        "sparse_sdpa_two_source: stage_history requires 512-wide history rows");
+    if (t.history) {
+        // Both dataflow kernels reuse the window accessor with a different DRAM base.
+        // Validate the unkeyed history tensor on cache hits as well as misses.
+        const auto& history = *t.history;
+        TT_FATAL(
+            !attrs.has_block_cyclic() && !attrs.has_indexed_kv_cache(),
+            "sparse_sdpa_two_source requires natural-order, batch-one sources");
+        TT_FATAL(
+            attrs.kv_format == transformer::SparseKVFormat::BF16 && q.dtype() == DataType::BFLOAT16 &&
+                kv.dtype() == DataType::BFLOAT16 && history.dtype() == DataType::BFLOAT16,
+            "sparse_sdpa_two_source: q, window and history must be BF16");
+        TT_FATAL(
+            history.storage_type() == StorageType::DEVICE && history.is_allocated() && history.device() == q.device(),
+            "sparse_sdpa_two_source: history must be allocated on the same device as q");
+        TT_FATAL(
+            !kv.memory_config().is_sharded() && !history.memory_config().is_sharded() &&
+                history.memory_config().buffer_type() == BufferType::DRAM,
+            "sparse_sdpa_two_source: window and history must be interleaved DRAM");
+        const auto hs = history.logical_shape();
+        TT_FATAL(
+            hs.rank() == 4 && hs[0] == 1 && hs[1] == 1 && hs[2] > 0 && hs[3] == K_DIM,
+            "sparse_sdpa_two_source: history must have shape [1,1,T,{}] with T > 0 (got {})",
+            K_DIM,
+            hs);
+        TT_FATAL(
+            history.layout() == Layout::ROW_MAJOR && history.padded_shape() == hs,
+            "sparse_sdpa_two_source: history must be unpadded ROW_MAJOR");
+        TT_FATAL(
+            hs[2] <= std::numeric_limits<uint32_t>::max() - kvs[2],
+            "sparse_sdpa_two_source: window and history exceed the uint32 index range");
+    }
     const uint32_t B = kvs[0];
     if (attrs.cache_batch_idx.has_value()) {
         TT_FATAL(
@@ -193,13 +228,6 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     const uint32_t TOPK = is[3];
     TT_FATAL(S > 0 && TOPK > 0, "S/TOPK must be > 0");
 
-    // k_chunk_size: multiple of the tile width (it tiles the key axis), divides TOPK
-    constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
-    TT_FATAL(
-        attrs.k_chunk_size >= tile_w && attrs.k_chunk_size % tile_w == 0,
-        "k_chunk_size must be a multiple of {} (got {})",
-        tile_w,
-        attrs.k_chunk_size);
     TT_FATAL(TOPK % attrs.k_chunk_size == 0, "k_chunk_size must divide TOPK");
     TT_FATAL(attrs.scale > 0.0f, "scale must be > 0");
 
@@ -252,8 +280,8 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
     // changes the program. Same-shape-different-dtype (or -config) calls otherwise alias to one program and the
     // second silently reuses the first's kernel (wrong results).
     //
-    // kv's shape is hashed ONLY when kv is sharded. For an INTERLEAVED kv the per-page address is
-    // shape-independent (just page_id, page_size, num_banks), so T rides on the accessor's common runtime
+    // The two-source split and sharded or block-cyclic shapes are compile-time. For an INTERLEAVED kv the per-page
+    // address is shape-independent (just page_id, page_size, num_banks), so T rides on the accessor's common runtime
     // args and may change without recompiling. For a SHARDED kv the per-page bank mapping derives from the
     // tensor shape (the shard-grid strides), which is baked into the accessor at create time and is NOT
     // re-emitted on a cache-hit fast path — so a sharded kv MUST recompile when its shape changes, else a hit
@@ -277,7 +305,11 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
         // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
         // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
-        (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
+        (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic() || t.history) ? t.kv.logical_shape()
+                                                                                     : tt::tt_metal::Shape{},
+        // A nonzero window length selects the two-source kernel and fixes its split.
+        // History has the same row layout and a runtime length and base address.
+        t.history.has_value(),
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
         attrs.has_indexed_kv_cache(),
@@ -313,7 +345,16 @@ Tensor sparse_sdpa(
     std::optional<BlockCyclicLayout> block_cyclic,
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config) {
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    const std::optional<Tensor>& history,
+    bool stage_history) {
+    // Cache hashing selects a plan using TOPK / k_chunk_size before miss validation.
+    constexpr uint32_t tile_w = tt::constants::TILE_WIDTH;
+    TT_FATAL(
+        k_chunk_size >= tile_w && k_chunk_size % tile_w == 0,
+        "k_chunk_size must be a positive multiple of {} (got {})",
+        tile_w,
+        k_chunk_size);
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -328,6 +369,7 @@ Tensor sparse_sdpa(
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
+            .stage_history = stage_history,
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),
@@ -337,6 +379,7 @@ Tensor sparse_sdpa(
             .kv = kv,
             .indices = indices,
             .attention_sink = attention_sink,
+            .history = history,
         });
 }
 
