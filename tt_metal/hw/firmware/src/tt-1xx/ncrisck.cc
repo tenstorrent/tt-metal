@@ -83,6 +83,9 @@ uint32_t _start() {
 #ifndef DISPATCH_KERNEL
     if constexpr (NOC_MODE == DM_DEDICATED_NOC) {
         WAYPOINT("NKFW");
+        // Firmware clears the transaction-ID counts after the kernel. An ack that lands after that would take its
+        // ID's count below zero, so wait for the acks here.
+        while (!ncrisc_noc_nonposted_writes_flushed(NOC_INDEX));
         // Assert that no noc transactions are outstanding, to ensure that all reads and writes have landed and the NOC
         // interface is in a known idle state for the next kernel.
         ASSERT(ncrisc_noc_reads_flushed(NOC_INDEX), DebugAssertNCriscNOCReadsFlushedTripped);
