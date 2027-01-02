@@ -432,7 +432,34 @@ Tensor gather_dispatch(
     const bool input_index_tensor_is_dim_last_idx = (normalized_dim == index_tensor_rank - 1);
     const bool index_tensor_is_rank_le_4d = index_tensor_rank <= 4;
 
-    const auto memory_config_value = memory_config.has_value() ? memory_config.value() : input_tensor.memory_config();
+    auto memory_config_value = memory_config.has_value() ? memory_config.value() : input_tensor.memory_config();
+    if (optional_output_tensor.has_value() && !input_tensor_is_dim_last_idx) {
+        const auto& out = optional_output_tensor.value();
+        TT_FATAL(
+            out.logical_shape() == original_index_tensor_lshape,
+            "Output tensor shape must be the same as index tensor shape. Got output tensor shape: {} and index "
+            "tensor shape: {}",
+            out.logical_shape(),
+            original_index_tensor_lshape);
+        TT_FATAL(
+            out.layout() == input_tensor.layout(),
+            "Output tensor layout must match the input tensor layout. Got output layout: {} and input layout: {}",
+            out.layout(),
+            input_tensor.layout());
+        TT_FATAL(
+            out.dtype() == input_tensor.dtype(),
+            "Output tensor dtype must match the input tensor dtype. Got output dtype: {} and input dtype: {}",
+            out.dtype(),
+            input_tensor.dtype());
+        TT_FATAL(
+            out.storage_type() == StorageType::DEVICE && out.is_allocated() &&
+                out.device() == input_tensor.device(),
+            "gather: preallocated output tensor must have a buffer on the same device as the input.");
+
+        // The gather writes an interleaved temporary before transposing back into the caller's shape.
+        memory_config_value = tt::tt_metal::MemoryConfig(
+            tt::tt_metal::TensorMemoryLayout::INTERLEAVED, out.memory_config().buffer_type());
+    }
 
     Tensor padded_index_tensor = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
         input_index_tensor,
@@ -453,11 +480,14 @@ Tensor gather_dispatch(
         original_index_tensor_lshape);
 
     std::optional<Tensor> optional_output_tensor_value = std::nullopt;
-    if (optional_output_tensor.has_value()) {
-        auto& output_tensor = optional_output_tensor.value();
-        output_tensor = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
-            output_tensor, "output", normalized_dim, input_tensor_is_dim_last_idx, input_tensor_is_rank_le_4d, true);
-        optional_output_tensor_value = output_tensor;
+    if (optional_output_tensor.has_value() && input_tensor_is_dim_last_idx) {
+        optional_output_tensor_value = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
+            optional_output_tensor.value(),
+            "output",
+            normalized_dim,
+            input_tensor_is_dim_last_idx,
+            input_tensor_is_rank_le_4d,
+            true);
     }
 
     // The native RM factories need every BLOCK/WIDTH-sharded shard row, and every ND shard row narrower than
@@ -528,12 +558,21 @@ Tensor gather_dispatch(
             gather_tensor, rerouted_output_memory_config.value(), std::nullopt, optional_output_tensor_value);
     }
 
-    return operations::data_movement::CMAKE_UNIQUE_NAMESPACE::post_gather_transform_tensor(
+    Tensor result = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::post_gather_transform_tensor(
         input_index_tensor,
         gather_tensor,
         normalized_dim,
         input_index_tensor_is_dim_last_idx,
         original_index_tensor_lshape);
+
+    if (optional_output_tensor.has_value()) {
+        if (result.buffer() != optional_output_tensor->buffer()) {
+            ttnn::to_memory_config(
+                result, optional_output_tensor->memory_config(), std::nullopt, optional_output_tensor);
+        }
+        return optional_output_tensor.value();
+    }
+    return result;
 }
 
 // The existing native implementation, unconditionally. Callers that have already been routed here
