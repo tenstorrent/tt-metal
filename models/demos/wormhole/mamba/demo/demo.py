@@ -157,13 +157,9 @@ def run_mamba_decode(
     total_length = num_input_tokens + generated_sequence_length - 1
 
     with torch.no_grad():
+        # Feed the rest of the prompt. No callback here: these tokens are already part of the prompt
         for token_idx in range(0, num_prefill_by_decode_tokens):
-            start = time.time()
             model(input_tokens[:, token_idx].unsqueeze(1))
-            end = time.time()
-
-            next_token = input_tokens[:, token_idx + 1]  # Force next token instead of using predicted one
-            callback(next_token, end - start)
 
         total_decode_time = 0
         total_decode_tokens = 0
@@ -276,7 +272,6 @@ def run_mamba_demo(
         )
         model.to_prefill(prefill_model_config)
 
-        prefill_tokens = tokenized_prompts[:, :-1]  # Omit the last token in the sequence (B, L - 1)
         run_mamba_prefill(device, model, prefill_tokens[:1, :], prefill_chunk_size)
     profiler.end("compile_prefill")
 
@@ -324,7 +319,7 @@ def run_mamba_demo(
     logger.info(f"Running decode with {decode_tokens.shape[-1]} tokens")
 
     def callback(token: torch.Tensor, inference_time: float) -> None:
-        decoded_token: list[str] = tokenizer.batch_decode(token, skip_special_tokens=False)
+        decoded_token: list[str] = tokenizer.batch_decode(token.reshape(-1, 1), skip_special_tokens=False)
         token_display.add_token(decoded_token)
         if display:
             token_display.display_sequences()
