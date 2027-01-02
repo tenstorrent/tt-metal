@@ -158,10 +158,10 @@ def _golden_function(input, dim, index, *, out=None, **_):
 ttnn.attach_golden_function(ttnn.gather, golden_function=_golden_function)
 
 
-def _golden_function(tensor, repeats, dim=0, **_):
+def _golden_function(input_tensor, repeats, dim=0, **_):
     import torch
 
-    return torch.repeat_interleave(tensor, repeats, dim=dim)
+    return torch.repeat_interleave(input_tensor, repeats, dim=dim)
 
 
 ttnn.attach_golden_function(ttnn.repeat_interleave, golden_function=_golden_function)
