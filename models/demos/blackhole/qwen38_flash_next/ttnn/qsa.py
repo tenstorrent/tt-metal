@@ -1350,7 +1350,10 @@ class Qwen38TTNNQSAChunkInputs:
     forms, one ``paged_update_cache`` per compressed block), ``compressed_tile_i32`` INT32 ``[1,1]`` (= P / 128; the
     128-row chunk's page table: its 32 compressed rows are one tile-aligned block of the cache, written by one
     ``paged_fill_cache``), ``indexer_neg_mask`` BF16 ROW_MAJOR ``[1,1,rows,blocks]`` and the UINT32 ROW_MAJOR
-    ``[1,1,rows,2080]`` ``row_keep_bits`` / ``row_fill``: row j is the 1-row input at position P + j.
+    ``[1,1,rows,2080]`` ``row_keep_bits`` / ``row_fill``: row j is the 1-row input at position P + j. The verify forms
+    score their R real rows only: their mask has R rows, ``search_blocks`` (UINT32 ROW_MAJOR ``[1,1,1,1]`` = P // 4)
+    plus ``search_offset`` bounds the top-k's columns and ``block_ids_pad`` (a reference to the verify constants) gives
+    the pad rows their block ids.
     """
 
     rows: int
@@ -1366,6 +1369,9 @@ class Qwen38TTNNQSAChunkInputs:
     # The slab when its hoist is admitted: the causal block mask of every SLAB_SCORE_BLOCK_ROWS-row score block, BF16
     # ROW_MAJOR ``[1,1,512,blocks]``, derived once from ``complete_blocks_col`` and read by every QSA layer.
     block_masks: tuple[Any, ...] = ()
+    search_blocks: Any = None
+    search_offset: int = 0
+    block_ids_pad: Any = None
 
     def deallocate(self) -> None:
         _deallocate(
@@ -1377,6 +1383,7 @@ class Qwen38TTNNQSAChunkInputs:
             self.compressed_tile_i32,
             self.complete_blocks_col,
             *self.block_masks,
+            self.search_blocks,
         )
 
 
@@ -1504,6 +1511,8 @@ def derive_qsa_chunk_inputs(
     # Per row j: context = P + j + 1, complete = context // 4; blocks at or past complete are masked (the slab
     # masks per score block from complete_blocks_col instead).
     indexer_neg_mask = None
+    # R for the verify forms, whose templates are paged (their mask comes back to [R, blocks] below)
+    mask_rows = template_rows if slab else math.prod(_shape(chunk.row_index_blocks)) // blocks
     if not slab:
         context_blocks = ttnn.add(chunk.row_index_blocks, position_scalar, memory_config=dram)
         context_blocks_plus = ttnn.add(context_blocks, 1, memory_config=dram)
@@ -1513,6 +1522,11 @@ def derive_qsa_chunk_inputs(
         invalid = ttnn.rsub(valid, 1.0, memory_config=dram)
         indexer_neg_mask = ttnn.multiply(invalid, INDEXER_MASK_VALUE, memory_config=dram)
         _deallocate(context_blocks, context_blocks_plus, complete_blocks_rows, valid_bits, valid, invalid)
+        if _shape(indexer_neg_mask)[3] != blocks:
+            paged = indexer_neg_mask
+            indexer_neg_mask = ttnn.reshape(paged, (1, 1, mask_rows, blocks))
+            if not same_buffer(indexer_neg_mask, paged):
+                _deallocate(paged)
 
     # The sparse row per row j, as the 1-row chain on [1,1,32,2080] operands.
     positions = ttnn.add(chunk.row_index_slots, position_scalar, memory_config=dram)
@@ -1571,7 +1585,7 @@ def derive_qsa_chunk_inputs(
                 (
                     "indexer_neg_mask",
                     indexer_neg_mask,
-                    (1, 1, template_rows, blocks),
+                    (1, 1, mask_rows, blocks),
                     ttnn.bfloat16,
                     ttnn.ROW_MAJOR_LAYOUT,
                 ),
@@ -1687,16 +1701,29 @@ def verify_handoff_ring_select_rows(position: int) -> torch.Tensor:
 # each kind are written every pass, so the op sequence never depends on P.
 VERIFY_MAX_ROWS = 6
 VERIFY_COMPLETED_BLOCKS = 2
+# The verify block templates are paged: a ROW_MAJOR elementwise op spreads its pages over the cores, so R rows of
+# 65536 blocks run on R cores but R * 64 pages of 1024 run on all of them.
+VERIFY_MASK_PAGE = 1024
+VERIFY_PAD_SLOTS = COMPRESS_RATIO  # a pad row's sparse row: block 0's tokens, then sentinels
 RAW_HISTORY_ROWS = COMPRESS_RATIO - 1
 RAW_WINDOW_TILE_ROWS = 2 * CACHE_WRITE_ROWS
 STAGE_LANE_BIAS = CACHE_WRITE_ROWS
 
 
+def verify_mask_page(blocks: int) -> int:
+    """The block templates' page width: the largest divisor of ``blocks`` up to :data:`VERIFY_MASK_PAGE`."""
+
+    return math.gcd(blocks, VERIFY_MASK_PAGE)
+
+
 def qsa_verify_constant_rows(rows: int, allocated_compressed_blocks: int) -> dict[str, torch.Tensor]:
     """Host images of the verify constants of one row count (UINT32 as int64; the bf16 select stack as float).
 
-    The row index templates are clamped to ``rows - 1`` so pad rows take the last real row's geometry (finite attention,
-    no position past the pass). ``stage_a_lanes[i, j] = i - j + 32`` / ``stage_b_lanes = i - j + 64`` equal
+    The slot templates are clamped to ``rows - 1``; the block templates ``row_index_blocks`` / ``arange_blocks_rows``
+    cover the real rows only (the indexer's mask, scores and top-k run on them), in ``verify_mask_page`` pages. A pad
+    row's block ids (``block_ids_pad``), keep bits and fill name block 0's tokens then sentinels: in-range ids, finite
+    attention over one chunk.
+    ``stage_a_lanes[i, j] = i - j + 32`` / ``stage_b_lanes = i - j + 64`` equal
     ``P % 32 + 32`` exactly where staging row i of the current / next KV block takes new row j. Row ``P % 4`` of
     ``pool_select_stack`` pools blocks P // 4 and P // 4 + 1 from the raw window ``[history tile | new rows tile]``; a
     block that does not complete in the pass pools finite garbage the per-row mask hides until it is rewritten.
@@ -1706,6 +1733,10 @@ def qsa_verify_constant_rows(rows: int, allocated_compressed_blocks: int) -> dic
         raise ValueError(f"QSA verify path admits 1..{VERIFY_MAX_ROWS} rows, got {rows!r}")
     blocks = validate_qsa_cache_capacity(allocated_compressed_blocks * COMPRESS_RATIO) // COMPRESS_RATIO
     clamped = torch.arange(CHUNK_ROWS, dtype=torch.int64).clamp(max=rows - 1).reshape(1, 1, CHUNK_ROWS, 1)
+    real = torch.arange(rows, dtype=torch.int64).reshape(1, 1, rows, 1)
+    page = verify_mask_page(blocks)
+    arange_blocks = torch.arange(blocks, dtype=torch.int64)
+    pad_keep = torch.where(torch.arange(SPARSE_INDEX_CAPACITY) < VERIFY_PAD_SLOTS, ALL_ONES_U32, 0).reshape(1, 1, 1, -1)
     lane = torch.arange(CHUNK_ROWS, dtype=torch.int64)
     offset = lane.reshape(CHUNK_ROWS, 1) - lane.reshape(1, CHUNK_ROWS)  # i - j
     new_row = lane.reshape(1, CHUNK_ROWS) < rows
@@ -1721,7 +1752,11 @@ def qsa_verify_constant_rows(rows: int, allocated_compressed_blocks: int) -> dic
                 select[1, CACHE_WRITE_ROWS + COMPRESS_RATIO - remainder + lane_in_block] = 1.0 / COMPRESS_RATIO
         stack[remainder] = select.reshape(-1)
     return {
-        "row_index_blocks": clamped.expand(1, 1, CHUNK_ROWS, blocks).contiguous(),
+        "row_index_blocks": real.expand(1, 1, rows, blocks).reshape(1, 1, -1, page).contiguous(),
+        "arange_blocks_rows": arange_blocks.expand(1, 1, rows, blocks).reshape(1, 1, -1, page),
+        "block_ids_pad": torch.zeros(1, 1, CHUNK_ROWS - rows, BLOCK_TOPK, dtype=torch.int64),
+        "keep_bits_pad": pad_keep.expand(1, 1, CHUNK_ROWS - rows, SPARSE_INDEX_CAPACITY).contiguous(),
+        "fill_pad": (ALL_ONES_U32 - pad_keep).expand(1, 1, CHUNK_ROWS - rows, SPARSE_INDEX_CAPACITY).contiguous(),
         "row_index_slots": clamped.expand(1, 1, CHUNK_ROWS, SPARSE_INDEX_CAPACITY).contiguous(),
         "stage_a_lanes": torch.where(new_row, offset + STAGE_LANE_BIAS, torch.zeros_like(offset)).reshape(
             1, 1, CHUNK_ROWS, CHUNK_ROWS
@@ -2138,14 +2173,19 @@ def emulate_qsa_lane_inputs(positions, *, allocated_compressed_blocks: int, lane
 class Qwen38TTNNQSAVerifyConstants:
     """Replicated constants of the verify path for one row count, beside one set of chunk constants.
 
-    Exposes the six template names :func:`derive_qsa_chunk_inputs` reads (the row index templates clamped to
-    ``rows``), so a verify pass's per-row masks and sparse rows are the chunk derivation on the clamped templates; plus
-    the staging lane rows and ``pool_select_stack``, read with one exact one-hot matmul per pass.
+    Exposes the six template names :func:`derive_qsa_chunk_inputs` reads (the block templates on the ``rows`` real
+    rows, the slot templates clamped to them), so a verify pass's per-row masks and sparse rows are the chunk derivation
+    on them; plus the staging lane rows, ``pool_select_stack``, read with one exact one-hot matmul per pass, and the
+    pad rows' block ids, keep bits and fill.
     """
 
     rows: int
     chunk: Qwen38TTNNQSAChunkConstants
     row_index_blocks: Any
+    arange_blocks_rows: Any
+    block_ids_pad: Any
+    keep_bits_pad: Any
+    fill_pad: Any
     row_index_slots: Any
     stage_a_lanes: Any
     stage_b_lanes: Any
@@ -2157,10 +2197,6 @@ class Qwen38TTNNQSAVerifyConstants:
     @property
     def allocated_compressed_blocks(self) -> int:
         return self.chunk.allocated_compressed_blocks
-
-    @property
-    def arange_blocks_rows(self):
-        return self.chunk.arange_blocks_rows
 
     @property
     def arange_slots_rows(self):
@@ -2199,6 +2235,10 @@ class Qwen38TTNNQSAVerifyConstants:
                 rows=rows,
                 chunk=chunk,
                 row_index_blocks=upload_uint32("row_index_blocks", ttnn.ROW_MAJOR_LAYOUT),
+                arange_blocks_rows=upload_uint32("arange_blocks_rows", ttnn.ROW_MAJOR_LAYOUT),
+                block_ids_pad=upload_uint32("block_ids_pad", ttnn.ROW_MAJOR_LAYOUT),
+                keep_bits_pad=upload_uint32("keep_bits_pad", ttnn.ROW_MAJOR_LAYOUT),
+                fill_pad=upload_uint32("fill_pad", ttnn.ROW_MAJOR_LAYOUT),
                 row_index_slots=upload_uint32("row_index_slots", ttnn.ROW_MAJOR_LAYOUT),
                 stage_a_lanes=upload_uint32("stage_a_lanes", ttnn.TILE_LAYOUT),
                 stage_b_lanes=upload_uint32("stage_b_lanes", ttnn.TILE_LAYOUT),
@@ -2219,6 +2259,10 @@ class Qwen38TTNNQSAVerifyConstants:
     def deallocate(self) -> None:
         _deallocate(
             self.row_index_blocks,
+            self.arange_blocks_rows,
+            self.block_ids_pad,
+            self.keep_bits_pad,
+            self.fill_pad,
             self.row_index_slots,
             self.stage_a_lanes,
             self.stage_b_lanes,
@@ -2270,19 +2314,22 @@ def derive_qsa_verify_inputs(
     *,
     single_row: bool = False,
 ) -> Qwen38TTNNQSAVerifyInputs:
-    """:func:`derive_qsa_chunk_inputs` on the clamped templates plus the two-block staging selects.
+    """:func:`derive_qsa_chunk_inputs` on the verify templates plus the two-block staging selects.
 
     Exact UINT32 ops on the replicated scalar ``P``; the only casts are the 0/1 selects to BF16 and the pool select
-    (one row of a 0.25-valued stack picked by a one-hot matmul). No value is read back to the host.
+    (one row of a 0.25-valued stack picked by a one-hot matmul). No value is read back to the host. Row j < R completes
+    (P + j + 1) // 4 <= P // 4 + completed blocks, so the top-k reads the columns below that bound only: the blocks
+    past it are masked in every real row.
     """
 
-    chunk = derive_qsa_chunk_inputs(
-        position_scalar, constants, verify, completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS
-    )
+    completed = 1 if single_row else VERIFY_COMPLETED_BLOCKS
+    chunk = derive_qsa_chunk_inputs(position_scalar, constants, verify, completed_blocks=completed)
     dram = ttnn.DRAM_MEMORY_CONFIG
     u32 = ttnn.uint32
     allocated: list[Any] = []
     try:
+        search_blocks = ttnn.bitwise_right_shift(position_scalar, 2, memory_config=dram)
+        allocated.append(search_blocks)
         kv_block_start_next = None
         if not single_row:
             kv_block_start_next = ttnn.add(chunk.kv_block_start, CACHE_WRITE_ROWS, memory_config=dram)
@@ -2333,6 +2380,22 @@ def derive_qsa_verify_inputs(
         chunk.deallocate()
         _deallocate(*allocated)
         raise
+    try:
+        row_keep_bits = _real_rows_then_pad(chunk.row_keep_bits, verify.keep_bits_pad, verify.rows)
+        row_fill = _real_rows_then_pad(chunk.row_fill, verify.fill_pad, verify.rows)
+    except BaseException:
+        chunk.deallocate()
+        _deallocate(*allocated)
+        raise
+    _deallocate(chunk.row_keep_bits, chunk.row_fill)
+    chunk = replace(
+        chunk,
+        row_keep_bits=row_keep_bits,
+        row_fill=row_fill,
+        search_blocks=search_blocks,
+        search_offset=completed,
+        block_ids_pad=verify.block_ids_pad,
+    )
     inputs = Qwen38TTNNQSAVerifyInputs(
         chunk=chunk,
         kv_block_start_next=kv_block_start_next,
@@ -2366,32 +2429,44 @@ def derive_qsa_verify_inputs(
     return inputs
 
 
+def _real_rows_then_pad(slot_rows, pad, rows: int):
+    """The first ``rows`` rows of a ``[1,1,32,2080]`` slot tensor, then the pad rows' constant rows."""
+
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    real = ttnn.slice(slot_rows, (0, 0, 0, 0), (1, 1, rows, SPARSE_INDEX_CAPACITY), memory_config=dram)
+    try:
+        return ttnn.concat([real, pad], dim=2, memory_config=dram)
+    finally:
+        _deallocate(real)
+
+
 def emulate_qsa_verify_inputs(position: int, *, rows: int, allocated_compressed_blocks: int) -> dict[str, torch.Tensor]:
-    """Torch reference of :func:`derive_qsa_verify_inputs`: row j of the chunk fields is the 1-row derivation at
-    ``P + min(j, rows - 1)``; the staging selects and the pool select are the host constants at ``P``."""
+    """Torch reference of :func:`derive_qsa_verify_inputs`: row j < R of the chunk fields is the 1-row derivation at
+    ``P + j`` (the mask has these rows only), a pad row's keep bits and fill the host constants; the staging selects and
+    the pool select are the host constants at ``P``; the top-k searches ``P // 4`` plus the completed blocks."""
 
     if isinstance(position, bool) or not isinstance(position, int) or not 0 <= position < MAX_CONTEXT:
         raise ValueError(f"QSA position must be an integer in [0, {MAX_CONTEXT}), got {position!r}")
     host = qsa_verify_constant_rows(rows, allocated_compressed_blocks)
-    per_row = [
-        emulate_qsa_position_inputs(
-            position + min(row, rows - 1), allocated_compressed_blocks=allocated_compressed_blocks
-        )
-        for row in range(CHUNK_ROWS)
+    real_rows = [
+        emulate_qsa_position_inputs(position + row, allocated_compressed_blocks=allocated_compressed_blocks)
+        for row in range(rows)
     ]
     remainder = position % CACHE_WRITE_ROWS
     block_start = position & KV_BLOCK_START_MASK
     lane = torch.arange(CHUNK_ROWS, dtype=torch.int64)
     return {
         "chunk": {
-            "kv_block_start": per_row[0]["kv_block_start"],
+            "kv_block_start": real_rows[0]["kv_block_start"],
             "block_index_i32": tuple(
                 torch.tensor([position // COMPRESS_RATIO + block], dtype=torch.int32)
                 for block in range(VERIFY_COMPLETED_BLOCKS)
             ),
-            "indexer_neg_mask": torch.cat([row["indexer_neg_mask"] for row in per_row], dim=2),
-            "row_keep_bits": torch.cat([row["row_keep_bits"] for row in per_row], dim=2),
-            "row_fill": torch.cat([row["row_fill"] for row in per_row], dim=2),
+            "indexer_neg_mask": torch.cat([row["indexer_neg_mask"] for row in real_rows], dim=2),
+            "row_keep_bits": torch.cat([*(row["row_keep_bits"] for row in real_rows), host["keep_bits_pad"]], dim=2),
+            "row_fill": torch.cat([*(row["row_fill"] for row in real_rows), host["fill_pad"]], dim=2),
+            "search_blocks": torch.full((1, 1, 1, 1), position // COMPRESS_RATIO, dtype=torch.int64),
+            "search_offset": VERIFY_COMPLETED_BLOCKS,
         },
         "kv_block_start_next": torch.full((1, 1, 1, 1), block_start + CACHE_WRITE_ROWS, dtype=torch.int64),
         "kv_read_indices": (lane + block_start).reshape(1, 1, CACHE_WRITE_ROWS),
@@ -5193,8 +5268,34 @@ class Qwen38TTNNQSA:
                 f"hoisted QSA block masks are a slab form, one per {SLAB_SCORE_BLOCK_ROWS}-row score block; "
                 f"got {len(chunk.block_masks)} for {rows} rows"
             )
+        # The verify forms score their R real rows, bound the top-k's columns and pad the block ids to the tile.
+        verify_form = chunk.block_ids_pad is not None
+        if verify_form != (chunk.search_blocks is not None):
+            raise ValueError("the verify forms' QSA inputs carry both the top-k search bound and the pad block ids")
+        scored = CHUNK_ROWS - _shape(chunk.block_ids_pad)[2] if verify_form else rows
+        if verify_form and (
+            rows != CHUNK_ROWS or not 1 <= scored <= VERIFY_MAX_ROWS or chunk.search_offset != completed_blocks
+        ):
+            raise ValueError(
+                f"the verify forms score 1..{VERIFY_MAX_ROWS} rows of the {CHUNK_ROWS}-row tile and search "
+                f"P // 4 + {completed_blocks} blocks; got {scored} rows of {rows}, offset {chunk.search_offset}"
+            )
         expected = (
             ("kv_block_start", chunk.kv_block_start, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+            *(
+                (
+                    ("search_blocks", chunk.search_blocks, (1, 1, 1, 1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT),
+                    (
+                        "block_ids_pad",
+                        chunk.block_ids_pad,
+                        (1, 1, CHUNK_ROWS - scored, BLOCK_TOPK),
+                        ttnn.uint32,
+                        ttnn.ROW_MAJOR_LAYOUT,
+                    ),
+                )
+                if verify_form
+                else ()
+            ),
             *(
                 (f"block_masks[{i}]", mask, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
                 for i, mask in enumerate(chunk.block_masks)
@@ -5219,7 +5320,7 @@ class Qwen38TTNNQSA:
                     (
                         "indexer_neg_mask",
                         chunk.indexer_neg_mask,
-                        (1, 1, rows, blocks),
+                        (1, 1, scored, blocks),
                         ttnn.bfloat16,
                         ttnn.ROW_MAJOR_LAYOUT,
                     ),
@@ -5449,8 +5550,12 @@ class Qwen38TTNNQSA:
         # The query rows are scored one 32-row tile at a time (the indexer's query window is the cache's one
         # extra tile); the window past the last resident block ends at the cache's last row, so every
         # resident column is visible to every row and the per-row additive mask hides the blocks at or past
-        # that row's complete-block count.  The long chunk concatenates its four score tiles.
+        # that row's complete-block count.  The long chunk concatenates its four score tiles.  The verify forms
+        # keep the mask's R real rows of their tile: the reduction, the mask and the top-k never see the pad rows.
         rows = chunk.rows
+        scored = _shape(chunk.indexer_neg_mask)[2]
+        if scored != rows and rows != CHUNK_ROWS:
+            raise ValueError(f"a {rows}-row QSA chunk scores all its rows, the mask has {scored}")
         score_tiles = []
         for start in range(0, rows, CHUNK_ROWS):
             query_tile = (
@@ -5477,7 +5582,7 @@ class Qwen38TTNNQSA:
                 ttnn.slice(
                     local_scores,
                     (0, 0, 0, 0),
-                    (1, 1, CHUNK_ROWS, self.allocated_compressed_blocks),
+                    (1, 1, min(scored, CHUNK_ROWS), self.allocated_compressed_blocks),
                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
                 )
             )
@@ -5490,7 +5595,7 @@ class Qwen38TTNNQSA:
         self.mesh_contract.mark_local_partial(
             score_rows,
             replicated_reference=state.compressed_index_cache,
-            expected_shape=(1, 1, rows, self.allocated_compressed_blocks),
+            expected_shape=(1, 1, scored, self.allocated_compressed_blocks),
         )
         if self._rows_fused is not None and rows == CHUNK_ROWS and chunk.indexer_neg_mask is not None:
             # qsa_rows program 1: the all-reduce composite + mask add as one all-gather + the fused merge over the
@@ -5499,7 +5604,7 @@ class Qwen38TTNNQSA:
             _deallocate(score_rows)
             _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
             self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
-            _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
+            _require_shape(masked, (1, 1, scored, self.allocated_compressed_blocks), "masked QSA chunk block scores")
             return masked
         scores = ttnn.all_reduce(
             score_rows,
@@ -5516,7 +5621,7 @@ class Qwen38TTNNQSA:
             fast_and_approximate_mode=False,
         )
         _deallocate(scores)
-        _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
+        _require_shape(masked, (1, 1, scored, self.allocated_compressed_blocks), "masked QSA chunk block scores")
         if masked.dtype != ttnn.bfloat16 or masked.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(f"masked QSA chunk block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
         return masked
@@ -5618,13 +5723,29 @@ class Qwen38TTNNQSA:
         self, masked_scores, chunk: Qwen38TTNNQSAChunkInputs, constants: Qwen38TTNNQSAChunkConstants
     ):
         rows = chunk.rows
-        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK)
+        scored = _shape(masked_scores)[2]
+        # The verify forms rank the columns below P // 4 + their completed blocks (every real row's complete blocks
+        # lie there, the rest is masked): the ids past a row's complete count, the bound's sentinels included, fall
+        # in the slots its keep bits clear.
+        search = (
+            {}
+            if chunk.search_blocks is None
+            else {"valid_length_tensor": chunk.search_blocks, "valid_length_offset": chunk.search_offset}
+        )
+        block_ids = ttnn.experimental.topk_large_indices(masked_scores, k=BLOCK_TOPK, **search)
         _deallocate(masked_scores)
-        _require_shape(block_ids, (1, 1, rows, BLOCK_TOPK), "top-k QSA chunk block IDs")
+        _require_shape(block_ids, (1, 1, scored, BLOCK_TOPK), "top-k QSA chunk block IDs")
         if block_ids.dtype != ttnn.uint32 or block_ids.layout != ttnn.ROW_MAJOR_LAYOUT:
             raise RuntimeError(
                 f"topk_large_indices must return UINT32 ROW_MAJOR block IDs, got {tensor_metadata(block_ids)}"
             )
+        if scored != rows:
+            # The pad rows take block 0 under the last real row's keep bits and fill: in-range ids, finite attention.
+            padded = ttnn.concat([block_ids, chunk.block_ids_pad], dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            _deallocate(block_ids)
+            _retag_tensor(padded, reference=chunk.block_ids_pad, shard_dim=None)
+            _require_shape(padded, (1, 1, rows, BLOCK_TOPK), "padded QSA verify block IDs")
+            block_ids = padded
         if self._rows_fused is not None and rows == CHUNK_ROWS:
             # program 3 of the verify rows family: the integer chain below as the decode selection program on the tile
             sparse_indices = self._rows_fused.selection_rows(

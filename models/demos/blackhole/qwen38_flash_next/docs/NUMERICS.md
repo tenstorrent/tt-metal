@@ -34,6 +34,10 @@ in the run directory. The records carry their own system turn in their prompt id
 - **MTP**: the verify rows compute the target in a multi-row shape, so the committed stream can part from plain
   decode at a near-tie. Sampled requests draft by exact speculative sampling: each emitted token follows the
   distribution plain sampling draws from that row.
+- **QSA verify selection** (ULP class): the verify, tail and draft bodies reduce, mask and rank only their real rows,
+  and the top-k ranks the blocks below `P // 4` plus the pass's completed blocks. Each real row keeps the blocks the
+  32-row, full-width top-k kept (`test_the_selection_of_the_real_rows_is_the_tile_selection`); blocks of equal score
+  can come out in another order, which reorders the sparse attention's sum.
 - **Lanes**: a lane's stream equals the single stream's; the `--lanes` start-up gate replays the acceptance records
   through the lanes and requires it (`acceptance-lanes.json`). A forced `</think>` from the thinking budget is a
   tolerance event: the lane feeds it through the verify body, the single stream through the 1-row step.

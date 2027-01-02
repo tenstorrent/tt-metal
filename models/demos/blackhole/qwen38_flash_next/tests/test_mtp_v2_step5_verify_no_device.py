@@ -12,6 +12,7 @@ from __future__ import annotations
 import ast
 import inspect
 import itertools
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -41,7 +42,9 @@ from models.demos.blackhole.qwen38_flash_next.tests.helpers.torch_ttnn import (
     fp32_lanes,
     gdn_rows_selectors,
     make_qsa_module,
+    make_qsa_ttnn,
     ordered_calls,
+    patch_ttnn,
     qsa_verify_constants,
     replicated,
     run_qsa_verify_pass,
@@ -112,9 +115,21 @@ def test_verify_inputs_match_the_torch_reference_at_every_position(verify_fake, 
     ):
         actual = getattr(derived, name).torch_shards()[0]
         assert torch.equal(actual.float(), expected[name].float()), (name, position, rows)
-    # Rows past R carry the geometry of row R - 1 (finite attention, no position past the pass).
+    # The indexer runs on the R real rows: the mask has them only, the top-k searches P // 4 + 2 blocks (every real
+    # row's complete blocks), and a pad row's sparse row is block 0's tokens then sentinels (one attention chunk).
     mask = expected["chunk"]["indexer_neg_mask"]
-    assert all(torch.equal(mask[0, 0, row], mask[0, 0, rows - 1]) for row in range(rows, 32))
+    assert mask.shape == (1, 1, rows, VERIFY_BLOCKS)
+    assert torch.equal(chunk.search_blocks.torch_shards()[0], expected["chunk"]["search_blocks"])
+    assert chunk.search_offset == expected["chunk"]["search_offset"] == 2
+    complete = [(position + row + 1) // 4 for row in range(rows)]
+    assert max(complete) <= position // 4 + chunk.search_offset
+    assert all(bool((mask[0, 0, row, complete[row] :] < 0).all()) for row in range(rows))
+    pad = chunk.block_ids_pad.torch_shards()[0]
+    assert pad.shape == (1, 1, 32 - rows, qsa_module.BLOCK_TOPK) and torch.count_nonzero(pad) == 0
+    keep, fill = expected["chunk"]["row_keep_bits"][0, 0, rows:], expected["chunk"]["row_fill"][0, 0, rows:]
+    block_zero = torch.arange(qsa_module.SPARSE_INDEX_CAPACITY) < 4
+    assert bool((keep[:, block_zero] == 0xFFFFFFFF).all()) and int(keep[:, ~block_zero].count_nonzero()) == 0
+    assert int(fill[:, block_zero].count_nonzero()) == 0 and bool((fill[:, ~block_zero] == 0xFFFFFFFF).all())
     # Every real row lands exactly once across the two staging tiles; rows past R land nowhere.
     stage_a = derived.stage_a_select.torch_shards()[0][0, 0].float()
     both = stage_a + derived.stage_b_select.torch_shards()[0][0, 0].float()
@@ -145,6 +160,8 @@ def test_verify_inputs_match_the_torch_reference_at_every_position(verify_fake, 
         assert single.single_row and not derived.single_row
         assert single.kv_block_start_next is None and single.stage_b_select is None
         assert len(single.chunk.block_index_i32) == 1
+        assert single.chunk.search_offset == 1 and (position + 1) // 4 <= position // 4 + 1
+        assert torch.equal(single.chunk.search_blocks.torch_shards()[0], chunk.search_blocks.torch_shards()[0])
         for name in ("kv_read_indices", "stage_keep", "stage_a_select", "pool_select"):
             assert torch.equal(getattr(single, name).torch_shards()[0], getattr(derived, name).torch_shards()[0]), name
         for name in ("kv_block_start", "indexer_neg_mask", "row_keep_bits", "row_fill"):
@@ -159,8 +176,18 @@ def test_verify_inputs_match_the_torch_reference_at_every_position(verify_fake, 
 def test_verify_constants_are_exact_zero_one_selects(expect_error) -> None:
     for rows in (4, 5, 6):
         host = qsa_module.qsa_verify_constant_rows(rows, VERIFY_BLOCKS)
-        assert host["row_index_blocks"][0, 0, :, 0].tolist() == [min(j, rows - 1) for j in range(32)]
-        assert torch.equal(host["row_index_slots"][0, 0, :, 0], host["row_index_blocks"][0, 0, :, 0])
+        assert host["row_index_slots"][0, 0, :, 0].tolist() == [min(j, rows - 1) for j in range(32)]
+        assert host["row_index_blocks"].shape == host["arange_blocks_rows"].shape == (1, 1, rows, VERIFY_BLOCKS)
+        assert host["row_index_blocks"][0, 0, :, 0].tolist() == list(range(rows))
+        assert all(host["arange_blocks_rows"][0, 0, row].tolist() == list(range(VERIFY_BLOCKS)) for row in range(rows))
+        assert host["block_ids_pad"].shape == (1, 1, 32 - rows, qsa_module.BLOCK_TOPK)
+        assert torch.count_nonzero(host["block_ids_pad"]) == 0
+        # Past 1024 blocks the block templates come in 1024-column pages, row-major: the same elements.
+        paged = qsa_module.qsa_verify_constant_rows(rows, 4096)
+        assert paged["row_index_blocks"].shape == paged["arange_blocks_rows"].shape == (1, 1, 4 * rows, 1024)
+        assert torch.equal(paged["row_index_blocks"].reshape(rows, 4096)[:, 0], torch.arange(rows))
+        assert bool((paged["row_index_blocks"].reshape(rows, 4096) == torch.arange(rows).reshape(rows, 1)).all())
+        assert all(torch.equal(row, torch.arange(4096)) for row in paged["arange_blocks_rows"].reshape(rows, 4096))
         for name, bias in (("stage_a_lanes", 32), ("stage_b_lanes", 64)):
             lanes = host[name][0, 0]
             assert torch.count_nonzero(lanes[:, rows:]) == 0
@@ -171,11 +198,102 @@ def test_verify_constants_are_exact_zero_one_selects(expect_error) -> None:
                     assert select[:, row].sum() == int(0 <= landing < 32), (name, remainder, row)
         stack = host["pool_select_stack"][0, 0]
         assert torch.count_nonzero(stack[4:]) == 0 and torch.equal(stack.to(torch.bfloat16).float(), stack)
+    assert [qsa_module.verify_mask_page(blocks) for blocks in (512, 4096, 65536, 16368)] == [512, 1024, 1024, 16]
     with expect_error(ValueError):  # allow-pytest.raises: the row bound is a contract
         qsa_module.qsa_verify_constant_rows(7, VERIFY_BLOCKS)
     assert (
         qsa_module.VERIFY_MAX_ROWS == 6 and qsa_module.VERIFY_COMPLETED_BLOCKS == 2 and qsa_module.RAW_HISTORY_ROWS == 3
     )
+
+
+@pytest.mark.parametrize("rows", (1, 5))
+def test_the_paged_mask_is_the_mask_of_the_real_rows(verify_fake, rows: int) -> None:
+    """At 4096 blocks the templates are 1024-column pages; the derived mask comes back to [R, blocks] and equals the
+    1-row derivation of every real row."""
+
+    blocks, position = 4096, 9001
+    contract = FakeContract()
+    position_constants = qsa_module.Qwen38TTNNQSAPositionConstants.build("mesh", contract, blocks)
+    chunk_constants = qsa_module.Qwen38TTNNQSAChunkConstants.build("mesh", contract, blocks)
+    verify_constants = qsa_module.Qwen38TTNNQSAVerifyConstants.build("mesh", contract, chunk_constants, rows=rows)
+    derived = qsa_module.derive_qsa_verify_inputs(u32_scalar(position), position_constants, verify_constants)
+    expected = qsa_module.emulate_qsa_verify_inputs(position, rows=rows, allocated_compressed_blocks=blocks)
+    mask = derived.chunk.indexer_neg_mask.torch_shards()[0]
+    assert mask.shape == (1, 1, rows, blocks) and same_zero(mask, expected["chunk"]["indexer_neg_mask"])
+    for name in ("row_keep_bits", "row_fill"):
+        assert torch.equal(getattr(derived.chunk, name).torch_shards()[0], expected["chunk"][name]), name
+    derived.deallocate()
+
+
+@pytest.fixture
+def qsa_fake(monkeypatch):
+    fake = make_qsa_ttnn()
+    patch_ttnn(monkeypatch, fake, qsa_module)
+    return fake
+
+
+@pytest.mark.parametrize("rows", (1, 5))
+@pytest.mark.parametrize("position", (5, 30, 101, 1300, 1950))
+def test_the_selection_of_the_real_rows_is_the_tile_selection(qsa_fake, position: int, rows: int) -> None:
+    """The R real rows' sparse token ids are the tile form's (all 32 rows reduced, masked and ranked over every
+    column): the same live blocks in the slots the keep bits keep, the same fill past them; the bounded top-k's
+    sentinels land past the kept slots. A pad row names block 0's tokens, then sentinels."""
+
+    position_constants, chunk_constants, verify_constants = qsa_verify_constants(rows)
+    module = make_qsa_module()
+    module._rows_fused = None
+    module.index_gate = replicated(torch.full((1, 1, 32, 1), qsa_module.INDEX_HEAD_DIM**-0.5), BF16)
+    module.indexer_chunk_start = VERIFY_BLOCKS
+    module.indexer_compute_config = "compute_config"
+    state = module.allocate_generic_state()
+    torch.manual_seed(8 * position + rows)
+    complete = position // 4
+    cache = bf16_randn(complete, qsa_module.INDEX_HEAD_DIM)
+    for target in state.compressed_index_cache.locals:
+        target[0, 0, :complete] = cache
+        target[0, 0, complete:] = 9.0  # stale blocks: masked in every real row
+    index_query = FakeTensor([bf16_randn(1, 1, 32, qsa_module.INDEX_HEAD_DIM) for _ in range(TP)], BF16, TILE)
+    verify = qsa_module.derive_qsa_verify_inputs(
+        u32_scalar(position), position_constants, verify_constants, single_row=rows == 1
+    )
+    make_qsa_module()._validate_verify_inputs(verify)
+    ranked = []
+    topk = qsa_fake.experimental.topk_large_indices
+
+    def recording_topk(scores, **kwargs):
+        ranked.append((scores.shape[2], kwargs.get("valid_length_offset")))
+        return topk(scores, **kwargs)
+
+    qsa_fake.experimental.topk_large_indices = recording_topk
+
+    def selection(chunk):
+        masked = module._score_blocks_chunk(index_query, state, chunk)
+        return module._materialize_rows_chunk(masked, chunk, chunk_constants).torch_shards()[0][0, 0]
+
+    real = selection(verify.chunk)
+    tile_mask = torch.cat(
+        [
+            qsa_module.emulate_qsa_position_inputs(
+                position + min(row, rows - 1), allocated_compressed_blocks=VERIFY_BLOCKS
+            )["indexer_neg_mask"]
+            for row in range(32)
+        ],
+        dim=2,
+    )
+    tile_chunk = replace(
+        verify.chunk, indexer_neg_mask=replicated(tile_mask, BF16, ROW_MAJOR), search_blocks=None, block_ids_pad=None
+    )
+    tile = selection(tile_chunk)
+    assert ranked == [(rows, 1 if rows == 1 else 2), (32, None)]
+    assert real.shape == tile.shape == (32, qsa_module.SPARSE_INDEX_CAPACITY)
+    for row in range(32):
+        kept = 4 * min((position + min(row, rows - 1) + 1) // 4, qsa_module.BLOCK_TOPK)
+        if row < rows:
+            assert sorted(real[row, :kept].tolist()) == sorted(tile[row, :kept].tolist()), (position, rows, row)
+            assert torch.equal(real[row, kept:], tile[row, kept:]), (position, rows, row)
+        else:
+            assert real[row, :4].tolist() == [0, 1, 2, 3] and bool((real[row, 4:] == 0xFFFFFFFF).all()), (row, rows)
+    verify.deallocate()
 
 
 # --------------------------------------------------------------------------- the state rule after a partial accept
@@ -619,7 +737,8 @@ def test_qsa_verify_methods_are_the_chunk_ops_plus_two_block_writes_without_host
         assert forbidden not in derive, forbidden
     # The verify pass completes two compressed blocks at most: only their indices are derived (the chunk's eight
     # stay the prefill path's default).
-    assert "completed_blocks=1 if single_row else VERIFY_COMPLETED_BLOCKS" in derive
+    assert "completed = 1 if single_row else VERIFY_COMPLETED_BLOCKS" in derive
+    assert "completed_blocks=completed" in derive and "search_offset=completed" in derive
     chunk_derive = source_segment(QSA_SOURCE, functions["derive_qsa_chunk_inputs"])
     assert "completed_blocks: int | None = None" in chunk_derive
     assert "for block in range(completed_blocks):" in chunk_derive
