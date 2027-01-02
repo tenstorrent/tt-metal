@@ -23,8 +23,6 @@ python tests/sweep_framework/sweeps_parameter_generator.py
 python tests/sweep_framework/sweeps_parameter_generator.py --module-name eltwise.unary.relu.relu
 ```
 
-**Note:** The `--dump-file` flag is deprecated and no longer needed. Vectors are always dumped to disk by default.
-
 Generation also writes `tests/sweep_framework/vectors_export/generation_manifest.json`. This manifest is required by `--vector-source vectors_export` — do not delete it between generate and run steps.
 
 #### 2. Run Tests
@@ -69,6 +67,7 @@ python tests/sweep_framework/sweeps_runner.py --module-name eltwise.unary.relu.r
 - `--suite-name`: Suite to run within a module
 - `--vector-source`: Required. One of `file`, `vectors_export`
 - `--file-path`: Path to vectors JSON (required when `--vector-source file`)
+- `--mesh-dims`: Run only vectors whose mesh is `1d` or `2d` (omit to run all meshes)
 - `--vector-id`: Run a single vector by id (requires `--module-name`)
 - `--result-dest`: Required. One of `results_export`, `superset`
 - `--tag`: Tag for organizing test runs (defaults to `$USER`)
@@ -77,7 +76,13 @@ python tests/sweep_framework/sweeps_runner.py --module-name eltwise.unary.relu.r
 - `--keep-invalid`: Include invalid vectors in results with NOT_RUN status (default: exclude invalid vectors from results entirely)
 - `--watcher`: Enable watcher
 - `--perf`: Measure end-to-end perf for ops that support it
+- `--perf-with-cache`: Measure end-to-end perf with and without program cache (cannot be combined with `--perf`)
 - `--device-perf`: Measure device perf (requires profiler build)
+- `--device-side-setup`: With `--device-perf`, build inputs on the device; setup programs then count toward the op (`TTNN_SWEEP_DEVICE_SIDE_SETUP=1` has the same effect)
+- `--measure-memory`: Capture per-core L1 memory usage via graph trace
+- `--main-proc-verbose`: Run tests in the main process (disables hang detection); for Tracy profiling and debugging
+- `--trace-params`: Serialize ttnn operation inputs to `generated/ttnn/reports/operation_parameters/`
+- `--fail-on-test-failure`: Exit non-zero if any test fails, crashes, or hangs (for CI)
 - `--dry-run`: Plan without executing
 - `--summary`: Print an execution (or dry-run) summary
 ```
