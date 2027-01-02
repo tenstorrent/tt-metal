@@ -138,6 +138,10 @@ public:
     bool fabric_uses_flat_addressing() const;
     void configure_routing_tables_for_fabric_flat_address();
     void configure_routing_tables_for_fabric_ethernet_channels();
+    // Call after configure_routing_tables_for_fabric_ethernet_channels(). In strict mode with no factory descriptor,
+    // fatals when a chip of this host has fewer fabric links to a neighbour in its mesh than num_routing_planes, or
+    // none when it is unset. Does nothing otherwise.
+    void validate_reserved_links() const;
     void write_routing_tables_to_all_chips() const;
     void write_fabric_telemetry_to_all_chips(const FabricNodeId& fabric_node_id) const;
 

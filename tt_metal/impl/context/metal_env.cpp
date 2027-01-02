@@ -399,10 +399,11 @@ void MetalEnvImpl::configure_fabric(const FabricSettings& fabric) {
                 fabric.num_routing_planes.value());
         }
         // Unset means every available plane, matching set_fabric_config. Leaving this at 0 makes device open fatal
-        // in Cluster::configure_ethernet_cores_for_fabric_routers.
+        // in Cluster::reserve_ethernet_cores_for_fabric_routers.
         num_fabric_active_routing_planes_ = fabric.num_routing_planes.value_or(std::numeric_limits<uint8_t>::max());
     }
 
+    fabric_purpose_ = FabricPurpose::WorkloadAndDispatch;
     fabric_desc_ = fabric;
     fabric_config_ = fabric.fabric_config;
     fabric_reliability_mode_ = fabric.reliability_mode;
@@ -445,6 +446,7 @@ void MetalEnvImpl::enable_fabric_for_dispatch() {
     this->fabric_config_ = tt_fabric::FabricConfig::FABRIC_1D;
     this->fabric_reliability_mode_ = tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE;
     this->num_fabric_active_routing_planes_ = 1;
+    this->fabric_purpose_ = FabricPurpose::DispatchOnly;
 
     {
         std::lock_guard<std::mutex> lock(control_plane_mutex_);
@@ -493,7 +495,8 @@ bool MetalEnvImpl::set_fabric_config(
                                         prev_udm_mode = fabric_udm_mode_,
                                         prev_manager = fabric_manager_,
                                         prev_router_config = fabric_router_config_,
-                                        prev_routing_planes = num_fabric_active_routing_planes_]() {
+                                        prev_routing_planes = num_fabric_active_routing_planes_,
+                                        prev_purpose = fabric_purpose_]() {
         fabric_config_ = prev_fabric_config;
         fabric_reliability_mode_ = prev_reliability_mode;
         fabric_tensix_config_ = prev_tensix_config;
@@ -501,6 +504,10 @@ bool MetalEnvImpl::set_fabric_config(
         fabric_manager_ = prev_manager;
         fabric_router_config_ = prev_router_config;
         num_fabric_active_routing_planes_ = prev_routing_planes;
+        fabric_purpose_ = prev_purpose;
+        if (prev_fabric_config == tt_fabric::FabricConfig::DISABLED) {
+            this->get_cluster().release_ethernet_cores_for_fabric_routers();
+        }
         control_plane_.reset();
     });
 
@@ -562,6 +569,7 @@ bool MetalEnvImpl::set_fabric_config(
             new_val);
     }
     this->num_fabric_active_routing_planes_ = new_val;
+    this->fabric_purpose_ = FabricPurpose::WorkloadAndDispatch;
 
     this->fabric_tensix_config_ = fabric_tensix_config;
     this->fabric_udm_mode_ = fabric_udm_mode;
@@ -607,7 +615,7 @@ void MetalEnvImpl::teardown_fabric_config() {
                                     !MetalContext::instance().device_manager()->get_all_active_devices().empty();
 
     this->fabric_config_ = tt_fabric::FabricConfig::DISABLED;
-    this->get_cluster().configure_ethernet_cores_for_fabric_routers(this->fabric_config_);
+    this->get_cluster().release_ethernet_cores_for_fabric_routers();
     this->num_fabric_active_routing_planes_ = 0;
     // When no control plane exists and no factory descriptor is configured, rebuild one eagerly here
     // (the pre-FSD behavior): leaving it null means the next consumer is the atexit firmware teardown,
@@ -645,9 +653,12 @@ void MetalEnvImpl::initialize_fabric_config() {
         cp.configure_routing_tables_for_fabric_flat_address();
     } else {
         // WH/BH/Quasar: Ethernet-based routing.
-        this->get_cluster().configure_ethernet_cores_for_fabric_routers(
-            this->fabric_config_, this->num_fabric_active_routing_planes_);
+        this->get_cluster().reserve_ethernet_cores_for_fabric_routers(
+            this->num_fabric_active_routing_planes_, this->fabric_purpose_);
         cp.configure_routing_tables_for_fabric_ethernet_channels();
+        if (this->fabric_purpose_ != FabricPurpose::DispatchOnly) {
+            cp.validate_reserved_links();
+        }
     }
 }
 

@@ -175,6 +175,8 @@ private:
     tt_fabric::FabricManagerMode fabric_manager_ = tt_fabric::FabricManagerMode::DEFAULT;
     tt_fabric::FabricRouterConfig fabric_router_config_ = tt_fabric::FabricRouterConfig{};
     uint8_t num_fabric_active_routing_planes_ = 0;
+    // Declared by the call that turned fabric on; kept because each device open reserves the links again.
+    FabricPurpose fabric_purpose_ = FabricPurpose::WorkloadAndDispatch;
     tt_fabric::MeshId fabric_mesh_id_ = tt_fabric::MeshId{0};
     tt_fabric::MeshHostRankId fabric_host_rank_ = tt_fabric::MeshHostRankId{0};
     std::map<tt_fabric::FabricNodeId, ChipId> logical_mesh_chip_id_to_physical_chip_id_mapping_;

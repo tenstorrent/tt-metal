@@ -1309,6 +1309,38 @@ void ControlPlane::validate_mesh_connections() const {
     }
 }
 
+void ControlPlane::validate_reserved_links() const {
+    if (config_.reliability_mode != FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE ||
+        this->has_factory_descriptor()) {
+        return;
+    }
+    constexpr uint8_t all_planes = std::numeric_limits<uint8_t>::max();
+    const uint8_t requested_planes = config_.num_routing_planes.value_or(all_planes);
+    const size_t required = requested_planes == all_planes ? 1 : requested_planes;
+    const auto& connectivity = this->mesh_graph_->get_intra_mesh_connectivity();
+    for (const auto& mesh_id : this->mesh_graph_->get_all_mesh_ids()) {
+        if (!this->is_local_mesh(mesh_id)) {
+            continue;
+        }
+        for (const auto& [_, chip_id] :
+             this->topology_mapper_->get_chip_ids(mesh_id, this->get_local_host_rank_id_binding())) {
+            for (const auto& [neighbor_id, edge] : connectivity[*mesh_id][chip_id]) {
+                const size_t reserved = this->get_active_fabric_eth_channels_in_direction(
+                                                FabricNodeId(mesh_id, chip_id), edge.port_direction)
+                                            .size();
+                TT_FATAL(
+                    reserved >= required,
+                    "Fabric needs {} link(s) from M{}D{} to D{}, but only {} are reserved for it",
+                    required,
+                    mesh_id,
+                    chip_id,
+                    neighbor_id,
+                    reserved);
+            }
+        }
+    }
+}
+
 routing_plane_id_t ControlPlane::get_routing_plane_id(
     chan_id_t eth_chan_id, const std::vector<chan_id_t>& eth_chans_in_direction) const {
     auto it = std::find(eth_chans_in_direction.begin(), eth_chans_in_direction.end(), eth_chan_id);

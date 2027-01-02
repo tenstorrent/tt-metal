@@ -325,8 +325,8 @@ TEST(PipelineBuilderMockTest, GraphCapacity) {
     }
 
     auto& context = tt::tt_metal::MetalContext::instance();
-    context.get_cluster().configure_ethernet_cores_for_fabric_routers(
-        fabric_config, std::numeric_limits<uint8_t>::max());
+    context.get_cluster().reserve_ethernet_cores_for_fabric_routers(
+        std::numeric_limits<uint8_t>::max(), tt::FabricPurpose::WorkloadAndDispatch);
     context.set_default_fabric_topology();
     context.set_fabric_config(fabric_config, FabricReliabilityMode::RELAXED_SYSTEM_HEALTH_SETUP_MODE);
     context.initialize_fabric_config();
@@ -337,7 +337,7 @@ TEST(PipelineBuilderMockTest, GraphCapacity) {
     }
     // The helper keeps fatal assertions from skipping synchronization and cleanup.
     world->barrier();
-    context.get_cluster().configure_ethernet_cores_for_fabric_routers(FabricConfig::DISABLED);
+    context.get_cluster().release_ethernet_cores_for_fabric_routers();
 }
 
 // Resolve and validate the canonical blaze pipeline ring for whatever MGD is loaded:

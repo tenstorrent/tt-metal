@@ -175,7 +175,11 @@ tt::tt_metal::KernelHandle generate_erisc_datamover_kernel(const FabricEriscData
  * for that init sequence. The number of routing planes fabric will be initialized on will be the max
  * of all the values specified by different clients. If a client wants to initialize fabric on all the
  * available routing planes, num_routing_planes can be left unspecified.
+ * With STRICT_SYSTEM_HEALTH_SETUP_MODE, fabric init fails if two neighbouring chips of a mesh have fewer links than the
+ * requested number of planes. With RELAXED_SYSTEM_HEALTH_SETUP_MODE, fabric runs on the planes that are available.
  * NOTE: This does not 'reserve' routing planes for any clients, but is rather a global setting.
+ * NOTE: num_routing_planes includes the plane that dispatch uses to reach remote (non-MMIO) chips. On a system with
+ * remote chips, request at least 2 to leave one for the workload.
  *
  * Return value: void
  *
