@@ -578,3 +578,29 @@ def test_grid_sample_program_cache_hit_rebinds_buffers(device, mode, sharded_gri
     assert num_new == 0, f"calls after the first should reuse the cached program, but added {num_new} entries"
     for name, addrs in (("input", input_addrs), ("grid", grid_addrs), ("output", output_addrs)):
         assert len(addrs) == num_dispatches, f"{name} buffers reused an address: {sorted(addrs)}"
+
+
+@pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_prepare_grid_nan_and_far_points_sample_nothing(mode, align_corners):
+    # NaN and far-out grid points must come out of bounds the same way on every host.
+    grid = torch.tensor([[[[float("nan"), 0.0], [0.0, float("nan")], [3.0e9, 0.0]]]], dtype=torch.float32)
+    height, width = 8, 8
+    # The Quasar copy is bound only in the native module.
+    prepared = ttnn._ttnn.operations.experimental.quasar.prepare_grid_sample_grid(
+        ttnn.from_torch(grid, dtype=ttnn.float32),
+        [1, height, width, 32],
+        mode=mode,
+        padding_mode="zeros",
+        align_corners=align_corners,
+    )
+    prepared = ttnn.to_torch(prepared).reshape(3, -1)
+    coords = prepared[:, :2].contiguous().view(torch.int16).tolist()
+    if mode == "nearest":
+        assert coords == [[-1, -1]] * 3
+        return
+    assert torch.equal(prepared[:, 2:].float(), torch.zeros(3, 4))
+    # The stored corner and its neighbour must both be outside the image on the bad axis.
+    for (h0, w0), bad_axis in zip(coords, ("w", "h", "w")):
+        corner, size = (h0, height) if bad_axis == "h" else (w0, width)
+        assert corner + 1 < 0 or corner >= size, coords

@@ -483,3 +483,28 @@ def test_grid_sample_nearest_batched_work_partition(
     torch.testing.assert_close(ttnn.to_torch(output), expected, atol=0, rtol=0)
     # A previous overrun corrupted the grid allocation and affected subsequent operations.
     assert torch.equal(ttnn.to_torch(grid_device).view(torch.int16), ttnn.to_torch(grid_host).view(torch.int16))
+
+
+@pytest.mark.parametrize("mode", ["bilinear", "nearest"])
+@pytest.mark.parametrize("align_corners", [False, True])
+def test_prepare_grid_nan_and_far_points_sample_nothing(mode, align_corners):
+    # NaN and far-out grid points must come out of bounds the same way on every host.
+    grid = torch.tensor([[[[float("nan"), 0.0], [0.0, float("nan")], [3.0e9, 0.0]]]], dtype=torch.float32)
+    height, width = 8, 8
+    prepared = ttnn.prepare_grid_sample_grid(
+        ttnn.from_torch(grid, dtype=ttnn.float32),
+        [1, height, width, 32],
+        mode=mode,
+        padding_mode="zeros",
+        align_corners=align_corners,
+    )
+    prepared = ttnn.to_torch(prepared).reshape(3, -1)
+    coords = prepared[:, :2].contiguous().view(torch.int16).tolist()
+    if mode == "nearest":
+        assert coords == [[-1, -1]] * 3
+        return
+    assert torch.equal(prepared[:, 2:].float(), torch.zeros(3, 4))
+    # The stored corner and its neighbour must both be outside the image on the bad axis.
+    for (h0, w0), bad_axis in zip(coords, ("w", "h", "w")):
+        corner, size = (h0, height) if bad_axis == "h" else (w0, width)
+        assert corner + 1 < 0 or corner >= size, coords

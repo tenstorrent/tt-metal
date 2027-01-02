@@ -73,9 +73,16 @@ tt::tt_metal::HostBuffer create_host_buffer_for_grid_preprocessing(
                 float x_coord = static_cast<float>(input_buffer[x_idx]);
                 float y_coord = static_cast<float>(input_buffer[y_idx]);
 
-                // Transform to image coordinates - use consistent formula
-                float h_coord_image = ((y_coord + 1.0f) * height_scale) + height_offset;
-                float w_coord_image = ((x_coord + 1.0f) * width_scale) + width_offset;
+                // Transform to image coordinates - use consistent formula. A coordinate outside [-2, size + 1]
+                // samples nothing in either mode, so NaN and far-out values are moved to -2 before the int32
+                // conversions below, which are undefined for them.
+                const auto out_of_image_to_minus_two = [](float coord, uint32_t size) {
+                    return coord >= -2.0f && coord <= static_cast<float>(size) + 1.0f ? coord : -2.0f;
+                };
+                float h_coord_image =
+                    out_of_image_to_minus_two(((y_coord + 1.0f) * height_scale) + height_offset, input_h);
+                float w_coord_image =
+                    out_of_image_to_minus_two(((x_coord + 1.0f) * width_scale) + width_offset, input_w);
 
                 if (mode == "nearest") {
                     // For nearest neighbor: use round() for align_corners=True, floor(coord + 0.5) for
