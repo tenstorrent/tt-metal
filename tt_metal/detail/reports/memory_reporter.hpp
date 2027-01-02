@@ -28,7 +28,8 @@ public:
 
     void dump_memory_usage_state(const IDevice* device, const std::string& prefix = "") const;
 
-    MemoryView get_memory_view(const IDevice* device, const BufferType& buffer_type) const;
+    MemoryView get_memory_view(
+        const IDevice* device, const BufferType& buffer_type, bool include_block_table = true) const;
 
     static void toggle(bool state);
     static MemoryReporter& inst();

@@ -79,14 +79,16 @@ void DumpDeviceMemoryState(const IDevice* device, const std::string& prefix = ""
  * total_bytes_allocated_per_bank: currently allocated size per bank of BufferType in bytes
  * total_bytes_free_per_bank: total free size per bank of BufferType in bytes
  * largest_contiguous_bytes_free_per_bank: largest contiguous free block of BufferType in bytes
- * block_table: list of all blocks in BufferType (blockID, address, size, prevID, nextID, allocated)
+ * block_table: list of all blocks in BufferType (blockID, address, size, prevID, nextID, allocated); empty if
+ * include_block_table is false
  *
  * | Argument      | Description                                       | Type            | Valid Range | Required |
  * |---------------|---------------------------------------------------|-----------------|--------------------------------------------------------|----------|
  * | device        | The device for which memory stats will be dumped. | const IDevice *  | | True     |
  * | buffer_type   | The type of buffer to populate the memory view.   | const BufferType& | | True     |
+ * | include_block_table | If false, block_table stays empty (a cheaper call). | bool | | False    |
  * */
-MemoryView GetMemoryView(const IDevice* device, const BufferType& buffer_type);
+MemoryView GetMemoryView(const IDevice* device, const BufferType& buffer_type, bool include_block_table = true);
 
 struct MemoryView {
     std::uint64_t num_banks = 0;

@@ -6364,12 +6364,14 @@ def _vision_encoder_child():
         return [torch.zeros(2, 4) for _ in items]
 
     enc.runtime = SimpleNamespace(traces=traces, encode=encode, capture_traces=capture_traces)
-    # the guard's reading: the allocator statistics of DRAM, then L1 (no memory view: its block table is slow)
-    stats = {tt.BufferType.DRAM: SimpleNamespace(total_allocated_bytes=100, largest_free_block_bytes=500),
-             tt.BufferType.L1: SimpleNamespace(total_allocated_bytes=10, largest_free_block_bytes=50)}  # fmt: skip
-    tt.get_allocator_statistics.side_effect = lambda dev, bt: stats[bt]
+    # the guard's reading: the memory view of DRAM, then L1, without the block table (slow with many buffers)
+    views = {tt.BufferType.DRAM: SimpleNamespace(total_bytes_allocated_per_bank=100, largest_contiguous_bytes_free_per_bank=500),
+             tt.BufferType.L1: SimpleNamespace(total_bytes_allocated_per_bank=10, largest_contiguous_bytes_free_per_bank=50)}  # fmt: skip
     tt.get_memory_view.reset_mock()
-    assert enc._mem() == (100, 10, 500, 50) and not tt.get_memory_view.called
+    tt.get_memory_view.side_effect = lambda dev, bt, **kw: views[bt]
+    assert enc._mem() == (100, 10, 500, 50)
+    assert [c.kwargs for c in tt.get_memory_view.call_args_list] == [{"include_block_table": False}] * 2
+    tt.get_memory_view.side_effect = None  # back to return_value (the room)
     mem = [(100, 10, 500, 50)]  # (DRAM, L1) bytes allocated per bank, (DRAM, L1) largest free block
     enc._mem = lambda: mem[0]
     item = SimpleNamespace(kind="image")

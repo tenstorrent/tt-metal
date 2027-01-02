@@ -3664,14 +3664,17 @@ class DeviceVisionEncoder:
         backend.pre_capture_hooks.append(self.attach)
 
     def _mem(self) -> tuple:
-        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank): the allocator statistics, read on
-        every call (``ttnn.get_memory_view`` also builds the block table, whose cost grows with the number of
-        allocations)"""
+        """(DRAM, L1) x (bytes allocated per bank, largest free block per bank), read on every call: no block table,
+        because its cost grows with the number of allocations"""
         import ttnn
 
-        dram, l1 = (ttnn.get_allocator_statistics(self.mesh, bt) for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1))
-        return (int(dram.total_allocated_bytes), int(l1.total_allocated_bytes), int(dram.largest_free_block_bytes),
-                int(l1.largest_free_block_bytes))  # fmt: skip
+        views = [
+            ttnn.get_memory_view(self.mesh, bt, include_block_table=False)
+            for bt in (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+        ]
+        return tuple(int(v.total_bytes_allocated_per_bank) for v in views) + tuple(
+            int(v.largest_contiguous_bytes_free_per_bank) for v in views
+        )
 
     def _mem_safe(self, now: tuple) -> bool:
         """no more bytes allocated and no smaller largest free block than right after the tower capture"""
