@@ -280,15 +280,19 @@ inline bool indexed_kv_cache_active(const RingJointSDPAParams& args, const RingJ
     return args.has_indexed_kv_cache() || tensor_args.has_metadata();
 }
 
-// Self-attention with no sliding window, KV-cache path (chunked prefill, indexed cache, KV-pad rotation), attention
-// sink or K / V dtype other than Q's. kv_valid_end needs the metadata path
-// (validate_metadata_tensors), so indexed_kv_cache_active covers it.
+// Self-attention with no sliding window or KV-cache path (chunked prefill, indexed cache, KV-pad rotation).
+// kv_valid_end needs the metadata path (validate_metadata_tensors), so indexed_kv_cache_active covers it.
+inline bool self_attention_without_kv_cache(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    return !args.is_cross && !args.has_sliding_window() && !tensor_args.is_chunked(args.kv_stripe_split) &&
+           !indexed_kv_cache_active(args, tensor_args) && !kv_pad_rotation_active(args, tensor_args);
+}
+
+// self_attention_without_kv_cache, and no attention sink or K / V dtype other than Q's.
 inline bool plain_self_attention(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     const auto dtype = tensor_args.input_q.dtype();
     const auto same_dtype = [dtype](const std::optional<Tensor>& t) { return !t.has_value() || t->dtype() == dtype; };
-    return !args.is_cross && !args.has_sliding_window() && !tensor_args.is_chunked(args.kv_stripe_split) &&
-           !indexed_kv_cache_active(args, tensor_args) && !kv_pad_rotation_active(args, tensor_args) &&
-           !tensor_args.attention_sink.has_value() && tensor_args.input_k.dtype() == dtype &&
+    return self_attention_without_kv_cache(args, tensor_args) && !tensor_args.attention_sink.has_value() &&
+           tensor_args.input_k.dtype() == dtype &&
            tensor_args.gathered_k.dtype() == dtype && same_dtype(tensor_args.input_v) &&
            same_dtype(tensor_args.gathered_v);
 }

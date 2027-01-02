@@ -817,9 +817,8 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
             "sliding window (its halo exchange takes more CCL row cores)");
         // Its cache-hit test moves the buffers but changes no runtime scalar on the CCL row's cores
         TT_FATAL(
-            !args.dynamic_local_n && plain_self_attention(args, tensor_args),
-            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths, an attention "
-            "sink or a K / V dtype other than Q's");
+            !args.dynamic_local_n && self_attention_without_kv_cache(args, tensor_args),
+            "ccl_row_sdpa_start_x does not support dynamic_local_n, cross attention, the KV-cache paths");
     }
 
     // Chunked-prefill (`tensor_args.is_chunked(args.kv_stripe_split)`): Q is shorter than the per-device K shard
