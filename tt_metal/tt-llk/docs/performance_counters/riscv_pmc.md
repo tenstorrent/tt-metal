@@ -45,6 +45,8 @@ The LLK perf harness captures the monitor of each TRISC per zone with `--perf-ri
 export TT_METAL_PROFILE_RISCV_PMC=0x10110111,0xA0000000   # mhpmevent3, mhpmevent4
 ```
 
+Under `python -m tracy` pass `--profiler-capture-riscv-pmc=EV3[,EV4]` instead, and `--profiler-capture-riscv-pmc-dm` for the Quasar data-movement cores. They take the same selects, and tracy ignores the variables with a warning when the option is not given.
+
 One or two selects, hex or decimal, comma separated. `mhpmevent4` defaults to 0. The selects use the nibble layout of section 5 and apply to every core except the Quasar data-movement cores, which take their own one to four selects in `TT_METAL_PROFILE_RISCV_PMC_DM` (section 7). Without it their counters stay idle and only `mcycle` and `minstret` are captured. `TT_METAL_PROFILE_RISCV_PMC_DM` alone does nothing and logs a warning. Setting the option forces the device profiler on. The selects are compile-time constants of the kernel and firmware builds and are part of the build key (the DM selects only on Quasar), so changing them rebuilds. Both selects zero is rejected, as are trace-only and streaming profiling.
 
 Each core emits three `TS_DATA` markers per launch (five on a Quasar data-movement core with counter 5 or 6 armed), payload in the `data` column of `profile_log_device.csv`: the counter deltas, the `mcycle` and `minstret` deltas and the selects. `tools/python/tt_llk_perf/riscv_pmc.py` has the layout. The selects are re-emitted every launch so each capture says which events it counted. A core that runs no kernel in a launch publishes nothing for it, and dispatch kernels are not captured.

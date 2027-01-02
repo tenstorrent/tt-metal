@@ -178,9 +178,9 @@ Details: [llk-harness](references/llk-harness.md).
   (`riscv_pmc.md`). Use a profiler zone around the wait.
 - **One L1 mux group per run.** The env var path refuses two L1 bits; tracy
   needs `--perf-counter-multipass` and a deterministic workload.
-- **Under tracy, `TT_METAL_PROFILE_PERF_COUNTERS` is ignored** with a warning;
-  only `--profiler-capture-perf-counters` sets the mask
-  (`tools/tracy/__main__.py`).
+- **Under tracy, the `TT_METAL_PROFILE_*` counter variables of the Tensix,
+  RISC-V, NoC interface and router captures are ignored** with a warning; only
+  the `--profiler-capture-*` options select them (`tools/tracy/__main__.py`).
 - **Every counter selection is part of the build key.** Changing it rebuilds
   firmware and kernels.
 - **Free-running 32-bit counters wrap in seconds**: NIU about 3-4 s, `mcycle`

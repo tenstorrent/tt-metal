@@ -165,6 +165,47 @@ With ``--perf-counter-multipass`` a request is split into passes (one L1 bank pe
 
 **Quasar**: each NEO has its own ``fpu``, ``pack``, ``unpack`` and ``instrn`` units and DM0 reads all four NEOs, so every metric is reported per NEO (the ``risc_type`` of a counter row is ``QUASAR_NEO<n>``). Quasar has no L1 counter groups; ``all`` maps to ``fpu,pack,unpack,instrn`` and an ``l1_*`` request is rejected. Instead each NEO has one l1_client event counter behind a subport/event mux, routed per run with ``l1_client=<subport*8 + event>`` in ``--profiler-capture-perf-counters`` (for example ``all,l1_client=41``), which sets bits 16 to 24 of ``TT_METAL_PROFILE_PERF_COUNTERS`` (37 subports, 8 events; event 0 and THCON events 1 to 3 are rejected); its metric column is named after the selection (see *Per-class, per-unpacker and Quasar-only metrics* below).
 
+**Other counter captures**
+
+Three more options capture counters outside the Tensix engines. Each writes its own report CSV next to the ops report when ``-r`` is given:
+
+..  code-block:: sh
+
+    python -m tracy -r --profiler-capture-noc-counters=on -m "pytest your_test.py -x -v"
+
+.. list-table::
+    :header-rows: 1
+
+    * - Option
+      - Values
+      - Architectures
+      - Limit
+      - Report
+    * - ``--profiler-capture-riscv-pmc``
+      - ``EV3[,EV4]``, two 32-bit event selects
+      - Blackhole, Quasar
+      - one event pair per run
+      - ``riscv_pmc_report.csv``
+    * - ``--profiler-capture-riscv-pmc-dm``
+      - ``EV3[,EV4[,EV5[,EV6]]]``, the selects of the data-movement cores; needs the option above
+      - Quasar
+      - four events per run
+      - ``riscv_pmc_report.csv``
+    * - ``--profiler-capture-noc-counters``
+      - ``on`` (master and slave) or a mask of 1 (master), 2 (slave) and 4 (atomics)
+      - Wormhole, Blackhole, Quasar
+      - none, all groups fit
+      - ``noc_counters_report.csv``
+    * - ``--profiler-capture-router-counters``
+      - ``on`` or a mask of virtual channel bits 0-15, port bits 16-23 and bit 24 to keep the channels apart
+      - Blackhole, Quasar
+      - 32 values per launch
+      - ``router_counters_report.csv``
+
+The selects and masks are described in the tt-llk references of the `RISC-V <https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/tt-llk/docs/performance_counters/riscv_pmc.md>`_, `NoC interface <https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/tt-llk/docs/performance_counters/noc_counters.md>`_ and `router <https://github.com/tenstorrent/tt-metal/blob/main/tt_metal/tt-llk/docs/performance_counters/router_counters.md>`_ counters. ``python -m tracy`` stops before the workload starts when the architecture does not support an option, a selection does not fit, or an option is combined with ``--device-trace-profiler`` or the streaming profiler.
+
+``python -m tracy`` takes every counter selection from its options only. It ignores ``TT_METAL_PROFILE_PERF_COUNTERS``, ``TT_METAL_PROFILE_RISCV_PMC``, ``TT_METAL_PROFILE_RISCV_PMC_DM``, ``TT_METAL_PROFILE_NOC_COUNTERS`` and ``TT_METAL_PROFILE_ROUTER_COUNTERS`` with a warning when the matching option is not given. The variables still select the captures of a program that runs without ``python -m tracy``.
+
 **Output**
 
 The profiler generates the standard ops performance CSV at ``generated/profiler/reports/ops_perf_results.csv`` with additional columns for perf counter metrics. Console output also includes raw counter values and derived efficiency metrics with Min/Median/Max/Avg statistics across cores per operation.
