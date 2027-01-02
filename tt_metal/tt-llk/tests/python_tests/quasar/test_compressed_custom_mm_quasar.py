@@ -4,32 +4,40 @@
 """Quasar test for the compressed_custom_mm LLK.
 
 Exercises _llk_unpack_compressed_custom_mm_ / _llk_math_compressed_custom_mm_, the Quasar version of
-the Blackhole compressed_custom_mm (test_matmul_custom_compressed.py): in0 [M, kt_dim * 32] with
-M in {1, 2, 4, 8}, times in1 [kt_dim * 32, ct_dim * 32], where every in1 tile has its own MX format
-and all-zero tiles are not stored.
+the Blackhole compressed_custom_mm (test_matmul_custom_compressed.py): in0 [rt_dim, kt_dim] tiles of
+[M, 32] with M in {1, 2, 4, 8, 16, 32}, times in1 [kt_dim * 32, ct_dim * 32], where every in1 tile
+has its own MX format and all-zero tiles are not stored.
 
 As in the Blackhole test, all three inputs are written to L1 already packed, and the golden
 multiplies in1 after MX quantization, so the quantization error does not count against the result.
 
-One call of the op has to fit one Dest section. A wider output runs as blocks of one section each:
-the test source calls the op once per block and hands the section to the packer after every block.
-The widest shape of the sweep takes three sections, so in SyncHalf mode the op also runs in the
-second Dest bank and in the first one again. Both tests run on a 16-bit and on a 32-bit Dest, each
-in both Dest sync modes. Where kt_dim is even they also split the K tiles over two execute calls of
-the op, see CALL_MODES: the result is that of one call.
+One call of the op has to fit one Dest section. An output that does not fit runs as blocks of one
+section each: the test source calls the op once per block and hands the section to the packer after
+every block. The widest shape of the sweep takes three sections, so in SyncHalf mode the op also
+runs in the second Dest bank and in the first one again. All tests run on a 16-bit and on a 32-bit
+Dest, each in both Dest sync modes. Where kt_dim is even, every test but the DeepSeek in0 block test
+also splits the K tiles over two execute calls of the op, see CALL_MODES: the result is that of one
+call.
+
+The first two tests have one tile-row of in0 tiles of up to 8 rows. The in0 block tests add
+[16, 32] and [32, 32] in0 tiles and in0 of more than one tile-row, where the op passes over the
+weight tiles once per tile-row.
 """
 
 import pytest
 import torch
 from helpers.compressed_mx_utils import (
+    MIN_FACE_DEST_ROWS,
     ZERO_TILE,
     assign_random,
     assign_uniform,
     assign_with_zero_rows,
+    columns_per_block,
+    in0_from_buffer,
+    output_tile_dest_rows,
     pack_compressed_in1,
 )
 from helpers.compressed_utils import DEEPSEEK_T420, FMT_CODE, generate_exact_assignment
-from helpers.custom_mm_utils import dense_result_rowmajor, pack_in0_faces
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import TILE_DIM, MatmulGolden, get_golden_generator
 from helpers.llk_params import (
@@ -62,8 +70,9 @@ from helpers.test_variant_parameters import (
     START_L1_TILE_IDX_0,
     TILE_COUNT,
 )
-from helpers.tile_constants import calculate_tile_size_bytes
+from helpers.tile_constants import MAX_FACE_R_DIM, calculate_tile_size_bytes
 from helpers.tile_shape import construct_tile_shape
+from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import matmul_acc_atol, passed_test
 from test_matmul_custom_compressed import DEEPSEEK_SHAPES
 
@@ -92,22 +101,31 @@ WEIGHT_ASSIGNMENTS = {
 # section holds, half as many on a 32-bit Dest and twice as many in SyncFull mode.
 DEST_ACC_MODES = [DestAccumulation.No, DestAccumulation.Yes]
 DEST_SYNC_MODES = quasar_dest_sync_modes()
-# An output tile is two M x 16 faces and takes 16 Dest rows, a quarter of the 32x32 tile that
-# max_dest_tiles counts in.
-OUTPUT_TILES_PER_FULL_TILE = 4
-
+# The Dest rows of the 32x32 tile that max_dest_tiles counts in.
+FULL_TILE_DEST_ROWS = output_tile_dest_rows(TILE_DIM)
+# The rows of a [16, 32] in0 tile, the tallest tile of two faces.
+HALF_TILE_ROWS = MAX_FACE_R_DIM
+# The tallest in0 tile with the smallest output tile there is in Dest: a face of it takes
+# MIN_FACE_DEST_ROWS rows there, and so does the face of a shorter tile.
+SHORT_IN0_TILE_ROWS = MIN_FACE_DEST_ROWS
 
 # The Dest sections of the widest output of the sweep. In SyncHalf mode three is the smallest count
 # that comes back to the bank it started in.
 DEST_SECTIONS_OF_WIDE_OUTPUT = 3
+# The tile-rows of the in0 block shapes whose columns are counted from what fits the Dest section
+# under that many tile-rows.
+TWO_TILE_ROWS = 2
 
 
-def max_output_tiles(dest_acc, dest_sync):
-    """Output tiles that fit the Dest section.
+def max_output_tiles(dest_acc, dest_sync, in0_tile_rows):
+    """Output tiles that fit the Dest section. An output tile has the rows of an in0 tile.
 
-    In SyncHalf mode 32 on a 16-bit Dest and 16 on a 32-bit one, and twice that in SyncFull mode.
+    Up to [8, 32] that is 32 tiles in SyncHalf mode on a 16-bit Dest and 16 on a 32-bit one, and
+    twice that in SyncFull mode. A [16, 32] tile takes the Dest rows of two of them and a [32, 32]
+    tile those of four.
     """
-    return max_dest_tiles(dest_acc, dest_sync) * OUTPUT_TILES_PER_FULL_TILE
+    section_dest_rows = max_dest_tiles(dest_acc, dest_sync) * FULL_TILE_DEST_ROWS
+    return section_dest_rows // output_tile_dest_rows(in0_tile_rows)
 
 
 def sweep_shapes(dest_acc, dest_sync):
@@ -117,7 +135,7 @@ def sweep_shapes(dest_acc, dest_sync):
     small grids for M = 4 and M = 2, the first of them with odd sizes, and an output of three Dest
     sections, which in SyncHalf mode walks the Dest banks 0, 1, 0.
     """
-    widest = max_output_tiles(dest_acc, dest_sync)
+    widest = max_output_tiles(dest_acc, dest_sync, SHORT_IN0_TILE_ROWS)
     return [
         (1, 1, 1),
         (widest, 2, 8),
@@ -125,6 +143,42 @@ def sweep_shapes(dest_acc, dest_sync):
         (5, 3, 4),
         (2, 4, 2),
         (DEST_SECTIONS_OF_WIDE_OUTPUT * widest, 2, 4),
+    ]
+
+
+def in0_block_shapes(dest_acc, dest_sync):
+    """The (ct_dim, rt_dim, kt_dim, M) of the in0 block sweep for one Dest width and sync mode.
+
+    [32, 32] in0 tiles: a single tile, one tile-row with the widest output that fits the Dest
+    section, as many tile-rows as fit it with one output tile each, two tile-rows that fill it, two
+    tile-rows with an output of three Dest sections, and two tile-rows of one and a half times the
+    columns that fit the section. Every block has the same number of columns, so those run as
+    blocks of fewer columns than fit: six columns as two blocks of three where four fit.
+    [16, 32] tiles: one tile-row that fills the section, two tile-rows with odd
+    sizes, and two tile-rows with an output of three Dest sections, where the packer skips the
+    columns of the other blocks counted in the faces of a two-face output tile. Then tiles of 8
+    rows and of 1 row in more than one tile-row. The last shape passes over 18 weight tiles per
+    tile-row, two groups of the unpack loop and two tiles more.
+    """
+    full_tiles = max_output_tiles(dest_acc, dest_sync, TILE_DIM)
+    half_tiles = max_output_tiles(dest_acc, dest_sync, HALF_TILE_ROWS)
+    # The columns that fit the section under TWO_TILE_ROWS tile-rows, and for the [32, 32] tiles
+    # half as many again, which is not a whole number of sections.
+    full_columns = full_tiles // TWO_TILE_ROWS
+    half_columns = half_tiles // TWO_TILE_ROWS
+    uneven_columns = full_columns + full_columns // 2
+    return [
+        (1, 1, 1, TILE_DIM),
+        (full_tiles, 1, 2, TILE_DIM),
+        (1, full_tiles, 1, TILE_DIM),
+        (full_columns, TWO_TILE_ROWS, 4, TILE_DIM),
+        (DEST_SECTIONS_OF_WIDE_OUTPUT * full_columns, TWO_TILE_ROWS, 2, TILE_DIM),
+        (uneven_columns, TWO_TILE_ROWS, 2, TILE_DIM),
+        (half_tiles, 1, 2, HALF_TILE_ROWS),
+        (3, 2, 3, HALF_TILE_ROWS),
+        (DEST_SECTIONS_OF_WIDE_OUTPUT * half_columns, TWO_TILE_ROWS, 2, HALF_TILE_ROWS),
+        (3, 4, 2, SHORT_IN0_TILE_ROWS),
+        (2, 3, 9, 1),
     ]
 
 
@@ -152,8 +206,30 @@ def call_modes(kt_dim):
 
 
 # Where in0 starts in its L1 buffer, in tiles, for the shapes above. The kernel takes that index as an
-# argument, and the DeepSeek test covers index 0.
+# argument, and the DeepSeek tests cover index 0.
 IN0_START_TILE = 3
+
+# The weight mixes of the in0 block sweep. The formats of the weight tiles go through the same unpack
+# path whatever in0 is, so the sweep has the two mixes with zero tiles and not every format on its own.
+IN0_BLOCK_WEIGHT_ASSIGNMENTS = ["mixed", "zero_rows"]
+
+
+def in0_block_weight_assignments(ct_rt_kt_rows):
+    """The IN0_BLOCK_WEIGHT_ASSIGNMENTS of one in0 block shape.
+
+    With one K tile the grid of weight tiles has one row, so zero_rows zeroes none and is the mixed
+    mix again. It is left out there.
+    """
+    _, _, kt_dim, _ = ct_rt_kt_rows
+    return [
+        name
+        for name in IN0_BLOCK_WEIGHT_ASSIGNMENTS
+        if kt_dim > 1 or name != "zero_rows"
+    ]
+
+
+# The tile-rows of [32, 32] in0 tiles that the DeepSeek weight grids are run under.
+DEEPSEEK_IN0_BLOCK_RT_DIMS = [1, 2]
 
 # The DeepSeek test runs DEEPSEEK_SHAPES (M, K, N in datums) and the DEEPSEEK_T420 weight mix of the
 # Blackhole test_matmul_custom_compressed_deepseek, each BFP format mapped to the MX format of the same
@@ -164,11 +240,14 @@ BFP_CODE_TO_MX = {
     FMT_CODE["bfp2"]: DataFormat.MxInt2,
     FMT_CODE["bfp0"]: ZERO_TILE,
 }
+# The weight grids of DEEPSEEK_SHAPES, (K, N) in datums, for the test that runs them under in0 tiles of
+# its own.
+DEEPSEEK_WEIGHT_GRIDS = [(K, N) for _, K, N in DEEPSEEK_SHAPES]
 # Zero-mean inputs: with [0, 1] every output of a long K lands near K / 4 and PCC says little.
 DEEPSEEK_STIMULI_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
 
 # The packed inputs are written to L1 as they are. StimuliConfig only reserves their space, counted in
-# Float16_b tiles of the output shape (2 * M * 16 datums).
+# Float16_b tiles of the output shape (M * 32 datums).
 _RESERVATION_FORMAT = DataFormat.Float16_b
 
 # Quasar ttsim does not model the unpacker ARG FIFO. It stops at the config write that turns the FIFO
@@ -192,7 +271,7 @@ def _reserved_tiles(num_bytes, tile_dimensions):
 def run_compressed_custom_mm(
     ct_dim,
     kt_dim,
-    in0_rows,
+    in0_tile_rows,
     assignment,
     dest_acc,
     dest_sync,
@@ -200,6 +279,7 @@ def run_compressed_custom_mm(
     in0_start_tile=0,
     num_calls=1,
     init_per_call=False,
+    rt_dim=1,
     *,
     is_perf=False,
     perf_report=None,
@@ -211,6 +291,8 @@ def run_compressed_custom_mm(
     ttsim_skip_reason=TTSIM_SKIP_REASON,
 ):
     """Run one variant: check it against the golden, or measure it when is_perf is set.
+
+    in0 is rt_dim tile-rows of kt_dim tiles of [in0_tile_rows, 32].
 
     The first four keyword-only arguments are the perf controls a perf test of the op passes. The
     test source implements the L1_TO_L1 run type only, see there.
@@ -227,26 +309,27 @@ def run_compressed_custom_mm(
     if TestTargetConfig().runs_on_ttsim():
         pytest.skip(ttsim_skip_reason)
 
-    # The test source runs an output that is wider than one Dest section as blocks of one section.
-    ct_dim_per_block = min(ct_dim, max_output_tiles(dest_acc, dest_sync))
-    assert (
-        ct_dim % ct_dim_per_block == 0
-    ), "An output wider than one Dest section has to be a whole number of sections"
+    # The test source runs an output that does not fit one Dest section as blocks of one section.
+    ct_dim_per_block = columns_per_block(
+        ct_dim, rt_dim, max_output_tiles(dest_acc, dest_sync, in0_tile_rows)
+    )
     assert kt_dim % num_calls == 0, "Every call takes the same share of the K tiles"
 
     torch_format = format_dict[FORMATS.output_format]
 
-    in0_dimensions = [in0_rows, kt_dim * TILE_DIM]
+    in0_dimensions = [rt_dim * in0_tile_rows, kt_dim * TILE_DIM]
     in1_dimensions = [kt_dim * TILE_DIM, ct_dim * TILE_DIM]
+    out_dimensions = [rt_dim * in0_tile_rows, ct_dim * TILE_DIM]
     # An in0 tile and an output tile are [M, 32], a weight tile is [32, 32].
-    tile_dimensions = [in0_rows, TILE_DIM]
+    tile_dimensions = [in0_tile_rows, TILE_DIM]
     in0_tile_shape = construct_tile_shape(tile_dimensions)
     in1_tile_shape = construct_tile_shape([TILE_DIM, TILE_DIM])
 
-    # The in0 buffer has in0_start_tile tiles in front of in0. They hold other values, so a kernel
-    # that does not start at the index it is given fails the check.
-    in0_buffer_tiles = in0_start_tile + kt_dim
-    in0_buffer_dimensions = [in0_rows, in0_buffer_tiles * TILE_DIM]
+    # The in0 buffer is generated as one row of tiles, in the order the tiles have in L1: the tile-rows
+    # of in0 one after another, behind in0_start_tile tiles that are not part of in0. Those hold other
+    # values, so a kernel that does not start at the index it is given fails the check.
+    in0_buffer_tiles = in0_start_tile + rt_dim * kt_dim
+    in0_buffer_dimensions = [in0_tile_rows, in0_buffer_tiles * TILE_DIM]
 
     src_A, _, src_B, _ = generate_stimuli(
         stimuli_format_A=FORMATS.input_format,
@@ -257,15 +340,22 @@ def run_compressed_custom_mm(
         spec_B=spec,
     )
     in0_buffer = src_A.reshape(in0_buffer_dimensions).to(torch_format)
-    in0 = in0_buffer[:, in0_start_tile * TILE_DIM :]
+    in0 = in0_from_buffer(in0_buffer, in0_start_tile, rt_dim)
     in1 = src_B.reshape(in1_dimensions).to(torch_format)
 
     in1_stream, metadata, in1_dequant = pack_in1(
         in1, kt_dim, ct_dim, assignment, ct_dim_per_block
     )
 
-    # An in0 tile in L1 is two M x 16 faces, the layout the Blackhole custom_mm tests use.
-    in0_faces = pack_in0_faces(in0_buffer, in0_buffer_tiles, FORMATS.input_format)
+    # An in0 tile in L1 is its faces one after another: two M x 16 faces up to [16, 32], the layout
+    # the Blackhole custom_mm tests use, and the four 16 x 16 faces of a [32, 32] tile.
+    in0_tiles = tilize_block(
+        in0_buffer,
+        in0_buffer_dimensions,
+        FORMATS.input_format,
+        tile_dimensions=tile_dimensions,
+    )
+    in0_l1 = bytes(StimuliConfig.get_packer(FORMATS.input_format)(in0_tiles.flatten()))
 
     test_config_kwargs = dict(
         test_name="sources/quasar/compressed_custom_mm_quasar_test.cpp",
@@ -277,11 +367,11 @@ def run_compressed_custom_mm(
         ]
         + list(kernel_templates),
         runtimes=[
-            CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=1, k_dimm=kt_dim),
-            # The weight tiles, one multiply-accumulate each: a perf run divides the cycles of its
-            # tile loop by this count.
+            CRK_TILE_DIMM(c_dimm=ct_dim, r_dimm=rt_dim, k_dimm=kt_dim),
+            # One multiply-accumulate per weight tile and tile-row of in0: a perf run divides the
+            # cycles of its tile loop by this count.
             TILE_COUNT(
-                tile_cnt=matmul_tile_count(rt_dim=1, ct_dim=ct_dim, kt_dim=kt_dim)
+                tile_cnt=matmul_tile_count(rt_dim=rt_dim, ct_dim=ct_dim, kt_dim=kt_dim)
             ),
             START_L1_TILE_IDX_0(start_l1_tile_idx_0=in0_start_tile),
             NUM_EXECUTE_CALLS(num_execute_calls=num_calls, init_per_call=init_per_call),
@@ -301,7 +391,7 @@ def run_compressed_custom_mm(
             ),
         ],
         variant_stimuli=StimuliConfig(
-            buffer_A=in0_faces,
+            buffer_A=in0_l1,
             stimuli_A_format=FORMATS.input_format,
             tile_count_A=in0_buffer_tiles,
             # An empty stream has nothing to write, and the op reads nothing from its reserved tile.
@@ -312,7 +402,7 @@ def run_compressed_custom_mm(
             stimuli_C_format=_RESERVATION_FORMAT,
             tile_count_C=_reserved_tiles(len(metadata), tile_dimensions),
             stimuli_res_format=FORMATS.output_format,
-            tile_count_res=ct_dim,
+            tile_count_res=rt_dim * ct_dim,
             num_faces=in0_tile_shape.total_num_faces(),
             face_r_dim=in0_tile_shape.face_r_dim,
             tile_dimensions=tile_dimensions,
@@ -345,11 +435,15 @@ def run_compressed_custom_mm(
         input_B_format=FORMATS.input_format,
         # On a 16-bit Dest the golden rounds the sum to Float16_b once per K tile.
         dest_acc=dest_acc,
-    ).reshape(in0_rows, ct_dim * TILE_DIM)
+    ).reshape(out_dimensions)
 
+    # The output tiles are in L1 in row-major order, each as its faces one after another.
     res_from_L1 = configuration.run().result
-    res_tensor = dense_result_rowmajor(
-        torch.tensor(res_from_L1, dtype=torch_format), ct_dim, in0_rows
+    res_tensor = untilize_block(
+        torch.tensor(res_from_L1, dtype=torch_format),
+        FORMATS.output_format,
+        dimensions=out_dimensions,
+        tile_dimensions=tile_dimensions,
     )
 
     assert (
@@ -378,7 +472,7 @@ def run_compressed_custom_mm(
     ), "Assert against golden failed"
 
 
-# The sweeps of the two tests. They are at module level so that a perf module can build its own from
+# The sweeps of the tests. They are at module level so that a perf module can build its own from
 # them, with the axes it does not measure narrowed in a copy, as perf_sfpu_ema_quasar.py narrows
 # dest_sync to the SyncHalf of perf runs. The Dest width and the Dest sync mode are build parameters,
 # so a test has one build per pair of them. Every other axis only changes what is written to L1 and
@@ -396,6 +490,19 @@ COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
     shape=runtime(DEEPSEEK_SHAPES),
     calls=runtime(lambda shape: call_modes(shape[1] // TILE_DIM)),
 )
+COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP = dict(
+    dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
+    ct_rt_kt_rows=runtime(in0_block_shapes),
+    weight_assignment=runtime(in0_block_weight_assignments),
+    calls=runtime(lambda ct_rt_kt_rows: call_modes(ct_rt_kt_rows[2])),
+)
+COMPRESSED_CUSTOM_MM_DEEPSEEK_IN0_BLOCK_SWEEP = dict(
+    dest_acc=DEST_ACC_MODES,
+    dest_sync=DEST_SYNC_MODES,
+    weight_grid=runtime(DEEPSEEK_WEIGHT_GRIDS),
+    rt_dim=runtime(DEEPSEEK_IN0_BLOCK_RT_DIMS),
+)
 
 
 @pytest.mark.quasar
@@ -403,12 +510,12 @@ COMPRESSED_CUSTOM_MM_DEEPSEEK_SWEEP = dict(
 def test_compressed_custom_mm_quasar(
     dest_acc, dest_sync, weight_assignment, ct_kt_rows, calls
 ):
-    ct_dim, kt_dim, in0_rows = ct_kt_rows
+    ct_dim, kt_dim, in0_tile_rows = ct_kt_rows
     assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
     run_compressed_custom_mm(
         ct_dim,
         kt_dim,
-        in0_rows,
+        in0_tile_rows,
         assignment,
         dest_acc,
         dest_sync,
@@ -431,4 +538,47 @@ def test_compressed_custom_mm_quasar_deepseek(dest_acc, dest_sync, shape, calls)
         dest_sync,
         spec=DEEPSEEK_STIMULI_SPEC,
         **CALL_MODES[calls],
+    )
+
+
+@pytest.mark.quasar
+@parametrize(**COMPRESSED_CUSTOM_MM_IN0_BLOCK_SWEEP)
+def test_compressed_custom_mm_quasar_in0_block(
+    dest_acc, dest_sync, ct_rt_kt_rows, weight_assignment, calls
+):
+    ct_dim, rt_dim, kt_dim, in0_tile_rows = ct_rt_kt_rows
+    assignment = WEIGHT_ASSIGNMENTS[weight_assignment](kt_dim, ct_dim)
+    run_compressed_custom_mm(
+        ct_dim,
+        kt_dim,
+        in0_tile_rows,
+        assignment,
+        dest_acc,
+        dest_sync,
+        in0_start_tile=IN0_START_TILE,
+        rt_dim=rt_dim,
+        **CALL_MODES[calls],
+    )
+
+
+# The weight grids and the weight mix of the DeepSeek test under [32, 32] in0 tiles, in one and in two
+# tile-rows, each as one execute call. The 8x7 grid has seven columns, so where its output does not
+# fit one Dest section it runs as seven blocks of one column.
+@pytest.mark.quasar
+@parametrize(**COMPRESSED_CUSTOM_MM_DEEPSEEK_IN0_BLOCK_SWEEP)
+def test_compressed_custom_mm_quasar_deepseek_in0_block(
+    dest_acc, dest_sync, weight_grid, rt_dim
+):
+    K, N = weight_grid
+    in0_tile_rows = TILE_DIM
+    codes = generate_exact_assignment(K, N, DEEPSEEK_T420)
+    run_compressed_custom_mm(
+        N // TILE_DIM,
+        K // TILE_DIM,
+        in0_tile_rows,
+        [BFP_CODE_TO_MX[code] for code in codes],
+        dest_acc,
+        dest_sync,
+        spec=DEEPSEEK_STIMULI_SPEC,
+        rt_dim=rt_dim,
     )

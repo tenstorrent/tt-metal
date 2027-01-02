@@ -68,7 +68,7 @@ inline void _llk_unpack_compressed_custom_mm_arg_fifo_cfg_()
  * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe what one of those
  *        instructions unpacks, a full 32x32 tile or one 16x16 face. Its address and format are not used, the ARG FIFO
  *        supplies them.
- * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8, 16}, 32] or [32, 32].
  * @note Not an init to call from a kernel: every execute pushes the number of entries per tile that its own init
  *       recorded instructions for. Call @ref _llk_unpack_compressed_custom_mm_init_ or
  *       @ref _llk_unpack_face_compressed_custom_mm_init_.
@@ -80,7 +80,8 @@ inline void _llk_unpack_compressed_custom_mm_init_common_(
     static_assert(
         SRC_A_REPLAY_LEN == COMPRESSED_MM_UNPACK_SRC_A_REPLAY_LEN || SRC_A_REPLAY_LEN == ckernel::trisc::NUM_FACES,
         "a weight tile is unpacked as one tile or as its four faces");
-    LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
+    LLK_ASSERT(
+        _llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8, 16}, 32] and [32, 32] only");
 
     _llk_unpack_compressed_custom_mm_arg_fifo_cfg_<true /*ENABLE*/>();
     // The tiny tile strided reduce init leaves these set, clear them so this unpack writes every row.
@@ -121,7 +122,7 @@ inline void _llk_unpack_compressed_custom_mm_init_common_(
  * @param buf_desc_id_0: Buffer descriptor ID for Input 0/SrcB, values = 0 - 16.
  * @param buf_desc_id_1: Buffer descriptor ID for Input 1/SrcA, values = 0 - 16. It must describe a full 32x32 tile.
  *        Its address and format are not used, the ARG FIFO supplies them for every tile.
- * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32].
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8, 16}, 32] or [32, 32].
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_init_ (T1); on the pack thread, pair with
  *       @ref _llk_pack_matmul_init_ (T2).
  * @note @ref _llk_unpack_compressed_custom_mm_ is the matching execute call on this thread.
@@ -142,9 +143,9 @@ inline void _llk_unpack_compressed_custom_mm_init_(const std::uint32_t buf_desc_
  * @param base_address_meta: Word-aligned byte address of the metadata, which the RISC-V reads as 32-bit words.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1.
- * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
- *        Input 0 tile it must stay below 2^18.
- * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. In the units of the source
+ *        counter, 2 per tile for a two-face tile and 1 per [32, 32] tile, it must stay below 2^18.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8, 16}, 32] or [32, 32]: the one the init was called with.
  * @note Not an execute to call from a kernel. Call @ref _llk_unpack_compressed_custom_mm_ or
  *       @ref _llk_unpack_face_compressed_custom_mm_.
  */
@@ -165,9 +166,10 @@ TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
     // The RISC-V loads the metadata as 32-bit words: one at a time in the tile version, as the elements of its vector
     // loads in the face version.
     LLK_ASSERT(base_address_meta % sizeof(std::uint32_t) == 0, "compressed_custom_mm: base_address_meta must be a word-aligned byte address");
-    // The start tile index below is scaled by the faces of this shape, so a shape the init does not take would start
-    // Input0 at the wrong face.
-    LLK_ASSERT(_llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8}, 32] only");
+    // The start tile index below is scaled by what the source counter counts for this shape, so a shape the init does
+    // not take would start Input0 at the wrong place.
+    LLK_ASSERT(
+        _llk_compressed_custom_mm_is_valid_src_b_shape_(src_b_shape), "compressed_custom_mm supports in0 tile shapes [{1, 2, 4, 8, 16}, 32] and [32, 32] only");
     // SET_SRC_TILE_FACE_ROW_IDX takes the scaled start tile index in an 18-bit Value field that the macro does not
     // mask, so a larger index would carry into EngineSel and set a counter of another unpacker. The unscaled index is
     // compared as well, so that the product cannot wrap past the check.
@@ -185,14 +187,15 @@ TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
     // counters as well.
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_B, 0 /*Value*/);
-    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of an Input0 tile,
-    // so the index is scaled as in _llk_unpack_matmul_.
+    // Input0 starts from tile start_l1_tile_idx_0 of its buffer. The source counter counts the faces of a two-face
+    // Input0 tile and whole [32, 32] tiles, so the index is scaled as in _llk_unpack_matmul_.
     TT_SET_SRC_TILE_FACE_ROW_IDX(
         ckernel::p_set_inc_sel::TILE_SEL, ckernel::p_unpacr::UNP_B, start_l1_tile_idx_0 * _llk_unpack_matmul_src_tile_scale_(src_b_shape) /*Value*/);
 }
 
 /**
- * @brief Unpacks operands for compressed matrix multiply: Input0 [1, kt_dim] -> SrcB, Input1 [kt_dim, ct_dim] -> SrcA.
+ * @brief Unpacks operands for compressed matrix multiply for one Input0 tile-row: Input0 [1, kt_dim] -> SrcB, Input1
+ *        [kt_dim, ct_dim] -> SrcA.
  *
  * For every k, unpacks Input0 tile k once and then the ct_dim weight tiles of row k. A zero weight tile is not read
  * from L1, SrcA is cleared for it instead.
@@ -202,11 +205,11 @@ TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_execute_common_(
  *        the RISC-V reads it.
  * @param kt_dim: Number of tiles in the common dimension, values >= 1.
  * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1. The output must fit one Dest section.
- * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. Scaled by the faces of an
- *        Input 0 tile it must stay below 2^18.
- * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8}, 32]: the one the init was called with.
+ * @param start_l1_tile_idx_0: Start software-tile index into the Input 0/SrcB L1 buffer. In the units of the source
+ *        counter, 2 per tile for a two-face tile and 1 per [32, 32] tile, it must stay below 2^18.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8, 16}, 32] or [32, 32]: the one the init was called with.
  * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
- *       @ref _llk_unpack_compressed_custom_mm_uninit_ only this function may issue unpack instructions.
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ only the executes of this op may issue unpack instructions.
  * @note On the math thread, pair with @ref _llk_math_compressed_custom_mm_ with the same kt_dim and ct_dim.
  */
 inline void _llk_unpack_compressed_custom_mm_(
@@ -308,6 +311,80 @@ inline void _llk_unpack_compressed_custom_mm_(
     {
         unpack_tile(meta[i]);
     }
+}
+
+/**
+ * @brief The row loop that the executes with rt_dim of the tile version and of the face version share: it checks
+ *        rt_dim and the row stride and runs the execute for one tile-row once per Input0 tile-row.
+ *
+ * @tparam ExecuteRow: Callable that takes the start software-tile index of one tile-row in the Input 0/SrcB L1 buffer.
+ * @param start_l1_tile_idx_0: Start software-tile index of the first tile-row in the Input 0/SrcB L1 buffer.
+ * @param rt_dim: Number of Input 0 tile-rows, values >= 1.
+ * @param row_stride_tiles_0: Distance from one tile-row to the next in the Input 0/SrcB L1 buffer, in software tiles.
+ *        Values below 2^18.
+ * @param execute_row: Runs the execute for one tile-row from the start tile index it is given. Called once per
+ *        tile-row, with start_l1_tile_idx_0 + r * row_stride_tiles_0 for row r.
+ * @note Not an execute to call from a kernel. Call the @ref _llk_unpack_compressed_custom_mm_ or the
+ *       @ref _llk_unpack_face_compressed_custom_mm_ that takes rt_dim.
+ */
+template <typename ExecuteRow>
+TT_ALWAYS_INLINE void _llk_unpack_compressed_custom_mm_rt_dim_loop_(
+    const std::uint32_t start_l1_tile_idx_0, const std::uint32_t rt_dim, const std::uint32_t row_stride_tiles_0, const ExecuteRow& execute_row)
+{
+    LLK_ASSERT(rt_dim >= 1, "compressed_custom_mm: rt_dim must be at least 1");
+    // The execute for one tile-row checks the start tile of its row against the 18-bit field of the counter before
+    // the stride is added for the next row. With a stride below the same limit that sum cannot wrap past the check.
+    LLK_ASSERT(
+        row_stride_tiles_0 < ckernel::trisc::TILE_SEL_IDX_LIMIT, "compressed_custom_mm: row_stride_tiles_0 exceeds the 18-bit range of an Input0 tile index");
+
+    std::uint32_t row_start_l1_tile_idx_0 = start_l1_tile_idx_0;
+    for (std::uint32_t r = 0; r < rt_dim; r++)
+    {
+        execute_row(row_start_l1_tile_idx_0);
+        row_start_l1_tile_idx_0 += row_stride_tiles_0;
+    }
+}
+
+/**
+ * @brief Unpacks operands for compressed matrix multiply for rt_dim Input0 tile-rows: Input0 [rt_dim, kt_dim] ->
+ *        SrcB, and Input1 [kt_dim, ct_dim] -> SrcA once per tile-row.
+ *
+ * Runs the execute for one tile-row once per row, so every row is a pass over the weight tiles of the call and
+ * their metadata.
+ *
+ * @param base_address_in1: L1 address of the compressed weight stream, in 16 B units (L1_ADDRESS()).
+ * @param base_address_meta: Word-aligned byte address of the metadata, one word per weight tile. Not L1_ADDRESS():
+ *        the RISC-V reads it.
+ * @param kt_dim: Number of tiles in the common dimension, values >= 1.
+ * @param ct_dim: Number of tiles in the column dimension of Input 1, values >= 1.
+ * @param start_l1_tile_idx_0: Start software-tile index of the first tile-row in the Input 0/SrcB L1 buffer. The
+ *        start of every tile-row, start_l1_tile_idx_0 + r * row_stride_tiles_0, has the bound that the execute for
+ *        one tile-row gives for its start index.
+ * @param src_b_shape: Input 0/SrcB tile shape, [{1, 2, 4, 8, 16}, 32] or [32, 32]: the one the init was called with.
+ * @param rt_dim: Number of Input 0 tile-rows, values >= 1. The rt_dim * ct_dim output tiles must fit one Dest section.
+ * @param row_stride_tiles_0: Distance from one tile-row to the next in the Input 0/SrcB L1 buffer, in software tiles:
+ *        row r starts at tile start_l1_tile_idx_0 + r * row_stride_tiles_0. For an Input 0 stored in row-major (r, k)
+ *        order it is the number of tiles of a row, which is more than kt_dim when the caller splits K over calls.
+ *        Values below 2^18.
+ * @note Call @ref _llk_unpack_compressed_custom_mm_init_ before this function. Until
+ *       @ref _llk_unpack_compressed_custom_mm_uninit_ only the executes of this op may issue unpack instructions.
+ * @note On the math thread, pair with the @ref _llk_math_compressed_custom_mm_ that takes rt_dim, with the same
+ *       rt_dim, kt_dim and ct_dim. With rt_dim = 1 this function does what the execute for one tile-row does, so
+ *       the math execute for one tile-row pairs with it as well.
+ */
+inline void _llk_unpack_compressed_custom_mm_(
+    const std::uint32_t base_address_in1,
+    const std::uint32_t base_address_meta,
+    const std::uint32_t kt_dim,
+    const std::uint32_t ct_dim,
+    const std::uint32_t start_l1_tile_idx_0,
+    const ckernel::TensorShape src_b_shape,
+    const std::uint32_t rt_dim,
+    const std::uint32_t row_stride_tiles_0)
+{
+    const auto execute_row = [&](const std::uint32_t row_start_l1_tile_idx_0) __attribute__((always_inline))
+    { _llk_unpack_compressed_custom_mm_(base_address_in1, base_address_meta, kt_dim, ct_dim, row_start_l1_tile_idx_0 /*start_l1_tile_idx_0*/, src_b_shape); };
+    _llk_unpack_compressed_custom_mm_rt_dim_loop_(start_l1_tile_idx_0, rt_dim, row_stride_tiles_0, execute_row);
 }
 
 /**

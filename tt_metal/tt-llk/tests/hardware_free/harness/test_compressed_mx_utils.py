@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only checks of the weight stream and the metadata of the Quasar compressed_custom_mm tests.
+"""Host-only checks of the host side of the Quasar compressed_custom_mm tests.
 
 The device tests of the op skip themselves on ttsim, so nothing in the PR gate calls the packing
 helpers of compressed_mx_utils.py. These checks need no device. They pack a small weight grid and
@@ -11,6 +11,9 @@ tiles, in the order of the faces of a tile, in the offsets or in the format code
 
 Metadata word: the format code in [27:20] (MxInt8 2, MxInt4 3, MxInt2 11) and the offset in the
 stream in [19:0], in 16 B units.
+
+The last checks are for what the tests derive from the shape of in0: the Dest rows of an output
+tile, the columns of weight tiles one call of the op takes, and in0 as a matrix from its L1 buffer.
 """
 
 import numpy as np
@@ -19,12 +22,16 @@ import torch
 from helpers.compressed_mx_utils import (
     ZERO_FACE,
     ZERO_TILE,
+    columns_per_block,
+    in0_from_buffer,
+    output_tile_dest_rows,
     pack_compressed_in1,
     pack_face_compressed_in1,
 )
 from helpers.format_config import DataFormat
 from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.tile_constants import MAX_NUM_FACES_C_DIM, MAX_NUM_FACES_R_DIM
+from helpers.tilize_untilize import tilize_block
 from helpers.unpack import unpack_mxint2, unpack_mxint4, unpack_mxint8
 
 I8, I4, I2 = DataFormat.MxInt8, DataFormat.MxInt4, DataFormat.MxInt2
@@ -39,6 +46,10 @@ TILE_ORDER = {
     "one_block": [(0, 0), (0, 1), (1, 0), (1, 1)],
     "two_blocks": [(0, 0), (1, 0), (0, 1), (1, 1)],
 }
+# in0 for the check of in0_from_buffer: START_TILE tiles in front of it in its L1 buffer, and then
+# RT_DIM tile-rows of KT_DIM tiles.
+START_TILE = 2
+RT_DIM = 3
 
 L1_UNIT_BYTES = 16
 OFFSET_BITS = 20
@@ -155,3 +166,68 @@ def test_tile_metadata_words(blocks):
     assert (
         len(stream) == TILE_STREAM_UNITS * L1_UNIT_BYTES
     ), "the stream holds the stored tiles, nothing else"
+
+
+# In Dest a face takes its rows and never less than 8, and a tile has two faces up to [16, 32] and
+# four as a [32, 32] tile.
+@pytest.mark.parametrize(
+    "in0_tile_rows, dest_rows",
+    [(1, 16), (2, 16), (4, 16), (8, 16), (16, 32), (32, 64)],
+)
+def test_output_tile_dest_rows(in0_tile_rows, dest_rows):
+    assert output_tile_dest_rows(in0_tile_rows) == dest_rows
+
+
+# (ct_dim, rt_dim, output tiles of the Dest section) and the columns of one call: all of them when
+# the output fits, the columns of one section when it is a whole number of sections, and otherwise
+# the largest divisor of ct_dim that fits, which is 1 for a prime ct_dim.
+@pytest.mark.parametrize(
+    "ct_dim, rt_dim, section_tiles, columns",
+    [
+        (5, 1, 32, 5),
+        (96, 1, 32, 32),
+        (4, 2, 8, 4),
+        (12, 2, 8, 4),
+        (1, 8, 8, 1),
+        (6, 2, 8, 3),
+        (7, 1, 4, 1),
+        (7, 2, 16, 7),
+    ],
+)
+def test_columns_per_block(ct_dim, rt_dim, section_tiles, columns):
+    assert columns_per_block(ct_dim, rt_dim, section_tiles) == columns
+
+
+# The buffer for a tile of two short faces, of two full faces and of four faces.
+@pytest.mark.parametrize("tile_rows", [8, 16, 32])
+def test_in0_from_buffer_is_the_l1_tiles_in_rowmajor_order(tile_rows):
+    buffer_tiles = START_TILE + RT_DIM * KT_DIM
+    buffer_dimensions = [tile_rows, buffer_tiles * TILE_DIM]
+    generator = torch.Generator().manual_seed(0)
+    in0_buffer = torch.rand(buffer_dimensions, generator=generator).to(torch.bfloat16)
+
+    in0 = in0_from_buffer(in0_buffer, START_TILE, RT_DIM)
+    assert list(in0.shape) == [RT_DIM * tile_rows, KT_DIM * TILE_DIM]
+
+    # Tile (r, k) of in0 is tile START_TILE + r * KT_DIM + k of the buffer.
+    for r in range(RT_DIM):
+        for k in range(KT_DIM):
+            buffer_tile = START_TILE + r * KT_DIM + k
+            assert torch.equal(
+                in0[
+                    r * tile_rows : (r + 1) * tile_rows,
+                    k * TILE_DIM : (k + 1) * TILE_DIM,
+                ],
+                in0_buffer[:, buffer_tile * TILE_DIM : (buffer_tile + 1) * TILE_DIM],
+            ), f"tile ({r}, {k}) of in0 is not tile {buffer_tile} of the buffer"
+
+    # The tiles as they go to L1, and the tiles of in0 in row-major (r, k) order, both as the faces
+    # of a tile one after another.
+    tile_dimensions = [tile_rows, TILE_DIM]
+    l1_tiles = tilize_block(
+        in0_buffer, buffer_dimensions, tile_dimensions=tile_dimensions
+    )
+    in0_tiles = tilize_block(in0, list(in0.shape), tile_dimensions=tile_dimensions)
+    assert torch.equal(
+        l1_tiles[START_TILE:], in0_tiles
+    ), "tile (r, k) of in0 is not L1 tile start_tile + r * kt_dim + k"
