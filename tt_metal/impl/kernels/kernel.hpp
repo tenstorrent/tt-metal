@@ -252,6 +252,9 @@ using FabricConnectionWordsByDevice =
 struct FabricConnectionBindingHandle {
     static constexpr uint32_t kWordsPerTarget1D = 3;
     static constexpr uint32_t kWordsPerTarget2D = 5;
+    // Every word of a target that the device leaves unconnected (a mesh neighbour target past the end of a line); must
+    // match tt::tt_fabric::fabric_connection_binding::kNotConnected in the kernel API.
+    static constexpr uint32_t kNotConnectedWord = 0xFFFFFFFF;
 
     std::string accessor_name;  // user-facing identifier (kernel symbol in `fabric::`)
     uint32_t rta_word = 0;      // word index of the binding's first RTA word, on every node

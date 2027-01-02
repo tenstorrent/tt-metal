@@ -31,7 +31,8 @@ namespace tt::tt_metal::experimental {
 // It is immutable: it has no run args.
 // The runtime allocates the L1 cells that each connection needs.
 //
-// FABRIC MODE: Fabric1DTargets require a 1D fabric; Fabric2DTargets require a 2D fabric.
+// FABRIC MODE: Fabric1DTargets require a 1D fabric; Fabric2DTargets require a 2D fabric; FabricNeighbourTargets work on
+// either.
 //
 // PLACEMENT: When the Program is built, the runtime resolves the spec on every device that the
 // Program runs on: the device range of the ProgramSpec in a MeshWorkload, or every device of the
@@ -40,6 +41,12 @@ namespace tt::tt_metal::experimental {
 //     It fails if the device has no neighbor in that direction.
 //   - A peer fabric node target resolves to the direction of the first hop toward the peer.
 //     It fails on the device that is the peer.
+//   - A mesh neighbour target resolves to the device `offset` steps along `axis` of the MeshDevice, past the
+//     edge of the axis only with `wrap`, and then, like a peer target, to the direction of the first hop toward it.
+//     Without wrap, a device with no such neighbour (the end of a line) leaves the target unconnected: its kernel
+//     finds it with fabric_connection_binding::is_connected, and FabricConnectionManager::build_from_binding and
+//     build_from_optional_bindings skip it. One ProgramSpec then covers every device of a ring or a line, whichever
+//     direction each device reaches its neighbour in.
 //   On each node, the connection of a target uses the router of the node's link in the resolved
 //   direction. Directions resolve against the fabric, not the edge of the MeshDevice: the device
 //   at the end of a submesh can connect to a chip outside the submesh.
@@ -82,8 +89,20 @@ struct FabricConnectionsSpec {
     // Fabric 2D targets: peer fabric nodes.
     using Fabric2DTargets = std::vector<tt::tt_fabric::FabricNodeId>;
 
-    // The targets of a FabricConnectionsSpec: routing directions on a 1D fabric, or peer fabric nodes on a 2D fabric.
-    using FabricTargets = std::variant<Fabric1DTargets, Fabric2DTargets>;
+    // A mesh neighbour target: on each device, the device `offset` steps along `axis` of the MeshDevice that the
+    // Program runs on, wrapping past the edge of the axis if `wrap` (see PLACEMENT).
+    struct MeshNeighbour {
+        uint32_t axis = 0;
+        int32_t offset = 1;
+        bool wrap = false;
+        bool operator==(const MeshNeighbour&) const = default;
+    };
+    // Fabric neighbour targets: mesh neighbours, on a 1D or a 2D fabric.
+    using FabricNeighbourTargets = std::vector<MeshNeighbour>;
+
+    // The targets of a FabricConnectionsSpec: routing directions on a 1D fabric, peer fabric nodes on a 2D fabric, or
+    // mesh neighbours on either.
+    using FabricTargets = std::variant<Fabric1DTargets, Fabric2DTargets, FabricNeighbourTargets>;
 
     // FabricConnectionsSpec identifier: used to reference this spec within the ProgramSpec
     FabricConnectionsSpecName unique_id;
@@ -98,6 +117,7 @@ struct FabricConnectionsSpec {
 
 using Fabric1DTargets = FabricConnectionsSpec::Fabric1DTargets;
 using Fabric2DTargets = FabricConnectionsSpec::Fabric2DTargets;
+using FabricNeighbourTargets = FabricConnectionsSpec::FabricNeighbourTargets;
 using FabricTargets = FabricConnectionsSpec::FabricTargets;
 
 // One fabric connection target: a routing direction on a 1D fabric, or a peer fabric node on a 2D fabric.

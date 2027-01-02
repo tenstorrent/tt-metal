@@ -2,7 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// The fused distributed RMSNorm builds one program for all chips of its all-gather path, on rings and lines.
+// The fused distributed RMSNorm builds one program for all chips of its all-gather path, on rings and lines: the chips
+// differ only in per-device run args, and a line end leaves its missing fabric side unconnected.
 
 #include <gtest/gtest.h>
 
@@ -33,7 +34,6 @@ using ttnn::ccl::Topology;
 using MeshMapperConfig = ttnn::distributed::MeshMapperConfig;
 
 constexpr uint32_t kAxis = 1;
-constexpr uint32_t kChips = 4;  // along kAxis
 
 class DitFusedRmsnormProgramsTest : public ::testing::TestWithParam<FabricConfig> {
 protected:
@@ -48,18 +48,26 @@ protected:
 };
 
 TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
-    if (tt::tt_metal::GetNumAvailableDevices() != 32) {
-        GTEST_SKIP() << "needs a Galaxy: its 4-chip axis closes into a ring";
+    // A Galaxy runs 8x4: its 4-chip rows close into rings. A T3K runs 2x4 for lines and 1x8 for its 8-chip ring, which
+    // turns through the boards, so its chips reach their neighbours in different directions.
+    const size_t num_devices = tt::tt_metal::GetNumAvailableDevices();
+    if (num_devices != 32 && num_devices != 8) {
+        GTEST_SKIP() << "needs a Galaxy or a T3K";
     }
-    const bool line = GetParam() == FabricConfig::FABRIC_1D;
+    if (num_devices == 8 && GetParam() == FabricConfig::FABRIC_2D_TORUS_XY) {
+        GTEST_SKIP() << "a T3K has no torus";
+    }
+    const bool line = GetParam() == FabricConfig::FABRIC_1D || GetParam() == FabricConfig::FABRIC_2D;
+    ttnn::MeshShape mesh_shape{8, 4};
+    if (num_devices == 8) {
+        mesh_shape = line ? ttnn::MeshShape{2, 4} : ttnn::MeshShape{1, 8};
+    }
+    const uint32_t chips = mesh_shape[kAxis];
     tt::tt_fabric::SetFabricConfig(GetParam());
-    mesh_device_ = MeshDevice::create(MeshDeviceConfig(ttnn::MeshShape{8, kChips}));
+    mesh_device_ = MeshDevice::create(MeshDeviceConfig(mesh_shape));
     const ttnn::MeshCoordinateRange range(mesh_device_->shape());
-    if (!tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device_, range)) {
-        GTEST_SKIP() << "per-device runtime args are not supported on this mesh";
-    }
 
-    const ttnn::Shape shape{1, 1, 8 * 256, kChips * 256};
+    const ttnn::Shape shape{1, 1, mesh_shape[0] * 256, chips * 256};
     const tt::tt_metal::TensorSpec spec(
         shape,
         tt::tt_metal::TensorLayout(
@@ -73,7 +81,7 @@ TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
         *mesh_device_);
     const Topology topology = line ? Topology::Linear : Topology::Ring;
     if (ttnn::ccl::get_usable_topology(input, topology, kAxis) != topology) {
-        GTEST_SKIP() << "the 4-chip axis has no wrap links on this machine";
+        GTEST_SKIP() << "the axis has no wrap links on this machine";
     }
 
     const auto grid = mesh_device_->compute_with_storage_grid_size();
@@ -87,7 +95,7 @@ TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
         ttnn::DRAM_MEMORY_CONFIG,
         kAxis,
         /*num_links=*/1,
-        /*ring_size=*/kChips,
+        /*ring_size=*/chips,
         topology,
         {ttnn::global_semaphore::create_global_semaphore(mesh_device_.get(), all_cores, 0)},
         /*sub_device_id=*/std::nullopt,
@@ -100,20 +108,36 @@ TEST_P(DitFusedRmsnormProgramsTest, AllChipsShareAProgram) {
     Op::validate_on_program_cache_miss(args, inputs);
     auto outputs = Op::create_output_tensors(args, inputs);
 
-    const auto cached = ttnn::experimental::prim::DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload(
-        args, ttnn::MeshCoordinateRangeSet(range), inputs, outputs);
-    ASSERT_EQ(cached.workload.get_programs().size(), 1u);
-    EXPECT_EQ(cached.workload.get_programs().begin()->first, range);
+    const auto artifacts =
+        ttnn::experimental::prim::DitFusedDistributedRmsnormMeshWorkloadFactory::create_mesh_workload_artifacts(
+            args, inputs, outputs, ttnn::MeshCoordinateRangeSet(range));
+    ASSERT_EQ(artifacts.programs.size(), 1u);
+    EXPECT_EQ(artifacts.programs.front().range, range);
+    EXPECT_EQ(artifacts.programs.front().per_device_run_params.size(), range.shape().mesh_size() - 1);
+
+    // The workload the adapter builds from them: one program, its fabric bindings resolved on every chip.
+    if (tt::tt_metal::distributed::ArePerDeviceRuntimeArgsSupported(*mesh_device_, range)) {
+        using Adapter = ttnn::device_operation::MeshDeviceOperationAdapter<Op>::MeshWorkloadSpecFactoryAdapter<
+            ttnn::experimental::prim::DitFusedDistributedRmsnormMeshWorkloadFactory>;
+        auto cached = Adapter::create_mesh_workload(args, ttnn::MeshCoordinateRangeSet(range), inputs, outputs);
+        ASSERT_EQ(cached.workload.get_programs().size(), 1u);
+        EXPECT_EQ(cached.workload.get_programs().begin()->first, range);
+    }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     Fabrics,
     DitFusedRmsnormProgramsTest,
-    ::testing::Values(FabricConfig::FABRIC_1D, FabricConfig::FABRIC_1D_RING, FabricConfig::FABRIC_2D_TORUS_XY),
+    ::testing::Values(
+        FabricConfig::FABRIC_1D,
+        FabricConfig::FABRIC_1D_RING,
+        FabricConfig::FABRIC_2D,
+        FabricConfig::FABRIC_2D_TORUS_XY),
     [](const auto& info) {
         switch (info.param) {
             case FabricConfig::FABRIC_1D: return "Line1D";
             case FabricConfig::FABRIC_1D_RING: return "Ring1D";
+            case FabricConfig::FABRIC_2D: return "Line2D";
             default: return "Torus2D";
         }
     });

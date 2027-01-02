@@ -43,9 +43,6 @@
  * the round count, pages per device and per-round present counts are derived from it on device
  * (runtime_length.hpp) with num_workers and workers_per_forwarder.
  * Without the define the host supplies max_rounds / num_chunks_per_device and present_count[r].
- *
- * DIT_NORM_FABRIC_RUNTIME_ARGS (RMSNorm caller): the fabric connections are the runtime array fabric_connections, whose
- * values may differ per chip, so one program serves every chip. Without the define they are fabric bindings.
  */
 
 #include <cstdint>
@@ -69,8 +66,7 @@
 
 // ---------- compile-time args ----------
 // The same on every chip: what differs per chip (its device index and fabric routes) is in common runtime args, so
-// every chip compiles the same binary (except where a line end binds only one fabric side: see
-// DIT_NORM_FABRIC_RUNTIME_ARGS).
+// every chip compiles the same binary (except where a groupnorm line end binds only one fabric side).
 constexpr uint32_t ring_size = get_arg(args::ring_size);
 constexpr uint32_t num_forwarders = get_arg(args::num_forwarders);
 constexpr uint32_t stick_bytes = get_arg(args::stick_bytes);    // 128 (32 fp32)
@@ -94,30 +90,6 @@ inline ccl_routing_utils::line_multicast_route_info_t line_multicast_route_from_
     route.n_num_hops = static_cast<uint16_t>(route_args[4]);
     route.s_num_hops = static_cast<uint16_t>(route_args[5]);
     return route;
-}
-
-// Builds the fwd+bwd connections of this forwarder's link and starts opening them; a line end has only one side.
-inline FabricConnectionManager start_fabric_connection() {
-    constexpr auto mode = FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY;
-#ifdef DIT_NORM_FABRIC_RUNTIME_ARGS
-    // Per side: whether it is connected and, if so, the Ethernet channel and the teardown and cursor semaphore ids. The
-    // host does not know this program's semaphore ids: fill them in.
-    size_t arg_index = args::fabric_connections.byte_offset / sizeof(uint32_t);
-    auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_addr(arg_index));
-    const uint32_t semaphores[2][2] = {
-        {sem::forward_teardown.id, sem::forward_cursor.id}, {sem::backward_teardown.id, sem::backward_cursor.id}};
-    for (const auto& [teardown, cursor] : semaphores) {
-        if (*words++ != 0) {
-            words[1] = teardown;
-            words[2] = cursor;
-            words += 3;
-        }
-    }
-    return FabricConnectionManager::build_from_args<mode>(arg_index);
-#else
-    return FabricConnectionManager::build_from_optional_bindings<mode>(
-        fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
-#endif
 }
 
 void kernel_main() {
@@ -159,7 +131,16 @@ void kernel_main() {
     Semaphore<> fwd_arrival_sem(sem::arrival);
     Semaphore<> group_go_sem(sem::go);
 
-    auto fabric_connection = start_fabric_connection();
+    // Fabric connection (fwd+bwd) for this forwarder's link. rmsnorm binds both ring neighbours as one binding, whose
+    // missing side at a line end is unconnected; groupnorm binds each side its chip has.
+    constexpr auto open_mode = FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY;
+    auto fabric_connection = [] {
+        if (const auto* neighbours = fabric::get_token_if_present<"neighbours">()) {
+            return FabricConnectionManager::build_from_binding<open_mode>(*neighbours);
+        }
+        return FabricConnectionManager::build_from_optional_bindings<open_mode>(
+            fabric::get_token_if_present<"forward">(), fabric::get_token_if_present<"backward">());
+    }();
 
     volatile PACKET_HEADER_TYPE* pkt_hdr_fwd = PacketHeaderPool::allocate_header();
     volatile PACKET_HEADER_TYPE* pkt_hdr_bwd = PacketHeaderPool::allocate_header();

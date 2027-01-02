@@ -1174,26 +1174,38 @@ public:
         static void refresh_global_semaphore_args(
             CachedWorkload& cached_workload, const operation_attributes_t& attrs) {
             if constexpr (attrs_hold_global_semaphores) {
-                const std::vector<tt::tt_metal::GlobalSemaphore>& caller_semaphores = attrs.global_semaphores;
                 const tt::tt_metal::ValidationMode validation = program_args_validation_mode();
                 for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
                     const auto& sv = cached_workload.shared_variables.at(coordinate_range);
                     if (sv.global_semaphore_bindings.empty()) {
                         continue;
                     }
-                    TT_FATAL(
-                        caller_semaphores.size() == sv.num_caller_global_semaphores,
-                        "This program bound operation_attributes_t::global_semaphores by position when it was cached, "
-                        "with {} semaphores there, but the hit supplies {}; the program hash must cover how many there "
-                        "are",
-                        sv.num_caller_global_semaphores,
-                        caller_semaphores.size());
                     tt::tt_metal::ProgramRunArgs run_args;
-                    for (const auto& b : sv.global_semaphore_bindings) {
-                        run_args.global_semaphore_args.emplace(
-                            b.global_semaphore_parameter_name, std::cref(caller_semaphores[b.semaphore_idx]));
-                    }
+                    add_global_semaphore_args(run_args, sv, attrs);
                     program.update_program_run_args(run_args, validation);
+                }
+            }
+        }
+
+        // Adds to `run_args` the caller's GlobalSemaphores now at the positions program `sv` bound them from.
+        template <typename SharedVariables>
+        static void add_global_semaphore_args(
+            tt::tt_metal::ProgramRunArgs& run_args, const SharedVariables& sv, const operation_attributes_t& attrs) {
+            if constexpr (attrs_hold_global_semaphores) {
+                if (sv.global_semaphore_bindings.empty()) {
+                    return;
+                }
+                const std::vector<tt::tt_metal::GlobalSemaphore>& caller_semaphores = attrs.global_semaphores;
+                TT_FATAL(
+                    caller_semaphores.size() == sv.num_caller_global_semaphores,
+                    "This program bound operation_attributes_t::global_semaphores by position when it was cached, "
+                    "with {} semaphores there, but the hit supplies {}; the program hash must cover how many there "
+                    "are",
+                    sv.num_caller_global_semaphores,
+                    caller_semaphores.size());
+                for (const auto& b : sv.global_semaphore_bindings) {
+                    run_args.global_semaphore_args.emplace(
+                        b.global_semaphore_parameter_name, std::cref(caller_semaphores[b.semaphore_idx]));
                 }
             }
         }
@@ -1534,10 +1546,12 @@ public:
     //   base run args plus the per-device values. For values that change between calls (a seed). Keep the base values
     //   under per-device args constant across calls: a changed base word under a per-device arg rebuilds the
     //   per-device commands at the next enqueue.
-    // - `static constexpr bool fixed_per_device_run_args = true` (opt-in, no override): the per-device values are set
-    //   once, at the cache miss, and a hit only refreshes the tensor bindings (Program::update_tensor_args keeps
-    //   per-device values). Only for values that depend on nothing but the device's coordinate and the op's hashed
-    //   attributes (a rank, a fabric route): every hit keeps the miss's values.
+    // - `static constexpr bool fixed_per_device_run_args = true` (opt-in): the per-device values are set once, at the
+    //   cache miss, and a hit only refreshes the tensor bindings (Program::update_tensor_args keeps per-device values).
+    //   Only for values that depend on nothing but the device's coordinate and the op's hashed attributes (a rank, a
+    //   fabric route): every hit keeps the miss's values. Such a factory may also declare
+    //   `static ProgramRunArgs override_runtime_arguments(attrs, args, ret, range)` for the run args that are not set
+    //   per device (a live row count): each hit applies it to the range, and it must not list an arg set per device.
     // A per-device factory with neither does not compile, so a forgotten override cannot silently keep the miss's
     // values.
     // -----------------------------------------------------------------------
@@ -1595,12 +1609,11 @@ public:
         static_assert(
             !fixed_per_device_run_args() || uses_per_device_run_args(),
             "`fixed_per_device_run_args = true` needs `uses_per_device_run_args = true`.");
-        // The call check also catches an overloaded or templated override, whose address is ill-formed.
         static_assert(
-            !fixed_per_device_run_args() ||
-                (!requires { &WorkloadSpecFactory::override_runtime_arguments; } && !has_override_runtime_arguments()),
-            "A factory with `fixed_per_device_run_args = true` keeps the cache miss's per-device values and must not "
-            "declare override_runtime_arguments.");
+            !fixed_per_device_run_args() || !detail::HasRangeRunArgsOverride<WorkloadSpecFactory>,
+            "A factory with `fixed_per_device_run_args = true` keeps the cache miss's per-device values: its "
+            "override_runtime_arguments, if any, returns the ProgramRunArgs of the args that are not set per device, "
+            "not RangeRunArgs.");
         // Off by default: a per-device factory that forgets its override must not keep the miss's values on every hit.
         static_assert(
             !uses_per_device_run_args() || fixed_per_device_run_args() ||
@@ -1719,7 +1732,9 @@ public:
         }
 
         // Per-device run args with `fixed_per_device_run_args`, cache hit: the per-device values set at the miss stay;
-        // only the tensor bindings are refreshed (Program::update_tensor_args keeps per-device values).
+        // the tensor bindings are refreshed (Program::update_tensor_args keeps per-device values), or the factory's
+        // override sets the args that are not per device (Program::update_program_run_args keeps the per-device values
+        // of the args it does not list).
         static void apply_fixed_per_device_run_args(
             cached_mesh_workload_t& cached_workload,
             const operation_attributes_t& attrs,
@@ -1729,8 +1744,24 @@ public:
             for (const auto& [coordinate_range, sv] : cached_workload.shared_variables) {
                 check_merged_entry_usable(*sv.per_device, *mesh_device);
             }
-            SpecBindingSupport::refresh_attrs_bound_args(cached_workload, attrs);
-            SpecBindingSupport::refresh_tensor_args(cached_workload, tensor_args, tensor_return_value);
+            if constexpr (has_override_runtime_arguments()) {
+                // One update per program: the override's args plus the caller's GlobalSemaphores. Each update of a
+                // program with per-device run args costs per device.
+                SpecBindingSupport::refresh_prefetcher_pipe_args(cached_workload, attrs);
+                const tt::tt_metal::ValidationMode validation = program_args_validation_mode();
+                for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
+                    const auto& sv = cached_workload.shared_variables.at(coordinate_range);
+                    const auto& state = *sv.per_device;
+                    auto run_args = WorkloadSpecFactory::override_runtime_arguments(
+                        attrs, tensor_args, tensor_return_value, state.factory_range);
+                    per_device_run_args::check_base_avoids(run_args, state.prev_keys, state.factory_range);
+                    SpecBindingSupport::add_global_semaphore_args(run_args, sv, attrs);
+                    program.update_program_run_args(run_args, validation);
+                }
+            } else {
+                SpecBindingSupport::refresh_attrs_bound_args(cached_workload, attrs);
+                SpecBindingSupport::refresh_tensor_args(cached_workload, tensor_args, tensor_return_value);
+            }
         }
 
         // Per-device run args with an override, cache hit: one override call per factory range; the adapter's checks

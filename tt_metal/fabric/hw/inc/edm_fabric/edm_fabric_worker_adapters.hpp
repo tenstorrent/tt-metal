@@ -42,6 +42,13 @@ inline constexpr uint32_t kWordsPerTarget = 3;
 constexpr uint32_t target_rta_word(FabricConnectionBindingToken token, uint32_t target_index) {
     return token.rta_word() + (target_index * kWordsPerTarget);
 }
+// The words of a target that this device leaves unconnected (a mesh neighbour target past the end of a line).
+inline constexpr uint32_t kNotConnected = 0xFFFFFFFF;
+// Whether target `target_index` of `token` is connected on this device: always, except for a mesh neighbour target that
+// the device has no neighbour for (see FabricConnectionsSpec).
+inline bool is_connected(FabricConnectionBindingToken token, uint32_t target_index) {
+    return get_arg_val<uint32_t>(target_rta_word(token, target_index)) != kNotConnected;
+}
 }  // namespace fabric_connection_binding
 
 // DATA_CMD_BUF / SYNC_CMD_BUF: the command buffers for payloads and credits, fixed at compile time for a sender that
@@ -131,6 +138,7 @@ struct WorkerToFabricEdmSenderBase {
     static WorkerToFabricEdmSenderBase build_from_binding(FabricConnectionBindingToken token) {
         static_assert(VC_ID == 0, "A fabric connection binding holds a VC0 worker connection");
         ASSERT(token.num_targets() == 1);
+        ASSERT(fabric_connection_binding::is_connected(token, 0));
         std::size_t arg_idx = fabric_connection_binding::target_rta_word(token, 0);
         return build_from_args<ProgrammableCoreType::TENSIX>(arg_idx);
     }

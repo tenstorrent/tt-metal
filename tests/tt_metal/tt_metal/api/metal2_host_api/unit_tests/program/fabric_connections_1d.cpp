@@ -203,6 +203,39 @@ TEST_F(ProgramSpecFabric1DMeshTest, CPU_ProgramConstructorWithDeviceWithoutNeigh
         ThrowsMessage<std::runtime_error>(HasSubstr("has no fabric neighbour in direction")));
 }
 
+TEST_F(ProgramSpecFabric1DMeshTest, CPU_MeshNeighbourConnectsEachDeviceAndLeavesTheEndOfTheLineUnconnected) {
+    // On a Program on a row, a mesh neighbour target connects each device to the next device along the row, and is
+    // unconnected (every word kNotConnectedWord) on the last device.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 1, .offset = 1}}));
+    const std::unordered_map<distributed::MeshCoordinateRange, ProgramSpec> specs = {
+        {distributed::MeshCoordinateRange(first, second), spec}};
+    distributed::MeshWorkload workload(fixture_mesh_device(), specs);
+    const uint32_t first_router =
+        LegacyConnectionArgsForTest(fixture_mesh_device(), fixture_fabric_node_id(second), first)[0];
+    constexpr uint32_t kNotConnected = 0xFFFFFFFF;  // FabricConnectionBindingHandle::kNotConnectedWord
+    EXPECT_THAT(WriterRuntimeArgsOnDeviceForTest(workload, first, NodeCoord{0, 0}), ElementsAre(first_router, _, _));
+    EXPECT_THAT(
+        WriterRuntimeArgsOnDeviceForTest(workload, second, NodeCoord{0, 0}),
+        ElementsAre(kNotConnected, kNotConnected, kNotConnected));
+}
+
+TEST_F(ProgramSpecFabric1DMeshTest, CPU_WrappingMeshNeighbourConnectsTheLastDeviceToTheFirst) {
+    // With wrap, the last device of the row connects to the first one.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 1, .offset = 1, .wrap = true}}));
+    const std::unordered_map<distributed::MeshCoordinateRange, ProgramSpec> specs = {
+        {distributed::MeshCoordinateRange(second), spec}};
+    distributed::MeshWorkload workload(fixture_mesh_device(), specs);
+    const uint32_t router =
+        LegacyConnectionArgsForTest(fixture_mesh_device(), fixture_fabric_node_id(first), second)[0];
+    EXPECT_THAT(WriterRuntimeArgsOnDeviceForTest(workload, second, NodeCoord{0, 0}), ElementsAre(router, _, _));
+}
+
 TEST_F(ProgramSpecFabric1DMeshTest, CPU_ProgramOnOneDeviceGetsThatDevicesConnectionArgs) {
     // A Program on one device of the MeshDevice resolves its targets on that device only, and gets its connection args.
     const distributed::MeshCoordinate first(0, 0);

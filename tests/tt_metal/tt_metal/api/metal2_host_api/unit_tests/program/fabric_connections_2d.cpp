@@ -96,6 +96,24 @@ TEST_F(ProgramSpecFabric2DMeshTest, CPU_RangedProgramToPeerConnectsEachDeviceTow
         WriterRuntimeArgsOnDeviceForTest(workload, second, NodeCoord{0, 0}), ElementsAre(second_router, _, _, _, _));
 }
 
+TEST_F(ProgramSpecFabric2DMeshTest, CPU_RangedProgramToMeshNeighbourConnectsEachDeviceToItsOwnNeighbour) {
+    // On a 2D fabric, a mesh neighbour target gives each device of a Program its own neighbour, with its node.
+    const distributed::MeshCoordinate first(0, 0);
+    const distributed::MeshCoordinate second(0, 1);
+    ProgramSpec spec = MakeSpecWithFabricConnectionForTest(
+        MakeFabricConnectionForTest(experimental::FabricNeighbourTargets{{.axis = 0, .offset = 1}}));
+    distributed::MeshWorkload workload(
+        fixture_mesh_device(), {{distributed::MeshCoordinateRange(first, second), spec}});
+    for (const auto& [device, neighbour] :
+         {std::pair{first, distributed::MeshCoordinate(1, 0)}, std::pair{second, distributed::MeshCoordinate(1, 1)}}) {
+        const tt_fabric::FabricNodeId node = fixture_fabric_node_id(neighbour);
+        const uint32_t router = LegacyConnectionArgsForTest(fixture_mesh_device(), node, device)[0];
+        EXPECT_THAT(
+            WriterRuntimeArgsOnDeviceForTest(workload, device, NodeCoord{0, 0}),
+            ElementsAre(router, _, _, static_cast<uint32_t>(node.chip_id), *node.mesh_id));
+    }
+}
+
 TEST_F(ProgramSpecFabric2DMeshTest, CPU_RangedProgramWithPeerThatIsOneOfItsDevicesFails) {
     // On each device of a Program on several devices, a peer target is another fabric node.
     ProgramSpec spec = MakeSpecWithFabricConnectionForTest(MakeFabricConnectionForTest(
