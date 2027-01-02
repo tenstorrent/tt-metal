@@ -221,7 +221,7 @@ class BlackholeEthCore(EthCore):
     ERISC1_RESET_PC = 0xFFB14008  # SUBORDINATE_AERISC_RESET_PC: where erisc1 starts after a reset
     # Metal points erisc1 at the subordinate FW in 2-erisc mode and at the active FW in single-erisc mode. The value
     # outlives teardown, so it tells which mode the last metal session used (blackhole/dev_mem_map.h).
-    SUBORDINATE_AERISC_FIRMWARE_BASE = 0x9330
+    SUBORDINATE_AERISC_FIRMWARE_BASE = 0x7B60
     EXTRA_WORDS = (PCS_STATUS, ERR_STAT, SOFT_RESET, ERISC1_RESET_PC)
 
     # Oldest eth FW these addresses hold for (UMD's minimum ERISC FW version).

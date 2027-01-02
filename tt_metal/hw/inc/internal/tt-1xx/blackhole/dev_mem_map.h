@@ -234,10 +234,10 @@
 // Routing path sizes (union = same memory, consolidated from intermediate aliases)
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE_1D ROUTING_PATH_SIZE_1D
 #define MEM_ERISC_FABRIC_ROUTING_PATH_SIZE ROUTE_TABLE_SIZE_2D  // Union size
-#define MEM_ERISC_MAILBOX_SIZE 12768
+#define MEM_ERISC_MAILBOX_SIZE 6672
 // Must fit the largest erisc kernel config: a multi-mesh 2D-torus fabric_erisc_router, 24656 B, or 29376 B with the
 // streaming profiler on (TT_METAL_STREAMING_PROFILER=1). test_streaming_profiler_torus_routers_fit checks it.
-#define MEM_ERISC_KERNEL_CONFIG_SIZE (29 * 1024)
+#define MEM_ERISC_KERNEL_CONFIG_SIZE 35792
 #define MEM_ERISC_BASE 0
 
 // From the top of L1. Common.
@@ -286,7 +286,7 @@
 
 /////////////
 // Idle ERISC memory map
-// TODO: reduce this when mailbox sizes are core type aware for some members (eg watcher/dprint)
+// TODO: reduce this when watcher and launch message sizes are core type aware
 // TODO: also, move into gap above in the reserved area
 #define MEM_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
 #define MEM_SUBORDINATE_IERISC_LOCAL_SIZE MEM_ERISC_LOCAL_SIZE
