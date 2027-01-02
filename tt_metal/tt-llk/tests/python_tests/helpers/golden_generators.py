@@ -3684,7 +3684,8 @@ class UnarySFPUGolden:
         # -- and sigmoid never forms the difference.
         def gelu_tanh(v):
             u = math.sqrt(2.0 / math.pi) * (v + 0.044715 * v**3)
-            return v * torch.sigmoid(2.0 * u)
+            # At -inf the product is indeterminate, but GELU's limit is -0.
+            return torch.where(torch.isneginf(v), -0.0, v * torch.sigmoid(2.0 * u))
 
         return self._in_fp64(x, gelu_tanh)
 

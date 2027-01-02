@@ -16,7 +16,6 @@
 #include "sfpu/ckernel_sfpu_load_config.h"
 #include "ckernel_sfpu_erf.h"  // ERF_LUT, ERF_NUM_DEGREE, ERF_DEN_DEGREE (INP_FLOAT32 branch for FP32 path)
 #include "ckernel_sfpu_piecewise_rational.h"
-#include "ckernel_sfpu_tanh.h"  // _sfpu_tanh_fp32_accurate_ for gelu_tanh
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -346,42 +345,75 @@ inline void calculate_gelu() {
 //   0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
 // =============================================================================
 
+template <bool is_fp32_dest_acc_en, int ITERATIONS, bool scale_sigmoid>
+inline void calculate_gelu_tanh_fast();
+
 template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_gelu_tanh() {
-    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
-    constexpr float GELU_TANH_K = 0.044715f;
-
+    if constexpr (!is_fp32_dest_acc_en) {
+        calculate_gelu_tanh_fast<false, ITERATIONS, true>();
+        return;
+    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
+        constexpr float k = 0x1.26aec2p+1f;  // 2 * sqrt(2/pi) * log2(e)
+        constexpr float k_low = 0x1.bce75ap-27f;
+        constexpr float c = 0x1.6e4e26p-5f;  // 0.044715
+        constexpr float c_low = 0x1.a9003ep-30f;
+        constexpr float bias = 0x1p23f;
+        constexpr float scale = 0x1p-8f;
+
+        // Carry the low word through the two multiplies and the cubic coefficient.
+        // Rounding the complete argument before reduction loses tail precision.
+        sfpi::vFloat a = sfpi::min(sfpi::abs(sfpi::vFloat(sfpi::dst_reg[0])), 10.1875f);
+        const auto fused = [](sfpi::vFloat x, sfpi::vFloat y, sfpi::vFloat z) {
+            return sfpi::vFloat(__builtin_rvtt_sfpmad(x.get(), y.get(), z.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE));
+        };
+        sfpi::vFloat a2 = a * a;
+        sfpi::vFloat p = fused(c, a2, 1.0f);
+        sfpi::vFloat p_low = fused(c, a2, 1.0f - p);
+        p_low = fused(c, fused(a, a, -a2), p_low);
+        p_low = fused(c_low, a2, p_low);
+        sfpi::vFloat q = a * p;
+        sfpi::vFloat q_low = fused(a, p, -q);
+        q_low = fused(a, p_low, q_low);
+        sfpi::vFloat z = k * q;
+        sfpi::vFloat z_low = fused(k, q, -z);
+        z_low = fused(k, q_low, z_low);
+        z_low = fused(k_low, q, z_low);
+
+        // Adding 2^23 rounds nonnegative z to an integer and encodes it in the mantissa.
+        sfpi::vFloat biased = z + bias;
+        sfpi::vInt exponent = sfpi::vInt(0x4B000087) - sfpi::as<sfpi::vInt>(biased);
+        sfpi::vFloat fraction = -((z - (biased - bias)) + z_low);
+        // Degree-five Chebyshev interpolant for exp2 on [-1/2, 1/2].
+        sfpi::vFloat e = PolynomialEvaluator::eval(
+            fraction, 0x1.000002p+0f, 0x1.62e430p-1f, 0x1.ebf906p-3f, 0x1.c6af6cp-5f, 0x1.3d1070p-7f, 0x1.5f0890p-10f);
+        e *= sfpi::setexp(sfpi::vFloat(1.0f), exponent);
+
+        // Keep exp(-2|u|) scaled until x is in the numerator, so a normal
+        // negative tail result survives even when exp(-2|u|) would flush.
+        sfpi::vFloat p_recip = sfpu_reciprocal_iter<2>(e * scale + 1.0f);
         sfpi::vFloat x = sfpi::dst_reg[0];
-
-        sfpi::vFloat x2 = x * x;
-        sfpi::vFloat p = GELU_TANH_K * x2 + 1.0f;
-        sfpi::vFloat q = x * p;
-        sfpi::vFloat u = SQRT_2_OVER_PI * q;
-        sfpi::vFloat t = _sfpu_tanh_fp32_accurate_(u);
-
-        // reload due to register pressure
+        sfpi::vFloat numerator = x;
+        v_if(x < 0.0f) { numerator = (x * e) * scale; }
+        v_endif;
+        sfpi::vFloat result = numerator * p_recip;
+        v_if(x < -10.1875f) { result = sfpi::copysgn(sfpi::vFloat(0.0f), x); }
+        v_endif;
         x = sfpi::dst_reg[0];
-        sfpi::vFloat result = sfpi::copysgn(sfpi::vFloat(0.0f), x);
-
-        sfpi::vFloat half_x = 0.5f * x;
-        result = half_x * t + half_x;
-
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
-        }
+        sfpi::vInt magnitude_bits = sfpi::as<sfpi::vInt>(x) & 0x7FFFFFFF;
+        v_if(magnitude_bits > 0x7F800000) { result = x; }
+        v_endif;
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
 }
 
-// Wormhole keeps the stock body in both DEST modes, so the state is written in both.
 template <bool is_fp32_dest_acc_en = true>
 inline void gelu_tanh_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
-    // initialise constants for _sfpu_tanh_fp32_accurate_
-    tanh_init<false, true>();
+    sfpu_reciprocal_init<false>();
 }
 
 // =============================================================================
@@ -389,8 +421,7 @@ inline void gelu_tanh_init() {
 //   0.5 * x * (1 + tanh(u)) == x * sigmoid(2u) == x / (1 + exp(-2u)),  u = sqrt(2/pi) * (x + 0.044715 * x^3)
 // exp(-2u) = 2^(-2u * log2(e)) uses the exp_21f bit trick (_float_to_int32_for_exp_21f_) with a degree-4
 // polynomial for 2^f (max relative error 2.6e-6; exp_21f's quadratic is 1.7e-3), then two Newton steps on
-// the reciprocal. Max error vs torch gelu(approximate="tanh") is ~1e-6 absolute, <= 1 BF16 ULP, in about
-// 22 SFPU ops against ~38 for calculate_gelu_tanh. For FP32 outputs, prefer calculate_gelu_tanh.
+// the reciprocal. This path targets BF16 accuracy. For FP32 outputs, use calculate_gelu_tanh.
 // =============================================================================
 
 // 2^f on [0, 1), fitted for relative error (mean +1.5e-8: unbiased), with the 2^-23 mantissa scale folded in:
@@ -404,7 +435,7 @@ constexpr float GELU_TANH_FAST_EXP2_C2 = 3.4310902370e-15f;
 constexpr float GELU_TANH_FAST_EXP2_C3 = 8.8111597259e-23f;
 constexpr float GELU_TANH_FAST_EXP2_C4 = 2.7332817452e-30f;
 
-template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+template <bool is_fp32_dest_acc_en, int ITERATIONS, bool scale_sigmoid>
 inline void calculate_gelu_tanh_fast() {
     constexpr float GELU_TANH_K = 0.044715f;
     constexpr float NEG_2_SQRT_2_OVER_PI_LOG2E = -2.3022081981f;  // -2 * sqrt(2/pi) * log2(e)
@@ -419,7 +450,10 @@ inline void calculate_gelu_tanh_fast() {
 
         // Biased log2 of exp(-2u). Clamped so the exponent stays finite: 0 gives exp(-2u) ~ 0 (result x),
         // 254 gives exp(-2u) ~ 2^127, whose reciprocal flushes to 0 (result 0).
-        sfpi::vFloat xlog2 = q * NEG_2_SQRT_2_OVER_PI_LOG2E + 127.0f;
+        constexpr float exp_bias = scale_sigmoid ? 123.0f : 127.0f;
+        // Scale both sides of the ratio by 2^-4 so the reciprocal stays normal in the BF16 tail.
+        constexpr float ratio_scale = scale_sigmoid ? 0x1p-4f : 1.0f;
+        sfpi::vFloat xlog2 = q * NEG_2_SQRT_2_OVER_PI_LOG2E + exp_bias;
         xlog2 = sfpi::clamp(xlog2, 0.0f, 254.0f);
 
         sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
@@ -436,7 +470,17 @@ inline void calculate_gelu_tanh_fast() {
         sfpi::vFloat e = sfpi::setexp(frac, exponential_part);
 
         // Two Newton steps: one alone lands at or below 1/d and biases |GELU| low.
-        sfpi::vFloat result = x * sfpu_reciprocal_iter<2>(e + 1.0f);
+        sfpi::vFloat numerator = x;
+        if constexpr (scale_sigmoid) {
+            numerator *= ratio_scale;
+        }
+        sfpi::vFloat result = numerator * sfpu_reciprocal_iter<2>(e + ratio_scale);
+        if constexpr (scale_sigmoid) {
+            // Scaling the numerator can underflow for tiny x, where sigmoid(2u) rounds to one half.
+            v_if(sfpi::abs(x) < 0x1p-120f) { result = x * 0.5f; }
+            v_elseif(x < -11.0f) { result = 0.0f; }
+            v_endif;
+        }
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -444,6 +488,11 @@ inline void calculate_gelu_tanh_fast() {
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
     }
+}
+
+template <bool is_fp32_dest_acc_en, int ITERATIONS = 8>
+inline void calculate_gelu_tanh_fast() {
+    calculate_gelu_tanh_fast<is_fp32_dest_acc_en, ITERATIONS, false>();
 }
 
 inline void gelu_tanh_fast_init() {

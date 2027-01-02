@@ -18,7 +18,7 @@ import ttnn
 from loguru import logger
 
 from tests.ttnn.utils_for_testing import ulp_distance
-from tt_py_test_utils_common.utility_functions import is_blackhole
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 pytestmark = pytest.mark.use_module_device
 
@@ -32,20 +32,14 @@ _VARIANTS = {
 # Per-(variant, dtype) ULP bound + tolerated-inputs list.
 #   tolerated_inputs = specific input values where +1 ULP above the bound is allowed.
 #
-# Tanh FP32 (400):
-#   The kernel uses `0.5 * x * (1 + tanh(scaled))`, which is torch's
-#   CPU FP32 implementation. The `(1 + tanh)` step is a `1 - tiny` cancellation
-#   that loses ~9-10 bits of FP32 precision: the result inherits the absolute
-#   precision of tanh at magnitude 1.0 (~1 FP32 ULP = 6e-8) regardless of how
-#   small `(1 + tanh)` actually is. For inputs like x = -3.117 the
-#   `(1 + tanh) ~ 1.6e-3`, where the ULP is 1.9e-10, so 6e-8 absolute = ~300
-#   FP32 ULPs. Computing via the sigmoid identity `x * sigmoid(2*scaled)`
-#   avoids cancellation but diverges from torch by a similar magnitude.
+# Tanh FP32:
+#   Wormhole and Blackhole evaluate x / (1 + exp(-2u)), which does not cancel for negative x, and are held to
+#   _TANH_FP32_ULP. The 400 in the table covers architectures that still evaluate 0.5 * x * (1 + tanh(u)).
 #
-# Tanh tiny negative tail:
-#   For outputs near zero, tiny absolute differences in the tanh residual
-#   (`1 + tanh(scaled)`) can be millions of final-output ULPs. Validate that
-#   region with an absolute-error bound and keep strict ULP checks elsewhere.
+# Tanh negative tail:
+#   Held to the same ULP bound as every other input. Below x = -10.06 the exact
+#   result is subnormal. For those outputs, check at most the smallest normal magnitude.
+#   Architectures that still evaluate 0.5 * x * (1 + tanh(u)) use an absolute-error bound.
 _THRESHOLDS = {
     ("accurate", "bf16"): (128, []),
     ("accurate", "fp32"): (1_000_000_000, []),
@@ -55,6 +49,7 @@ _THRESHOLDS = {
     ("tanh", "fp32"): (400, []),
 }
 
+_TANH_FP32_ULP = 161
 _TANH_TAIL_OUTPUT_THRESHOLD = 5.0e-3
 _TANH_TAIL_ABS_TOLERANCE = 5.0e-7
 
@@ -128,12 +123,24 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     """Per-element ULP comparison vs PyTorch CPU reference, BF16 or FP32 inputs."""
     variant_enum, torch_approximate = _VARIANTS[variant_name]
     ulp_threshold, tolerated_inputs = _THRESHOLDS[(variant_name, dtype_name)]
+    if (variant_name, dtype_name) == ("tanh", "fp32") and (is_wormhole_b0() or is_blackhole()):
+        ulp_threshold = _TANH_FP32_ULP
 
     input_tensor, finite_mask = _all_inputs(torch_dtype)
 
     # Reference: compute in FP32 from the dtype-quantised input, then round to the
     # input dtype. For both BF16 and FP32 we use torch's FP32 path as the reference.
     expected = torch.nn.functional.gelu(input_tensor.float(), approximate=torch_approximate).to(torch_dtype)
+    scaled_bf16_tail = (variant_name, dtype_name) == ("tanh", "bf16") and is_wormhole_b0()
+    if scaled_bf16_tail:
+        ulp_threshold, tolerated_inputs = 1, []
+    legacy_tail = variant_name == "tanh" and not (is_wormhole_b0() or is_blackhole())
+    if variant_name == "tanh" and not legacy_tail:
+        # torch's float32 0.5 * x * (1 + tanh(u)) cancels for x < -3, so use the cancellation-free
+        # x / (1 + exp(-2u)) in float64 as the reference.
+        x64 = input_tensor.double()
+        u = math.sqrt(2.0 / math.pi) * (x64 + 0.044715 * x64**3)
+        expected = (x64 / (1.0 + torch.exp(-2.0 * u))).to(torch_dtype)
 
     tt_input = ttnn.from_torch(input_tensor, dtype=tt_dtype, layout=ttnn.TILE_LAYOUT, device=device)
     tt_output = ttnn.gelu(tt_input, variant=variant_enum)
@@ -161,12 +168,14 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
     FTZ_INPUT_THRESHOLD = 2.0**-125  # ~2.35e-38
     ftz_safe = input_tensor.abs() >= FTZ_INPUT_THRESHOLD
     assertable = valid & ftz_safe
-    tanh_tiny_tail = (
-        assertable
-        & (variant_name == "tanh")
-        & (input_tensor < 0)
-        & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
-    )
+    if variant_name == "tanh" and not legacy_tail:
+        subnormal_output = assertable & (expected.abs().float() < 2.0**-126)
+        assert (actual.float()[subnormal_output].abs() <= 2.0**-126).all()
+        assertable = assertable & ~subnormal_output
+    if legacy_tail:
+        tail = assertable & (input_tensor < 0) & (expected.abs().float() < _TANH_TAIL_OUTPUT_THRESHOLD)
+        assert (actual.float() - expected.float()).abs()[tail].max() <= _TANH_TAIL_ABS_TOLERANCE
+        assertable = assertable & ~tail
 
     # Log max/mean ULP and the single worst offender for the assertable set.
     assertable_ulps = ulps[assertable]
@@ -193,26 +202,13 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
             f"  [note] {excluded_count} inputs with |x| < 2^-125 excluded from the strict ULP "
             f"assertion (SFPU FTZ on the 0.5*x intermediate). Their max ULP was {excluded_max}."
         )
-    tail_count = int(tanh_tiny_tail.sum().item())
-    if tail_count > 0:
-        tail_absdiff = (actual.float() - expected.float()).abs()[tanh_tiny_tail]
-        tail_max_absdiff = float(tail_absdiff.max().item())
-        logger.info(
-            f"  [note] {tail_count} tanh tiny-tail outputs with |expected| < "
-            f"{_TANH_TAIL_OUTPUT_THRESHOLD:g} checked by abs tolerance. "
-            f"max absdiff={tail_max_absdiff:.6g}"
-        )
-        assert tail_max_absdiff <= _TANH_TAIL_ABS_TOLERANCE, (
-            f"{variant_name} [{dtype_name}]: tiny-tail max absdiff {tail_max_absdiff} > " f"{_TANH_TAIL_ABS_TOLERANCE}"
-        )
-
     if ulp_threshold is not None:
         # Tolerated inputs get +1 ULP grace.
         is_tolerated = torch.zeros_like(input_tensor, dtype=torch.bool)
         for v in tolerated_inputs:
             is_tolerated = is_tolerated | (input_tensor == torch.tensor(v, dtype=torch_dtype))
 
-        strict_mask = assertable & ~is_tolerated & ~tanh_tiny_tail
+        strict_mask = assertable & ~is_tolerated
         max_strict_ulp = int(ulps[strict_mask].max().item()) if strict_mask.any() else 0
         assert max_strict_ulp <= ulp_threshold, (
             f"{variant_name} [{dtype_name}]: max ULP {max_strict_ulp} > {ulp_threshold} on "
@@ -220,7 +216,7 @@ def test_gelu_variant_accuracy(device, variant_name, dtype_name, torch_dtype, tt
         )
 
         if is_tolerated.any():
-            loose_mask = assertable & is_tolerated & ~tanh_tiny_tail
+            loose_mask = assertable & is_tolerated
             max_loose_ulp = int(ulps[loose_mask].max().item()) if loose_mask.any() else 0
             assert max_loose_ulp <= ulp_threshold + 1, (
                 f"{variant_name} [{dtype_name}]: max ULP {max_loose_ulp} > {ulp_threshold + 1} "
@@ -441,6 +437,40 @@ def test_gelu_tanh_fast_param_inf_nan_and_saturation(device):
         assert val == x, f"gelu({x!r}) -> {val!r}, expected identity"
     for x, val in [(-1e30, neg_big), (-3.0e38, neg_huge)]:
         assert val == 0.0, f"gelu({x!r}) -> {val!r}, expected 0"
+
+
+@pytest.mark.parametrize(
+    "torch_dtype,tt_dtype",
+    [(torch.float32, ttnn.float32), (torch.bfloat16, ttnn.bfloat16)],
+    ids=["fp32", "bf16"],
+)
+def test_gelu_tanh_negative_tail(device, torch_dtype, tt_dtype):
+    """Check GELU tanh near the end of the normal-output negative tail.
+
+    The reference is the cancellation-free x / (1 + exp(-2u)) in float64, checked through the final
+    normal-output samples. bfloat16 uses the generated kernel on Blackhole and the scaled sigmoid on Wormhole.
+    float32 is held to a relative error of 2e-5 and to _TANH_FP32_ULP, bfloat16 to 1 ULP.
+    """
+    if not (is_blackhole() or is_wormhole_b0()):
+        pytest.skip("The negative-tail bound was measured on Wormhole and Blackhole only")
+    x = torch.linspace(-9.5, -1.0, 1024, dtype=torch_dtype)
+    if torch_dtype == torch.float32 or is_wormhole_b0():
+        # The exponential is subnormal here but its product with x is still normal.
+        x[:3] = torch.tensor([-10.0625, -10.03125, -10.0])
+    x = x.reshape(1, 1, 32, 32)
+    x64 = x.double()
+    u = math.sqrt(2.0 / math.pi) * (x64 + 0.044715 * x64**3)
+    expected = (x64 / (1.0 + torch.exp(-2.0 * u))).to(torch_dtype)
+
+    tt_input = ttnn.from_torch(x, dtype=tt_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    actual = ttnn.to_torch(ttnn.gelu(tt_input, variant=ttnn.GeluVariant.Tanh))
+
+    if torch_dtype == torch.float32:
+        relative_error = (actual.double() - expected.double()).abs() / expected.double().abs()
+        assert relative_error.max() <= 2e-5, f"max relative error {relative_error.max()}"
+        assert int(ulp_distance(expected, actual).max()) <= _TANH_FP32_ULP
+    else:
+        assert int(ulp_distance(expected, actual).max()) <= 1
 
 
 # Generated by tt-polynomial-fitter for gelu_tanh; do not edit below this line.
