@@ -50,9 +50,9 @@ constexpr std::uint32_t replay_buf_offset = 16; // split replay buffer usage bet
 // (Blackhole reduce's enforce_fp32 path uses ALU_ACC_CTRL_Fp32_enabled for the same MOVD2B/B2D
 // workaround - Issue tt-llk#449 - so it does not interact with this flag.)
 // ---------------------------------------------------------------------------------------------
-static std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the flag; 0xff = unknown
-static std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
-static std::uint32_t src_zero_flag_srcb_fmt = 0xff;
+inline std::uint32_t src_zero_flag_hw       = 0xff; // last value written to the flag; 0xff = unknown
+inline std::uint32_t src_zero_flag_srca_fmt = 0xff; // cached operand formats feeding the compute default
+inline std::uint32_t src_zero_flag_srcb_fmt = 0xff;
 
 // The one writer. Out-of-line so the write exists in a single copy (code size — a matmul kernel
 // otherwise overflows its slot).

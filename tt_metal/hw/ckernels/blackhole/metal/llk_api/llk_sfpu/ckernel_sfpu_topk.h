@@ -22,7 +22,7 @@ using namespace sfpi;
 
 namespace ckernel {
 namespace sfpu {
-static std::int32_t topk_replay_init = 0;
+inline std::int32_t topk_replay_init = 0;
 
 // Tie-break polarity for the stable compare-exchange. A property of the GLOBAL sort order, not
 // of any one call's sort direction, so it is a template parameter of the network entry points.

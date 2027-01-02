@@ -41,7 +41,8 @@ ALWI void deepseek_compute_kernel_init() {
 // Self-guarding + self-seeding compute HW init. chlkc unpack_src_format is a per-core
 // constexpr table (255 = CB absent). Seed HW startup from the first present CB — an
 // identity conversion the LLK allowlist always accepts — or skip if no CB is configured.
-#if defined(COMPILE_FOR_TRISC)
+// A unit of shared ops (jit_build/shared_ops.hpp) sees the contents of the table only if it was compiled for them.
+#if defined(COMPILE_FOR_TRISC) && (!defined(TT_METAL_SHARED_OPS_UNIT) || defined(TT_METAL_SHARED_OPS_TABLES))
 constexpr std::uint32_t DEEPSEEK_NO_PRESENT_CB = std::numeric_limits<std::uint32_t>::max();
 constexpr std::uint32_t deepseek_first_present_cb() {
     constexpr std::uint32_t n = (std::uint32_t)(sizeof(unpack_src_format) / sizeof(unpack_src_format[0]));

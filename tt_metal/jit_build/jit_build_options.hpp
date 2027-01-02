@@ -43,6 +43,10 @@ public:
 
     bool dst_full_sync_en{};
 
+    // Also generate the CB format tables as declarations and definitions, for a kernel that shares its ops
+    // (jit_build/shared_ops.hpp).
+    bool separate_format_tables{};
+
     JitBuildOptions(const JitBuildEnv& env);
     void set_name(const std::string& name);
 

@@ -26,6 +26,8 @@ using namespace ckernel;
 #include "chlkc_unpack.cpp"
 #endif
 
+// Every kernel has one, and shared ops (jit_build/shared_ops.hpp) are linked into one.
+#if !defined(TT_METAL_SHARED_OPS_UNIT)
 uint run_kernel() {
 #ifdef UCK_CHLKC_MATH
     zeroacc();
@@ -39,3 +41,4 @@ uint run_kernel() {
 
     return 0;
 }
+#endif
