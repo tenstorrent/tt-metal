@@ -26,26 +26,51 @@ void bind_conv3d(nb::module_& mod) {
     ttnn::bind_function<"conv3d", "ttnn.experimental.">(
         mod,
         R"doc(
-        Applies a 3D convolution over an input signal composed of several input planes. \
-        Expects Input Tensor in [N, D, H, W, C] format.  \
-        Expects Weight Tensor in [1, 1, kD * kH * kW * C_in, C_out] format. \
-        Expects Bias Tensor in [1, 1, 1, 32, C_out] format. \
-        Input must be in row major interleaved format. \
-        Output will be in row major interleaved format.
-
-        Args:
-            input_tensor (ttnn.Tensor): Input tensor.
-            weight_tensor (ttnn.Tensor): Weight tensor.
-            config (ttnn.Conv3dConfig, optional): Configuration for the Conv3D operation. If not provided, conservative default blocking is used.
+        Applies a 3D convolution over an input made of several input planes, with the input in [N, D, H, W, C] order
+        and on the device.
 
         Keyword Args:
-            bias_tensor (ttnn.Tensor, optional): Bias tensor.
-            memory_config (ttnn.MemoryConfig, optional): Memory configuration for the output of the Conv3D operation.
-            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): Compute kernel configuration for the Conv3D operation.
-            weight_lo_tensor (ttnn.Tensor, optional): Required with ``config.enable_fp32_operand_split``: the residual ``W_lo = W - bf16(W)``. Split ``W`` into ``W_hi = bf16(W)`` and ``W_lo`` **before** preparation and pass both through ``prepare_conv3d_weights`` with identical ``groups``, ``alignment`` and ``C_in_block`` (or pass both raw, rank-5, and let this op prepare them). The kernel splits the fp32 activation into ``bf16(x)`` and its residual and accumulates ``x_hi*W_hi + x_hi*W_lo + x_lo*W_hi`` (dropping ``x_lo*W_lo``) in one fp32 pass; needs ``fp32_dest_acc_en``.
+            input_tensor (ttnn.Tensor): the input, in [N, D, H, W, C] format in ROW_MAJOR layout on the device. C must be a multiple of the weights' channel alignment, 32 by default: pad the channels with zeros up to it.
+            weight_tensor (ttnn.Tensor): the weights, in the input's data type: either in [out_channels, in_channels // groups, kernel_depth, kernel_height, kernel_width] format on the host, which the op prepares on `device`; or prepared on the device by ``ttnn.experimental.prepare_conv3d_weights`` with the same `groups` and the same `C_in_block` and `alignment` as `config`.
+            device (ttnn.MeshDevice, optional): the device to prepare host weights on; needed when `weight_tensor` is on the host. Defaults to `None`.
+            bias_tensor (ttnn.Tensor, optional): the bias, in [1, out_channels] format in TILE layout and in the input's data type. Defaults to `None`.
+            config (ttnn.Conv3dConfig, optional): the blocking and core grid of the convolution. Defaults to `None`, which uses blocks of one output element in depth, height and width and 32 output channels, the smallest input-channel block, and the device's whole compute grid.
+            dtype (ttnn.DataType): the data type of the output: the input's data type.
+            output_channels (int): the number of output channels.
+            kernel_size (tuple[int, int, int]): the kernel depth, height and width.
+            stride (tuple[int, int, int], optional): the stride along the depth, height and width. Defaults to `(1, 1, 1)`.
+            padding (tuple[int, int, int], optional): the padding added on both sides of the depth, height and width. Defaults to `(0, 0, 0)`.
+            dilation (tuple[int, int, int], optional): the spacing between kernel elements along the depth, height and width. Defaults to `(1, 1, 1)`.
+            padding_mode (str, optional): ``"zeros"`` pads with zeros, ``"replicate"`` repeats the edge values. Defaults to `"zeros"`.
+            groups (int, optional): the number of groups the input and output channels are split into; both must be divisible by it. Defaults to `1`.
+            memory_config (ttnn.MemoryConfig, optional): the memory configuration of the output. Defaults to `None`, which gives a DRAM interleaved output.
+            compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): the compute kernel configuration. Defaults to `None`, which uses HiFi2 math fidelity without an FP32 destination accumulator.
+            halo_buffer (ttnn.Tensor, optional): the neighboring rows and columns of an input split spatially across devices, used in place of zero padding at the split. Leave it `None` for an input on one device. Defaults to `None`.
+            logical_h_mask (int, optional): with `pad_offset_tensor`, the first row of the whole input, split spatially across devices, from which input rows read as zeros. Defaults to `0`, which masks no rows.
+            logical_w_mask (int, optional): with `pad_offset_tensor`, the first column of the whole input, split spatially across devices, from which input columns read as zeros. Defaults to `0`, which masks no columns.
+            pad_offset_tensor (ttnn.Tensor, optional): a ``UINT32`` tensor holding this device's [height, width] start in an input split spatially across devices, for `logical_h_mask` and `logical_w_mask`. Defaults to `None`.
+            output_pad_h (int, optional): rows added above and below the output's height, which the op leaves unwritten. Defaults to `0`.
+            output_pad_w (int, optional): columns added left and right of the output's width, which the op leaves unwritten. Defaults to `0`.
+            weight_lo_tensor (ttnn.Tensor, optional): Required with ``config.enable_fp32_operand_split``: the residual ``W_lo = W - bf16(W)``. Split ``W`` into ``W_hi = bf16(W)`` and ``W_lo`` **before** preparation and pass both through ``prepare_conv3d_weights`` with identical ``groups``, ``alignment`` and ``C_in_block`` (or pass both raw, rank-5, and let this op prepare them). The kernel splits the fp32 activation into ``bf16(x)`` and its residual and accumulates ``x_hi*W_hi + x_hi*W_lo + x_lo*W_hi`` (dropping ``x_lo*W_lo``) in one fp32 pass; needs ``fp32_dest_acc_en``. Defaults to `None`.
 
         Returns:
-            ttnn.Tensor: Output tensor after applying the Conv3D operation.
+            ttnn.Tensor: the output, in [N, output_depth, output_height, output_width, out_channels] format in ROW_MAJOR layout.
+
+        Note:
+            Supported input dtypes and layouts:
+
+            .. list-table::
+               :header-rows: 1
+
+               * - Dtypes
+                 - Layouts
+               * - BFLOAT16, FLOAT32
+                 - ROW_MAJOR
+
+        Memory Support:
+            - Interleaved: DRAM and L1
+            - Sharded: HEIGHT_SHARDED in L1; HEIGHT_SHARDED in DRAM
+            - Output: DRAM interleaved, or `memory_config`
         )doc",
         &ttnn::experimental::conv3d,
         nb::kw_only(),
