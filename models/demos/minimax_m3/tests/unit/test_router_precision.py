@@ -153,10 +153,11 @@ def test_is_router_fp32_key(key, expected):
 
 
 # ---- weight cache --------------------------------------------------------------------------------------
-def _touch(root, rel):
-    path = root / f"{rel}_dtype_FLOAT32_layout_TILE.tensorbin"
+def _touch(root, rel, dtype="FLOAT32", layout="TILE"):
+    path = root / f"{rel}_dtype_{dtype}_layout_{layout}.tensorbin"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"")
+    return path
 
 
 def test_bias_cache_name_never_matches_the_bf16_entry(tmp_path):
@@ -169,12 +170,30 @@ def test_bias_cache_name_never_matches_the_bf16_entry(tmp_path):
     assert cache_file_exists(str(router / ROUTER_BIAS_CACHE_NAME))
 
 
-def test_weight_cache_requires_centered_router_bias(tmp_path):
+@pytest.mark.parametrize(
+    "missing",
+    [
+        f"mlp/router/{ROUTER_BIAS_CACHE_NAME}",
+        "mlp/shared_expert/up_proj",
+        "mlp/shared_expert/down_proj",
+        "self_attn/index_q_norm",
+        "self_attn/index_k_norm",
+        "mlp/experts_ep/layer_0.routed_expert.local_0_up",
+        "mlp/experts_ep/layer_0.routed_expert.local_0_down",
+        "mlp/experts_ep/layer_0.routed_expert.local_3_gate",
+    ],
+)
+def test_weight_cache_requires_all_sparse_moe_weights(tmp_path, missing):
     import ttnn
     from models.demos.minimax_m3.tt.weight_cache import weight_cache_is_complete
 
-    cfg = SimpleNamespace(moe_layer_freq=[1], sparse_attention_config=None)
+    cfg = SimpleNamespace(
+        num_local_experts=E,
+        moe_layer_freq=[1],
+        sparse_attention_config=SimpleNamespace(sparse_attention_freq=[1]),
+    )
     base = "model.layers.0"
+    paths = {}
     for rel in (
         "input_layernorm/weight",
         "post_attention_layernorm/weight",
@@ -183,16 +202,28 @@ def test_weight_cache_requires_centered_router_bias(tmp_path):
         "self_attn/q_norm",
         "self_attn/k_norm",
         "mlp/router/weight",
-        "mlp/router/e_score_correction_bias",
+        f"mlp/router/{ROUTER_BIAS_CACHE_NAME}",
         "mlp/shared_expert/gate_proj",
+        "mlp/shared_expert/up_proj",
+        "mlp/shared_expert/down_proj",
         "mlp/experts_ep/layer_0.gate.weight",
-        "mlp/experts_ep/layer_0.routed_expert.local_0_gate_dtype_BFLOAT4_B",
+        "self_attn/index_q_proj",
+        "self_attn/index_k_proj",
     ):
-        _touch(tmp_path, f"{base}/{rel}")
+        paths[rel] = _touch(tmp_path, f"{base}/{rel}")
+    for rel in ("self_attn/index_q_norm", "self_attn/index_k_norm"):
+        paths[rel] = _touch(tmp_path, f"{base}/{rel}", "BFLOAT16", "ROW_MAJOR")
+    _touch(tmp_path, f"{base}/mlp/router/e_score_correction_bias", "BFLOAT16")
+    for idx in range(4):
+        for proj in ("gate", "up", "down"):
+            rel = f"mlp/experts_ep/layer_0.routed_expert.local_{idx}_{proj}"
+            paths[rel] = _touch(tmp_path, f"{base}/{rel}", "BFLOAT4_B")
+            _touch(tmp_path, f"{base}/{rel}", "BFLOAT8_B")
 
     def complete():
         return weight_cache_is_complete(tmp_path, cfg, 1, ttnn.bfloat4_b, is_first_rank=False, is_last_rank=False)
 
-    assert not complete(), "a cache with only the stale bf16 bias must not count as complete"
-    _touch(tmp_path, f"{base}/mlp/router/{ROUTER_BIAS_CACHE_NAME}")
     assert complete()
+    # A temporary file left by a killed writer does not stand in for the published one.
+    paths[missing].rename(f"{paths[missing]}.123.abc.tmp")
+    assert not complete()

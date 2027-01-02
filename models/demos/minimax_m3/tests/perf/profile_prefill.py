@@ -222,6 +222,7 @@ def build_runtime(mesh, chunk, total, num_layers_override, layer_ids=None, stage
             first_layer_idx=first_layer_idx,
             is_first_rank=True,
             is_last_rank=is_last_stage,
+            num_devices=mesh.get_num_devices(),
         )
     )
     if cache_only:
