@@ -10,6 +10,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/tile_bytes.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/padded_row_tiles.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/all_to_all/start_delay.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_tail/device/kernels/tail_named_args.hpp"
 
 void kernel_main() {
@@ -48,7 +49,7 @@ void kernel_main() {
         if (block == 0 && (!skip_padding || live_mask != 0)) {
             const uint32_t delay = moe_block_args::arg(padding_args + (skip_padding ? kPaddingArgs : 0));
             if (delay != 0) {
-                riscv_wait(delay);
+                wait_start_delay(delay);
             }
         }
         for (uint32_t row_tile = 0; row_tile < owned_row_tiles; ++row_tile) {
