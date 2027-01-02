@@ -1541,6 +1541,47 @@ def test_softmax_sharded_non_tile_aligned_width(device, W, mask_kind, numeric_st
 
 
 @pytest.mark.parametrize(
+    "mask_h, mask_w, valid",
+    [
+        (128, 96, False),  # Width mismatch only.
+        (96, 128, True),  # A partial repeat across two shards.
+        (64, 128, True),  # A complete repeat across two shards.
+    ],
+)
+def test_scale_causal_mask_hw_dims_validates_mask_geometry(device, mask_h, mask_w, valid, expect_error):
+    """The hw-dims reader repeats complete mask rows across flattened heads."""
+    torch.manual_seed(0)
+    H, W = 128, 128
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(grid, [H // 2, W], ttnn.ShardOrientation.ROW_MAJOR),
+    )
+    program_config = ttnn.SoftmaxShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=(2, 1), subblock_w=4, block_h=H // 64, block_w=W // 32
+    )
+    torch_input = torch.randn((1, 1, H, W), dtype=torch.bfloat16) * 4
+    torch_mask = torch.randn((1, 1, mask_h, mask_w), dtype=torch.bfloat16)
+
+    ttnn_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config
+    )
+    ttnn_mask = ttnn.from_torch(torch_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if valid:
+        result = ttnn.scale_causal_mask_hw_dims_softmax_in_place(
+            ttnn_input, 0.125, ttnn_mask, program_config=program_config
+        )
+        repeated_mask = torch_mask.float().repeat(1, 1, (H + mask_h - 1) // mask_h, 1)[..., :H, :]
+        expected = torch.softmax(torch_input.float() * 0.125 + repeated_mask, dim=-1)
+        torch.testing.assert_close(ttnn.to_torch(result).float(), expected, atol=0.002, rtol=0.06)
+    else:
+        with expect_error(RuntimeError, "Mask width must match the input and mask height must be positive"):
+            ttnn.scale_causal_mask_hw_dims_softmax_in_place(ttnn_input, 0.125, ttnn_mask, program_config=program_config)
+
+
+@pytest.mark.parametrize(
     "W, block_h, subblock_w",
     [
         (100, 2, 2),  # 4 tiles per row in 2 subblocks: the padding sits in the second
@@ -1876,6 +1917,58 @@ def test_scale_mask_softmax_causal_mask_height_differs_from_width(device, op, ba
     )
 
 
+@pytest.mark.parametrize(
+    "input_shape, mask_shape, grid, block_h, error",
+    [
+        # block_h is smaller than the mask's tile rows, or not a multiple of them: the reader would hang
+        ((2, 2, 128, 128), (2, 1, 128, 128), (4, 2), 2, "positive multiple of the causal mask height"),
+        ((3, 1, 64, 128), (3, 1, 64, 128), (2, 1), 3, "positive multiple of the causal mask height"),
+        ((2, 1, 96, 128), (2, 1, 96, 128), (3, 1), 2, "positive multiple of the causal mask height"),
+        # one mask for a batch of two: the reader would step past the mask for batch 1
+        ((2, 2, 64, 128), (1, 1, 64, 128), (2, 2), 2, "Input and mask batch sizes must match"),
+        # valid: block_h is a multiple of the mask's tile rows
+        ((2, 2, 96, 128), (2, 1, 96, 128), (2, 1), 6, None),
+    ],
+)
+@pytest.mark.parametrize("orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR])
+def test_sharded_scale_mask_softmax_causal_mask_validation(
+    device, expect_error, input_shape, mask_shape, grid, block_h, error, orientation
+):
+    torch.manual_seed(0)
+    scale = 0.125
+    W = input_shape[-1]
+    torch_input = torch.randn(input_shape, dtype=torch.bfloat16)
+    torch_mask = (torch.rand(mask_shape) > 0.5).float() * -4.0
+    torch_mask = torch_mask.to(torch.bfloat16)
+
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid[0] - 1, grid[1] - 1))})
+    shard_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(shard_grid, [block_h * 32, W], orientation),
+    )
+    program_config = ttnn.SoftmaxShardedMultiCoreProgramConfig(
+        compute_with_storage_grid_size=grid, subblock_w=1, block_h=block_h, block_w=W // 32
+    )
+    ttnn_input = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=shard_config
+    )
+    ttnn_mask = ttnn.from_torch(torch_mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+
+    if error is not None:
+        with expect_error(RuntimeError, error):
+            ttnn.scale_mask_softmax_in_place(
+                ttnn_input, scale, ttnn_mask, program_config=program_config, is_causal_mask=True
+            )
+        return
+
+    torch_output = F.softmax(torch_input.float() * scale + torch_mask.float(), dim=-1)
+    ttnn_output = ttnn.scale_mask_softmax_in_place(
+        ttnn_input, scale, ttnn_mask, program_config=program_config, is_causal_mask=True
+    )
+    assert_with_pcc(torch_output, ttnn.to_torch(ttnn_output).float(), 0.999)
+
+
 @pytest.mark.parametrize("scale", [0.1, 128**-0.5])
 def test_scale_mask_softmax_scale_not_exact_in_float32(device, scale):
     torch.manual_seed(0)
@@ -1892,6 +1985,30 @@ def test_scale_mask_softmax_scale_not_exact_in_float32(device, scale):
 
     assert torch.equal(output, expected)
     assert torch.allclose(output, torch_output, atol=1e-2)
+
+
+@pytest.mark.parametrize("mask_w", [32, 96, 128])
+def test_scale_mask_softmax_in_place_rejects_mask_width_mismatch(device, mask_w, expect_error):
+    """A TILE mask whose inner dim differs from the input's must be rejected like scale_mask_softmax does,
+    not read past the mask buffer (narrower) or silently truncated (wider)."""
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 64).bfloat16()
+    mask = (torch.randn(1, 1, 1, mask_w) * 3).bfloat16()
+    x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    mask_tt = ttnn.from_torch(mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "inner dimensions must match"):
+        ttnn.scale_mask_softmax_in_place(x_tt, 0.5, mask_tt)
+
+
+def test_scale_mask_softmax_in_place_matching_mask_width(device):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 64).bfloat16()
+    mask = (torch.randn(1, 1, 1, 64) * 3).bfloat16()
+    x_tt = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    mask_tt = ttnn.from_torch(mask, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn.scale_mask_softmax_in_place(x_tt, 0.5, mask_tt)
+    ref = torch.softmax(x.float() * 0.5 + mask.float(), dim=-1)
+    assert (ttnn.to_torch(x_tt).float() - ref).abs().max().item() < 0.05
 
 
 def _sharded_softmax_memory(layout, shard, start, end):

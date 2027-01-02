@@ -249,6 +249,15 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                 [&](const auto& program_config) {
                     using ProgramConfigType = std::decay_t<decltype(program_config)>;
                     if constexpr (std::is_same_v<ProgramConfigType, SoftmaxDefaultProgramConfig>) {
+                        if (mask.layout() == Layout::TILE) {
+                            // The readers walk one mask tile per input tile column: a narrower mask is read past
+                            // its buffer and a wider one is silently truncated. scale_mask_softmax already checks this.
+                            TT_FATAL(
+                                tensors_args.input_tensor.padded_shape()[-1] == mask.padded_shape()[-1],
+                                "Input and mask inner dimensions must match, got input: {} vs mask: {}",
+                                tensors_args.input_tensor.padded_shape()[-1],
+                                mask.padded_shape()[-1]);
+                        }
                         TT_FATAL(
                             tensors_args.input_tensor.padded_shape()[0] == tensors_args.mask.value().padded_shape()[0],
                             "Input and mask batch sizes must match, got {} for input and {} for mask",
@@ -304,6 +313,24 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                                 program_config.block_w,
                                 program_config.block_h,
                                 num_cores_r * num_cores_c);
+                            if (attributes.is_causal_mask && mask.layout() == Layout::TILE) {
+                                // The causal reader steps the mask by whole batches and rewinds it every mask_Ht
+                                // tile rows, so it needs one mask per input batch and a shard of whole mask heights.
+                                TT_FATAL(
+                                    tensors_args.input_tensor.padded_shape()[0] == mask.padded_shape()[0],
+                                    "Input and mask batch sizes must match, got input: {} vs mask: {}",
+                                    tensors_args.input_tensor.padded_shape(),
+                                    mask.padded_shape());
+                                const uint32_t mask_Ht = mask.padded_shape()[-2] /
+                                                         tensors_args.input_tensor.tensor_spec().tile().get_height();
+                                TT_FATAL(
+                                    mask_Ht > 0 && program_config.block_h % mask_Ht == 0,
+                                    "block_h ({}) must be a positive multiple of the causal mask height in tiles "
+                                    "({}). Mask shape is {}.",
+                                    program_config.block_h,
+                                    mask_Ht,
+                                    mask.padded_shape());
+                            }
                         } else {
                             TT_FATAL(
                                 attributes.is_causal_mask,
@@ -327,6 +354,15 @@ void SoftmaxDeviceOperation::validate_on_program_cache_miss(
                             TT_FATAL(
                                 attributes.scale.has_value(),
                                 "Scale value is required for scale causal mask HW dims softmax");
+                            // Sliced Falcon attention may consume only part of the last repeated mask.
+                            // Each mask row must still contain exactly one input row's worth of tiles.
+                            TT_FATAL(
+                                mask.padded_shape()[-2] > 0 &&
+                                    mask.padded_shape()[-1] == tensors_args.input_tensor.padded_shape()[-1],
+                                "Mask width must match the input and mask height must be positive for "
+                                "scale causal mask HW dims softmax, got mask {} and input {}",
+                                mask.padded_shape(),
+                                tensors_args.input_tensor.padded_shape());
                         }
                     }
                 },
