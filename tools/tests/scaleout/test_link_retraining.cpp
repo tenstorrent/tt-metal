@@ -501,6 +501,7 @@ protected:
             auto& rtoptions = context_->rtoptions();
             rtoptions.set_factory_system_descriptor_path(*saved_fsd_path_);
             rtoptions.set_fsd_link_retrain_attempts(0);
+            rtoptions.set_fsd_link_retrain_scope(tt::llrt::FsdLinkRetrainScope::Workload);
             std::filesystem::remove(fsd_path_);
         }
     }
@@ -551,9 +552,11 @@ protected:
         });
     }
 
-    std::unique_ptr<tt::tt_fabric::ControlPlane> make_control_plane(uint32_t retrain_attempts) {
+    std::unique_ptr<tt::tt_fabric::ControlPlane> make_control_plane(
+        uint32_t retrain_attempts, tt::llrt::FsdLinkRetrainScope scope = tt::llrt::FsdLinkRetrainScope::Allocation) {
         auto& rtoptions = context_->rtoptions();
         rtoptions.set_fsd_link_retrain_attempts(retrain_attempts);
+        rtoptions.set_fsd_link_retrain_scope(scope);
         return std::make_unique<tt::tt_fabric::ControlPlane>(
             *cluster_,
             rtoptions,
@@ -583,6 +586,25 @@ TEST_F(FactoryCableRetrainFixture, ControlPlaneRetrainsCableMissingAtStartup) {
 
     EXPECT_TRUE(link_trained());
     EXPECT_EQ(missing_link_records(*control_plane), 0u);
+    EXPECT_FALSE(std::filesystem::exists(unretrainable_channels_report()));
+}
+
+// Whether the auto-discovered mesh graph routes over the faked cable depends on the host's cabling, so this
+// accepts either outcome: the cable is retrained and comes back, or it is left down and recorded. Either way
+// nothing that was retrained failed to come back.
+TEST_F(FactoryCableRetrainFixture, WorkloadScopeRetrainsTheCableOrLeavesItRecorded) {
+    fake_link_down();
+    cluster_->rediscover_ethernet_links();
+    ASSERT_FALSE(link_trained());
+
+    const auto control_plane = make_control_plane(2, tt::llrt::FsdLinkRetrainScope::Workload);
+
+    log_info(
+        tt::LogTest,
+        "The mesh graph {} the faked cable",
+        link_trained() ? "needed, and the control plane retrained," : "does not need");
+    // One cable, recorded from each of its ends, when it was left down.
+    EXPECT_EQ(missing_link_records(*control_plane), link_trained() ? 0u : 2u);
     EXPECT_FALSE(std::filesystem::exists(unretrainable_channels_report()));
 }
 
