@@ -688,17 +688,18 @@ BinaryNgDeviceOperation::spec_return_value_t BinaryNgDeviceOperation::compute_ou
         const auto& buffer_type = attributes.memory_config.buffer_type();
         auto shard_spec_opt = attributes.memory_config.shard_spec();
 
-        // If no shard spec is provided, inherit from input tensor
+        // If no shard spec is provided, inherit from input tensor. An ND-sharded input has no 2D shard spec to
+        // inherit, so it counts as an interleaved one here.
         if (!shard_spec_opt.has_value()) {
             const auto& padded_out_shape =
                 input_tensor_a.tensor_spec().tensor_layout().compute_padded_shape(output_shape);
-            if (input_tensor_a.is_sharded()) {
+            if (input_tensor_a.memory_config().shard_spec().has_value()) {
                 // Adjust shard spec from input A to match output shape
                 const auto& padded_a_shape = input_tensor_a.padded_shape();
 
                 shard_spec_opt = ttnn::operations::binary_ng::adjust_to_shape(
                     *input_tensor_a.memory_config().shard_spec(), padded_a_shape, padded_out_shape);
-            } else if (tensor_b.has_value() && tensor_b->is_sharded()) {
+            } else if (tensor_b.has_value() && tensor_b->memory_config().shard_spec().has_value()) {
                 // Adjust shard spec from input B to match output shape
                 const auto& padded_b_shape = tensor_b->padded_shape();
                 shard_spec_opt = ttnn::operations::binary_ng::adjust_to_shape(

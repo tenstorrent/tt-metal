@@ -52,6 +52,25 @@ def _width_sharded_config(shard_shape, core_grid):
     )
 
 
+def _nd_sharded_config():
+    # 32x32 shards dealt round-robin over 4 cores. For a tensor of several tile columns no 2D shard spec describes
+    # this, so the config stays ND-only (an ND spec that fits a 2D layout is converted to one).
+    return ttnn.MemoryConfig(
+        buffer_type=ttnn.BufferType.L1,
+        nd_shard_spec=ttnn.NdShardSpec(
+            shard_shape=[1, 1, 32, 32],
+            grid=ttnn.CoreRangeSet({ttnn.CoreRange((0, 0), (3, 0))}),
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        ),
+    )
+
+
+def _assert_nd_only(tensor):
+    """The tensor is sharded and has no 2D shard spec, so a test on it reaches the ND paths."""
+    mem_config = tensor.memory_config()
+    assert mem_config.is_sharded() and mem_config.shard_spec is None and mem_config.nd_shard_spec is not None
+
+
 # Op table: name -> (ttnn fn, torch golden). add/subtract take the FPU compute kernel; multiply and
 # divide route the SFPU compute kernel by default (is_binary_sfpu_op is true unless fast-approx mode),
 # as does any fp32 op. maximum/minimum are ALWAYS-SFPU (no FPU form) and share one ckernel
