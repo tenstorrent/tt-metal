@@ -4,7 +4,6 @@
 
 #pragma once
 
-#include <cstddef>
 #include <cstdint>
 
 #include "ckernel.h"
@@ -16,7 +15,6 @@
 #include "sfpi.h"
 #include "sfpu/eltwise.h"
 #include "sfpu/operation.h"
-#include "sfpu/traverse.h"
 #include "tensor_shape.h"
 #include "tensor_shape_coverage_math.h"
 
@@ -67,23 +65,28 @@ private:
     }
 
     /**
-     * @brief Record @p row, @p length instructions, and replay it once per vector of @p shape, face by face: the row
-     *        is recorded again at the start of each face.
+     * @brief Record @p row, @p length instructions, once, and replay it once per vector of @p shape.
+     *
+     * The row reads and writes the vectors eltwise() hands the functor, at the same distances from the output tile.
      */
     template <ckernel::TensorShape shape, PaddingAgnostic padding, std::uint32_t length, typename Row>
     [[gnu::always_inline]] static void replay_rows(
         const std::uint32_t output,
-        [[maybe_unused]] const std::uint32_t condition,
-        [[maybe_unused]] const std::uint32_t true_value,
-        [[maybe_unused]] const std::uint32_t false_value,
+        const std::uint32_t condition,
+        const std::uint32_t true_value,
+        const std::uint32_t false_value,
         const Row& row) {
-        constexpr std::size_t face_vectors = vector_count(shape) / face_count(shape);
+        record<length>(row);
 
-        walk_faces<shape>(output, [&]() __attribute__((always_inline)) {
-            record<length>(row);
-            detail::repeat<face_vectors, MAX_FACE_VECTORS>(
-                [] { TTI_REPLAY(REPLAY_START, length, 0 /*execute_while_loading*/, 0 /*load_mode*/); });
-        });
+        using Vector = const DestRegister&;
+        eltwise_ternary<shape, padding>(
+            output,
+            condition,
+            true_value,
+            false_value,
+            [](Vector, Vector, Vector, Vector) __attribute__((always_inline)) {
+                TTI_REPLAY(REPLAY_START, length, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+            });
     }
 
 public:
