@@ -581,7 +581,7 @@ class PackReconfig(Enum):
 
 
 class PackBlockMethod(Enum):
-    """How the tiny-tile block test packs one DEST block to L1 (Blackhole only)."""
+    """How the tiny-tile block test packs one DEST block to L1."""
 
     BlockContiguous = "BlockContiguous"
     # Two calls per block with no re-init: the first tile, then the other n - 1 (odd counts, varying num_tiles).

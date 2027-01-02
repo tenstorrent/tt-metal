@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import pytest
-from conftest import skip_for_wormhole
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_pack_tiny_tile_block import (
@@ -14,7 +13,6 @@ from test_pack_tiny_tile_block import (
 
 
 @pytest.mark.perf
-@skip_for_wormhole
 @parametrize(**PACK_TINY_TILE_BLOCK_SWEEP, **PERF_MEASUREMENT_AXES)
 def test_perf_pack_tiny_tile_block(
     perf_report,
