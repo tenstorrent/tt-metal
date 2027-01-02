@@ -5,6 +5,8 @@
 #include "rotary_embedding_llama_multi_core_prefill_sharded_program_factory.hpp"
 #include "rotary_embedding_llama_metal2_common.hpp"
 #include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
@@ -120,19 +122,28 @@ ttnn::device_operation::ProgramArtifacts RotaryEmbeddingLlamaMultiCorePrefillSha
     // difference from legacy is that a partial-shard config legacy would have served from the fast L1
     // view now takes the (output-identical) reload path.
     const bool cos_sin_shard_full = cos_sin_sharded && cos.shard_spec()->grid.num_cores() == num_cores;
-    // The fast path assigns tiles to cores in row-major order, so it needs ROW_MAJOR shards.
-    const bool cos_sin_row_major = cos_sin_sharded && cos.shard_spec()->orientation == ShardOrientation::ROW_MAJOR &&
-                                   sin.shard_spec()->orientation == ShardOrientation::ROW_MAJOR;
+    // The fast path reads sequence tile i from the shard on core i of the row-major core order, so shard i of cos
+    // and sin must sit on that core: a full ROW_MAJOR grid is not enough when its ranges come in another order.
+    const auto core_order = grid_to_cores(num_cores, num_cores_x, num_cores_y, row_major);
+    const auto in_core_order = [&](const tt::tt_metal::MeshTensor& t) {
+        const auto& spec = t.shard_spec().value();
+        return spec.orientation == ShardOrientation::ROW_MAJOR &&
+               tt::tt_metal::corerange_to_cores(spec.grid, num_cores, true) == core_order;
+    };
+    const bool cos_sin_in_core_order = cos_sin_sharded && in_core_order(cos) && in_core_order(sin);
     // With batch > 1, a core's sequence tile no longer matches the tile in its own shard.
     const bool cos_sin_sharded_reload =
-        cos_sin_sharded && (seq_per_core > 1 || !cos_sin_shard_full || !cos_sin_row_major ||
+        cos_sin_sharded && (seq_per_core > 1 || !cos_sin_shard_full || !cos_sin_in_core_order ||
                             batch_parallel_factor > 1 || seq_len_t > cos_seq_len_t);
     if (cos_sin_sharded) {
         num_cos_sin_tiles = cos_sin_sharded_reload ? num_input_tiles : head_dim_t;
     }
-    // Globally-allocated (borrowed) CB for trans_mat likewise requires the shard grid to cover all
-    // cores; otherwise fall back to TensorAccessor reads (the non-global-cb kernel path).
-    const bool trans_mat_use_global_cb = trans_mat_sharded && trans_mat.shard_spec()->grid.num_cores() == num_cores;
+    // Globally-allocated (borrowed) CB for trans_mat likewise requires every core to hold its own shard, not just a
+    // shard grid of the right size; otherwise fall back to TensorAccessor reads (the non-global-cb kernel path).
+    const bool trans_mat_use_global_cb =
+        trans_mat_sharded && trans_mat.shard_spec()->grid.num_cores() == num_cores &&
+        tt::div_up(trans_mat.physical_volume() / trans_mat.padded_shape()[-1], trans_mat.shard_spec()->shape[0]) >=
+            num_cores;
 
     const uint32_t num_interm_tiles = head_dim_t;
 

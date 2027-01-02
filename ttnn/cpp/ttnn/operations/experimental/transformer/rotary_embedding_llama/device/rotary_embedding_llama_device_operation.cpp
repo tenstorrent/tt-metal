@@ -11,6 +11,8 @@
 #include "ttnn/device_operation.hpp"  // ttnn::device_operation::launch
 #include "ttnn/operation.hpp"         // tt::tt_metal::operation::DEFAULT_OUTPUT_MEMORY_CONFIG
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 
 namespace ttnn::experimental::prim {
 
@@ -127,6 +129,32 @@ void RotaryEmbeddingLlamaDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             trans_mat.shard_spec()->shape[1] == TILE_WIDTH,
             "Transformation matrix must have 4th dim equal to TILE_WIDTH");
+
+        // The decode factory is compute-only: cos, sin and trans_mat are read in place on the input's cores,
+        // so shard i of each must sit on the core that holds input shard i.
+        const auto num_shards = [](const Tensor& t) {
+            return static_cast<uint32_t>(
+                tt::div_up(t.physical_volume() / t.padded_shape()[-1], t.shard_spec()->shape[0]));
+        };
+        const auto shard_cores = [](const Tensor& t, uint32_t n) {
+            const auto& spec = t.shard_spec().value();
+            return tt::tt_metal::corerange_to_cores(spec.grid, n, spec.orientation == ShardOrientation::ROW_MAJOR);
+        };
+        const uint32_t num_input_shards = num_shards(input_tensor);
+        const auto input_cores = shard_cores(input_tensor, num_input_shards);
+        for (const auto& [t, name] :
+             {std::pair{&cos, "cos"}, std::pair{&sin, "sin"}, std::pair{&trans_mat, "trans_mat"}}) {
+            TT_FATAL(
+                num_shards(*t) >= num_input_shards && shard_cores(*t, num_input_shards) == input_cores,
+                "In decode mode {} must hold a shard on every input core, in the input's order (input grid {}, {} "
+                "grid {} with {} shards); a single trans_mat tile must be repeated, e.g. trans_mat.repeat(1, 1, "
+                "batch, 1)",
+                name,
+                input_tensor.shard_spec()->grid,
+                name,
+                t->shard_spec()->grid,
+                num_shards(*t));
+        }
     } else {  // Prefill mode validation
         TT_FATAL(
             input_tensor.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
