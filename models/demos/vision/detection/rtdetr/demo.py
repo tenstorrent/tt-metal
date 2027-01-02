@@ -12,7 +12,6 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
-import av
 import cv2
 import numpy as np
 import requests
@@ -239,6 +238,8 @@ def run_video_demo(
     version: int = 1,
     num_layers: int | None = None,
 ) -> Path:
+    import av  # not in the dev env: see tt_metal/python_env/requirements-gpl-video.txt
+
     validate_video_source(source)
     output_directory = create_output_directory()
     output_path = output_directory / "tt_output.mp4"

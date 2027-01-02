@@ -1342,6 +1342,7 @@
 # reference test in the same file out of CI.
 - name: TT-DiT Mochi e2e tests
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     unset HF_HUB_OFFLINE
     export TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE NO_PROMPT=1
     pytest --timeout 1500 models/tt_dit/tests/models/mochi/test_pipeline_mochi.py::test_tt_mochi_pipeline
@@ -1639,6 +1640,7 @@
 
 - name: TT-DiT Wan2.2-T2V-A14B e2e tests
   cmd: |
+    uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
     export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE VBENCH_CACHE_DIR=/mnt/MLPerf/vbench TORCH_HOME=/mnt/MLPerf/vbench/torch_hub
     # VBench quality gate on Blackhole: the perf test renders the gate clips into a bundle (about 26 min
     # for 4 seeds at 480p), then the device scores them once the test has released it. The device
@@ -1677,6 +1679,13 @@
 # ── WAN 2.2 (Black Hole quad galaxy, bh_sc4 / exabox-multihost-ci-sc4) ──
 - name: TT-DiT Wan2.2-T2V-A14B multihost quad e2e tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
@@ -1717,6 +1726,13 @@
 
 - name: TT-DiT Wan2.2-T2V-A14B multihost quad perf tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
@@ -1758,6 +1774,13 @@
 
 - name: TT-DiT Wan2.2-I2V-A14B multihost quad e2e tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
@@ -1798,6 +1821,13 @@
 
 - name: TT-DiT Wan2.2-I2V-A14B multihost quad perf tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1 TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
     export VBENCH_CACHE_DIR=/mnt/weka/model-weights/video/vbench TORCH_HOME=/mnt/weka/model-weights/video/vbench/torch_hub
@@ -1840,6 +1870,13 @@
 # ── WAN 2.2 (Black Hole single galaxy, bh_sc1) ───────────────────
 - name: TT-DiT Wan2.2-T2V-A14B single galaxy perf tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1
     export TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
@@ -1874,6 +1911,13 @@
 
 - name: TT-DiT Wan2.2-I2V-A14B single galaxy perf tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export HF_HUB_OFFLINE=1
     export NO_PROMPT=1
     export TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
@@ -1911,6 +1955,13 @@
 # ── LTX-2.3 (Black Hole single galaxy, bh_sc1) ───────────────────
 - name: TT-DiT LTX-2.3 Pro T2V e2e tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export NO_PROMPT=1
     export HF_HUB_OFFLINE=1
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
@@ -1935,6 +1986,13 @@
 
 - name: TT-DiT LTX-2.3 Fast T2V perf tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export NO_PROMPT=1
     export HF_HUB_OFFLINE=1
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
@@ -1971,6 +2029,13 @@
 
 - name: TT-DiT LTX-2.3 Pro I2V e2e tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export NO_PROMPT=1
     export HF_HUB_OFFLINE=1
     export HF_HOME=/mnt/weka/model-weights/video/huggingface
@@ -1996,6 +2061,13 @@
 
 - name: TT-DiT LTX-2.3 Fast I2V e2e tests
   cmd: |
+    # On the shared PIPELINE_DIR, so that every host sees it. Installed from a worker, for the tests' Python:
+    # the launcher has no /opt/venv, and its system Python is another version.
+    GPL_VIDEO="${PIPELINE_DIR:?CI staging directory required}/.gpl_video"
+    mpirun -np 1 --bind-to none --wdir "${TT_METAL_HOME}" \
+      env UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --python /opt/venv/bin/python3 \
+      --no-deps --target "$GPL_VIDEO" -r tt_metal/python_env/requirements-gpl-video.txt || exit 1
+    export PYTHONPATH="$GPL_VIDEO${PYTHONPATH:+:$PYTHONPATH}"
     export NO_PROMPT=1
     export HF_HUB_OFFLINE=1
     export HF_HOME=/mnt/weka/model-weights/video/huggingface

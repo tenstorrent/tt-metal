@@ -73,8 +73,9 @@ The reference is VBench itself for the VBench metrics, and the `cpu` backend for
 
 ## Checking a change locally
 
-You need the VBench dependencies (`models/tt_dit/utils/vbench-requirements.txt`) and a Blackhole
-machine. First-time model downloads go to `~/.cache/vbench`, or to `VBENCH_CACHE_DIR` if it is set.
+You need the VBench dependencies (`models/tt_dit/utils/vbench-requirements.txt` and
+`tt_metal/python_env/requirements-gpl-video.txt`) and a Blackhole machine. First-time model downloads
+go to `~/.cache/vbench`, or to `VBENCH_CACHE_DIR` if it is set.
 
 ```bash
 source python_env/bin/activate && export PYTHONPATH=$PWD

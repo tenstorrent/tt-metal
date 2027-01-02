@@ -6,6 +6,10 @@
 #
 #     source python_env/bin/activate
 #     uv pip install --no-deps -r models/tt_dit/utils/vbench-requirements.txt
+#     uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
+#
+# The second file has decord and imageio_ffmpeg, which vbench needs too. They bundle GPL codecs, so
+# they must stay out of this file, which is installed in the published Docker images.
 #
 # --no-deps is required: vbench 0.1.5 pulls a large transitive ML dep tree
 # (detectron2, mmcv, etc.) that conflicts with the dev env's pinned torch and
@@ -13,7 +17,6 @@
 # are the minimal runtime set that vbench imports on the evaluation paths we
 # use.
 
-decord==0.6.0
 easydict
 openai-clip==1.0.1
 pyiqa
@@ -23,5 +26,4 @@ fvcore
 fairscale
 omegaconf
 antlr4-python3-runtime==4.9.3
-imageio_ffmpeg==0.6.0
 vbench==0.1.5

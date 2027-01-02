@@ -1,0 +1,13 @@
+# Video codec packages whose wheels bundle GPL builds (libx264, libx265, or an --enable-gpl ffmpeg).
+#
+# Do NOT install these in a Docker image and do NOT add them to requirements-dev.txt: we publish
+# those images. The Dockerfiles fail the build if one of these gets in.
+# Jobs and users that encode video install them at run time, on top of the dev env:
+#
+#     uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt
+#
+# To only decode video, use OpenCV from the dev env instead: its bundled FFmpeg is LGPL.
+
+av==17.1.0
+decord==0.6.0
+imageio_ffmpeg==0.6.0
