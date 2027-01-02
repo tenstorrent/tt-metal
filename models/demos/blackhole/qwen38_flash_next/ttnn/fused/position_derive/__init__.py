@@ -25,7 +25,7 @@ LANES_KERNEL = fp.kernel_source(NAME, "derive_lanes.cpp")
 LANE_COLUMNS = 8  # lane u's core: column u % 8, core row u // 8
 CB_STAGE = 0
 STAGE_PAGE_BYTES = 2048
-STAGE_PAGES = 24  # >= the kernel's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + 2 tiles + rows + scalars)
+GRAIN = 64
 ONE_BF16 = 0x3F80
 RUNTIME_ARGS = (
     "position",
@@ -76,7 +76,6 @@ LANES_RUNTIME_ARGS = (
 )
 LANES_QSA_OUTPUTS = LANES_RUNTIME_ARGS[7:12]  # the fused QSA lane body's position inputs
 LANES_OUTPUT_ARGS = LANES_RUNTIME_ARGS[7:18]
-LANES_STAGE_PAGES = 26  # >= derive_lanes.cpp's STAGE_BYTES (bf16 row 16 KB + uint32 row 8.3 KB + a tile + rows)
 _TEMPLATES: dict[tuple[int, int], tuple] = {}
 
 
@@ -119,6 +118,20 @@ def prepare(mesh, blocks: int):
             upload(tiles.reshape(1, 1, TILE, 2 * TILE), ttnn.bfloat16, ttnn.TILE_LAYOUT),
         )
     return _TEMPLATES[key]
+
+
+def stage_bytes(blocks: int) -> int:
+    """derive.cpp's L1 stage size; must match its STAGE_BYTES (the bf16 row grows with the context)."""
+
+    u32_row = -(-_qsa().SPARSE_INDEX_CAPACITY * 4 // GRAIN) * GRAIN
+    return 2 * blocks + u32_row + 2 * fp.TILE_BYTES[ttnn.bfloat16] + 4 * 2 * ROPE_DIM + 2 * 128 + 2 * GRAIN
+
+
+def lanes_stage_bytes(blocks: int) -> int:
+    """derive_lanes.cpp's L1 stage size; must match its STAGE_BYTES."""
+
+    u32_row = -(-_qsa().SPARSE_INDEX_CAPACITY * 4 // GRAIN) * GRAIN
+    return 2 * blocks + u32_row + fp.TILE_BYTES[ttnn.bfloat16] + 4 * 2 * ROPE_DIM + 6 * 128
 
 
 def _expect(tensor, shape, dtype, layout, label):
@@ -193,7 +206,8 @@ def position_derive(
     }
     compile_args = [a for t in tensors for a in fp.accessor_args(t)]
     reader = fp.reader_kernel(KERNEL, grid, compile_args, [(core, [t.buffer_address() for t in tensors])], named=named)
-    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, STAGE_PAGES, grid)]
+    pages = -(-stage_bytes(blocks) // STAGE_PAGE_BYTES)
+    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, pages, grid)]
     meta = fp.program_meta(
         NAME,
         "derive",
@@ -287,7 +301,8 @@ def position_derive_lanes(
         [(core, [t.buffer_address() for t in tensors] + [u, lanes]) for u, core in enumerate(cores)],
         named=named,
     )
-    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, LANES_STAGE_PAGES, grid_set)]
+    pages = -(-lanes_stage_bytes(blocks) // STAGE_PAGE_BYTES)
+    cbs = [fp.cb_descriptor(CB_STAGE, ttnn.bfloat16, STAGE_PAGE_BYTES, pages, grid_set)]
     meta = fp.program_meta(
         NAME,
         "derive_lanes",
