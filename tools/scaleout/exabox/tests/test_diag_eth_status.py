@@ -36,7 +36,7 @@ from diag.eth_status import (  # noqa: E402
     sysfs_chip_bdfs,
 )
 from diag.eth_summary import SUMMARY_FILE, render_eth_summary  # noqa: E402
-from diag.galaxy import UBB_ETH_PORTS, expected_bdf, format_link_end  # noqa: E402
+from diag.galaxy import UBB_ETH_PORT_OF, UBB_ETH_PORTS, expected_bdf, format_link_end  # noqa: E402
 from diag.model import FAIL, PASS, SKIP, WARN, Check, Phase  # noqa: E402
 
 ETH_HEADER = (
@@ -51,6 +51,14 @@ SLOTS = sorted(((t, a) for t in range(1, 5) for a in range(1, 9)), key=lambda ta
 CHIP_OF = {slot: chip for chip, slot in enumerate(SLOTS)}
 CHIP_BDFS = {chip: expected_bdf(*slot) for slot, chip in CHIP_OF.items()}
 XY_TORUS = (1, 2, 3, 4, 5, 6)
+# QSFP ports cabled to other hosts, and those cables as links.load_cabling gives them: only this host's end.
+TO_OTHER_HOSTS = tuple(range(7, 15))
+CABLED_TO_OTHER_HOSTS = frozenset(
+    frozenset({(tray, asic, ch)})
+    for tray in range(1, 5)
+    for pid in TO_OTHER_HOSTS
+    for asic, ch in UBB_ETH_PORTS["QSFP_DD", pid]
+)
 
 
 def galaxy_rows(qsfp=XY_TORUS, drop=(), only_on=None, overrides=None) -> list[dict]:
@@ -92,6 +100,25 @@ def galaxy_rows(qsfp=XY_TORUS, drop=(), only_on=None, overrides=None) -> list[di
     return rows
 
 
+def every_port(rows: list[dict], outside=()) -> list[dict]:
+    """``rows`` as triage prints them now: a Peer column and a row for every port, here 12 per chip. The QSFP ports
+    in ``outside`` lead to another host. A port that is not in ``rows`` has no link, and its heartbeat stands still."""
+    listed = {(row["Dev"], row["Loc"]): row for row in rows}
+    out = []
+    for chip, (_, asic) in enumerate(SLOTS):
+        for ch in range(12):
+            dev, loc = str(chip), f"{ch + 1}-1 (e0,{ch})"
+            row = listed.get((dev, loc))
+            if row is None:
+                no_link = {"Port Status": "Down", "Link": "Down", "Heartbeat": "Down", "RX Link Up": "Down"}
+                out.append({**dict.fromkeys(ETH_COLS, "0"), **no_link, "Dev": dev, "Loc": loc, "Peer": "N/A"})
+            else:
+                ptype, pid = UBB_ETH_PORT_OF[asic, ch]
+                leads_out = ptype == "QSFP_DD" and pid in outside
+                out.append({**row, "Peer": "outside" if leads_out else "device 1, 5-1 (e0,4)"})
+    return out
+
+
 def csv_line(cells: list[str]) -> str:
     # How triage's CsvSerializer writes a row: a Loc cell such as "1-1 (e0,0)" is quoted.
     buf = io.StringIO()
@@ -111,8 +138,9 @@ def triage_text(rows: list[dict], with_device_info: bool = True) -> str:
                     [f"Tray {tray}", str(chip), str(asic), "blackhole", "ubb", bus, bdf, hex(chip), "1.2.3", "N/A"]
                 )
             )
-    out += ["", "check_eth_status.py:", "  Eth port is not trained", ETH_HEADER]
-    out += [csv_line([r[c] for c in ETH_COLS]) for r in rows]
+    cols = ETH_COLS + (["Peer"] if "Peer" in rows[0] else [])
+    out += ["", "check_eth_status.py:", "  Eth port is not trained", ",".join(cols)]
+    out += [csv_line([r[c] for c in cols]) for r in rows]
     return "\n".join(out) + "\n"
 
 
@@ -188,6 +216,61 @@ class TestHealthy(unittest.TestCase):
     def test_idle_port_that_is_down_is_not_a_fault(self):
         rows = galaxy_rows(overrides={(1, 5, 0): {"Port Status": "Unused", "Link": "Down"}})
         self.assertEqual(judge(rows, rows)["eth_status_links_down"].status, PASS)
+
+
+class TestEveryPortListed(unittest.TestCase):
+    """Triage with a Peer column: a row for every port, and links to other hosts."""
+
+    def rows(self, **kwargs) -> list[dict]:
+        return every_port(galaxy_rows(qsfp=XY_TORUS + TO_OTHER_HOSTS, **kwargs), outside=TO_OTHER_HOSTS)
+
+    def assert_all_pass(self, checks: dict) -> None:
+        self.assertEqual({n: c.status for n, c in checks.items() if c.status != PASS}, {})
+
+    def test_ports_without_a_link_are_skipped(self):
+        rows = every_port(galaxy_rows())
+        self.assertEqual((len(rows), len(links(rows))), (384, 256))
+        checks = judge(rows, rows)
+        self.assert_all_pass(checks)
+        self.assertIn("256 on-host links: 208/208 built-in + 48 on cables", checks["eth_status_cabling"].details)
+
+    def test_links_to_other_hosts_are_checked_but_not_in_the_cabling(self):
+        checks = judge(self.rows(), self.rows())
+        self.assert_all_pass(checks)
+        self.assertIn("320/320 links up", checks["eth_status_links_down"].details)
+        self.assertIn("as in an XY torus. 256 on-host links", checks["eth_status_cabling"].details)
+
+    def test_link_lost_between_the_reads(self):
+        lost = {(4, 8, 2), (1, 1, 8)}  # a board trace, and a cable to another host
+        c = judge(self.rows(), self.rows(drop=lost))["eth_status_links_down"]
+        self.assertEqual(
+            sorted((f["status"], "gone between the reads" in f["text"]) for f in c.data["findings"]),
+            [(FAIL, True), (WARN, True)],
+        )
+
+    def test_link_to_another_host_down(self):
+        rows = self.rows(overrides={(1, 1, 8): {"Link": "Down"}})
+        c = judge(rows, rows)["eth_status_links_down"]
+        self.assertEqual(c.status, WARN)
+        self.assertIn("QSFP-DD port 7: link down", c.details)
+
+    def test_retrain_during_the_check_fails_only_inside_this_host(self):
+        inside, outside = (1, 5, 2), (1, 1, 8)
+        for lanes, expected in (((outside,), WARN), ((inside,), FAIL), ((inside, outside), FAIL)):
+            second = self.rows(overrides={lane: {"Retrain Count": "1"} for lane in lanes})
+            c = judge(self.rows(), second)["eth_status_retrains"]
+            self.assertEqual(c.status, expected)
+            self.assertEqual(len(c.data["findings"]), len(lanes))
+        self.assertIn("1 to another host, which may have been reset: WARN", c.details)
+        self.assertEqual([f["status"] for f in c.data["findings"]], [FAIL, WARN])
+
+    def test_descriptor_that_cables_links_to_other_hosts(self):
+        self.assert_all_pass(judge(self.rows(), self.rows(), cabled=CABLED_TO_OTHER_HOSTS))
+        dead = self.rows(drop={(1, asic, ch) for asic, ch in UBB_ETH_PORTS["QSFP_DD", 7]})
+        c = judge(dead, dead, cabled=CABLED_TO_OTHER_HOSTS)["eth_status_cable_lanes"]
+        self.assertEqual(c.status, FAIL)
+        self.assertEqual(len(c.data["cabled_unlinked"]), 1)
+        self.assertIn("UBB1 QSFP-DD port 7: no lane linked", c.details)
 
 
 class TestLinkFaults(unittest.TestCase):
