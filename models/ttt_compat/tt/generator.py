@@ -397,6 +397,9 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
         _, sampling_dp, _, _ = self._get_sampling_contract(0)
         if (
             self.data_parallel == 1
+            # Without a page table users are prefilled one by one, which batch size 1 warms.
+            and kv_cache is not None
+            and kv_cache[0] is not None
             and not getattr(self.model_args[0], "disable_batched_prefill", False)
             and (not can_sample_on_device or (sampling_dp == 1 and self._batched_prefill_samples_on_device(0)))
             and not self._overrides_prefill_capture()
@@ -1429,6 +1432,14 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
             and all(
                 n == 0 for n in num_cached_per_user
             )  # batched path feeds full tokens; incompatible with cached prefixes
+            # The shared attention's batched fill needs the page table.
+            and page_table is not None
+            # Images are fused per user, and the batched forward receives only the first user's.
+            and not any(
+                image is not None
+                for key in ("pixel_values", "vision_embeddings")
+                for image in (kwargs[key] if isinstance(kwargs.get(key), (list, tuple)) else [kwargs.get(key)])
+            )
         )
 
         # Batched prefill passes a per-user `last_token_idx` *list* (and a list
@@ -1669,6 +1680,8 @@ class Generator(ModelCapabilitiesMixin, WarmupForwardMixin):
                     local_kwargs["image_grid_thw"] = local_kwargs["image_grid_thw"][idx]
                 if "image_sizes" in local_kwargs and local_kwargs["image_sizes"] is not None:
                     local_kwargs["image_sizes"] = local_kwargs["image_sizes"][idx]
+            if isinstance(local_kwargs.get("vision_embeddings"), (list, tuple)):
+                local_kwargs["vision_embeddings"] = local_kwargs["vision_embeddings"][idx]
 
             if sampling_enabled and not use_batched_prefill:
                 sampling_executed = True

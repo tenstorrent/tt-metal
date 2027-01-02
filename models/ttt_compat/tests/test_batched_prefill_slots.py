@@ -264,6 +264,91 @@ def test_prefill_routes_tokens_pages_and_output_by_the_same_rows(
         assert not hasattr(generator, "_slots_prefilled_since_decode")
 
 
+def _recording_generator(monkeypatch):
+    """Four-slot Generator without a device; the forward records its arguments and returns the tokens as logits."""
+    from models.ttt_compat.tt import generator as generator_module
+
+    monkeypatch.setattr(generator_module.ttnn, "reshape", torch.reshape)
+    monkeypatch.setattr(generator_module.ttnn, "to_layout", lambda tensor, *args, **kwargs: tensor)
+    # Device-only calls on the way from each forward's result to the returned output.
+    monkeypatch.setattr(generator_module.ttnn, "untilize", lambda t, **kwargs: SimpleNamespace(cpu=lambda **kw: t))
+    monkeypatch.setattr(generator_module.ttnn, "synchronize_device", lambda *args: None)
+    generator = object.__new__(Generator)
+    generator.data_parallel = 1
+    generator.model_args = [
+        SimpleNamespace(
+            max_batch_size=4, max_prefill_chunk_size=32768, vocab_size=1, can_enable_trace=lambda *args: False
+        )
+    ]
+    generator.model = [
+        SimpleNamespace(
+            mesh_device=object(),
+            process_logits_after_prefill_trace=lambda hidden, last: hidden[:, :, last : last + 1],
+            process_output_prefill=lambda logits, last_token_idx: logits.reshape(-1)[
+                last_token_idx % logits.numel()
+            ].reshape(1, 1),
+        )
+    ]
+    generator._will_row_shard_prefill = lambda *args: False
+    calls = []
+
+    def forward(tokens, **kwargs):
+        calls.append({"tokens": tokens, **kwargs})
+        return tokens.float().unsqueeze(-1)
+
+    generator.prefill_forward_single_user_text = forward
+    return generator, calls
+
+
+def _prefill_four_users(generator, **kwargs):
+    # Every token of user u's prompt is u, so each call and each output row names its user.
+    tokens = torch.arange(4).unsqueeze(1).repeat(1, 100)
+    output = generator._prefill_forward_text_impl(
+        tokens, prompt_lens=[100] * 4, enable_trace=False, warmup_prefill=False, **kwargs
+    )
+    assert output.flatten().tolist() == [0, 1, 2, 3]
+
+
+def test_prefill_without_page_table_runs_one_user_at_a_time(monkeypatch):
+    """The batched KV cache fill writes through the page table, so a non-paged cache prefills user by user."""
+    generator, calls = _recording_generator(monkeypatch)
+    _prefill_four_users(generator, page_table=None, kv_cache=None)
+    assert [(call["user_id"], call["tokens"].shape[0], int(call["tokens"][0, 0])) for call in calls] == [
+        (user, 1, user) for user in range(4)
+    ]
+
+
+@pytest.mark.parametrize("key", ["pixel_values", "vision_embeddings"])
+def test_prefill_gives_each_user_its_own_image(monkeypatch, key):
+    paged = dict(
+        page_table=torch.arange(8, dtype=torch.int32).reshape(4, 2),
+        kv_cache=[[(SimpleNamespace(shape=(100, 1, 64, 128)), None)]],
+    )
+    generator, calls = _recording_generator(monkeypatch)
+    images = [None, object(), None, object()]
+    _prefill_four_users(generator, **paged, **{key: images})
+    assert [(int(call["tokens"][0, 0]), call[key]) for call in calls] == list(enumerate(images))
+
+    # Prompts without an image still share one forward.
+    generator, calls = _recording_generator(monkeypatch)
+    _prefill_four_users(generator, **paged, **{key: [None] * 4})
+    assert [call["tokens"].shape[0] for call in calls] == [4]
+
+
+@pytest.mark.parametrize("kv_cache,batch_sizes", [(None, (1,)), ([None], (1,)), ([object()], (1, 2, 4))])
+def test_prefill_warmup_without_page_table_uses_batch_size_one(kv_cache, batch_sizes):
+    generator = object.__new__(Generator)
+    generator.data_parallel = 1
+    generator.model = [SimpleNamespace()]
+    generator.model_args = [SimpleNamespace(max_batch_size=4, get_warmup_prefill_supported_seq_lens=lambda: [128])]
+    generator.already_warmed_up_prefill = False
+    generator._pending_prefill_traces = {}
+    warmed = []
+    generator._warmup_prefill_sweep = lambda **kwargs: warmed.append(kwargs["warmup_batch_sizes"])
+    generator.warmup_model_prefill(kv_cache, enable_trace=False, can_sample_on_device=False)
+    assert warmed == [batch_sizes]
+
+
 @pytest.mark.parametrize("batch,group", [(4, 2), (6, 4), (32, 16)])
 def test_grouped_prefill_gives_each_group_its_own_layer_pages(monkeypatch, batch, group):
     """A grouped batched prefill (model opt-in batched_prefill_group_size) slices page_table per group; the
