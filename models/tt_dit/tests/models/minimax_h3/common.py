@@ -11,7 +11,6 @@ import os
 import numpy as np
 import pytest
 import torch
-from PIL import Image
 
 import ttnn
 from models.common.utility_functions import is_blackhole
@@ -19,6 +18,7 @@ from models.common.utility_functions import is_blackhole
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS
 from ....pipelines.minimax_h3.packing_ref2va import MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS, MiniMaxH3Reference
 from ....pipelines.minimax_h3.weights_minimax_h3 import WeightsNotFoundError, resolve_weights_dir
+from ....utils.fractal import create_fractal_image  # also re-exported for the tests
 from ....utils.tensor import from_torch
 from ....utils.test import (
     line_params_8k_req_exact_devices,
@@ -102,22 +102,6 @@ def psnr(reference: torch.Tensor, test: torch.Tensor) -> float:
         return float("inf")
     peak = reference.abs().max().item()
     return float("inf") if peak == 0.0 else 20.0 * math.log10(peak) - 10.0 * math.log10(mse)
-
-
-def create_fractal_image(
-    width: int, height: int, *, zoom: float = 1.0, center: tuple[float, float] = (-0.5, 0.0)
-) -> Image.Image:
-    """Mandelbrot I2V seed: content the model would never generate, so a pipeline that ignores the keyframe cannot pass."""
-    half = 1.5 / zoom
-    real = np.linspace(center[0] - half, center[0] + half, width)
-    imag = np.linspace(center[1] - half, center[1] + half, height)
-    c = real[None, :] + 1j * imag[:, None]
-    z = np.zeros_like(c)
-    img = np.zeros(c.shape, dtype=np.uint8)
-    for i in range(32):
-        z = z * z + c
-        img[(img == 0) & (np.abs(z) > 2)] = 255 - 8 * i
-    return Image.fromarray(np.dstack((img, np.roll(img, width // 10, 1), np.roll(img, height // 10, 0))), "RGB")
 
 
 # The audio VAE's rate: a reference at this rate is conditioned on without resampling.

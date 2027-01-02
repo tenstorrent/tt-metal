@@ -1,0 +1,13 @@
+{
+  "quality.psnr": {
+    "low": 18.0,
+    "unit": "dB"
+  },
+  "quality.pcc": {
+    "low": 0.9
+  },
+  "time.speedup_denoising": {
+    "low": 1.0,
+    "note": "DBCache must reduce denoising time"
+  }
+}

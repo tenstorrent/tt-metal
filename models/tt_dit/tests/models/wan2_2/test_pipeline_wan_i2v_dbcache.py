@@ -37,9 +37,8 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import parallel_overrides
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from models.tt_dit.utils import dram_probe
 from models.tt_dit.utils.dbcache import DBCacheConfig
@@ -219,30 +218,19 @@ def test_wan_i2v_dbcache_ab(
     prompt = os.environ.get("WAN_DBCACHE_PROMPT", _DEFAULT_PROMPT)
     seed = int(os.environ.get("WAN_DBCACHE_SEED", "0"))
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
     mem_probe = os.environ.get("WAN_DBCACHE_MEM_PROBE") == "1"
-    pipeline = WanPipelineI2V(
+    pipeline = WanPipelineI2V.create_pipeline(
+        mesh_device=mesh_device,
         run_warmup=not mem_probe,
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            checkpoint_name="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
-            model_type="i2v",
-            height=height,
-            width=width,
-            num_frames=num_frames,
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        config_overrides={
+            **parallel_overrides(mesh_device.shape, sp_axis=sp_axis, tp_axis=tp_axis),
+            "num_links": num_links,
+            "dynamic_load": dynamic_load,
+            "topology": topology,
+            "is_fsdp": is_fsdp,
             # WAN_DBCACHE_VAE_T_CHUNK=N decodes the video N frames at a time (the Wan VAE's causal
             # feat_cache path, the BH 2x4 preset); the 4x8 preset's full-T decode OOMs at 832x1104.
             **(
@@ -250,7 +238,7 @@ def test_wan_i2v_dbcache_ab(
                 if (vae_chunk_env := os.environ.get("WAN_DBCACHE_VAE_T_CHUNK"))
                 else {}
             ),
-        ),
+        },
     )
     logger.info(
         f"VAE decode T chunk: {pipeline.config.vae_t_chunk_size if hasattr(pipeline, 'config') else vae_chunk_env or 'preset'}"

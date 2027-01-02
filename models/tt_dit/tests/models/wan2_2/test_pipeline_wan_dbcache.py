@@ -29,10 +29,9 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import DenoiseStep, SectionEnd, SectionStart
 from models.tt_dit.pipelines.wan.dbcache import WanDBCacheConfig
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, parallel_overrides
 from models.tt_dit.utils.dbcache import DBCacheConfig
 
 from ....utils.test import line_params_req_exact_devices, ring_params_req_exact_devices, skip_if_unsupported_num_links
@@ -190,28 +189,18 @@ def test_wan_dbcache_ab(
     shared = {"residual_diff_threshold": float(rdt_env)} if rdt_env else {}  # else: preset default
     runs = os.environ.get("WAN_DBCACHE_RUNS", "baseline,split_nocache,dbcache").split(",")
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    pipeline = WanPipeline(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            checkpoint_name="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
-            height=height,
-            width=width,
-            num_frames=num_frames,
-        ),
+    pipeline = WanPipeline.create_pipeline(
+        mesh_device=mesh_device,
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        config_overrides={
+            **parallel_overrides(mesh_device.shape, sp_axis=sp_axis, tp_axis=tp_axis),
+            "num_links": num_links,
+            "dynamic_load": dynamic_load,
+            "topology": topology,
+            "is_fsdp": is_fsdp,
+        },
     )
 
     prompt = os.environ.get(

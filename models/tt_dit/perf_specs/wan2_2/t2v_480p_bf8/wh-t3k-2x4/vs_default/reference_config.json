@@ -1,0 +1,32 @@
+{
+  "note": "default precision on the same machine",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "wh-t3k-2x4",
+  "input_spec": {
+    "case": "t2v-480p",
+    "task": "t2v",
+    "prompt": "A close-up of a beautiful butterfly landing on a flower, wings gently moving in the breeze.",
+    "seeds": [
+      42
+    ],
+    "width": 832,
+    "height": 480,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*"
+    ]
+  },
+  "perf_spec": {}
+}

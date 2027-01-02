@@ -1,0 +1,82 @@
+{
+  "note": "test_performance_wan.py RUN_VBENCH=1 gate: VBENCH_GATE['t2v'], mean over seeds 42-45",
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "pipeline"
+  },
+  "accuracy_mode": {
+    "name": "nocache",
+    "dbcache": null
+  },
+  "machine_spec": "bh-quad-4x32",
+  "input_spec": {
+    "case": "t2v-720p-vbench",
+    "task": "t2v",
+    "prompt": "Two anthropomorphic cats in comfy boxing gear and bright gloves fight intensely on a spotlighted stage.",
+    "seeds": [
+      42,
+      43,
+      44,
+      45
+    ],
+    "width": 1280,
+    "height": 720,
+    "num_frames": 81,
+    "num_inference_steps": 40
+  },
+  "output_spec": {
+    "kind": "video",
+    "save": true,
+    "metrics": [
+      "sanity.*",
+      "quality.vbench.*"
+    ]
+  },
+  "perf_spec": {
+    "time.encoder_s": {
+      "low": 0.058,
+      "high": 0.29,
+      "unit": "s"
+    },
+    "time.denoising_s": {
+      "low": 24.0,
+      "high": 59.0,
+      "unit": "s"
+    },
+    "time.vae_s": {
+      "low": 0.28,
+      "high": 1.2,
+      "unit": "s"
+    },
+    "time.total_s": {
+      "low": 25.0,
+      "high": 60.0,
+      "unit": "s",
+      "note": "common.py TIMING_LIMITS (t2v, 4x32, 720, bh), applied to the mean over seeds as for the gate clips today"
+    },
+    "quality.vbench.subject_consistency": {
+      "low": 0.88
+    },
+    "quality.vbench.background_consistency": {
+      "low": 0.9
+    },
+    "quality.vbench.motion_smoothness": {
+      "low": 0.93
+    },
+    "quality.vbench.dynamic_degree": {
+      "low": 0.75
+    },
+    "quality.vbench.imaging_quality": {
+      "low": 0.55
+    },
+    "sanity.shape_ok": {
+      "low": 1
+    },
+    "sanity.std": {
+      "low": 1.0
+    },
+    "sanity.mean_frame_delta": {
+      "low": 0.5
+    }
+  }
+}

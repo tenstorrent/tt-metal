@@ -26,6 +26,7 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.tt_dit.experimental.pipelines.pipeline_wan_lora import LoRASpec, WanPipelineI2VLora
 from models.tt_dit.pipelines.events import profiler_event_callback
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt
+from models.tt_dit.utils.fractal import create_fractal_image
 from models.tt_dit.utils.test import line_params, ring_params_8k
 
 # Only the 4x32 row traces, so only it needs the trace region carved out of DRAM.
@@ -34,16 +35,6 @@ DEVICE_PARAMS = {"trace_region_size": 150000000}
 
 def _rank() -> int:
     return int(ttnn.distributed_context_get_rank()) if ttnn.using_distributed_env() else 0
-
-
-def create_fractal_image(width: int, height: int) -> PIL.Image.Image:
-    c = np.linspace(-2.0, 1.0, width)[None, :] + 1j * np.linspace(-1.5, 1.5, height)[:, None]
-    z = np.zeros_like(c)
-    img = np.zeros(c.shape, dtype=np.uint8)
-    for i in range(32):
-        z = z * z + c
-        img[(img == 0) & (np.abs(z) > 2)] = 255 - 8 * i
-    return PIL.Image.fromarray(np.dstack((img, np.roll(img, width // 10, 1), np.roll(img, height // 10, 0))), "RGB")
 
 
 def _parse_stack(env_val: str) -> List[LoRASpec]:

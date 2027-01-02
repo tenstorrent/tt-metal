@@ -1,0 +1,23 @@
+{
+  "model_name": "wan2.2",
+  "model_component": {
+    "name": "transformer_block"
+  },
+  "accuracy_mode": {
+    "dtype": "fp32"
+  },
+  "machine_spec": "cpu",
+  "input_spec": {
+    "case": "14b-480p",
+    "T": 21,
+    "H": 60,
+    "W": 104,
+    "prompt_seq_len": 512,
+    "seed": 0,
+    "block": 0
+  },
+  "output_spec": {
+    "kind": "tensor"
+  },
+  "perf_spec": {}
+}
