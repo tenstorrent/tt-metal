@@ -68,15 +68,27 @@ InterDomainRouterControl get_inter_domain_control(const InterDomainPort& port);
 // Packets the sender could not split to fit the peer's slots since its last connect attempt.
 uint32_t get_inter_domain_oversized_drops(const InterDomainPort& port);
 
-// Both sides must connect. Throws on a failed connect, leaving the router in DRAIN: among others, when the peer's
-// receiver has too few slots for the pieces of one of this router's packets and the slots its senders keep free.
+// Connect and disconnect calls on the same port must not overlap.
+// Both hosts must confirm success before sending. If only one connects, disconnect that end.
+// Requires a live router in DRAIN, a timeout of 1 to 2^32 - 1 ms, matching layout fingerprints and no pending request.
+// A failed precondition throws std::runtime_error without modifying the port.
+// Both routers must finish initialization before either host calls. The application supplies the same nonzero
+// connection_id on both ends of the link, fresh for every attempt including retries and relaunches.
+// On timeout, requests ABORT and waits up to 5 s. Without acknowledgment, throws std::runtime_error with the
+// outcome unresolved. After acknowledgment, SERVICE_TRAFFIC means success even after ABORT. In DRAIN, the call
+// restores the previous peer ID and throws std::runtime_error: among others, when the peer's receiver has too few
+// slots for the pieces of one of this router's packets and the slots its senders keep free. Success enables any
+// auxiliary split.
 void connect_inter_domain(
     const InterDomainPort& port,
     uint32_t domain_id,
     const InterDomainMetadata& peer,
+    uint32_t connection_id,
     std::chrono::milliseconds timeout = std::chrono::seconds(30));
 
-// Waits for the peer's disconnect unless `force` or past the timeout. Returns with the router in DRAIN.
+// Requires a live router. Disables any auxiliary split and returns in DRAIN with no pending request.
+// An idle port needs no command. Otherwise waits up to `timeout` for the peer's marker unless `force` is set.
+// On timeout, forces disconnect and throws std::runtime_error if the router has not reached DRAIN within 5 s.
 void disconnect_inter_domain(
     const InterDomainPort& port, bool force = false, std::chrono::milliseconds timeout = std::chrono::seconds(30));
 

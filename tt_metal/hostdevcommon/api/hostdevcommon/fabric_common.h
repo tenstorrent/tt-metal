@@ -1344,11 +1344,38 @@ struct RouterStateManager {
 using ::InterDomainCommand;
 using ::InterDomainRouterControl;
 using ::InterDomainState;
-static_assert(sizeof(InterDomainRouterControl) == 96);
-static_assert(offsetof(InterDomainRouterControl, refused_packets) == 80);
-static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 84);
+
+// The low 8 bits encode the command. Each host request increments the upper 24 bits modulo 2^24.
+constexpr InterDomainCommand inter_domain_command_of(std::uint32_t request) {
+    return static_cast<InterDomainCommand>(request & 0xFFu);
+}
+constexpr std::uint32_t inter_domain_request_number(std::uint32_t request) { return request >> 8; }
+constexpr std::uint32_t next_inter_domain_request(std::uint32_t previous_request, InterDomainCommand command) {
+    return ((inter_domain_request_number(previous_request) + 1) << 8) | static_cast<std::uint32_t>(command);
+}
+// Acknowledgment covers the entire request word so consecutive commands may use the same opcode.
+constexpr bool inter_domain_request_pending(std::uint32_t command, std::uint32_t command_ack) {
+    return command != command_ack;
+}
+
+// Checks the live mailbox for the nonzero connection ID before and after committed() checks its RX queue.
+template <typename Mailbox, typename Committed>
+inline bool inter_domain_connection_id_landed(Mailbox* mailbox, std::uint32_t connection_id, Committed committed) {
+    return connection_id != 0 && *mailbox == connection_id && committed() && *mailbox == connection_id;
+}
+
+static_assert(sizeof(InterDomainRouterControl) == 128);
+static_assert(offsetof(InterDomainRouterControl, refused_packets) == 112);
+static_assert(offsetof(InterDomainRouterControl, oversized_drops) == 116);
+static_assert(offsetof(InterDomainRouterControl, connection_id) == 124);
+static_assert(offsetof(InterDomainRouterControl, command) == 0);
+static_assert(offsetof(InterDomainRouterControl, command_ack) == 44);
 static_assert(offsetof(InterDomainRouterControl, peer_marker) % 16 == 0);
 static_assert(offsetof(InterDomainRouterControl, marker) % 16 == 0);
+static_assert(offsetof(InterDomainRouterControl, peer_flag_reserved) == 80);
+static_assert(
+    offsetof(InterDomainRouterControl, peer_flag) == offsetof(InterDomainRouterControl, peer_flag_reserved) + 4);
+static_assert(offsetof(InterDomainRouterControl, split_enabled) == 96);
 
 // Destination-major 2D routing state. Shares its L1 offset with the 1D routing-path table because a
 // fabric build uses exactly one routing mode. Regions are fixed-size; rows within action_vectors use

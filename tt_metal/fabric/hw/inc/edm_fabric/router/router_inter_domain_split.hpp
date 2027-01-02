@@ -209,6 +209,10 @@ FORCE_INLINE uint32_t take_completions(
     PeerReceiverChannelProgress& remote) {
     if (!active) {
         const uint32_t n = reported - pieces_completed;
+        // as credits_since: only this session's outstanding sends earn credits
+        if (n > sent - completed) {
+            return 0;
+        }
         pieces_completed = reported;
         remote.add_free_slots(n);
         return n;

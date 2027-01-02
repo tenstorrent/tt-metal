@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "domain_traffic.hpp"
+#include <hostdevcommon/fabric_common.h>
 
 namespace tt::tt_fabric::inter_domain_test {
 namespace {
@@ -116,6 +118,38 @@ TEST(InterDomainProtocol, ReconnectOnUnchangedMeshes) {
         protocol.announce(Lifecycle::Drained);
         protocol.announce(Lifecycle::Disconnected);
     }
+}
+
+TEST(InterDomainProtocol, RejectStaleConnectionId) {
+    constexpr uint32_t old_id = 1;
+    constexpr uint32_t connection_id = 0x10000;
+    volatile uint32_t mailbox = old_id;
+    const auto committed = [] { return true; };
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, connection_id, committed));
+    mailbox = 0;
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, 0, committed));
+}
+
+TEST(InterDomainProtocol, AcceptEarlyConnectionIdsOnBothQueues) {
+    constexpr uint32_t connection_id = std::numeric_limits<uint32_t>::max();
+    volatile InterDomainRouterControl control{};
+    control.peer_connection_id = connection_id;
+    control.peer_flag = connection_id;
+
+    const auto committed = [] { return true; };
+    const auto outstanding = [] { return false; };
+    EXPECT_TRUE(inter_domain_connection_id_landed(&control.peer_connection_id, connection_id, committed));
+    EXPECT_FALSE(inter_domain_connection_id_landed(&control.peer_flag, connection_id, outstanding));
+    EXPECT_TRUE(inter_domain_connection_id_landed(&control.peer_flag, connection_id, committed));
+}
+
+TEST(InterDomainProtocol, RecheckConnectionIdAfterQueueCommit) {
+    constexpr uint32_t connection_id = 7;
+    volatile uint32_t mailbox = connection_id;
+    EXPECT_FALSE(inter_domain_connection_id_landed(&mailbox, connection_id, [&] {
+        mailbox = 6;
+        return true;
+    }));
 }
 
 TEST(InterDomainProtocol, RejectReplayedPayload) {

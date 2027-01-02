@@ -105,7 +105,7 @@ __attribute__((noinline)) void visit_forwarding_channel_out_of_line(
             completions = split_send::take_completions(
                 reported, progress.pieces_completed, progress.sent, progress.completed, c.ledger, remote);
         } else {
-            completions = reported - progress.completed;
+            completions = credits_since(reported, progress.completed, progress.sent);
         }
         if (completions != 0) {
             if constexpr (!is_inter_domain_router) {
