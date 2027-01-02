@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
 #include <unordered_map>
 
 namespace tt::tt_metal {
@@ -126,6 +127,10 @@ public:
     // Draws a new ID for a Buffer or for the allocation of a MeshBuffer.
     static size_t allocate_unique_id() { return next_unique_id.fetch_add(1); }
 
+    // The memory owner set on the creating thread (tt-metalium/experimental/memory_owner.hpp), or null for none. A
+    // buffer is allocated on the thread that creates it, so this is the owner its allocation is attributed to.
+    std::shared_ptr<const std::string> memory_owner_;
+
 private:
     static std::shared_ptr<Buffer> create_owning(
         IDevice* device,
@@ -137,6 +142,9 @@ private:
         std::optional<SubDeviceId> sub_device_id,
         std::optional<size_t> unique_id);
 };
+
+// The innermost memory owner set on this thread (tt-metalium/experimental/memory_owner.hpp), or null for none.
+std::shared_ptr<const std::string> current_memory_owner_handle();
 
 // Number of nodes holding the buffer's data, or nullopt for a buffer that is not sharded.
 std::optional<uint32_t> num_nodes_with_data(

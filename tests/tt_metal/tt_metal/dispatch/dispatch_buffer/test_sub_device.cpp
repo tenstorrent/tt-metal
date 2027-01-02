@@ -13,6 +13,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -31,6 +32,7 @@
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include <tt-metalium/experimental/memory_owner.hpp>
 #include <tt-metalium/experimental/trace_allocation_tracker.hpp>
 
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
@@ -226,6 +228,76 @@ TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceAllocationsStartAbovePers
 
     local_buffer->deallocate();
     global_buffer->deallocate();
+    mesh_device->clear_loaded_sub_device_manager();
+    mesh_device->remove_sub_device_manager(manager);
+}
+
+// Sub-device allocators cover disjoint cores, so an owner's buffers on two sub-devices never share a bank: the owner's
+// per-bank use is the larger of the two, not their sum. Its global buffers sit in every bank and add to it.
+TEST_F(UnitMeshCQSingleCardFixture, TensixTestSubDeviceMemoryUsageByOwner) {
+    constexpr DeviceAddr local_l1_size = 3200;
+    // A multiple of the DRAM alignment, so the allocator reserves exactly one page per bank.
+    constexpr uint32_t page_size = 1024;
+    constexpr std::string_view owner = "sub_device_memory_usage_owner";
+    auto mesh_device = devices_[0];
+    if (!has_at_least_worker_cores(*mesh_device, 2)) {
+        GTEST_SKIP();
+    }
+    const auto [cores_1, cores_2] = two_disjoint_core_sets(
+        *mesh_device, CoreRangeSet(CoreRange({0, 0}, {1, 0})), CoreRangeSet(CoreRange({2, 0}, {3, 0})));
+    SubDevice sub_device_1(std::array{cores_1});
+    SubDevice sub_device_2(std::array{cores_2});
+    const auto manager = mesh_device->create_sub_device_manager({sub_device_1, sub_device_2}, local_l1_size);
+    mesh_device->load_sub_device_manager(manager);
+
+    // One page on each core of `cores`, or one interleaved page in the global allocator.
+    const auto create_buffer = [&](const std::optional<CoreRangeSet>& cores, std::optional<SubDeviceId> sub_device_id) {
+        distributed::DeviceLocalBufferConfig local_config = {
+            .page_size = page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = std::nullopt,
+            .bottom_up = false,
+            .sub_device_id = sub_device_id};
+        uint32_t num_pages = 1;
+        if (cores.has_value()) {
+            num_pages = cores->num_cores();
+            local_config.sharding_args = BufferShardingArgs(
+                ShardSpecBuffer(*cores, {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {num_pages, 1}),
+                TensorMemoryLayout::HEIGHT_SHARDED);
+        }
+        return distributed::MeshBuffer::create(
+            distributed::ReplicatedBufferConfig{.size = num_pages * page_size}, local_config, mesh_device.get());
+    };
+    const auto usage = [&]() -> std::optional<experimental::MemoryUsageByOwner> {
+        for (const auto& entry : experimental::get_memory_usage_by_owner(*mesh_device)) {
+            if (entry.owner == owner && entry.buffer_type == BufferType::L1) {
+                return entry;
+            }
+        }
+        return std::nullopt;
+    };
+
+    const uint64_t scope_id = experimental::push_memory_owner(owner);
+    auto buffer_1 = create_buffer(cores_1, SubDeviceId{0});
+    auto buffer_2 = create_buffer(cores_2, SubDeviceId{1});
+    auto global_buffer = create_buffer(std::nullopt, std::nullopt);
+    experimental::pop_memory_owner(scope_id);
+
+    auto entry = usage();
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->num_buffers, 3u);
+    EXPECT_EQ(entry->total_bytes, (cores_1.num_cores() + cores_2.num_cores() + 1) * page_size);
+    // The global page plus one sub-device page; adding up both sub-devices would give three pages.
+    EXPECT_EQ(entry->bytes_per_bank, 2 * page_size);
+
+    global_buffer->deallocate();
+    entry = usage();
+    ASSERT_TRUE(entry.has_value());
+    EXPECT_EQ(entry->bytes_per_bank, page_size);
+
+    buffer_1->deallocate();
+    buffer_2->deallocate();
+    EXPECT_FALSE(usage().has_value());
     mesh_device->clear_loaded_sub_device_manager();
     mesh_device->remove_sub_device_manager(manager);
 }
