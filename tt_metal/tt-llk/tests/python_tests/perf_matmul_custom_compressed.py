@@ -10,17 +10,21 @@ from helpers.compressed_utils import (
     assign_random,
     generate_exact_assignment,
 )
+from helpers.custom_mm_utils import face_walk_operands
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
+from helpers.tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM
 from test_matmul_custom_compressed import (
     COMPRESSION_GRANULARITY,
     DEEPSEEK_SHAPES,
+    FACE_WALK_CASES,
     LAYOUT_SHAPES,
     LAYOUTS,
     MULTI_FORMATS,
     SHAPES,
     SINGLE_FORMATS,
     WIDE_CASES,
+    face_walk_assignment,
     run_tile_compressed,
 )
 
@@ -231,5 +235,30 @@ def test_perf_matmul_custom_compressed_wide(
             loop_factor,
             is_perf,
             f"wide:random:{','.join(PERF_FORMATS)}",
+        ),
+    )
+
+
+@pytest.mark.perf
+@blackhole_only
+@pytest.mark.parametrize("M,kt,ct", FACE_WALK_CASES)
+@parametrize(**PERF_MEASUREMENT_AXES)
+def test_perf_matmul_custom_compressed_face_walk(
+    perf_report, M, kt, ct, run_types, loop_factor, is_perf
+):
+    torch_a, torch_b = face_walk_operands(M, kt, ct)
+    run_tile_compressed(
+        M,
+        kt * DEFAULT_TILE_R_DIM,
+        ct * DEFAULT_TILE_C_DIM,
+        face_walk_assignment(torch_a, kt, ct),
+        operands=(torch_a, torch_b),
+        dense_in0=True,
+        **_perf_kwargs(
+            perf_report,
+            run_types,
+            loop_factor,
+            is_perf,
+            "face_walk:bfp8,bfp4,bfp2,bfp0",
         ),
     )

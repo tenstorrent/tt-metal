@@ -34,7 +34,7 @@ namespace ckernel {
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 254 (inclusive)
+ * kt_dim: any integer of 1 or more
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -82,7 +82,7 @@ ALWI void compressed_custom_mm_block_init(
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 254 (inclusive)
+ * kt_dim: any integer of 1 or more
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -120,7 +120,7 @@ ALWI void compressed_custom_mm_block_init_short(
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 254 (inclusive)
+ * kt_dim: any integer of 1 or more
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -133,7 +133,7 @@ ALWI void compressed_custom_mm_block_init_short(
  * | in1_cb_id         | The identifier of the second input circular buffer (CB)                  | uint32_t           | 0 to 31                                                 | True                    |
  * | base_address_meta | L1 byte address of the per-tile format metadata                          | uint32_t           | L1 address                                              | True                    |
  * | dst_index         | The first DST output tile, in tiles of the layout's custom_mm_tile_rows  | uint32_t           | Output tiles must fit the acquired DST REG              | True                    |
- * | kt_dim            | The inner dimension in tiles                                             | uint32_t           | Must be an even number from 2 to 256 (inclusive)        | True                    |
+ * | kt_dim            | The inner dimension in tiles                                             | uint32_t           | Any integer of 1 or more                                | True                    |
  * | ct_dim            | The width of the output matrix in tiles                                  | uint32_t           | 1 to 64                                                 | False (default 1)       |
  */
 // clang-format on
@@ -161,7 +161,7 @@ ALWI void compressed_custom_mm_block(
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 254 (inclusive)
+ * kt_dim: any integer of 1 or more
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -172,7 +172,7 @@ ALWI void compressed_custom_mm_block(
  * | in0_cb_id         | The identifier of the first input circular buffer (CB)  | uint32_t | 0 to 31                                          | True              |
  * | in1_cb_id         | The identifier of the second input circular buffer (CB) | uint32_t | 0 to 31                                          | True              |
  * | base_address_meta | L1 byte address of the per-tile format metadata         | uint32_t | L1 address                                       | True              |
- * | kt_dim            | The inner dimension in tiles                            | uint32_t | Must be an even number from 2 to 256 (inclusive) | True              |
+ * | kt_dim            | The inner dimension in tiles                            | uint32_t | Any integer of 1 or more                         | True              |
  * | ct_dim            | The width of the output matrix in tiles                 | uint32_t | 1 to 64                                          | False (default 1) |
  */
 // clang-format on
@@ -197,7 +197,7 @@ ALWI void compressed_custom_mm_block_unpack(
  * in1 tile shape: [32, 32]
  * rt_dim: 1
  * ct_dim: any integer from 1 to 64, as long as the output tiles fit in DEST (see CustomMmDestLayout)
- * kt_dim: even number from 2 to 254 (inclusive)
+ * kt_dim: any integer of 1 or more
  * fidelity: LoFi only
  * throttle: not supported
  *
@@ -210,7 +210,7 @@ ALWI void compressed_custom_mm_block_unpack(
  * | in1_cb_id         | The identifier of the second input circular buffer (CB)                  | uint32_t           | 0 to 31                                                 | True                    |
  * | base_address_meta | L1 byte address of the per-tile format metadata                          | uint32_t           | L1 address                                              | True                    |
  * | dst_index         | The first DST output tile, in tiles of the layout's custom_mm_tile_rows  | uint32_t           | Output tiles must fit the acquired DST REG              | True                    |
- * | kt_dim            | The inner dimension in tiles                                             | uint32_t           | Must be an even number from 2 to 256 (inclusive)        | True                    |
+ * | kt_dim            | The inner dimension in tiles                                             | uint32_t           | Any integer of 1 or more                                | True                    |
  * | ct_dim            | The width of the output matrix in tiles                                  | uint32_t           | 1 to 64                                                 | False (default 1)       |
  */
 // clang-format on

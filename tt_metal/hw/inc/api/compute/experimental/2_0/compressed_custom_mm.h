@@ -85,7 +85,9 @@ ALWI void compressed_custom_mm_block(
     SAN_HOOK(unsupported());
     static_assert(experimental::is_legal_tile_shape(S0), "Illegal activation tile shape");
     static_assert(experimental::is_legal_tile_shape(S1), "Illegal weight tile shape");
-    UNPACK((_llk_unpack_AB_compressed_custom_mm_(in1.l1_address, in0.l1_address, base_address_meta, kt_dim, ct_dim)));
+    constexpr std::uint32_t in0_tile_size = experimental::tile_stride_words(F0, S0);
+    UNPACK((_llk_unpack_AB_compressed_custom_mm_walks_(
+        in1.l1_address, in0.l1_address, base_address_meta, in0_tile_size, kt_dim, ct_dim)));
     MATH((llk_math_compressed_custom_mm_impl<layout>(base_address_meta, dst_index, kt_dim, ct_dim)));
 }
 
@@ -100,8 +102,13 @@ ALWI void compressed_custom_mm_block(
     SAN_HOOK(unsupported());
     UNPACK(({
         const auto in0_id = get_operand_id(in0_cb_id);
-        _llk_unpack_AB_compressed_custom_mm_(
-            in1.l1_address, get_local_cb_interface(in0_id).fifo_rd_ptr - 1, base_address_meta, kt_dim, ct_dim);
+        _llk_unpack_AB_compressed_custom_mm_walks_(
+            in1.l1_address,
+            get_local_cb_interface(in0_id).fifo_rd_ptr - 1,
+            base_address_meta,
+            llk_unpack_AB_compressed_custom_mm_in0_tile_size(in0_id),
+            kt_dim,
+            ct_dim);
     }));
     MATH((llk_math_compressed_custom_mm_impl<layout>(base_address_meta, dst_index, kt_dim, ct_dim)));
 }
