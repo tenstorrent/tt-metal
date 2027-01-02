@@ -4,6 +4,8 @@
 
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
 #include <random>
@@ -55,6 +57,17 @@ inline xt::xarray<T> make_uniform_xarray(const Shape& shape, const T min, const 
     xt::xarray<T> x = xt::empty<T>(xt_shape);
     fill_uniform<T>(std::span<T>{x.data(), x.size()}, min, max, seed);
     return x;
+}
+
+// A (1, 1, Sq, Sk) attention mask (1 keeps a score, 0 masks it) that keeps about 70 percent of the scores at random.
+// Row i also keeps key i % Sk, so that no row is fully masked.
+inline xt::xarray<float> make_random_attn_mask(const std::size_t Sq, const std::size_t Sk, const uint32_t seed) {
+    const auto uniform = make_uniform_xarray<float>(std::array<std::size_t, 4>{1U, 1U, Sq, Sk}, 0.0F, 1.0F, seed);
+    xt::xarray<float> mask = xt::cast<float>(uniform > 0.3F);
+    for (std::size_t i = 0; i < Sq; ++i) {
+        mask(0, 0, i, i % Sk) = 1.0F;
+    }
+    return mask;
 }
 
 // `x` with every value rounded to the nearest bf16, so that a bf16 upload of it is exact.
