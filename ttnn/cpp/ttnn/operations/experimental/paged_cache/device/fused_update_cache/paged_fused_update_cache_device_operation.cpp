@@ -11,6 +11,7 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <algorithm>
 
 using namespace tt::tt_metal;
 
@@ -282,6 +283,27 @@ void PagedFusedUpdateCacheDeviceOperation::validate_on_program_cache_miss(
         "input_tensor1 ({}) and input_tensor2 ({}) must have same number of cores",
         input1_cores,
         input2_cores);
+
+    // A sharded update_idxs or page_table is read in place on every input core, so each input core must hold a shard;
+    // a grid that contains the input cores is not enough when there are fewer shards than grid cores.
+    const auto input_cores = corerange_to_cores(input1_cores.merge(input2_cores), std::nullopt, true);
+    for (const auto& [name, t] :
+         {std::pair{"update_idxs", tensor_args.update_idxs_tensor}, std::pair{"page_table", tensor_args.page_table}}) {
+        if (t.has_value() && t->is_sharded()) {
+            // The cores the buffer places shards on: block sharding does not fill the grid in row order.
+            const auto distribution = t->tensor_spec().compute_buffer_sharding_args().buffer_distribution_spec();
+            TT_FATAL(distribution.has_value(), "Sharded {} has no buffer distribution", name);
+            const auto& data_cores = distribution->cores_with_data();
+            for (const auto& core : input_cores) {
+                TT_FATAL(
+                    std::find(data_cores.begin(), data_cores.end(), core) != data_cores.end(),
+                    "Sharded {} must hold a shard on every input core, but core {} has none ({} cores hold its shards)",
+                    name,
+                    core,
+                    data_cores.size());
+            }
+        }
+    }
 
     if (operation_attributes.rows_per_user > 1) {
         // The multi-row untilized-input buffer grows with rows_per_user * head_dim, so a valid shape can
