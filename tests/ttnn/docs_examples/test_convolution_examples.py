@@ -35,6 +35,31 @@ def test_conv2d(device):
 
 
 @pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
+def test_conv1d(device):
+    # An [N, L, C] input and [out_channels, in_channels, kernel_size] weights
+    batch_size, in_channels, out_channels, input_length, kernel_size = 1, 32, 64, 128, 3
+    input_tensor = ttnn.from_torch(torch.randn(batch_size, input_length, in_channels), dtype=ttnn.bfloat16)
+    weight_tensor = ttnn.from_torch(torch.randn(out_channels, in_channels, kernel_size), dtype=ttnn.bfloat16)
+    bias_tensor = ttnn.from_torch(torch.randn(1, 1, 1, out_channels), dtype=ttnn.bfloat16)
+
+    output, output_length = ttnn.conv1d(
+        input_tensor=input_tensor,
+        weight_tensor=weight_tensor,
+        bias_tensor=bias_tensor,
+        device=device,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch_size,
+        input_length=input_length,
+        kernel_size=kernel_size,
+        stride=1,
+        padding=1,
+        return_output_dim=True,
+    )
+    logger.debug(f"Output shape: {output.shape}, output length: {output_length}")
+
+
+@pytest.mark.parametrize("device_params", [dict(l1_small_size=16384)], indirect=True)
 def test_prepare_conv_weights(device):
     # Prepare the weights once for this input and these arguments, then pass them to each ttnn.conv2d call with them
     input_tensor = ttnn.from_torch(
