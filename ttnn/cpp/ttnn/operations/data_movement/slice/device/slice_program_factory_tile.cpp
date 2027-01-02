@@ -28,7 +28,7 @@ namespace ttnn::prim {
 bool SliceTileProgramFactory::batches_tiles(
     const SliceParams& args, const Tensor& input, const uint32_t num_output_tiles) {
     auto* device = input.device();
-    if (device->arch() != tt::ARCH::QUASAR) {
+    if (device->arch() != tt::ARCH::QUASAR || args.slice_start[-2] % TILE_HEIGHT != 0) {
         return false;
     }
     // The batch bookkeeping costs a few dozen DM instructions, which a core with fewer tiles does not win back.
@@ -135,6 +135,17 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
 
     uint32_t start_offset = ttnn::operations::data_movement::get_tiled_start_offset(input, args.slice_start);
 
+    // A begin row inside a tile: output row r of a tile comes from row r + row_shift of the input tile the walk is on,
+    // or of the tile below it, so the reader stages both and recombines them. tile_rows_left is how many input tile
+    // rows the walk can reach from its first one; rows past them are written as zeros.
+    const uint32_t row_shift = args.slice_start[-2] % TILE_HEIGHT;
+    const uint32_t tile_rows_left = num_total_Yt - args.slice_start[-2] / TILE_HEIGHT;
+    ScratchpadSpec tile_pair_scratch{
+        .unique_id = TILE_PAIR,
+        // Unused when row_shift is 0, but the kernel always binds it.
+        .size_per_node = row_shift != 0 ? 2 * single_tile_size : static_cast<uint32_t>(sizeof(uint32_t)),
+    };
+
     KernelSpec reader{
         .unique_id = TILE_READER,
         .source = batch_tiles ? "ttnn/cpp/ttnn/operations/data_movement/slice/device/kernels/dataflow/"
@@ -164,8 +175,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
                 },
             },
         .compile_time_args =
-            batch_tiles ? KernelSpec::CompileTimeArgs{{"num_dims", num_dims}, {"tiles_per_batch", tiles_per_batch}}
-                        : KernelSpec::CompileTimeArgs{{"num_dims", num_dims}},
+            batch_tiles
+                ? KernelSpec::CompileTimeArgs{{"num_dims", num_dims}, {"tiles_per_batch", tiles_per_batch}}
+                : KernelSpec::
+                      CompileTimeArgs{{"num_dims", num_dims}, {"row_shift", row_shift}, {"tile_rows_left", tile_rows_left}},
         .runtime_arg_schema =
             {
                 .runtime_arg_names = {"start_id", "num_tiles"},
@@ -179,6 +192,10 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
                 .num_common_runtime_varargs = num_dims * 2,
             },
     };
+
+    if (!batch_tiles) {
+        reader.scratchpad_bindings.push_back({.scratchpad_spec_name = TILE_PAIR, .accessor_name = "tile_pair"});
+    }
 
     KernelSpec writer{
         .unique_id = TILE_WRITER,
@@ -273,6 +290,9 @@ ttnn::device_operation::ProgramArtifacts SliceTileProgramFactory::create_program
                 },
             },
     };
+    if (!batch_tiles) {
+        spec.scratchpads.push_back(std::move(tile_pair_scratch));
+    }
 
     ProgramRunArgs run_args;
     run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args)};
