@@ -67,6 +67,9 @@ private:
     uint32_t device_id_ = 0;
     uint32_t virtual_core_x_ = 0;
     uint32_t virtual_core_y_ = 0;
+    // Keeps the chip at full power, so the writer works even after the device's owner has closed it. Declared before
+    // window_, so the window is destroyed first.
+    std::shared_ptr<void> power_vote_;
     std::unique_ptr<tt::umd::IoWindow> window_;
 };
 
