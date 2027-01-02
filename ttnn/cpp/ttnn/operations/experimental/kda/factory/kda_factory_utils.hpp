@@ -40,6 +40,8 @@ void check_matching_dtype(
 void check_same_device(
     const Tensor& reference, const Tensor& candidate, std::string_view operation_name, std::string_view candidate_name);
 void check_interleaved(const Tensor& tensor, std::string_view operation_name, std::string_view tensor_name);
+void check_standard_32x32_tile(const Tensor& tensor, std::string_view operation_name, std::string_view tensor_name);
+void check_unpadded_shape(const Tensor& tensor, std::string_view operation_name, std::string_view tensor_name);
 void check_device_scalar(
     const Tensor& reference, const Tensor& scalar, std::string_view operation_name, std::string_view scalar_name);
 // A cached program refreshes each buffer argument through its own binding on a program-cache hit; one buffer passed as
