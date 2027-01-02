@@ -78,6 +78,40 @@ void kernel_main() {
                     chunk == 0,
                     chunk == chunks - 1,
                     false);
+            } else if constexpr (layout == 3) {
+                // Separate V in another data format than K.
+                compute_sdpa_chunk<
+                    chunk_tiles,
+                    row_tiles,
+                    v_tiles,
+                    scale,
+                    true,
+                    false,
+                    packed_tile_size,
+                    false,
+                    1,
+                    1,
+                    v_tiles,
+                    false,
+                    true,
+                    false,
+                    0,
+                    0,
+                    corr_fidelity,
+                    true>(
+                    cb_q,
+                    cb_k,
+                    cb_v,
+                    cb_q,
+                    cb_out,
+                    scores_offset,
+                    output_offset,
+                    max_offset,
+                    sum_offset,
+                    correction_offset,
+                    chunk == 0,
+                    chunk == chunks - 1,
+                    false);
             } else {
                 compute_sdpa_chunk<
                     chunk_tiles,
