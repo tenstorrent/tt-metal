@@ -96,7 +96,7 @@ constexpr auto kIscloseMixedDtypeFootnote = R"doc(The only allowed mixed-dtype p
 constexpr auto kRelationalDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 
-            UINT8 inputs are cast to UINT16 before device execution and the output follows that dtype. The in-place comparison ops do not cast, so they keep A's dtype.)doc";
+            UINT8 inputs are cast to UINT16 before device execution and the output follows that dtype, so UINT8 and UINT16 operands may be mixed. The in-place comparison ops write the result back in A's dtype. When A is UINT8, they need a scalar operand to be a whole number in [0, 65535].)doc";
 constexpr auto kMulDtypeFootnote =
     R"doc(Operands may mix float-family dtypes (BFLOAT16, BFLOAT8_B, BFLOAT4_B, FLOAT32); all other dtype pairs must match.
 

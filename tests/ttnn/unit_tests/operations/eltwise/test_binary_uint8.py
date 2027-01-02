@@ -88,6 +88,65 @@ def test_binary_relational_uint8_tensor_scalar(shape, scalar, ttnn_op, device):
     assert torch.equal(output_tensor, torch_output)
 
 
+@pytest.mark.parametrize(
+    "ttnn_op, torch_op",
+    [
+        (ttnn.gt_, torch.gt),
+        (ttnn.ge_, torch.ge),
+        (ttnn.lt_, torch.lt),
+        (ttnn.le_, torch.le),
+        (ttnn.eq_, torch.eq),
+        (ttnn.ne_, torch.ne),
+    ],
+)
+@pytest.mark.parametrize(
+    "lhs_dtype, rhs_dtype",
+    [
+        pytest.param(ttnn.uint8, ttnn.uint8, id="uint8_tensor"),
+        pytest.param(ttnn.uint8, None, id="scalar"),
+        pytest.param(ttnn.uint8, ttnn.uint16, id="uint8_uint16"),
+        pytest.param(ttnn.uint16, ttnn.uint8, id="uint16_uint8"),
+    ],
+)
+def test_inplace_relational_uint8(ttnn_op, torch_op, lhs_dtype, rhs_dtype, device):
+    values = torch.arange(32 * 32, dtype=torch.int32).reshape(1, 1, 32, 32)
+    torch_a = values % (512 if lhs_dtype == ttnn.uint16 else 256)
+    a = ttnn.from_torch(torch_a, dtype=lhs_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    if rhs_dtype is None:
+        rhs = 100
+        expected = torch_op(torch_a, rhs)
+    else:
+        torch_b = (values * 7) % (512 if rhs_dtype == ttnn.uint16 else 256)
+        rhs = ttnn.from_torch(torch_b, dtype=rhs_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+        expected = torch_op(torch_a, torch_b)
+
+    ttnn_op(a, rhs)
+
+    assert a.dtype == lhs_dtype
+    assert torch.equal(ttnn.to_torch(a).to(torch.int32), expected.to(torch.int32))
+
+
+@pytest.mark.parametrize("layout", [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT])
+def test_inplace_relational_uint8_preserves_lhs_shape_and_layout(device, layout):
+    lhs = (torch.arange(32 * 32) % 256).reshape(32, 32).int()
+    rhs = (lhs + 1).reshape(1, 1, 32, 32)
+    a = ttnn.from_torch(lhs, dtype=ttnn.uint8, layout=layout, device=device)
+    b = ttnn.from_torch(rhs, dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+
+    ttnn.lt_(a, b)
+
+    assert list(a.shape) == [32, 32]
+    assert a.layout == layout
+    assert torch.equal(ttnn.to_torch(a).int(), (lhs < (rhs.reshape_as(lhs) % 256)).int())
+
+
+@pytest.mark.parametrize("scalar", [100.5, -1, 65536])
+def test_inplace_relational_uint8_rejects_narrowed_scalar(device, scalar, expect_error):
+    a = ttnn.from_torch(torch.ones((32, 32)), dtype=ttnn.uint8, layout=ttnn.TILE_LAYOUT, device=device)
+    with expect_error(RuntimeError, "exactly representable"):
+        ttnn.eq_(a, scalar)
+
+
 def _to_device(torch_tensor, device, layout=ttnn.TILE_LAYOUT):
     return ttnn.from_torch(
         torch_tensor, dtype=ttnn.uint8, device=device, layout=layout, memory_config=ttnn.DRAM_MEMORY_CONFIG
