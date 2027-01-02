@@ -697,12 +697,12 @@ class GLM53MeshModel:
         self.wave_traces = {}
         self._wave_ready = {}
 
-    def rewind_user(self, user: int, position: int) -> None:
-        """Set every layer's chunked-prefill cursor of slot ``user`` to ``position`` (a 32-multiple)."""
+    def rewind_user(self, user: int, position: int, *, row: int | None = None) -> None:
+        """Set each layer's chunked-prefill cursor for this row, or for the whole mesh if row is None."""
         if position < 0 or position % 32:
             raise ValueError(f"rewind position {position} must be a non-negative multiple of 32")
         for dec in self.layers:
-            dec.set_next_start(user, int(position))
+            dec.set_next_start(user, int(position), row=row)
 
     def prefill_chunked(self, prompt_ids: torch.Tensor, user: int = 0, chunk: int = 32768, on_chunk=None):
         """A long prompt through ``prefill`` in consecutive chunks (every chunk but the last is a multiple
@@ -915,13 +915,12 @@ class GLM53MeshModel:
             raise RuntimeError("allocate_kda_snapshots first")
         self.kda_snapshots.save(user, entry)
 
-    def restore_kda(self, user: int, entry: int, position: int) -> None:
-        """Snapshot ``entry`` -> slot ``user``'s live carries, and re-arm the chunked prefill at ``position`` (the
-        next chunk of that slot starts there: ``FunctionalDecoder.next_start``)."""
+    def restore_kda(self, user: int, entry: int, position: int, *, row: int | None = None) -> None:
+        """Load the KDA carries across the mesh and re-arm chunked prefill at position for the given row."""
         if self.kda_snapshots is None:
             raise RuntimeError("allocate_kda_snapshots first")
         self.kda_snapshots.load(user, entry)
-        self.rewind_user(user, position)
+        self.rewind_user(user, position, row=row)
 
     def reset_kda_states(self):
         for dec in self.layers:

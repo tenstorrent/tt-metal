@@ -310,9 +310,10 @@ class _FakeApcModel(_FakeMeshModel):
         self.calls.append(("snapshot_kda", user, entry))
         self._leak("snapshot_kda")
 
-    def restore_kda(self, user, entry, position):
+    def restore_kda(self, user, entry, position, *, row=None):
         self.calls.append(("restore_kda", user, entry, position))
-        self.next_start[user] = position
+        if row is None:
+            self.next_start[user] = position
         self._leak("restore_kda")
 
     def prefill(self, ids, user=0, start=0):
