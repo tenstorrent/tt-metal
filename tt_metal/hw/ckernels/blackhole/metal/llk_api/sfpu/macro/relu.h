@@ -81,84 +81,6 @@ private:
             });
     }
 
-    /// max(x, t) for Min, max(min(x, t), 0) for Max. Split on the threshold's sign: the signed compare
-    /// subtracts, so it is only right on operands less than 2^31 apart.
-    template <ReluMode mode, ckernel::TensorShape shape, PaddingAgnostic padding>
-    [[gnu::always_inline]] static void bound_int32(
-        const std::uint32_t output, const std::uint32_t input, const std::uint32_t threshold) {
-        constexpr sfpi::DataLayout I32 = layout(::DataFormat::Int32);
-        const int scalar = static_cast<int>(threshold);
-        const sfpi::vInt t = scalar;
-
-        if constexpr (mode == ReluMode::Min) {
-            if (scalar == 0) {
-                eltwise_unary<shape, padding>(
-                    output, input, [](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
-                        sfpi::vInt x = in.mode<I32>();
-                        v_if(x < 0) { x = 0; }
-                        v_endif;
-                        out.mode<I32>() = x;
-                    });
-            } else if (scalar > 0) {
-                eltwise_unary<shape, padding>(
-                    output, input, [t](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
-                        sfpi::vInt x = in.mode<I32>();
-                        v_if(x < 0) { x = t; }
-                        v_endif;
-                        v_if(x < t) { x = t; }
-                        v_endif;
-                        out.mode<I32>() = x;
-                    });
-            } else {
-                eltwise_unary<shape, padding>(
-                    output, input, [t](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
-                        sfpi::vInt x = in.mode<I32>();
-                        v_if(x < 0) {
-                            v_if(x < t) { x = t; }
-                            v_endif;
-                        }
-                        v_endif;
-                        out.mode<I32>() = x;
-                    });
-            }
-        } else {
-            if (scalar >= 0) {
-                eltwise_unary<shape, padding>(
-                    output, input, [t](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
-                        sfpi::vInt x = in.mode<I32>();
-                        v_if(x < 0) { x = 0; }
-                        v_endif;
-                        v_if(x > t) { x = t; }
-                        v_endif;
-                        out.mode<I32>() = x;
-                    });
-            } else {
-                store_zero<shape, padding>(output);
-            }
-        }
-    }
-
-    /// max(x, t) for Min, min(x, t) for Max. The operands are below 2^16, so the compare can't overflow.
-    template <ReluMode mode, ckernel::TensorShape shape, PaddingAgnostic padding>
-    [[gnu::always_inline]] static void bound_uint16(
-        const std::uint32_t output, const std::uint32_t input, const std::uint32_t threshold) {
-        constexpr sfpi::DataLayout U16 = layout(::DataFormat::UInt16);
-        const sfpi::vUInt t = threshold;
-
-        eltwise_unary<shape, padding>(
-            output, input, [t](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
-                sfpi::vUInt x = in.mode<U16>();
-                if constexpr (mode == ReluMode::Min) {
-                    v_if(x < t) { x = t; }
-                    v_endif;
-                } else {
-                    v_if(x > t) { x = t; }
-                    v_endif;
-                }
-                out.mode<U16>() = x;
-            });
-    }
-
 public:
     /**
      * @brief Reset the SFPU config and the read/write counters for @ref execute.
@@ -186,7 +108,7 @@ public:
      * @param output: Dest tile the result is written to
      * @param input: Dest tile read
      * @param threshold: The threshold's bits: fp32 for a float format, the integer itself otherwise
-     * @note Call @ref init before this function. ReluMode::Max on Float32 overwrites vConstFloatPrgm1.
+     * @note Call @ref init before this function. ReluMode::Max on Float32 and Int32 overwrites vConstFloatPrgm1.
      */
     template <
         ReluMode mode,
@@ -207,8 +129,27 @@ public:
                 format == ::DataFormat::UInt16,
             "Relu: format must be Float32, Int32, UInt32 or UInt16");
 
-        if constexpr (format == ::DataFormat::Int32) {
-            bound_int32<mode, shape, padding>(output, input, threshold);
+        if constexpr (format == ::DataFormat::Int32 && mode == ReluMode::Min) {
+            // A negative x is below any threshold >= 0. Under a negative one, the complements are in order.
+            if (static_cast<int>(threshold) >= 0) {
+                bound<false, true, format, shape, padding>(output, input, threshold);
+            } else {
+                bound<true, false, format, shape, padding>(output, input, threshold);
+            }
+        } else if constexpr (format == ::DataFormat::Int32) {
+            if (static_cast<int>(threshold) >= 0) {
+                sfpi::vConstIntPrgm1 = static_cast<int>(threshold);
+
+                eltwise_unary<shape, padding>(
+                    output, input, [](const DestRegister& out, const DestRegister& in) __attribute__((always_inline)) {
+                        // Negative elements are misordered among themselves, but the clamp at 0 takes them all.
+                        const sfpi::vSMag x = sfpi::as<sfpi::vSMag>(sfpi::vInt(in.mode<layout(format)>()));
+                        const sfpi::vSMag t = sfpi::as<sfpi::vSMag>(sfpi::vInt(sfpi::vConstIntPrgm1));
+                        out.mode<layout(format)>() = sfpi::as<sfpi::vInt>(sfpi::max(sfpi::min(x, t), sfpi::vSMag(0)));
+                    });
+            } else {
+                store_zero<shape, padding>(output);
+            }
         } else if constexpr (format == ::DataFormat::UInt32) {
             // Bit 31 of the threshold picks the form that is in order.
             constexpr bool is_min = mode == ReluMode::Min;
@@ -218,7 +159,7 @@ public:
                 bound<false, !is_min, format, shape, padding>(output, input, threshold);
             }
         } else if constexpr (format == ::DataFormat::UInt16) {
-            bound_uint16<mode, shape, padding>(output, input, threshold);
+            bound<false, mode == ReluMode::Min, format, shape, padding>(output, input, threshold);
         } else if constexpr (mode == ReluMode::Min) {
             const sfpi::vFloat lower = ckernel::sfpu::Converter::as_float(threshold);
 
