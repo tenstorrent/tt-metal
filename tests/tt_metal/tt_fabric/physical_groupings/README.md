@@ -556,9 +556,9 @@ groupings {
 
 ## Examples
 
-### Example 1: Basic 3-Pod Configuration
+The snippets below are illustrative; they are not checked-in files. See [File Location](#file-location) for the descriptors in this directory.
 
-**File**: `examples/example_basic_3_pod.textproto`
+### Example 1: Basic 3-Pod Configuration
 
 Standard configuration where each pod contains 2 meshes, each superpod contains 3 pods, and the cluster contains 2 superpods.
 
@@ -609,8 +609,6 @@ groupings {
 
 ### Example 2: Pod with Multiple Meshes
 
-**File**: `examples/example_pod_multiple_meshes.textproto`
-
 Shows pods containing 2 meshes each instead of 1, allowing for larger pod configurations.
 
 ```protobuf
@@ -634,8 +632,6 @@ groupings {
 ```
 
 ### Example 3: Superpod Containing Meshes Directly
-
-**File**: `examples/example_superpod_direct_meshes.textproto`
 
 Demonstrates superpods referencing meshes directly while pods are still defined separately.
 
@@ -674,8 +670,6 @@ groupings {
 ```
 
 ### Example 4: Cluster Containing Pods Directly
-
-**File**: `examples/example_cluster_direct_pods.textproto`
 
 Shows clusters referencing pods directly while superpods are still defined separately.
 
@@ -717,8 +711,6 @@ groupings {
 ```
 
 ### Example 5: Mixed Counts
-
-**File**: `examples/example_mixed_counts.textproto`
 
 Demonstrates mixing different grouping types within a single grouping, such as a superpod containing both pods and meshes.
 
@@ -777,8 +769,6 @@ groupings {
 
 ### Example 6: Mesh Defined by Trays
 
-**File**: `examples/example_mesh_by_trays.textproto`
-
 Shows meshes defined using tray count instead of host count, providing more granular control over mesh size.
 
 ```protobuf
@@ -812,8 +802,6 @@ groupings {
 
 ### Example 7: Mesh Defined by ASIC Locations
 
-**File**: `examples/example_mesh_by_asic_locations.textproto`
-
 Shows meshes defined directly at the ASIC location level using enum constants.
 
 ```protobuf
@@ -826,8 +814,6 @@ groupings {
 ```
 
 ### Example 8: Custom Groupings - Half Tray
-
-**File**: `examples/example_mesh_subdivided_asic_locations.textproto`
 
 Demonstrates defining custom groupings (halftray) to represent subsets of ASIC locations, then using them in meshes.
 
@@ -863,8 +849,6 @@ groupings {
 ```
 
 ### Example 9: Complex Multi-Level Mixing
-
-**File**: `examples/example_complex_multi_level.textproto`
 
 Shows complex configurations where groupings contain multiple types of lower-level groupings at different levels.
 
@@ -932,13 +916,16 @@ groupings {
 
 Physical groupings files are located in: `tests/tt_metal/tt_fabric/physical_groupings/`
 
-- **`3_pod_16x8_bh_galaxy_physical_groupings.textproto`**: Main configuration file for 3-pod 16x8 Blackhole Galaxy cluster
+- **`bh_galaxy_rev_ab_physical_grouping_descriptor.textproto`**: Blackhole Galaxy Rev A/B
+- **`wh_bh_rev_c_galaxy_physical_grouping_descriptor.textproto`**: Wormhole Galaxy and Blackhole Galaxy Rev C
+- **`wh_t3k_physical_grouping_descriptor.textproto`**: Wormhole T3K
+- **`default_physical_grouping_descriptor.textproto`**: Fallback descriptor
 - **`triple_16x8_quad_bh_galaxy_physical_groupings.textproto`**: Blitz pipelined 48-stage configuration
-- **`examples/`**: Directory containing example files demonstrating different grouping patterns
+- **`test_superpod_grouping.textproto`**, **`test_hostedge_shapes_physical_grouping_descriptor.textproto`**: Unit-test descriptors
 
 ## Schema Definition
 
-The protobuf schema is defined in: `tt_metal/fabric/protobuf/physical_groupings.proto`
+The protobuf schema is defined in: `tt_metal/fabric/protobuf/physical_grouping_descriptor.proto`
 
 This schema provides:
 - Type definitions for all grouping structures
