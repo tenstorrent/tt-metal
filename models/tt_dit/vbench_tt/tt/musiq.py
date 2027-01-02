@@ -224,9 +224,9 @@ class TTMusiq:
 
     def _token_tables(self, geometry, n):
         """Per-slot bias (class token / position + scale embeddings), keep mask and attention mask."""
-        key = n
+        spatial, scale, mask = geometry
+        key = (n, tuple(spatial.tolist()), tuple(scale.tolist()), tuple(mask.tolist()))
         if key not in self._geometry:
-            spatial, scale, mask = geometry
             enc = self.model.transformer_encoder
             slots = round_up(n + 1)
             bias = torch.zeros(slots, enc.cls.shape[-1])
