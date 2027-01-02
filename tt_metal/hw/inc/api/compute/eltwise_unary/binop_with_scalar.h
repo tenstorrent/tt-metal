@@ -25,6 +25,12 @@ namespace ckernel {
  * | param1         | fp32 value scalar encoded as uint32                                        | uint32_t | Must be less than the size of the DST register buffer       | True     |
  * | vector_mode    | The faces to compute (default: VectorMode::RC)                             | VectorMode | Subject to specific hardware/kernel limits                  | False    |
  * | ITERATIONS     | Template: 4-row groups per visited face, as for add_binary_tile: 8 is the whole face, 2 under VectorMode::R is rows 0..3 of all 32 columns, 1 under VectorMode::None is rows 0..3 of the even columns of face 0 (column 0 included). Fixed at 8 on Quasar. | int | 1 to 8 | False (8) |
+ *
+ * On Blackhole these calls run as an SFPLOADMACRO program when ITERATIONS is 3 or more (rsub_unary_tile only on an
+ * fp32 DEST). Each call writes the program itself: macro 0, Misc and instruction template 0. So the call needs no
+ * init of its own and binop_with_scalar_tile_init programs none of it, but the call overwrites the program of any
+ * other SFPLOADMACRO kernel (recip_tile, approximate exp_tile, where_tile, typecast_tile, the max/min kernels, ...):
+ * call that kernel's init again before its next tile call.
  */
 // clang-format on
 enum { ADD_UNARY = 0, SUB_UNARY = 1, MUL_UNARY = 2, DIV_UNARY = 3, RSUB_UNARY = 4 };
