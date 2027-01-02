@@ -32,6 +32,8 @@ class CommandListBuilderImpl;
 using CmdListTensorArgName = ttsl::StrongType<std::string, struct CmdListTensorArgNameTag>;
 using CmdListRuntimeArgName = ttsl::StrongType<std::string, struct CmdListRuntimeArgNameTag>;
 using CmdListCommonRuntimeArgName = ttsl::StrongType<std::string, struct CmdListCommonRuntimeArgNameTag>;
+using CmdListRuntimeArrayArgName = ttsl::StrongType<std::string, struct CmdListRuntimeArrayArgNameTag>;
+using CmdListCommonRuntimeArrayArgName = ttsl::StrongType<std::string, struct CmdListCommonRuntimeArrayArgNameTag>;
 
 /**
  * @brief Links a command list tensor parameter to a TensorParameter of a recorded program.
@@ -44,7 +46,7 @@ struct CmdListTensorArgInfo {
 };
 
 /**
- * @brief Links a command list runtime parameter to a named runtime argument on a set of nodes.
+ * @brief Links a command list runtime parameter to a named runtime argument (scalar or array) on a set of nodes.
  */
 struct CmdListRuntimeArgInfo {
     // Program in the workload passed to CommandListBuilder::add(). Only needs to outlive that call.
@@ -56,7 +58,7 @@ struct CmdListRuntimeArgInfo {
 };
 
 /**
- * @brief Links a command list common runtime parameter to a named common runtime argument.
+ * @brief Links a command list common runtime parameter to a named common runtime argument (scalar or array).
  */
 struct CmdListCommonRuntimeArgInfo {
     // Program in the workload passed to CommandListBuilder::add(). Only needs to outlive that call.
@@ -73,6 +75,8 @@ struct CmdListParameters {
     Table<CmdListTensorArgName, std::vector<CmdListTensorArgInfo>> tensor_parameters;
     Table<CmdListRuntimeArgName, std::vector<CmdListRuntimeArgInfo>> runtime_parameters;
     Table<CmdListCommonRuntimeArgName, std::vector<CmdListCommonRuntimeArgInfo>> common_runtime_parameters;
+    Table<CmdListRuntimeArrayArgName, std::vector<CmdListRuntimeArgInfo>> runtime_array_parameters;
+    Table<CmdListCommonRuntimeArrayArgName, std::vector<CmdListCommonRuntimeArgInfo>> common_runtime_array_parameters;
     // Advanced options (see experimental/command_list.hpp).
     experimental::CmdListAdvancedParameters advanced_options;
 };
@@ -84,6 +88,8 @@ struct CmdListArgPatch {
     Table<CmdListTensorArgName, ProgramRunArgs::TensorArgument> tensor_args;
     Table<CmdListRuntimeArgName, ArgValue> runtime_args;
     Table<CmdListCommonRuntimeArgName, ArgValue> common_runtime_args;
+    Table<CmdListRuntimeArrayArgName, ArrayArgValue> runtime_array_args;
+    Table<CmdListCommonRuntimeArrayArgName, ArrayArgValue> common_runtime_array_args;
     // Advanced options (see experimental/command_list.hpp).
     experimental::CmdListAdvancedArgPatch advanced_options;
 };

@@ -94,14 +94,24 @@ TEST(ApiIdiomsTest, CPU_ArrayArgIdiomsCompile) {
 
 TEST(ApiIdiomsTest, CPU_CommandListPatchIdiomsCompile) {
     std::size_t n = 9;
+    const std::vector<uint32_t> weights = {10, 20, 30};
     CmdListArgPatch patch{
         .runtime_args = {{CmdListRuntimeArgName{"p"}, 5}},
         .common_runtime_args = {{CmdListCommonRuntimeArgName{"q"}, n}},
+        .runtime_array_args = {{CmdListRuntimeArrayArgName{"ra"}, {1, n, -1, true}}},
+        .common_runtime_array_args = {{CmdListCommonRuntimeArrayArgName{"ca"}, weights}},
     };
     patch.runtime_args[CmdListRuntimeArgName{"r"}] = -1;
+    patch.runtime_array_args[CmdListRuntimeArrayArgName{"rb"}] = std::vector<uint32_t>{4, 5};
+    patch.common_runtime_array_args[CmdListCommonRuntimeArrayArgName{"cb"}] = {7u, 8u};
 
     EXPECT_EQ(patch.common_runtime_args.get(CmdListCommonRuntimeArgName{"q"})->to_uint32(), 9u);
     EXPECT_EQ(patch.runtime_args.get(CmdListRuntimeArgName{"r"})->to_uint32(), 0xFFFFFFFFu);
+    EXPECT_EQ(patch.runtime_array_args.get(CmdListRuntimeArrayArgName{"ra"})->size(), 4u);
+    EXPECT_EQ((*patch.runtime_array_args.get(CmdListRuntimeArrayArgName{"ra"}))[2].to_uint32(), 0xFFFFFFFFu);
+    EXPECT_EQ(patch.runtime_array_args.get(CmdListRuntimeArrayArgName{"rb"})->size(), 2u);
+    EXPECT_EQ((*patch.common_runtime_array_args.get(CmdListCommonRuntimeArrayArgName{"ca"}))[1].to_uint32(), 20u);
+    EXPECT_EQ((*patch.common_runtime_array_args.get(CmdListCommonRuntimeArrayArgName{"cb"}))[0].to_uint32(), 7u);
 }
 
 }  // namespace
