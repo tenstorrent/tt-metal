@@ -13,7 +13,6 @@ import socket
 
 from loguru import logger
 
-from .process_ops_logs import process_ops
 from .common import (
     TT_METAL_HOME,
     PROFILER_BIN_DIR,
@@ -36,6 +35,14 @@ from .common import (
 import tracy.tracy_state
 
 DEFAULT_CHILD_CALLS = ["CompileProgram", "HWCommandQueue_write_buffer"]
+
+
+def __getattr__(name):
+    if name == "process_ops":
+        from .process_ops_logs import process_ops
+
+        return process_ops
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def signpost(header, message=None):
@@ -125,6 +132,8 @@ def run_report_setup(verbose, outputFolder, binFolder, port):
 def generate_report(
     outputFolder, binFolder, nameAppend, childCalls, collect_noc_traces=False, device_analysis_types=[]
 ):
+    from .process_ops_logs import process_ops
+
     logsFolder = generate_logs_folder(outputFolder)
     tracyOutFile = logsFolder / TRACY_FILE_NAME
     timeOut = 15

@@ -700,8 +700,12 @@ IndexerScoreProgramConfig = ttnn._ttnn.operations.experimental.IndexerScoreProgr
 
 import ttnn.graph
 
-if importlib.util.find_spec("torch") is not None:
-    import ttnn.tracer
+
+def __getattr__(name):
+    if name in ("tracer", "torch_tracer"):
+        return importlib.import_module(f".{name}", __name__)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 from ttnn._ttnn.device import get_arch_name as _get_arch_name
 

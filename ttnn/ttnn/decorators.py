@@ -1580,8 +1580,9 @@ class Operation:
                             f"Pre-operation hook {hook} returned {hook_return_value} but must return None"
                         )
 
-                if ttnn.tracer.ENABLE_TRACER:
-                    decorated_function = ttnn.tracer.trace_ttnn_operation(
+                tracer = vars(ttnn).get("tracer")
+                if tracer is not None and tracer.ENABLE_TRACER:
+                    decorated_function = tracer.trace_ttnn_operation(
                         self.python_fully_qualified_name, decorated_function
                     )
 
