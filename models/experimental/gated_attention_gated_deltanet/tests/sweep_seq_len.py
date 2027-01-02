@@ -87,7 +87,7 @@ def sweep_gated_attention(device, seq_lens, warmup=2, iterations=3, batch_size=2
             ttnn_times = []
             for _ in range(n_iter):
                 t0 = time.perf_counter()
-                ttnn_out = gated_attention_forward_ttnn(**ttnn_params)
+                ttnn_out, _, _ = gated_attention_forward_ttnn(**ttnn_params)
                 ttnn.synchronize_device(device)
                 ttnn_times.append(time.perf_counter() - t0)
             ttnn_min = min(ttnn_times)
@@ -176,7 +176,7 @@ def sweep_gated_deltanet(device, seq_lens, chunk_size=64, warmup=2, iterations=3
             ttnn_times = []
             for _ in range(iterations):
                 t0 = time.perf_counter()
-                ttnn_out, _ = gated_deltanet_forward_ttnn(**ttnn_params)
+                ttnn_out, *_ = gated_deltanet_forward_ttnn(**ttnn_params)
                 ttnn.synchronize_device(device)
                 ttnn_times.append(time.perf_counter() - t0)
             ttnn_min = min(ttnn_times)
