@@ -24,7 +24,7 @@ constexpr uint32_t pcie_rd_transfer_size = get_compile_time_arg_val(3);
 constexpr uint32_t my_bytes_rd_addr = get_compile_time_arg_val(4);
 
 // writer kernel
-constexpr uint32_t reserved_0 = get_compile_time_arg_val(5);
+constexpr uint32_t my_wr_src_addr = get_compile_time_arg_val(5);  // L1
 constexpr uint32_t pcie_wr_base = get_compile_time_arg_val(6);
 constexpr uint32_t pcie_wr_size = get_compile_time_arg_val(7);
 constexpr uint32_t pcie_wr_end = pcie_wr_base + pcie_wr_size;
@@ -82,7 +82,7 @@ void kernel_main() {
         }
         if constexpr (pcie_wr_size) {
             noc_async_write_with_state(
-                wr_ptr,  // Any data
+                my_wr_src_addr,  // Any data
                 wr_ptr,
                 pcie_wr_transfer_size);
             wr_ptr += pcie_wr_transfer_size;
