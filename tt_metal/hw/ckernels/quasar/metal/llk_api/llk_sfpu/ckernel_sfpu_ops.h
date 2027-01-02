@@ -385,7 +385,7 @@ struct SigmoidAppx {};
 /** @brief clamp(x / 6 + 0.5, 0, 1). */
 struct Hardsigmoid {};
 
-/** @brief logsigmoid of in0 = x, with in1 = exp(-x). */
+/** @brief ln(sigmoid(x)). */
 struct Logsigmoid {};
 
 /** @brief x * sigmoid(x). */

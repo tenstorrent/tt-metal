@@ -130,7 +130,7 @@
 #include "llk_sfpu/ckernel_sfpu_lcm.h"                    // calculate_lcm / calculate_lcm_init
 #include "llk_sfpu/ckernel_sfpu_logaddexp.h"              // calculate_sfpu_logaddexp / calculate_sfpu_logaddexp_init
 #include "llk_sfpu/ckernel_sfpu_logaddexp2.h"             // calculate_sfpu_logaddexp2 / calculate_sfpu_logaddexp2_init
-#include "llk_sfpu/ckernel_sfpu_logsigmoid.h"             // calculate_logsigmoid (x, exp(-x) -> logsigmoid(x))
+#include "llk_sfpu/ckernel_sfpu_logsigmoid.h"             // calculate_logsigmoid / logsigmoid_init
 #include "llk_sfpu/ckernel_sfpu_mask.h"                   // calculate_mask / calculate_mask_posinf / calculate_int_mask
 #include "llk_sfpu/ckernel_sfpu_moe_gate_sqrt_softplus.h" // calculate_moe_gate_sqrt_softplus_add_bias
 #include "llk_sfpu/ckernel_sfpu_mul_int32.h"              // _mul_int32_ (int mul)
@@ -628,6 +628,10 @@ constexpr auto unary_float_op_tag()
     else if constexpr (OPERATION == SfpuType::softplus)
     {
         return op::Softplus {};
+    }
+    else if constexpr (OPERATION == SfpuType::logsigmoid)
+    {
+        return op::Logsigmoid {};
     }
     else if constexpr (OPERATION == SfpuType::clamp)
     {
@@ -1563,6 +1567,10 @@ void init_unary_sfpu_operation_quasar()
     else if constexpr (OPERATION == SfpuType::expm1)
     {
         expm1_init<APPROX, is_fp32_dest_acc_en>();
+    }
+    else if constexpr (OPERATION == SfpuType::logsigmoid)
+    {
+        logsigmoid_init<APPROX, is_fp32_dest_acc_en>();
     }
     else if constexpr (OPERATION == SfpuType::rpow)
     {
@@ -2675,6 +2683,11 @@ void call_unary_sfpu_operation_quasar(
         SFPU_UNARY_CALL_TINY_TILE(
             DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_expm1, (APPROX, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
     }
+    else if constexpr (OPERATION == SfpuType::logsigmoid)
+    {
+        SFPU_UNARY_CALL_TINY_TILE(
+            DST_SYNC, is_fp32_dest_acc_en, TILE_SHAPE, calculate_logsigmoid, (APPROX, is_fp32_dest_acc_en, ITERATIONS), dst_index, vector_mode);
+    }
     else if constexpr (OPERATION == SfpuType::rpow)
     {
         SFPU_UNARY_CALL_TINY_TILE(
@@ -3186,10 +3199,6 @@ constexpr auto binary_float_op_tag()
     else if constexpr (OP == BinaryOp::MASK_POSINF)
     {
         return op::MaskPosinf {};
-    }
-    else if constexpr (OP == BinaryOp::LOGSIGMOID)
-    {
-        return op::Logsigmoid {};
     }
     else if constexpr (OP == BinaryOp::MAX)
     {
@@ -3725,11 +3734,6 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
     {
         // erf_bw_tile_init's kernel step (the other <op>_bw_tile_init need only the shared SFPU init).
         init_erf_bw_bf16();
-    }
-    else if constexpr (OP == BinaryOp::LOGSIGMOID)
-    {
-        // logsigmoid_tile_init: loads the polynomial tail d6..d8 into vConstFloatPrgm0..2.
-        logsigmoid_init<APPROXIMATION_MODE>();
     }
     // ADD / SUB / GT / LT / LE / GE / COPY_DEST / RESHUFFLE_ROWS / MUL_SM_SHIFT23 / NEXTAFTER / NEXTAFTER_BF16 /
     // COPY_DEST_ROWS / COPY_DEST_ROW are stateless — no init.
@@ -4617,12 +4621,6 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
         {
         }
 #undef SFPU_BW_BF16_CALL
-    }
-    else if constexpr (OP == BinaryOp::LOGSIGMOID)
-    {
-        // logsigmoid(x) = -softplus(-x): src0 holds x, src1 holds exp(-x), which the caller computes
-        // first (the YAML case runs Neg + Exp on a copy of x), as the Blackhole compute path does.
-        SFPU_BINARY_CALL(DST_SYNC, is_fp32_dest_acc_en, calculate_logsigmoid, (APPROXIMATION_MODE, ITERATIONS), src0_tile, src1_tile, dst_tile, VectorMode::RC);
     }
     else if constexpr (quasar_binary_op_is_max_min(OP))
     {
