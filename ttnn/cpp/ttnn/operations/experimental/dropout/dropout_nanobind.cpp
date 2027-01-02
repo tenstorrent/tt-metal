@@ -27,13 +27,14 @@ void bind_experimental_dropout_operation(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-
-        Keyword Args:
+            probability (float): Dropout probability. In average total_elems * probability elements will be zeroed out.
+            scale (float): Scales output tensor. In general scale = 1.0/(1.0-probability).
             seed (uint32_t): seed used for RNG. The mask is a function of the seed (offset by the device ID when
                 `use_per_device_seed` is true) and each element's position, so the same seed rebuilds the same mask
                 whatever the core grid and whatever ran before.
-            probability (float): Dropout probability. In average total_elems * probability elements will be zeroed out.
-            scale (float): Scales output tensor. In general scale = 1.0/(1.0-probability).
+
+        Keyword Args:
+            use_per_device_seed (bool, optional): offset the seed by the device ID on each device of a mesh. Defaults to `True`.
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
             output_tensor (ttnn.Tensor, optional): preallocated output tensor. Defaults to `None`.
 
