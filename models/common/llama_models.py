@@ -148,14 +148,14 @@ def create_vision_mask(
 
 
 def encode_content(content, images, image_token):
-    if isinstance(content, Image):
+    if isinstance(content, Image.Image):
         images.append(content)
         assert image_token is not None
         return image_token
     if isinstance(content, str):
         return content
     if isinstance(content, (list, tuple)):
-        return "\n".join(encode_content(item, images) for item in content)
+        return "\n".join(encode_content(item, images, image_token) for item in content)
     if isinstance(content, dict):
         content_type = content.get("type")
         if content_type == "text":
