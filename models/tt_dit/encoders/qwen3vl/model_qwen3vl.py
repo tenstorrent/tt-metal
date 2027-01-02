@@ -22,6 +22,7 @@ from ...parallel.config import EncoderParallelConfig
 from ...parallel.manager import CCLManager, CCLOp
 from ...utils import tensor
 from ...utils.matmul import get_matmul_config, get_matmul_core_grid
+from ...utils.mochi import get_rot_transformation_mat, rope_halfsplit_to_interleaved, rope_halfsplit_to_interleaved_perm
 from ...utils.padding import torch_pad
 
 if TYPE_CHECKING:
@@ -58,12 +59,15 @@ class Qwen3VlContext:
     # One program set for every sequence length up to `kv_gather_capacity`, bar the 1D matmul and the attention
     # chunk up to their row limits; inputs arrive split per chip.
     dynamic_length: bool = False
+    fused_rope: bool = False
 
     def __post_init__(self) -> None:
         if self.dynamic_length and (self.sp_axis is None or self.kv_gather_capacity is None):
             raise ValueError("dynamic_length needs sequence parallelism and a kv_gather_capacity")
         if self.dynamic_length and self.device.arch() != ttnn.device.Arch.BLACKHOLE:
             raise ValueError("dynamic_length is Blackhole only")
+        if self.dynamic_length and self.fused_rope:
+            raise ValueError("fused_rope does not support dynamic_length")
         if self.sp_axis is None:
             return
         if self.sp_axis == self.tp_axis:
@@ -175,6 +179,7 @@ class Qwen3VlTextEncoder(Module):
         kv_gather_capacity: int | None = None,
         use_persistent_ccl_buffers: bool = True,
         dynamic_length: bool = False,
+        fused_rope: bool = False,
     ) -> None:
         super().__init__()
 
@@ -237,6 +242,7 @@ class Qwen3VlTextEncoder(Module):
             kv_gather_capacity=kv_gather_capacity,
             use_persistent_ccl_buffers=use_persistent_ccl_buffers,
             dynamic_length=dynamic_length,
+            fused_rope=fused_rope,
         )
 
         if ctx.tp_axis is not None and ctx.ccl_manager is None:
@@ -271,6 +277,7 @@ class Qwen3VlTextEncoder(Module):
         # Qwen3-VL checkpoint. The rope tables are built at this width, so it must agree.
         self._head_dim = head_dim if head_dim is not None else hidden_size // num_attention_heads
         self._rope_theta = rope_theta
+        self._fused_rope = fused_rope
         # When set, forward returns the raw hidden states after each of these decoder layers
         # (no final norm) — the Ideogram4 multi-layer feature tap. Otherwise returns the
         # final normalized hidden state.
@@ -466,7 +473,10 @@ class Qwen3VlTextEncoder(Module):
     def create_rope_tensors(
         self, batch_size: int, sequence_length: int, attention_mask: torch.Tensor | None
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return create_rope_tensors(
+        if self._fused_rope and batch_size != 1:
+            msg = f"fused_rope takes batch 1 (rotary_embedding_llama needs batch-1 RoPE tables), got {batch_size}"
+            raise ValueError(msg)
+        cos, sin = create_rope_tensors(
             batch_size,
             sequence_length,
             attention_mask,
@@ -474,6 +484,7 @@ class Qwen3VlTextEncoder(Module):
             self._rope_theta,
             self._mrope_section,
         )
+        return rope_halfsplit_to_interleaved(cos, sin, self._head_dim) if self._fused_rope else (cos, sin)
 
     def upload_inputs(
         self, input_ids: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
@@ -642,8 +653,26 @@ class Qwen3VlAttention(Module):
         self._row_capacity = ctx.row_capacity
         self._rotate_half = _MatmulRotateHalf(ctx.device, head_dim) if ctx.dynamic_length else _rotate_half
         self._empty_joint = self._empty_joint_tensors() if ctx.sp_axis is not None else None
+        self._fused_rope = ctx.fused_rope
+        if ctx.fused_rope:
+            self._rope_trans_mat = tensor.bf16_tensor(get_rot_transformation_mat(), device=ctx.device)
+            self._rope_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+                ctx.device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi4,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+            )
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
+        if self._fused_rope:
+            perm = rope_halfsplit_to_interleaved_perm(self._head_dim)
+            for key in ("q_proj.weight", "k_proj.weight"):
+                if key in state:
+                    state[key] = state[key].unflatten(0, [-1, self._head_dim])[:, perm].flatten(0, 1)
+            for key in ("q_norm.weight", "k_norm.weight"):
+                if key in state:
+                    state[key] = state[key][..., perm]
+
         def _prepare_qkv(q: ttnn.Tensor, k: ttnn.Tensor, v: ttnn.Tensor) -> ttnn.Tensor:
             q = q.unflatten(0, [self._group_count, self._group_size, self._head_dim])
             k = k.unflatten(0, [self._group_count, 1, self._head_dim])
@@ -721,8 +750,16 @@ class Qwen3VlAttention(Module):
         k = self.k_norm.forward(k)
 
         cos, sin = pos_embeds
-        q = _apply_rope(q, cos, sin, self._rotate_half)
-        k = _apply_rope(k, cos, sin, self._rotate_half)
+        if self._fused_rope:
+            q = ttnn.experimental.rotary_embedding_llama(
+                q, cos, sin, self._rope_trans_mat, compute_kernel_config=self._rope_compute_kernel_config
+            )
+            k = ttnn.experimental.rotary_embedding_llama(
+                k, cos, sin, self._rope_trans_mat, compute_kernel_config=self._rope_compute_kernel_config
+            )
+        else:
+            q = _apply_rope(q, cos, sin, self._rotate_half)
+            k = _apply_rope(k, cos, sin, self._rotate_half)
 
         if self._sp_axis is not None:
             assert attention_bias is None, "SP decoder attention supports only the causal path (attention_bias=None)"
@@ -999,14 +1036,6 @@ def prompt_warm_walk(
 def _apply_rope(x: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, rotate_half) -> ttnn.Tensor:
     # Half-split RoPE (rotate_half), matching the HF reference layout directly. Holds PCC >=0.99
     # (real weights) and 0.9899-0.9953 per tapped layer (random init, bf16 error over 36 layers).
-    #
-    # The denoiser instead permutes Q/K + cos/sin to the interleaved (adjacent-pair) layout to use
-    # the fused ttnn.experimental.rotary_embedding_llama (rope_halfsplit_to_interleaved*); that
-    # conversion is numerically neutral there. Not adopted here: it needs a head_dim channel
-    # permutation baked into the qkv weights, and the encoder RoPE is a negligible slice of latency
-    # (the encoder is ~1.5% of end-to-end), so the fused op buys ~nothing. If it is ever adopted,
-    # cos/sin must be converted to adjacent-pair along with the rotate -- mixing the two layouts
-    # regresses PCC silently.
     return x * cos + rotate_half(x) * sin
 
 

@@ -602,6 +602,8 @@ grid_12_8_configs = {
     (128, 6144, 768): (4, 12, 4, (2, 2)),  # 87.4 µs, −2.2% vs 12×9 — attn to_out prompt
 }
 
+agmm_shape_configs = {}
+
 _grid_config_lookup = {
     (8, 8): grid_88_configs,
     (8, 9): grid_89_configs,
@@ -803,6 +805,11 @@ def _ring_safe_k_block(config, M, K, N, cluster_size):
 _logged_agmm_v3_signatures = set()
 
 
+def agmm_shape_buffers(M, K, N, cluster_size) -> int | None:
+    entry = agmm_shape_configs.get((M, K, N, cluster_size))
+    return entry[2] if entry else None
+
+
 def get_agmm_config(
     M,
     K,
@@ -842,6 +849,19 @@ def get_agmm_config(
     # The op transposes when the caller forces it or the output is wide, and places its in0 muxes
     # on the axis the worker grid leaves free -- reserve a row when transposed, a column when not.
     transpose_core_grid = force_transpose or M > N
+    row = agmm_shape_configs.get((M, K, N, cluster_size))
+    if row:
+        (grid_x, grid_y), (m_blk, k_blk, n_blk, (sub_h, sub_w)), _ = row
+        grid = ttnn.CoreCoord(grid_x, grid_y)
+        config = ttnn.MinimalMatmulConfig(
+            M_block_size=m_blk,
+            K_block_size=k_blk,
+            N_block_size=n_blk,
+            subblock_h=sub_h,
+            subblock_w=sub_w,
+            compute_with_storage_grid_size=grid,
+        )
+        return grid, config, math.ceil((grid_x if transpose_core_grid else grid_y) / num_links)
     legacy_grid = core_grid or agmm_worker_grid(full_grid, transpose_core_grid, num_links)
     # in0 senders group along the M-parallel axis (grid.x transposed, grid.y not); split it into
     # exactly num_links groups, matching the op's `ceil(in0_axis / workers) == num_links` assert.

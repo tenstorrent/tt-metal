@@ -16,7 +16,6 @@ from safetensors.torch import load_file
 
 import ttnn
 
-from ....encoders.qwen3vl.model_qwen3vl import create_rope_tensors
 from ....parallel.config import EncoderParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....reference.ideogram4.constants import QWEN3_VL_ACTIVATION_LAYERS
@@ -24,7 +23,7 @@ from ....reference.ideogram4.dequant import dequant_fp8_state_dict
 from ....utils import tensor
 from ....utils.check import assert_quality
 from ....utils.tensor import bf16_tensor
-from .common import capture_layer_outputs, encoder_from_hf_config, hf_rope_params
+from .common import capture_layer_outputs, encoder_from_hf_config
 
 REPO = "Qwen/Qwen3-VL-8B-Instruct"
 FP8 = os.environ.get("IDEOGRAM4_WEIGHTS")
@@ -64,8 +63,15 @@ def _reference_lm(weights: str):
 )
 @pytest.mark.parametrize("masked", [pytest.param(False, id="nomask"), pytest.param(True, id="masked")])
 @pytest.mark.parametrize("seq_len", [128])
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({}, id="default"),
+        pytest.param({"fused_rope": True}, id="fused_rope"),
+    ],
+)
 def test_qwen3vl_text_encoder(
-    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int
+    *, mesh_device: ttnn.MeshDevice, submesh_shape, tp_axis, weights: str, masked: bool, seq_len: int, options: dict
 ) -> None:
     torch.manual_seed(0)
     submesh = mesh_device.create_submesh(ttnn.MeshShape(*submesh_shape))
@@ -73,8 +79,11 @@ def test_qwen3vl_text_encoder(
 
     lm = _reference_lm(weights)
     cfg = lm.config
-    head_dim = cfg.hidden_size // cfg.num_attention_heads
-    rope_theta, mrope_section = hf_rope_params(cfg)
+    if weights == "random":
+        with torch.no_grad():
+            for name, param in lm.named_parameters():
+                if name.endswith(("q_norm.weight", "k_norm.weight")):
+                    param.uniform_(0.5, 1.5)
 
     ids = torch.randint(0, cfg.vocab_size, (1, seq_len))
     with capture_layer_outputs(lm, QWEN3_VL_ACTIVATION_LAYERS) as caps:
@@ -89,10 +98,11 @@ def test_qwen3vl_text_encoder(
         parallel_config=EncoderParallelConfig(tensor_parallel=ParallelFactor(factor=tp_factor, mesh_axis=tp_axis)),
         ccl_manager=CCLManager(submesh, num_links=1, topology=ttnn.Topology.Linear),
         is_fsdp=True,
+        **options,
     )
     enc.load_torch_state_dict(lm.state_dict())
 
-    cos, sin = create_rope_tensors(1, seq_len, None, head_dim, rope_theta, mrope_section)
+    cos, sin = enc.create_rope_tensors(1, seq_len, None)
     tt_ids = ttnn.from_torch(ids, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=submesh)
     attn_mask = tensor.from_torch(torch.ones(1, seq_len, dtype=torch.bool), device=submesh) if masked else None
     tt_caps = enc.forward(
