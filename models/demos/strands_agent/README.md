@@ -59,7 +59,7 @@ One device worker process batches the questions of concurrent requests into shar
 
 ### Endpoints
 - `POST /v1/systemone`: `state` (str, dict or list), `questions`, optional `model` (ignored), `images` (must be empty).
-  Returns `model`, `answers`, `usage`, `latency_ms`. 422 for bad questions, 503 while starting or after a worker failure.
+  Returns `model`, `answers`, `usage`, `latency_ms`. 422 for bad questions or a prompt over the window (`--max-seq-len`, at most 4096 tokens: state plus longest question; nothing is truncated), 503 while starting or after a worker failure.
 - `GET /health`: status and settings.
 - `GET /metrics?reset=false`: request counts, percentiles (latency, encode, queue wait, device), batch size histograms (one count per batch).
 
