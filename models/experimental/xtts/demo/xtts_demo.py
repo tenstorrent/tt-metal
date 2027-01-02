@@ -53,6 +53,9 @@ import ttnn
 from models.experimental.xtts.config import (
     AUDIO_POST,
     CHUNKING,
+    CJK_CHAR_RE,
+    CJK_CLAUSE_SPLIT_RE,
+    CJK_SENTENCE_SPLIT_RE,
     CLAUSE_SPLIT_RE,
     COQUI_CLIP_RE,
     DEMO,
@@ -114,18 +117,18 @@ def _split_into_chunks(text, lang):
         """Estimate the audio codes a string needs."""
         return ids_of(t) * CHUNKING.codes_per_id
 
-    def pack(atoms, max_codes):
+    def pack(atoms, max_codes, separator=" "):
         """Greedily group atoms into runs that fit the code budget."""
         out, cur = [], []
         for a in atoms:
-            cand = " ".join(cur + [a])
+            cand = separator.join(cur + [a])
             if cur and (ids_of(cand) > CHUNKING.max_text_ids or est_codes(cand) > max_codes):
-                out.append(" ".join(cur))
+                out.append(separator.join(cur))
                 cur = [a]
             else:
                 cur.append(a)
         if cur:
-            out.append(" ".join(cur))
+            out.append(separator.join(cur))
         return out
 
     def atoms_of(sentence, max_codes):
@@ -146,6 +149,20 @@ def _split_into_chunks(text, lang):
             atoms.extend(clause.split() if est_codes(clause) > max_codes else [clause])
         return atoms
 
+    def split_unspaced(chunk, max_codes):
+        atoms = []
+        for sentence in re.split(CJK_SENTENCE_SPLIT_RE, chunk):
+            if est_codes(sentence) <= max_codes:
+                atoms.append(sentence)
+                continue
+            for clause in re.split(CJK_CLAUSE_SPLIT_RE, sentence):
+                if est_codes(clause) > max_codes:
+                    atoms.extend(re.findall(CJK_CHAR_RE, clause, re.DOTALL))
+                else:
+                    atoms.append(clause)
+        # Keep the original text boundaries without inserting space markers.
+        return pack(filter(None, atoms), max_codes, separator="")
+
     whole = text.strip()
     if (
         ids_of(whole) <= CHUNKING.max_text_ids
@@ -156,6 +173,12 @@ def _split_into_chunks(text, lang):
     budget = CHUNKING.max_chunk_codes
     sentences = [p.strip() for p in re.split(SENTENCE_SPLIT_RE, whole) if p.strip()]
     chunks = pack([a for s in sentences for a in atoms_of(s, budget)], budget)
+    if lang in ("zh-cn", "ja"):
+        chunks = [
+            part
+            for chunk in chunks
+            for part in (split_unspaced(chunk, budget) if est_codes(chunk) > budget else [chunk])
+        ]
     for c in chunks:
         if est_codes(c) > budget:  # a single word over the budget; nothing left to split on
             logger.warning(f"chunk needs ~{int(est_codes(c))} codes, over the {budget}-code budget: {c!r}")
