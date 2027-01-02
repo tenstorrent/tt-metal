@@ -9,6 +9,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#if ROTATE_START_BANK
+#include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/bank_rotation.hpp"
+#endif
 #if COL_GROUP_B
 #include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/col_group_walk.hpp"
 #endif
@@ -40,6 +43,16 @@ void kernel_main() {
     const uint32_t dst_tile_bytes = dfb_dst.get_entry_size();
     const auto dst = TensorAccessor(tensor::dst);
 
+#if ROTATE_START_BANK
+    visit_rotated_tile_ranges(start_tile_id, dst_num_tiles, [&](uint32_t range_start, uint32_t range_tiles) {
+        for (uint32_t i = 0; i < range_tiles; ++i) {
+            dfb_dst.wait_front(onetile);
+            noc.async_write(dfb_dst, dst, dst_tile_bytes, {}, {.page_id = range_start + i});
+            noc.async_write_barrier();
+            dfb_dst.pop_front(onetile);
+        }
+    });
+#else
     constexpr bool has_sharding = get_arg(args::has_sharding) == 1;
     const uint32_t HtWt = Ht * Wt;
 
@@ -108,5 +121,6 @@ void kernel_main() {
             }
         }
     }
+#endif
 #endif
 }

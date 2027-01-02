@@ -9,6 +9,9 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#if ROTATE_START_BANK
+#include "ttnn/operations/eltwise/binary_ng/device/kernels_ng/dataflow/bank_rotation.hpp"
+#endif
 
 void kernel_main() {
     const uint32_t start_tile_id = get_arg(args::start_tile_id);
@@ -65,85 +68,91 @@ void kernel_main() {
     const uint32_t tiles_per_n = C * HtWt;
     const uint32_t tiles_per_d = N * tiles_per_n;
     const uint32_t tiles_per_nd = D * tiles_per_d;
-    const uint32_t offset_nd = start_tile_id % tiles_per_nd;
-    const uint32_t offset_d = offset_nd % tiles_per_d;
-    const uint32_t offset_n = offset_d % tiles_per_n;
-    const uint32_t offset_c = offset_n % HtWt;
-    uint32_t start_nd = start_tile_id / tiles_per_nd;
-    uint32_t start_d = offset_nd / tiles_per_d;
-    uint32_t start_n = offset_d / tiles_per_n;
-    uint32_t start_c = offset_n / HtWt;
-    uint32_t start_th = offset_c / Wt;
-    uint32_t start_tw = offset_c % Wt;
-    uint32_t end_tw = has_sharding ? start_tw + dst_shard_width : Wt;
+    const auto read_range = [&](uint32_t range_start, uint32_t range_tiles) {
+        const uint32_t offset_nd = range_start % tiles_per_nd;
+        const uint32_t offset_d = offset_nd % tiles_per_d;
+        const uint32_t offset_n = offset_d % tiles_per_n;
+        const uint32_t offset_c = offset_n % HtWt;
+        uint32_t start_nd = range_start / tiles_per_nd;
+        uint32_t start_d = offset_nd / tiles_per_d;
+        uint32_t start_n = offset_d / tiles_per_n;
+        uint32_t start_c = offset_n / HtWt;
+        uint32_t start_th = offset_c / Wt;
+        uint32_t start_tw = offset_c % Wt;
+        uint32_t end_tw = has_sharding ? start_tw + dst_shard_width : Wt;
 
-    // this is the INPUT tile offset
-    uint32_t tile_offset =
-        start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * a_row_wt;
-    uint32_t next_c_shift = c_stride - Ht * a_row_wt;
-    uint32_t next_n_shift = n_stride - c_stride * C;
-    uint32_t next_d_shift = d_stride - n_stride * N;
-    uint32_t next_nd_shift = nD_stride - d_stride * D;
+        uint32_t tile_offset =
+            start_nd * nD_stride + start_d * d_stride + start_n * n_stride + start_c * c_stride + start_th * a_row_wt;
+        uint32_t next_c_shift = c_stride - Ht * a_row_wt;
+        uint32_t next_n_shift = n_stride - c_stride * C;
+        uint32_t next_d_shift = d_stride - n_stride * N;
+        uint32_t next_nd_shift = nD_stride - d_stride * D;
 
-    uint32_t tile_offset_b =
-        start_nd * nD_stride_b + start_d * d_stride_b + start_n * n_stride_b + start_c * c_stride_b +
-        start_th * b_row_wt;
-    uint32_t next_c_shift_b = c_stride_b - Ht * b_row_wt;
-    uint32_t next_n_shift_b = n_stride_b - c_stride_b * C;
-    uint32_t next_d_shift_b = d_stride_b - n_stride_b * N;
-    uint32_t next_nd_shift_b = nD_stride_b - d_stride_b * D;
+        uint32_t tile_offset_b = start_nd * nD_stride_b + start_d * d_stride_b + start_n * n_stride_b +
+                                 start_c * c_stride_b + start_th * b_row_wt;
+        uint32_t next_c_shift_b = c_stride_b - Ht * b_row_wt;
+        uint32_t next_n_shift_b = n_stride_b - c_stride_b * C;
+        uint32_t next_d_shift_b = d_stride_b - n_stride_b * N;
+        uint32_t next_nd_shift_b = nD_stride_b - d_stride_b * D;
 
-    uint32_t num_tiles_read = 0;
-    for (uint32_t nd = start_nd; nd < cND && num_tiles_read < dst_num_tiles; ++nd, start_d = 0) {
-        for (uint32_t d = start_d; d < D && num_tiles_read < dst_num_tiles; ++d, start_n = 0) {
-            for (uint32_t n = start_n; n < N && num_tiles_read < dst_num_tiles; ++n, start_c = 0) {
-                for (uint32_t c = start_c; c < C && num_tiles_read < dst_num_tiles; ++c, start_th = 0) {
-                    for (uint32_t th = start_th; th < Ht && num_tiles_read < dst_num_tiles; ++th) {
-                        for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < dst_num_tiles;
-                             ++tw, ++num_tiles_read) {
+        uint32_t num_tiles_read = 0;
+        for (uint32_t nd = start_nd; nd < cND && num_tiles_read < range_tiles; ++nd, start_d = 0) {
+            for (uint32_t d = start_d; d < D && num_tiles_read < range_tiles; ++d, start_n = 0) {
+                for (uint32_t n = start_n; n < N && num_tiles_read < range_tiles; ++n, start_c = 0) {
+                    for (uint32_t c = start_c; c < C && num_tiles_read < range_tiles; ++c, start_th = 0) {
+                        for (uint32_t th = start_th; th < Ht && num_tiles_read < range_tiles; ++th) {
+                            for (uint32_t tw = start_tw; tw < end_tw && num_tiles_read < range_tiles;
+                                 ++tw, ++num_tiles_read) {
 #if !SRC_SHARDED
-                            dfb_src.reserve_back(onetile);
-                            noc.async_read(
-                                src, dfb_src, src_tile_bytes, {.page_id = tile_offset + tw}, {.offset_bytes = 0});
+                                dfb_src.reserve_back(onetile);
+                                noc.async_read(
+                                    src, dfb_src, src_tile_bytes, {.page_id = tile_offset + tw}, {.offset_bytes = 0});
 #endif
 #if !SRC_SHARDED_B
-                            // read a tile from src_b
-                            dfb_src_b.reserve_back(onetile);
-                            noc.async_read(
-                                src_b,
-                                dfb_src_b,
-                                src_tile_bytes_b,
-                                {.page_id = tile_offset_b + tw},
-                                {.offset_bytes = 0});
+                                // read a tile from src_b
+                                dfb_src_b.reserve_back(onetile);
+                                noc.async_read(
+                                    src_b,
+                                    dfb_src_b,
+                                    src_tile_bytes_b,
+                                    {.page_id = tile_offset_b + tw},
+                                    {.offset_bytes = 0});
 #endif
 #if !SRC_SHARDED || !SRC_SHARDED_B
-                            noc.async_read_barrier();
+                                noc.async_read_barrier();
 #endif
 #if !SRC_SHARDED
-                            dfb_src.push_back(onetile);
+                                dfb_src.push_back(onetile);
 #endif
 #if !SRC_SHARDED_B
-                            dfb_src_b.push_back(onetile);
+                                dfb_src_b.push_back(onetile);
 #endif
+                            }
+                            if constexpr (!has_sharding) {
+                                // next row of tiles should start at the first column
+                                start_tw = 0;
+                            }
+                            tile_offset += a_row_wt;
+                            tile_offset_b += b_row_wt;
                         }
-                        if constexpr (!has_sharding) {
-                            // next row of tiles should start at the first column
-                            start_tw = 0;
-                        }
-                        tile_offset += a_row_wt;
-                        tile_offset_b += b_row_wt;
+                        tile_offset += next_c_shift;
+                        tile_offset_b += next_c_shift_b;
                     }
-                    tile_offset += next_c_shift;
-                    tile_offset_b += next_c_shift_b;
+                    tile_offset += next_n_shift;
+                    tile_offset_b += next_n_shift_b;
                 }
-                tile_offset += next_n_shift;
-                tile_offset_b += next_n_shift_b;
+                tile_offset += next_d_shift;
+                tile_offset_b += next_d_shift_b;
             }
-            tile_offset += next_d_shift;
-            tile_offset_b += next_d_shift_b;
+            tile_offset += next_nd_shift;
+            tile_offset_b += next_nd_shift_b;
         }
-        tile_offset += next_nd_shift;
-        tile_offset_b += next_nd_shift_b;
-    }
+    };
+
+#if ROTATE_START_BANK
+    visit_rotated_tile_ranges(start_tile_id, dst_num_tiles, read_range);
+#else
+    read_range(start_tile_id, dst_num_tiles);
+#endif
 #endif
 }
