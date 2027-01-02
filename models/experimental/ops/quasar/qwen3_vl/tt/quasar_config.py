@@ -220,8 +220,8 @@ class _QuasarArgsMixin:
         small = gx * gy < 64  # below WH's 8x8 the base configs' K blocks no longer fit in L1: always rebuild
         return fit_matmul_config(cfg, gx, gy, self._m_tiles(mode, seq_len, chunk), n // ttnn.TILE_SIZE, force=small)
 
-    def get_attn_qkv_program_config(self, mode, seq_len=1, prefetcher=None):
-        cfg = super().get_attn_qkv_program_config(mode, seq_len, prefetcher)
+    def get_attn_qkv_program_config(self, mode, seq_len=1, prefetcher=None, per_user_seq_len=None):
+        cfg = super().get_attn_qkv_program_config(mode, seq_len, prefetcher, per_user_seq_len=per_user_seq_len)
         return self._fit(cfg, mode, seq_len, getattr(self, "MAX_QKV_MM_SEQ_LEN", 2048), self.qkv_size)
 
     def get_attn_wo_program_config(self, mode, seq_len=1, prefetcher=None):
@@ -231,8 +231,8 @@ class _QuasarArgsMixin:
         cfg = super().get_mlp_ff1_3_prg_config(mode, seq_len, prefetcher)
         return self._fit(cfg, mode, seq_len, self.prefill_len_cutoff, self.hidden_dim)
 
-    def get_mlp_ff2_prg_config(self, mode, seq_len=1, prefetcher=None):
-        cfg = super().get_mlp_ff2_prg_config(mode, seq_len, prefetcher)
+    def get_mlp_ff2_prg_config(self, mode, seq_len=1, prefetcher=None, per_user_seq_len=None):
+        cfg = super().get_mlp_ff2_prg_config(mode, seq_len, prefetcher, per_user_seq_len=per_user_seq_len)
         return self._fit(cfg, mode, seq_len, self.prefill_len_cutoff, self.dim)
 
     def get_lm_head_input_mem_config(self, mode, prefetcher=None):

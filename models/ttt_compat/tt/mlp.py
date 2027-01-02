@@ -160,7 +160,7 @@ class MLP(LightweightModule):
         copy_to_buffer(w3_internal, self.w3, self.ff1_3_dtype)
         copy_to_buffer(w2_internal, self.w2, self.ff2_dtype)
 
-    def forward(self, x: ttnn.Tensor, mode: Mode) -> ttnn.Tensor:
+    def forward(self, x: ttnn.Tensor, mode: Mode, batch_size: int = 1) -> ttnn.Tensor:
         """
         w1 -> gate_proj
         w2 -> down_proj
@@ -196,8 +196,10 @@ class MLP(LightweightModule):
 
         # In decode mode (seqlen <= 32) do DRAM sharded matmuls
         # These use HiFi2; this drops 1 bit of the activations but would be FLOP-bound on 12 cores with HiFi4
+        per_user_kernels = getattr(self.args, "batched_prefill_per_user_kernels", False)
+        per_user_seq_len = seq_len // batch_size if per_user_kernels else seq_len
         pc_1 = self.args.get_mlp_ff1_3_prg_config(mode, seq_len, self.prefetcher)
-        pc_2 = self.args.get_mlp_ff2_prg_config(mode, seq_len, self.prefetcher)
+        pc_2 = self.args.get_mlp_ff2_prg_config(mode, seq_len, self.prefetcher, per_user_seq_len=per_user_seq_len)
         pc_3 = self.args.get_mlp_ff1_3_prg_config(mode, seq_len, self.prefetcher)
 
         use_tg_decode_no_prefetch = TG and mode == Mode.DECODE and self.prefetcher is None
@@ -358,7 +360,7 @@ class MLP(LightweightModule):
         if w2_output_dtype is None:
             w2_output_dtype = ttnn.bfloat16
 
-        if mode != Mode.DECODE and self.args.use_minimal_prefill_matmul(seq_len):
+        if mode != Mode.DECODE and self.args.use_minimal_prefill_matmul(per_user_seq_len):
             is_qwen3_32b_t3k = self.args.base_model_name == "Qwen3-32B" and self.args.device_name == "T3K"
             if not is_qwen3_32b_t3k:
                 # None makes minimal_matmul inherit w2_in.dtype. Only the

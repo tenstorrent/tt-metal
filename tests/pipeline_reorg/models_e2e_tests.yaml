@@ -27,6 +27,8 @@
     pytest --timeout 600 models/ttt_compat/demo/simple_text_demo.py -k "performance-ci-eval-32" --skip_perf_report
     pytest --timeout 600 models/ttt_compat/demo/simple_text_demo.py -k "performance-ci-eval-32" --use_prefetcher --repeat_batches 1
     pytest --timeout 420 models/ttt_compat/demo/simple_text_demo.py -k "performance-ci-token-matching" --use_hf_rope
+    # Batched prefill must give each prompt the single-user bits where it picks kernels per user (P150); skips elsewhere.
+    pytest --timeout 300 models/ttt_compat/tests/test_batched_prefill_invariance.py
   model: llama3.1-8b
   model_family: Llama
   skus:

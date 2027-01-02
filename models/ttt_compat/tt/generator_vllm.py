@@ -401,6 +401,10 @@ def initialize_vllm_text_transformer(
         # vLLM path: same-seed requests must reproduce identically (n>1 children already
         # arrive with distinct seeds), so keep SeedManager salting off, as llama3_70b_galaxy does.
         model_args_i.salt_duplicate_seeds = False
+        # vLLM puts a new request after the live ones; compact rows prefill only the new requests.
+        model_args_i.batched_prefill_compact_rows = getattr(
+            model_args_i, "batched_prefill_compact_rows", False
+        ) or getattr(model_args_i, "batched_prefill_per_user_kernels", False)
 
         model_args.append(model_args_i)
 

@@ -12,6 +12,7 @@ from models.ttt_compat.tt.common import Mode
 from models.ttt_compat.tt.model_config import (
     ModelArgs,
     TensorGroup,
+    batched_prefill_uses_per_user_kernels,
     compute_galaxy_padded_vocab_size,
     compute_galaxy_width_shard_cores,
     compute_padded_vocab_size,
@@ -87,6 +88,46 @@ def test_qwen_t3k_prefill_matmul_configs_match_across_batching(monkeypatch, seq_
     ff2 = ModelArgs.get_mlp_ff2_prg_config.__wrapped__(args, Mode.PREFILL, seq_len)
     assert isinstance(qkv, ttnn.MinimalMatmulConfig)
     assert isinstance(ff2, ttnn.MinimalMatmulConfig)
+
+
+@pytest.mark.parametrize("users", [2, 4, 8])
+def test_batched_prefill_ff2_follows_the_per_user_length(users):
+    # Batched prefill flattens its users into one row dimension. FF2 must pick the kernel a single user of the
+    # same length gets, or the prompt's logits depend on what it was batched with.
+    args = object.__new__(ModelArgs)
+    args.model_name, args.device_name, args.num_devices = "Qwen3-0.6B", "P150", 1
+    args.cluster_shape, args.is_galaxy, args.prefill_len_cutoff = (1, 1), False, 512
+    args.dim, args.hidden_dim, args.dram_shard_grid_width = 1024, 3072, 8
+    args.max_grid_size = ttnn.CoreGrid(x=8, y=8)
+    args.mlp2_grid = lambda _: (8, 8)
+
+    def ff2(seq_len, per_user_seq_len=None):
+        return ModelArgs.get_mlp_ff2_prg_config.__wrapped__(
+            args, Mode.PREFILL, seq_len, None, per_user_seq_len=per_user_seq_len
+        )
+
+    alone = ff2(128)
+    batched = ff2(users * 128, per_user_seq_len=128)
+    assert isinstance(alone, ttnn.MatmulMultiCoreReuseMultiCastProgramConfig)
+    assert type(batched) is type(alone)
+    assert batched.in0_block_w == alone.in0_block_w
+    assert isinstance(ff2(users * 128), ttnn.MinimalMatmulConfig)
+
+
+@pytest.mark.parametrize("users", [32])
+def test_batched_prefill_qkv_block_follows_the_rows_of_one_matmul_call(users):
+    # Attention.forward_prefill slices inputs longer than MAX_QKV_MM_SEQ_LEN rows, so per_core_M is sized for one
+    # slice; sized for the whole batch it overflows L1.
+    args = object.__new__(ModelArgs)
+    args.model_name, args.device_name, args.num_devices = "Llama-3.1-8B-Instruct", "P150", 1
+    args.cluster_shape, args.is_galaxy, args.dram_shard_grid_width = (1, 1), False, 8
+    args.qkv_size, args.mesh_device = 6144, None
+
+    config = ModelArgs.get_attn_qkv_program_config.__wrapped__(
+        args, Mode.PREFILL, users * 128, None, per_user_seq_len=128
+    )
+    assert isinstance(config, ttnn.MatmulMultiCoreReuseMultiCastProgramConfig)
+    assert config.per_core_M == 2048 // ttnn.TILE_SIZE // 8
 
 
 @pytest.mark.parametrize(
@@ -287,7 +328,7 @@ def test_should_pad_sampling_logits_to_power_of_2_rejects_invalid_sampling_split
     ("base_model_name", "device_name", "expected"),
     [
         ("Llama-3.1-8B", "P100", True),
-        ("Llama-3.1-8B", "P150", True),
+        ("Llama-3.1-8B", "P150", False),
         ("Llama-3.1-8B", "P300", True),
         ("Llama-3.1-8B", "P150x4", True),
         ("Llama-3.1-8B", "P150x8", True),
@@ -297,7 +338,7 @@ def test_should_pad_sampling_logits_to_power_of_2_rejects_invalid_sampling_split
         ("Llama-3.2-1B", "P150", True),
         ("Llama-3.2-1B", "N150", False),
         ("Qwen3-0.6B", "P100", True),
-        ("Qwen3-0.6B", "P150", True),
+        ("Qwen3-0.6B", "P150", False),
         ("Qwen3-0.6B", "N150", False),
         ("Qwen3-32B", "P150x4", True),
         ("Qwen3-32B", "P150", False),
@@ -305,6 +346,22 @@ def test_should_pad_sampling_logits_to_power_of_2_rejects_invalid_sampling_split
 )
 def test_disables_batched_prefill(base_model_name, device_name, expected):
     assert disables_batched_prefill(base_model_name, device_name) is expected
+
+
+@pytest.mark.parametrize(
+    ("base_model_name", "device_name", "expected"),
+    [
+        ("Llama-3.1-8B", "P150", True),
+        ("Qwen3-0.6B", "P150", True),
+        ("Llama-3.2-1B", "P150", False),
+        ("Qwen3-1.7B", "P150", False),
+        ("Llama-3.1-8B", "P100", False),
+        ("Llama-3.1-8B", "P150x4", False),
+        ("Llama-3.1-8B", "N150", False),
+    ],
+)
+def test_batched_prefill_uses_per_user_kernels(base_model_name, device_name, expected):
+    assert batched_prefill_uses_per_user_kernels(base_model_name, device_name) is expected
 
 
 @pytest.mark.parametrize(

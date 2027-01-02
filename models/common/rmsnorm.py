@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: © 2023 Tenstorrent USA, Inc.
 
 # SPDX-License-Identifier: Apache-2.0
+from types import SimpleNamespace
+
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.common.utility_functions import copy_to_buffer
@@ -34,6 +36,10 @@ class RMSNorm(LightweightModule):
     If model_config is provided, it must specify SHARDED_NORM_INPUT_MEMCFG, SHARDED_NORM_PRGM_CFG
     and SHARDED_NORM_OUTPUT_MEMCFG. If not provided, default configurations will be generated.
     """
+
+    # Per-core tiles of one block-sharded short-prefill norm buffer. The factory also keeps two Float32 buffers of
+    # the same size, so 128 tiles fills a core's L1; 64 is the largest size measured to allocate.
+    MAX_SHORT_PREFILL_BLOCK_TILES = 64
 
     def __init__(
         self,
@@ -193,21 +199,22 @@ class RMSNorm(LightweightModule):
                 compute_kernel_config=self.compute_kernel_config_hifi2,
                 output_memory_config=distributed_out_mc,
             )
-        elif mode == Mode.PREFILL and not in_sharded and (block_config := self._short_prefill_block_config(x)):
+        elif (
+            mode == Mode.PREFILL and not in_sharded and (block_plan := self._short_prefill_block_config(x, norm_config))
+        ):
             # The interleaved norm splits by tile rows only, so a short prompt runs on <= 4 cores.
-            block_mem_config, block_program_config = block_config
-            x_block = ttnn.to_memory_config(x, block_mem_config)
-            y_block = ttnn.rms_norm(
-                x_block,
-                epsilon=self.eps,
-                weight=weight,
-                program_config=block_program_config,
-                memory_config=block_mem_config,
-                compute_kernel_config=self.compute_kernel_config_hifi2,
-            )
-            ttnn.deallocate(x_block)
-            x = ttnn.to_memory_config(y_block, x.memory_config())
-            ttnn.deallocate(y_block)
+            if len(block_plan) == 1:
+                x = self._block_rms_norm(x, block_plan[0][2], weight)
+            else:
+                # A batch too tall for one block config is normed in row chunks with the same width split.
+                dim = x.shape[-1]
+                outs = [
+                    self._block_rms_norm(ttnn.slice(x, [0, 0, start, 0], [1, 1, start + rows, dim]), config, weight)
+                    for start, rows, config in block_plan
+                ]
+                x = ttnn.concat(outs, dim=-2, memory_config=x.memory_config())
+                for out in outs:
+                    ttnn.deallocate(out)
         else:
             x = ttnn.rms_norm(
                 x,
@@ -225,26 +232,79 @@ class RMSNorm(LightweightModule):
                 x = ttnn.to_memory_config(x, output_mem_config)
             return x
 
-    def _short_prefill_block_config(self, x):
+    def _block_rms_norm(self, x, block_config, weight):
+        block_mem_config, block_program_config = block_config
+        x_block = ttnn.to_memory_config(x, block_mem_config)
+        y_block = ttnn.rms_norm(
+            x_block,
+            epsilon=self.eps,
+            weight=weight,
+            program_config=block_program_config,
+            memory_config=block_mem_config,
+            compute_kernel_config=self.compute_kernel_config_hifi2,
+        )
+        ttnn.deallocate(x_block)
+        y = ttnn.to_memory_config(y_block, x.memory_config())
+        ttnn.deallocate(y_block)
+        return y
+
+    def _short_prefill_block_config(self, x, norm_config=None):
+        """List of (first row, rows, block config) covering x, or None for the interleaved norm."""
         if x.is_sharded() or x.layout != ttnn.TILE_LAYOUT or x.shape[0] * x.shape[1] != 1:
             return None
-        key = (x.shape[-2], x.shape[-1])
+        rows_per_user = norm_config.get("rows_per_user") if norm_config else None
+        key = (x.shape[-2], x.shape[-1], rows_per_user)
         if key not in self._short_prefill_configs:
-            self._short_prefill_configs[key] = self._build_short_prefill_block_config(x)
+            self._short_prefill_configs[key] = self._build_short_prefill_block_plan(x, rows_per_user)
         return self._short_prefill_configs[key]
 
-    def _build_short_prefill_block_config(self, x):
+    def _build_short_prefill_block_plan(self, x, rows_per_user=None):
         seq, dim = x.shape[-2], x.shape[-1]
-        if seq % ttnn.TILE_SIZE or dim % ttnn.TILE_SIZE or seq // ttnn.TILE_SIZE > 4:
+        config = self._build_short_prefill_block_config(x, rows_per_user)
+        if config is not None or rows_per_user is None or seq % ttnn.TILE_SIZE or dim % ttnn.TILE_SIZE:
+            return None if config is None else [(0, seq, config)]
+        grid = x.device().compute_with_storage_grid_size()
+        width_tiles = dim // ttnn.TILE_SIZE
+        cols = max(c for c in range(1, min(8, grid.x) + 1) if width_tiles % c == 0)
+        max_block_h = max(1, self.MAX_SHORT_PREFILL_BLOCK_TILES // (width_tiles // cols))
+        # Chunks of grid.y * block_h tile rows, then one of grid.y * k, then the rest at block_h 1.
+        plan, start, tile_rows = [], 0, seq // ttnn.TILE_SIZE
+        while tile_rows:
+            chunk = min(max_block_h, tile_rows // grid.y) * grid.y or tile_rows
+            chunk_shape = SimpleNamespace(shape=(1, 1, chunk * ttnn.TILE_SIZE, dim), device=x.device)
+            config = self._build_short_prefill_block_config(chunk_shape, rows_per_user)
+            if config is None:
+                return None
+            plan.append((start, chunk * ttnn.TILE_SIZE, config))
+            start, tile_rows = start + chunk * ttnn.TILE_SIZE, tile_rows - chunk
+        return plan
+
+    def _build_short_prefill_block_config(self, x, rows_per_user=None):
+        # Batched prefill passes rows_per_user: a batch of short prompts takes the same width split as one short
+        # prompt, stacking block_h tile rows per core row, so each row is normed to the same bits either way.
+        seq, dim = x.shape[-2], x.shape[-1]
+        user_rows = seq if rows_per_user is None else rows_per_user
+        if (
+            seq % ttnn.TILE_SIZE
+            or dim % ttnn.TILE_SIZE
+            or user_rows % ttnn.TILE_SIZE
+            or user_rows // ttnn.TILE_SIZE > 4
+        ):
             return None
         grid = x.device().compute_with_storage_grid_size()
-        rows, width_tiles = seq // ttnn.TILE_SIZE, dim // ttnn.TILE_SIZE
-        if rows > grid.y or width_tiles < 16:
+        tile_rows, width_tiles = seq // ttnn.TILE_SIZE, dim // ttnn.TILE_SIZE
+        if width_tiles < 16:
+            return None
+        rows = max(r for r in range(1, grid.y + 1) if tile_rows % r == 0)
+        block_h = tile_rows // rows
+        if block_h > 1 and rows_per_user is None:
             return None
         cols = max(c for c in range(1, min(8, grid.x) + 1) if width_tiles % c == 0)
         if cols <= 1:
             return None
         block_w = width_tiles // cols
+        if block_h > 1 and block_h * block_w > self.MAX_SHORT_PREFILL_BLOCK_TILES:
+            return None
         mem_config = ttnn.create_sharded_memory_config(
             (seq, dim),
             core_grid=ttnn.CoreGrid(y=rows, x=cols),
@@ -254,7 +314,7 @@ class RMSNorm(LightweightModule):
         program_config = ttnn.LayerNormShardedMultiCoreProgramConfig(
             compute_with_storage_grid_size=(cols, rows),
             subblock_w=max(b for b in range(1, 5) if block_w % b == 0),
-            block_h=1,
+            block_h=block_h,
             block_w=block_w,
             inplace=False,
         )
