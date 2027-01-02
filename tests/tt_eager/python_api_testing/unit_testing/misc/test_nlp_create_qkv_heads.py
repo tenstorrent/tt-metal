@@ -308,6 +308,37 @@ def test_nlp_create_qkv_heads_fp32_transpose_k_exact(batch, seq_len, num_q_heads
 
 
 @pytest.mark.parametrize(
+    "batch, seq_len, num_q_heads, num_kv_heads, head_dim",
+    (
+        (1, 32, 8, 2, 64),
+        (2, 64, 4, 4, 32),
+        (1, 96, 16, 1, 64),
+    ),
+)
+def test_nlp_create_qkv_heads_runtime_rows_fp32_transpose_k_exact(
+    batch, seq_len, num_q_heads, num_kv_heads, head_dim, device
+):
+    """The runtime_rows factory moves the same values, so float32 must come back bit-exact there too."""
+    torch.manual_seed(1234)
+    x = torch.randn(batch, 1, seq_len, (num_q_heads + 2 * num_kv_heads) * head_dim)
+    tx = ttnn.from_torch(x, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+        tx, num_heads=num_q_heads, num_kv_heads=num_kv_heads, transpose_k_heads=True, runtime_rows=True
+    )
+
+    ref_q, ref_k, ref_v = torch.split(
+        x, [num_q_heads * head_dim, num_kv_heads * head_dim, num_kv_heads * head_dim], dim=-1
+    )
+    ref_q = ref_q.reshape(batch, seq_len, num_q_heads, head_dim).permute(0, 2, 1, 3)
+    ref_k = ref_k.reshape(batch, seq_len, num_kv_heads, head_dim).permute(0, 2, 3, 1)
+    ref_v = ref_v.reshape(batch, seq_len, num_kv_heads, head_dim).permute(0, 2, 1, 3)
+
+    assert torch.equal(ttnn.to_torch(q), ref_q)
+    assert torch.equal(ttnn.to_torch(k), ref_k)
+    assert torch.equal(ttnn.to_torch(v), ref_v)
+
+
+@pytest.mark.parametrize(
     "out_mem_config",
     (ttnn.DRAM_MEMORY_CONFIG,),
     ids=[
