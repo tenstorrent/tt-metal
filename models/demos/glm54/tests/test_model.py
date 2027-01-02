@@ -55,29 +55,41 @@ def compare(model: FunctionalModel, golden: dict[str, torch.Tensor], limit: floa
     best = golden["logits"].argmax(-1)
     same = (logits.argmax(-1) == best).float().mean().item()
     logger.info(f"GLM54_MODEL logits: PCC {pcc}, same best token {same:.4f}")
-    adapter, split, results = GLM54ForCausalLM(model), len(ids) - STEPS, {"prefill": pcc}
+    adapter, users, results = GLM54ForCausalLM(model), model.users, {"prefill": pcc}
+    # the users have different parts of the text as their prompts
+    ends = torch.tensor([len(ids) - STEPS - 5 * user for user in range(users)])
+    want = torch.stack([golden["logits"][end - 1 : end + STEPS] for end in ends])
     adapter.warmup_model_prefill()
-    for traced in (False, True):  # as vLLM calls it: the prompt, then token after token
+    for traced in (False, True):  # as vLLM calls it: the prompts, then token after token
         adapter.warmup_model_decode(enable_trace=traced)
-        rows = [adapter.prefill_forward(ids[None], [0], [split])]
+        rows, order = [adapter.prefill_forward(ids.expand(users, -1), [0] * users, ends)], torch.arange(users)
         start = time.perf_counter()
-        for i in range(split, len(ids)):
-            rows.append(adapter.decode_forward(ids[i].reshape(1, 1), torch.tensor([i]), enable_trace=traced))
+        for i in range(STEPS):
+            remap = None
+            if i == STEPS // 2 and users > 1:  # vLLM can move the users to other rows
+                order, remap = order.flip(0), list(reversed(range(users)))
+            at = (ends + i)[order]
+            out = adapter.decode_forward(ids[at][:, None], at, enable_trace=traced, slot_remap=remap)
+            rows.append(out[order.argsort()])
         speed = STEPS / (time.perf_counter() - start)
-        got, name = torch.cat(rows)[:, 0], "traced decode" if traced else "decode"
-        _, results[name] = comp_pcc(golden["logits"][split - 1 :], got)
-        same = (got.argmax(-1) == best[split - 1 :]).float().mean().item()
-        logger.info(f"GLM54_MODEL {name} logits: PCC {results[name]}, same best token {same:.4f}, {speed:.2f} tok/s")
+        got, name = torch.cat(rows, dim=1), "traced decode" if traced else "decode"
+        results[name] = min(comp_pcc(a, b)[1] for a, b in zip(want, got, strict=True))
+        same = (got.argmax(-1) == want.argmax(-1)).float().mean().item()
+        logger.info(
+            f"GLM54_MODEL {name} logits, {users} users: lowest PCC {results[name]}, same best token {same:.4f}, "
+            f"{speed:.2f} tok/s for each user"
+        )
     adapter.release_persistent_capture()
     assert min(results.values()) >= limit, results
 
 
-def test_part(mesh_device):
+@pytest.mark.parametrize("users", [1, 4, 20])
+def test_part(mesh_device, users):
     """The dense layers, one sparse layer, two loop layers in both cycles, the gates and the head"""
     checkpoint, layers = Checkpoint(MODEL), [0, 1, 2, 3, 26, 27]
     golden = run(checkpoint, book_ids(MODEL, TOKENS), layers)
     cache = None if CACHE is None else Path(CACHE)
-    model = FunctionalModel(mesh_device, checkpoint, max_seq=TOKENS + 32, layers=layers, cache=cache)
+    model = FunctionalModel(mesh_device, checkpoint, max_seq=TOKENS + 32, users=users, layers=layers, cache=cache)
     compare(model, golden, limit=0.999)
 
 

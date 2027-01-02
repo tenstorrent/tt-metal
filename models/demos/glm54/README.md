@@ -2,8 +2,8 @@
 
 [zai-org/GLM-5.4](https://huggingface.co/zai-org/GLM-5.4), prefill and decode in one process on one 8x4 Galaxy, for vLLM.
 
-**Status: bring-up.** All 78 layers run on one Galaxy and agree with the CPU reference. Decode is slow, and only one user is
-possible. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
+**Status: bring-up.** All 78 layers run on one Galaxy, agree with the CPU reference, and serve up to 32 users with vLLM.
+Decode is still slow. Prefill for a deployment on several Galaxies is a different path, in `models/demos/deepseek_v3_d_p`.
 
 ## Model
 
@@ -50,8 +50,8 @@ copy of them in each of the 8 rows) does not fit. bfp4 experts need an accuracy 
 | 4d | Decode ops that use more cores, masks and logits on the chips | Done |
 | 4e | Fused decode ops, traces in prefill | |
 | 5 | MTP speculative decode | |
-| 6 | vLLM adapter: one user, sampling on the host | Done |
-| 6b | More users, sampling on the chips, evaluations | |
+| 6 | vLLM adapter: up to 32 users, sampling on the host | Done |
+| 6b | Evaluations, sampling on the chips | |
 | 7 | Image input | |
 
 `models/demos/deepseek_v3_d_p` runs the GLM-5.4 prefill as a stage of a deployment where decode has other chips. It keeps its
@@ -60,7 +60,7 @@ folder uses its CPU reference, and the same ttnn ops for the sparse attention, t
 
 ## The layers
 
-`tt/functional_decoder.py`, for one user. On the mesh, each chip has 2 of the 64 heads, 8 of the 256 experts and 1/32 of the
+`tt/functional_decoder.py`: prefill of one user, decode of up to 32 users together. On the mesh, each chip has 2 of the 64 heads, 8 of the 256 experts and 1/32 of the
 MLP weights. Prefill and decode use the same weights.
 
 Each chip holds 1/32 of the cached tokens (`tt/cache_layout.py`). Each prefill chunk gives the same number of tokens to each
@@ -127,22 +127,23 @@ that the model generates after the 160 tokens continue the book passage.
 
 ## Speed
 
-`tests/test_layer_perf.py`, layer 26, one user, each part as its own trace. Layer 26 has an indexer; only 21 of the 78 layers
+`tests/test_layer_perf.py`, layer 26, each part as its own trace. Layer 26 has an indexer; only 21 of the 78 layers
 have one. The numbers are for single passes. The full model has 106 of them.
 
-Decode, one token, in microseconds. An expert that the token chose costs 130 microseconds, for
-the read of its weights from DRAM, and the chip with the most of them sets the time.
+Decode, one token for each user, in microseconds. Each user has a cache of this length, and decode attends all of it. An expert
+that a token chose costs 130 microseconds, for the read of its weights from DRAM, and the chip with the most of them sets the
+time.
 
-| Part | 1K tokens of cache | 32K | 1M |
-|---|---|---|---|
-| Pass, cycle 0 | 887 | 1284 | 2899 |
-| Pass, cycle 1 | 994 | 1030 | 2226 |
-| Attention, cycle 0 | 476 | 871 | 2489 |
-| Indexer | - | 358 | 779 |
-| Attend the cache | 206 | 246 | 1445 |
-| Router and experts | 377 | 249 | 250 |
-| Shared expert | 58 | 58 | 47 |
-| Sum over the chips | 59 | 59 | 58 |
+| Part | 1 user, 1K tokens of cache | 1 user, 32K | 8 users, 1K | 8 users, 32K | 32 users, 1K | 32 users, 32K |
+|---|---|---|---|---|---|---|
+| Pass, cycle 0 | 978 | 1372 | 1309 | 2006 | 2029 | 3692 |
+| Pass, cycle 1 | 1055 | 1098 | 1425 | 1810 | 2266 | 3293 |
+| Attention, cycle 0 | 438 | 836 | 545 | 1241 | 757 | 2422 |
+| Indexer | - | 358 | - | 432 | - | 639 |
+| Attend the cache | 172 | 212 | 268 | 531 | 446 | 1467 |
+| Router and experts | 376 | 377 | 729 | 729 | 978 | 979 |
+| Shared expert | 58 | 58 | 58 | 58 | 58 | 58 |
+| Sum over the chips | 59 | 59 | 59 | 59 | 59 | 59 |
 
 Prefill, in milliseconds:
 
@@ -163,21 +164,27 @@ Calculated from these numbers for the full model (not measured):
 |---|---|---|
 | Prefill, chunks of 1024 | 1410 tokens/s | 360 tokens/s |
 | Prefill, chunks of 8192 | 2170 tokens/s | 1340 tokens/s |
-| Decode, one user | 9.2 tokens/s | 4.1 tokens/s |
+
+| Decode, calculated: tokens/s for each user (all users) | 1K tokens of cache | 32K |
+|---|---|---|
+| 1 user | 9.4 (9) | 8.5 (9) |
+| 8 users | 7.0 (56) | 5.5 (44) |
+| 32 users | 4.5 (144) | 2.9 (93) |
 
 ## vLLM
 
-`tt/generator_vllm.py` is the model class for [vllm-tt-plugin](https://github.com/tenstorrent/vllm-tt-plugin) with vLLM 0.34: one
-user, text only, sampling on the host. `vllm_bundle` registers the class and the config, so the plugin does not change:
+`tt/generator_vllm.py` is the model class for [vllm-tt-plugin](https://github.com/tenstorrent/vllm-tt-plugin) with vLLM 0.34: up
+to 32 users, text only, sampling on the host. `vllm_bundle` registers the class and the config, so the plugin does not change:
 
 ```bash
 export EXTRA_MODELS_DIR=$TT_METAL_HOME/models/demos/glm54/vllm_bundle
 export GLM54_CACHE=<folder for the converted weights, 0.8 TB>
-MESH_DEVICE="(8, 4)" vllm serve <GLM-5.4-BF16 folder> --max-num-seqs 1 --max-model-len 32768 --no-enable-prefix-caching \
+MESH_DEVICE="(8, 4)" vllm serve <GLM-5.4-BF16 folder> --max-num-seqs 8 --max-model-len 32768 --no-enable-prefix-caching \
     --additional-config '{"tt": {"trace_region_size": 400000000, "l1_small_size": 32768}}'
 ```
 
-With converted weights the server is ready after 4 minutes. One user, chunks of 1024 tokens, a number hidden in book text
+With converted weights the server is ready after 4 minutes. With 8 users and caches of 32K tokens, each user gets about 4.4
+tokens/s, and 28 of 28 short questions had the right answer, 8 at the same time. One user, chunks of 1024 tokens, a number hidden in book text
 (measured before step 4d, so decode is faster now):
 
 | Prompt | Time to the first token | Prefill | Decode | The number |

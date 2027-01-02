@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: © 2027 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""One GLM-5.4 decoder layer and the damp gate on one chip or a mesh, for prefill and decode of one user.
+"""One GLM-5.4 decoder layer and the damp gate on one chip or a mesh: prefill of one user, decode of ``users`` together.
 
 Up to ``index_topk`` (2048) tokens a token attends every token before it. Above that, ``FunctionalIndexer`` selects the best
 ones in the layers that have an indexer, and the layers behind them reuse its selection. Decode attends the whole cache with
@@ -30,7 +30,7 @@ A chip computes the queries of its own heads for all tokens of the step. Then:
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -73,51 +73,57 @@ def split(
 
 @dataclass
 class DecodeInputs:
-    """Device inputs that depend only on the position of a decode token. All layers share them."""
+    """Device inputs that depend only on the positions of the users' decode tokens. All layers share them. A user without a
+    token has the position -1: its row of the results has no meaning, and its caches do not change."""
 
     layout: CacheLayout
     window_size: int
     tokens: ttnn.Tensor  # the token of each row of the chip's cache, [1, 1, 1, rows]
     ring_tokens: ttnn.Tensor  # the same for the ring of cycle 1, modulo its length
-    # for the position, ``move`` writes them
-    cos: ttnn.Tensor
+    # for the positions, ``move`` writes them
+    cos: ttnn.Tensor  # [1, 1, users, qk_rope_head_dim]
     sin: ttnn.Tensor
-    at: ttnn.Tensor  # the position, [1, 1, 1, 1]
-    ring_at: ttnn.Tensor  # the position modulo the length of the ring
-    row: ttnn.Tensor  # [1] int32: the cache row of the token on the chip that holds it, -1 (no write) on the others
+    at: ttnn.Tensor  # the positions, [users, 1, 1, 1]
+    ring_at: ttnn.Tensor  # the positions modulo the length of the ring
+    active: ttnn.Tensor  # [1, 1, 1, TILE]: 1 for a user with a token
+    row: ttnn.Tensor  # [users] int32: the cache row of the token on the chip that holds it, -1 (no write) on the others
     ring_row: ttnn.Tensor  # the same for the ring
     # additive masks, ``set_masks`` makes them
-    mask: ttnn.Tensor | None = None  # every causal token, [1, 1, 1, rows of the chip]
-    window: ttnn.Tensor | None = None  # the causal window of cycle 1, [1, 1, 1, rows of the ring]
+    mask: ttnn.Tensor | None = None  # every causal token, [users, 1, 1, rows of the chip]
+    window: ttnn.Tensor | None = None  # the causal window of cycle 1, [users, 1, 1, rows of the ring]
 
     @staticmethod
-    def _moving(device, cfg: GLM54Config, start: int, layout: CacheLayout, on_device: bool) -> tuple:
-        if start >= layout.max_seq:
-            raise ValueError(f"position {start} does not fit a cache of {layout.max_seq}")
-        ring = layout.ring()
+    def _moving(device, cfg: GLM54Config, positions: Sequence[int], layout: CacheLayout, on_device: bool) -> tuple:
+        if max(positions) >= layout.max_seq or len(positions) > TILE:
+            raise ValueError(f"positions {positions} do not fit {TILE} users with a cache of {layout.max_seq}")
+        at, ring = torch.tensor(positions), layout.ring()
 
-        def row(where: CacheLayout) -> ttnn.Tensor:
-            rows = torch.full((layout.chips,), -1, dtype=torch.int32)
-            chip, own_row = where.place(start % where.max_seq)
-            rows[chip] = own_row
-            return split(rows, device, 0, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, on_device)
+        def rows(where: CacheLayout) -> ttnn.Tensor:
+            rows = torch.full((layout.chips, len(positions)), -1, dtype=torch.int32)
+            for user, position in enumerate(positions):
+                if position >= 0:
+                    chip, own_row = where.place(position % where.max_seq)
+                    rows[chip, user] = own_row
+            return split(rows.reshape(-1), device, 0, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT, on_device)
 
-        scalar = lambda v: copied(torch.full((1, 1, 1, 1), float(v)), device, ttnn.float32, on_device=on_device)
-        rotary = (copied(t, device, on_device=on_device) for t in rotary_table(cfg, torch.tensor([start])))
-        return *rotary, scalar(start), scalar(start % ring.max_seq), row(layout), row(ring)
+        up = lambda t, dtype=ttnn.float32: copied(t.float(), device, dtype, on_device=on_device)
+        each = lambda t: up(t.reshape(-1, 1, 1, 1))
+        active = torch.nn.functional.pad(at >= 0, (0, TILE - len(positions)))[None, None, None]
+        rotary = (up(t, ttnn.bfloat16) for t in rotary_table(cfg, at.clamp(min=0)))
+        return *rotary, each(at), each(at % ring.max_seq), up(active, ttnn.bfloat16), rows(layout), rows(ring)
 
     @classmethod
-    def build(cls, device, cfg: GLM54Config, start: int, layout: CacheLayout) -> "DecodeInputs":
+    def build(cls, device, cfg: GLM54Config, positions: Sequence[int], layout: CacheLayout) -> "DecodeInputs":
         tokens = lambda where: split(where.order().float()[None, None, None], device, 3, ttnn.float32)
-        moving = cls._moving(device, cfg, start, layout, on_device=True)
+        moving = cls._moving(device, cfg, positions, layout, on_device=True)
         step = cls(layout, cfg.loop_swa_window, tokens(layout), tokens(layout.ring()), *moving)
         step.set_masks()
         return step
 
-    def move(self, device, cfg: GLM54Config, start: int) -> None:
-        """Another position in the same buffers, for the next replay of a trace that contains ``set_masks``"""
-        new = self._moving(device, cfg, start, self.layout, on_device=False)
-        for t, buffer in zip(new, (self.cos, self.sin, self.at, self.ring_at, self.row, self.ring_row), strict=True):
+    def move(self, device, cfg: GLM54Config, positions: Sequence[int]) -> None:
+        """Other positions in the same buffers, for the next replay of a trace that contains ``set_masks``"""
+        buffers = (self.cos, self.sin, self.at, self.ring_at, self.active, self.row, self.ring_row)
+        for t, buffer in zip(self._moving(device, cfg, positions, self.layout, False), buffers, strict=True):
             ttnn.copy_host_to_device_tensor(t, buffer)
 
     def set_masks(self) -> None:
@@ -135,6 +141,7 @@ class PrefillInputs:
     is filled up, and nothing attends to the fill, because it is later than every token of the prompt."""
 
     start: int
+    user: int
     cos: ttnn.Tensor
     sin: ttnn.Tensor
     window: ttnn.Tensor  # ``prefill_picks`` for the chip's own tokens, [1, 1, chunk / D, ..]
@@ -142,7 +149,7 @@ class PrefillInputs:
     is_early: ttnn.Tensor | None  # [1, 1, chunk / D, 1], if only a part of the chunk is below ``index_topk``
 
     @classmethod
-    def build(cls, device, cfg: GLM54Config, start: int, layout: CacheLayout) -> "PrefillInputs":
+    def build(cls, device, cfg: GLM54Config, start: int, layout: CacheLayout, user: int = 0) -> "PrefillInputs":
         if start % layout.chunk or start + layout.chunk > layout.max_seq:
             raise ValueError(f"no chunk of {layout.chunk} tokens at {start} in a cache of {layout.max_seq}")
         rotary = (copied(t, device) for t in rotary_table(cfg, torch.arange(start, start + layout.chunk)))
@@ -156,6 +163,7 @@ class PrefillInputs:
         part = early is not None and start + layout.chunk > cfg.index_topk
         return cls(
             start,
+            user,
             *rotary,
             window=listed(window),
             early=None if early is None else tuple(listed(picks) for picks in early),
@@ -247,7 +255,10 @@ class Ops(LightweightModule):
         """The fp32 partial sums of all chips -> bf16. Each chip adds its part of the columns, and a gather joins the parts."""
         for axis in (0, 1):
             if self.shape[axis] > 1:
-                x = ttnn.reduce_scatter(x, dim=3, cluster_axis=axis)
+                # the default op for tensors up to 512 KB (reduce_scatter_minimal_direct) has a kernel that does not compile
+                # above 320 KB; this argument selects the other op
+                other = 320 * 1024 < x.volume() * x.element_size() <= 512 * 1024
+                x = ttnn.reduce_scatter(x, dim=3, cluster_axis=axis, use_l1_small_for_semaphores=other)
         return self.gather(ttnn.typecast(x, ttnn.bfloat16), dim=3)
 
     def linear(self, x: ttnn.Tensor, w: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
@@ -300,24 +311,48 @@ class Ops(LightweightModule):
         """[1, 1, S, heads * d] -> [1, heads, S, d]"""
         return ttnn.permute(ttnn.reshape(x, (1, x.shape[2], heads, x.shape[3] // heads)), (0, 2, 1, 3))
 
-    def empty_cache(self, width: int, layout: CacheLayout) -> ttnn.Tensor:
-        return self.up(torch.zeros(layout.max_seq, width), ttnn.bfloat16, shard=2)
+    def matmul(self, a: ttnn.Tensor, b: ttnn.Tensor, **kwargs) -> ttnn.Tensor:
+        """``b`` can have a matrix for each user"""
+        if b.shape[0] == 1:
+            return self.linear(a, b, **kwargs)
+        return ttnn.matmul(a, b, compute_kernel_config=self.fp32, memory_config=ttnn.DRAM_MEMORY_CONFIG, **kwargs)
+
+    def turn(self, x: ttnn.Tensor, order: tuple[int, ...]) -> ttnn.Tensor:
+        """A permutation of dimensions, of which only the last two can be larger than 1. Free for one user."""
+        return x if all(x.shape[a] == x.shape[b] for a, b in enumerate(order)) else ttnn.permute(x, order)
+
+    def by_user(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """[1, heads, users, d] -> [users, 1, heads, d]"""
+        return ttnn.permute(x, (0, 2, 1, 3) if x.shape[2] == 1 else (2, 0, 1, 3))  # for one user the first is faster
+
+    def empty_cache(self, width: int, layout: CacheLayout, users: int) -> ttnn.Tensor:
+        return ttnn.zeros(
+            (users, 1, layout.rows, width), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=self.device
+        )
 
     def write(self, cache: ttnn.Tensor, rows: ttnn.Tensor, step: StepInputs, layout: CacheLayout, ring=False) -> None:
-        """rows [1, 1, S, width] of all tokens of the step: each chip keeps its own."""
+        """rows [1, 1, S, width] of all tokens of the step: each chip keeps its own. In decode, S is the number of users."""
         if isinstance(step, PrefillInputs):
             start = step.start % layout.ring().max_seq if ring else step.start
-            ttnn.fill_cache(cache, self.local(rows, dim=2), 0, update_idx=layout.place(start)[1])
+            ttnn.fill_cache(cache, self.local(rows, dim=2), step.user, update_idx=layout.place(start)[1])
             return
-        one_core = ttnn.create_sharded_memory_config(
-            (TILE, rows.shape[-1]),
-            ttnn.CoreGrid(x=1, y=1),
-            ttnn.ShardStrategy.HEIGHT,
-            use_height_and_width_as_shard_shape=True,
-        )
-        ttnn.experimental.paged_update_cache(
-            cache, ttnn.to_memory_config(rows, one_core), update_idxs_tensor=step.ring_row if ring else step.row
-        )
+        users, places = rows.shape[2], step.ring_row if ring else step.row
+        rows = self.turn(rows, (0, 2, 1, 3))  # one core for each user
+        group = 16  # the op has an L1 buffer for the rows of all its users: 32 do not fit
+        for first in range(0, users, group):
+            count, which = min(group, users - first), {}
+            if users > group:  # a page table with one page for each user selects the group
+                pages = lambda: torch.arange(first, first + count, dtype=torch.int32)[:, None]
+                which["page_table"] = self.constant(("cache pages", first, count), pages, ttnn.int32)
+            cores = ttnn.num_cores_to_corerangeset(count, self.device.compute_with_storage_grid_size(), True)
+            shards = ttnn.create_sharded_memory_config(
+                (TILE, rows.shape[3]), cores, ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
+            )
+            part = rows if count == users else rows[:, first : first + count, :, :]
+            at = places if count == users else places[first : first + count]
+            ttnn.experimental.paged_update_cache(
+                cache, ttnn.to_memory_config(part, shards), update_idxs_tensor=at, **which
+            )
 
     def striped(self, layout: CacheLayout) -> dict:
         """How the sparse ops find a token in the rows of a split cache, gathered from all chips"""
@@ -326,10 +361,12 @@ class Ops(LightweightModule):
         chunk = layout.block * self.shape[1]
         return dict(block_cyclic_sp_axis=0, block_cyclic_chunk_local=chunk, block_cyclic_cache_tp_sharded=True)
 
-    def own_rows(self, cache: ttnn.Tensor, tokens: int) -> ttnn.Tensor:
-        """The chip's rows of the first ``tokens`` tokens of a split cache"""
-        rows = tokens // self.chips
-        return cache if rows == cache.shape[2] else ttnn.slice(cache, (0, 0, 0, 0), (1, 1, rows, cache.shape[3]))
+    def own_rows(self, cache: ttnn.Tensor, tokens: int, user: int) -> ttnn.Tensor:
+        """The chip's rows of the first ``tokens`` tokens of a user's split cache"""
+        users, _, rows, width = cache.shape
+        if users == 1 and rows * self.chips == tokens:
+            return cache
+        return ttnn.slice(cache, (user, 0, 0, 0), (user + 1, 1, tokens // self.chips, width))
 
     def exchange(self, x: ttnn.Tensor, have: int, want: int, axes: tuple[int, int]) -> ttnn.Tensor:
         """From a part of dimension ``want`` and all of ``have`` on each chip to all of ``want`` and a part of ``have``"""
@@ -355,7 +392,14 @@ class FunctionalIndexer(Ops):
     """Scores every cached token for each query row and keeps the best ``index_topk``: ``sum_h w_h * relu(q_h . k)``."""
 
     def __init__(
-        self, device, cfg: GLM54Config, weights: Mapping[str, torch.Tensor], layout: CacheLayout, dense_dtype, cache
+        self,
+        device,
+        cfg: GLM54Config,
+        weights: Mapping[str, torch.Tensor],
+        layout: CacheLayout,
+        users: int,
+        dense_dtype,
+        cache,
     ):
         super().__init__(device, cfg, dense_dtype, cache)
         at = "self_attn.indexer."
@@ -369,7 +413,7 @@ class FunctionalIndexer(Ops):
         ]
         order = torch.eye(cfg.index_n_heads)[:, self.exchanged_heads(cfg.index_n_heads)]
         self.w_head_exchanged = self.linear(self.w_head, self.up(order, ttnn.float32), dtype=ttnn.float32)
-        self.keys = self.empty_cache(cfg.index_head_dim, layout)
+        self.keys = self.empty_cache(cfg.index_head_dim, layout, users)
         self.scale = (cfg.index_n_heads * cfg.index_head_dim) ** -0.5
 
     def _rotate_front(self, x: ttnn.Tensor, step: StepInputs) -> ttnn.Tensor:
@@ -397,7 +441,7 @@ class FunctionalIndexer(Ops):
             end = step.start + layout.chunk
             scores = ttnn.experimental.indexer_score_dsa(
                 self.to_tokens(q),
-                self.gather(self.own_rows(self.keys, layout.used(step.start)), dim=2),
+                self.gather(self.own_rows(self.keys, layout.used(step.start), step.user), dim=2),
                 ttnn.typecast(head, ttnn.bfloat16),
                 chunk_start_idx=step.start,
                 kv_len=end,
@@ -405,13 +449,15 @@ class FunctionalIndexer(Ops):
                 **self.striped(layout),
             )
             return ttnn.experimental.topk_large_indices(scores, k=cfg.index_topk, valid_length=end)
-        head = ttnn.multiply(self.linear(x, self.w_head, dtype=ttnn.float32), self.scale)  # [1, 1, 1, 32]
-        q = ttnn.permute(self.gather(q, dim=1), (0, 2, 1, 3))  # the 32 heads fill one tile row
-        dots = ttnn.relu(self.linear(q, self.keys, transpose_b=True, dtype=ttnn.float32))  # [1, 1, 32, rows]
-        scores = ttnn.add(self.linear(head, dots, dtype=ttnn.float32), step.mask)
-        scores = ttnn.to_layout(ttnn.typecast(scores, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT)
+        # each user: the 32 heads fill one tile row
+        head = self.turn(ttnn.multiply(self.linear(x, self.w_head, dtype=ttnn.float32), self.scale), (2, 0, 1, 3))
+        q = self.by_user(self.gather(q, dim=1))
+        dots = ttnn.relu(self.matmul(q, self.keys, transpose_b=True, dtype=ttnn.float32))  # [users, 1, 32, rows]
+        scores = ttnn.add(self.matmul(head, dots, dtype=ttnn.float32), step.mask)
+        scores = self.turn(ttnn.typecast(scores, ttnn.bfloat16), (1, 2, 0, 3))  # [1, 1, users, rows]
+        keep = ttnn.to_layout(self._keep_best(ttnn.to_layout(scores, ttnn.ROW_MAJOR_LAYOUT)), ttnn.TILE_LAYOUT)
         # a row with fewer causal tokens than index_topk also picks later ones
-        return ttnn.add(ttnn.to_layout(self._keep_best(scores), ttnn.TILE_LAYOUT), step.mask)
+        return ttnn.add(self.turn(keep, (2, 0, 1, 3)), step.mask)
 
     def _keep_best(self, scores: ttnn.Tensor) -> ttnn.Tensor:
         """scores [1, 1, S, rows of the chip] -> 0 for the best ``index_topk`` of all chips, ``MASKED`` for the others"""
@@ -440,6 +486,7 @@ class FunctionalLayer(Ops):
         weights: Mapping[str, torch.Tensor],
         *,
         layout: CacheLayout,
+        users: int = 1,
         dense_dtype=ttnn.bfloat16,
         expert_dtype=ttnn.bfloat8_b,
         cache: Path | None = None,
@@ -453,7 +500,7 @@ class FunctionalLayer(Ops):
         self.needs_topk = layout.max_seq > cfg.index_topk
         self.indexer = None
         if self.needs_topk and cfg.has_indexer(layer):
-            self.indexer = FunctionalIndexer(device, cfg, weights, layout, dense_dtype, cache)
+            self.indexer = FunctionalIndexer(device, cfg, weights, layout, users, dense_dtype, cache)
         self.keep_attention, self.after_attention = False, None  # for tests: the state between attention and experts
         self.selection = None  # of the last cycle 0: the layers that share this top-k read it
         load = self.weight
@@ -515,10 +562,19 @@ class FunctionalLayer(Ops):
 
         # cycle 1 reads only its last tokens, so its cache is a ring
         layouts = [layout] + [layout.ring()] * (cfg.loop_cycles - 1 if self.in_loop else 0)
-        self.cache = [self.empty_cache(cfg.kvpe_dim, where) for where in layouts]
+        self.cache = [self.empty_cache(cfg.kvpe_dim, where, users) for where in layouts]
+
+    def read_caches(self, tokens: int) -> None:
+        """Reads the first ``tokens`` tokens of each user's caches, as a prefill does"""
+        caches = self.cache[:1] + ([self.indexer.keys] if self.indexer else [])
+        for user in range(self.cache[0].shape[0]):
+            for cache in caches:
+                self.own_rows(cache, tokens, user)
+            for ring in self.cache[1:]:
+                self.own_rows(ring, self.layout.ring().max_seq, user)
 
     def _select(self, x: ttnn.Tensor, q_latent: ttnn.Tensor, step: StepInputs, shared) -> ttnn.Tensor:
-        """The tokens of the cache that cycle 0 attends. Decode: an additive mask [1, 1, 1, rows of the chip]. Prefill: a list
+        """The tokens of the cache that cycle 0 attends. Decode: an additive mask [users, 1, 1, rows of the chip]. Prefill: a list
         for each of the chip's tokens, [1, 1, chunk / D, index_topk]."""
         if self.indexer is not None:
             return self.indexer.forward(x, q_latent, step)
@@ -558,9 +614,9 @@ class FunctionalLayer(Ops):
     def _attend_prefill(self, q: ttnn.Tensor, step: PrefillInputs, cycle: int) -> ttnn.Tensor:
         """q [1, own heads, chunk, 576] -> latents [1, own heads, chunk, 512]"""
         cfg, layout = self.cfg, self.layout
-        keys, picks = self.own_rows(self.cache[0], layout.used(step.start)), self.selection
+        keys, picks = self.own_rows(self.cache[0], layout.used(step.start), step.user), self.selection
         if cycle:
-            keys = ttnn.concat([keys, self.cache[1]], dim=2)
+            keys = ttnn.concat([keys, self.own_rows(self.cache[1], layout.ring().max_seq, step.user)], dim=2)
             if step.selects:
                 picks = ttnn.concat([step.window, picks], dim=3)  # a full window before a list that can have an end
             if step.early is not None:
@@ -583,51 +639,67 @@ class FunctionalLayer(Ops):
         return ttnn.to_layout(ttnn.where(condition, *tiled), ttnn.ROW_MAJOR_LAYOUT)
 
     def _attend_decode(self, q: ttnn.Tensor, banks: list[tuple[ttnn.Tensor, ttnn.Tensor]]) -> ttnn.Tensor:
-        """q [1, 64, 1, 576], the chip's (keys [1, 1, rows, 576], mask) -> latents [1, own heads, 1, 512]: one softmax over the
-        keys of all banks and all chips.
+        """q [1, 64, users, 576], the chip's (keys [users, 1, rows, 576], mask) -> latents [1, own heads, users, 512]: for each
+        user one softmax over the keys of all banks and all chips.
 
         Each bank of each chip: its best score, and its weights relative to that. The best scores and the sums of the weights
-        of all of them, [banks * D, .., 2], give each its share of the softmax."""
+        of all of them, [2, banks * D, 64, users], give each its share of the softmax."""
         cfg = self.cfg
+        heads, width = cfg.num_attention_heads, cfg.kv_lora_rank
         scale = (cfg.qk_nope_head_dim + cfg.qk_rope_head_dim) ** -0.5
-        q = ttnn.multiply(ttnn.permute(q, (0, 2, 1, 3)), scale)  # the heads as the rows: 64 rows in 2 tiles
+        q = ttnn.multiply(self.by_user(q), scale)  # the heads as the rows: 64 rows in 2 tiles
+        users = q.shape[0]
         relative = lambda x, top: ttnn.subtract(x, top, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, 0.0)])
-        parts = []
+        join = lambda parts, dim: parts[0] if len(parts) == 1 else ttnn.concat(parts, dim=dim)
+        bests, sums, latents = [], [], []
         for keys, mask in banks:
-            scores = ttnn.add(self.linear(q, keys, transpose_b=True, dtype=ttnn.float32), mask)
+            scores = ttnn.add(self.matmul(q, keys, transpose_b=True, dtype=ttnn.float32), mask)
             best = ttnn.max(scores, dim=-1, keepdim=True)
             weights = relative(scores, best)
-            latents = self.linear(weights, keys, dtype=ttnn.float32)
-            parts.append((best, ttnn.sum(weights, dim=-1, keepdim=True), latents))
-        every = ttnn.concat([ttnn.concat([best, total], dim=-1) for best, total, _ in parts], dim=0)
-        every = self.gather(every, dim=0)
-        top = ttnn.max(every[:, :, :, :1], dim=0, keepdim=True)
-        total = ttnn.sum(ttnn.multiply(relative(every[:, :, :, :1], top), every[:, :, :, 1:]), dim=0, keepdim=True)
+            latents.append(self.matmul(weights, keys, dtype=ttnn.float32)[:, :, :, :width])
+            # the users as the columns: one tile for 32 of them
+            bests.append(self.turn(best, (1, 3, 2, 0)))
+            sums.append(self.turn(ttnn.sum(weights, dim=-1, keepdim=True), (1, 3, 2, 0)))
+        every = self.gather(ttnn.concat([join(bests, 1), join(sums, 1)], dim=0), dim=1)
+        every_best, every_sum = every[:1], every[1:]
+        top = ttnn.max(every_best, dim=1, keepdim=True)
+        total = ttnn.sum(ttnn.multiply(relative(every_best, top), every_sum), dim=1, keepdim=True)
         out = None
-        for best, _, latents in parts:
-            part = ttnn.multiply(latents, ttnn.divide(relative(best, top), total))
+        for best, part in zip(bests, latents, strict=True):
+            share = self.turn(ttnn.divide(relative(best, top), total), (3, 0, 2, 1))  # [users, 1, 64, 1]
+            part = ttnn.multiply(part, share)
             out = part if out is None else ttnn.add(out, part)
-        out = out[:, :, :, : cfg.kv_lora_rank]
-        # the two tile rows as one row of 32 tiles, one for each chip
-        out = self.sum(ttnn.experimental.view(out, (1, 1, TILE, out.shape[2] // TILE * out.shape[3])))
-        out = ttnn.experimental.view(out, (1, 1, cfg.num_attention_heads, cfg.kv_lora_rank))
-        return self.local(ttnn.permute(out, (0, 2, 1, 3)), dim=1)
+        if users >= 16:  # a tile row has many users: the chips scatter the heads, and each adds only its own
+            out = ttnn.permute(out, (1, 2, 0, 3))
+            for axis in (0, 1):
+                if self.shape[axis] > 1:
+                    out = ttnn.reduce_scatter(out, dim=1, cluster_axis=axis, use_l1_small_for_semaphores=True)
+            return ttnn.typecast(out, ttnn.bfloat16)
+        # the two tile rows of a user as one row of 32 tiles, one for each chip
+        out = ttnn.experimental.view(out, (users, 1, TILE, heads // TILE * width))
+        out = ttnn.experimental.view(self.sum(out), (users, 1, heads, width))
+        return self.local(ttnn.permute(out, (0, 2, 1, 3) if users == 1 else (1, 2, 0, 3)), dim=1)
 
     def _swiglu(self, x: ttnn.Tensor, weights: tuple[ttnn.Tensor, ...]) -> ttnn.Tensor:
         gate, up, down = weights
         h = ttnn.multiply(self.linear(x, gate), self.linear(x, up), input_tensor_a_activations=[ttnn.UnaryOpType.SILU])
         return self.linear(h, down, dtype=ttnn.float32)
 
-    def _experts(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def _experts(self, x: ttnn.Tensor, step: StepInputs) -> ttnn.Tensor:
         """The chip's experts, each on the tokens that chose it, weighted by the routing: partial sums [1, 1, S, hidden].
 
         ``unified_routed_expert_moe`` computes all experts in one op. Expert ``e`` has the rows ``e * size ...`` of its output,
         one for each of its tokens, in token order. The row ``nowhere`` holds zeros, for the pairs without a choice.
         ``post_combine_reduce`` adds the rows of each token and does not read that row."""
+        tokens = x.shape[2]
+        if 1 < tokens < TILE:  # the ops need whole tiles
+            x = ttnn.pad(x, [(0, 0), (0, 0), (0, TILE - tokens), (0, 0)], 0.0)
         rows, hidden, n = x.shape[2], x.shape[3], len(self.experts[0])
         _, _, routing = self.router.forward(x, dense_only=True, prefill=rows > TILE)  # [1, 1, S, E]
         routing = self.local(ttnn.permute(routing, (0, 3, 1, 2)), dim=1)  # [1, n, 1, S]
-        size = ttnn.core.roundup(rows, TILE)  # the op needs whole tiles
+        if rows > 1 and isinstance(step, DecodeInputs):  # the fill and the users without a token need no expert
+            routing = ttnn.multiply(routing, step.active)
+        size = ttnn.core.roundup(rows, TILE)
         number = lambda t: ttnn.to_layout(ttnn.typecast(t, ttnn.uint32), ttnn.ROW_MAJOR_LAYOUT)
         nowhere = n * size
         table = lambda name, make: self.constant((name, n, size), make, ttnn.uint32)
@@ -662,13 +734,14 @@ class FunctionalLayer(Ops):
         if rows == 1:
             out = ttnn.embedding(ttnn.reshape(place, (1, n)), out, layout=ttnn.TILE_LAYOUT)
             return self.linear(weights, ttnn.reshape(out, (1, 1, n, hidden)), dtype=ttnn.float32)
-        return ttnn.experimental.deepseek_prefill.post_combine_reduce(
+        out = ttnn.experimental.deepseek_prefill.post_combine_reduce(
             out,
             ttnn.to_layout(ttnn.typecast(weights, ttnn.bfloat16), ttnn.ROW_MAJOR_LAYOUT),
             combine_row_index=place,
             skip_row=nowhere,
             output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
+        return out if tokens == rows else out[:, :, :tokens, :]
 
     def _first_rows(self, n: int, size: int) -> ttnn.Tensor:
         """[1, n, 1, 1] fp32: the first output row of each expert"""
@@ -691,7 +764,7 @@ class FunctionalLayer(Ops):
             self.after_attention = x
         h = self.norm(x, self.ffn_norm, self.cfg.rms_norm_eps)
         y = self._swiglu(h, self.mlp)
-        return ttnn.add(x, self.sum(ttnn.add(y, self._experts(h), dtype=ttnn.float32) if self.sparse else y))
+        return ttnn.add(x, self.sum(ttnn.add(y, self._experts(h, step), dtype=ttnn.float32) if self.sparse else y))
 
 
 class DampGate(LightweightModule):

@@ -1,13 +1,13 @@
 # SPDX-FileCopyrightText: © 2027 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.4 on a mesh from ``FunctionalLayer``: 78 layers, 106 passes, prefill and decode of one user.
+"""GLM-5.4 on a mesh from ``FunctionalLayer``: 78 layers, 106 passes, prefill of one user, decode of all users together.
 
 The correctness path, see ``functional_decoder.py``.
 """
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path
 
 import torch
@@ -42,11 +42,13 @@ class FunctionalModel(LightweightModule):
         *,
         max_seq: int,
         chunk: int = 1024,
+        users: int = 1,
         cache: Path | None = None,
         layers: Collection[int] | None = None,
         **dtypes,
     ):
         cfg = self.cfg = checkpoint.cfg
+        self.users = users
         self.device, chips = device, device.shape[0] * device.shape[1]
         self.layout = CacheLayout(chips, ttnn.core.roundup(max_seq, chunk), chunk // chips)
         at = lambda name: None if cache is None else Path(cache) / name
@@ -68,7 +70,9 @@ class FunctionalModel(LightweightModule):
         for layer in sorted({p.layer for p in self.passes}):
             weights = checkpoint.lazy_layer(layer)
             name = at(f"layer{layer:02d}")
-            self.layers[layer] = FunctionalLayer(device, cfg, layer, weights, layout=self.layout, cache=name, **dtypes)
+            self.layers[layer] = FunctionalLayer(
+                device, cfg, layer, weights, layout=self.layout, users=users, cache=name, **dtypes
+            )
             logger.info(f"GLM-5.4: layer {layer} of {cfg.num_hidden_layers} is on the device")
 
     def tokens(self, ids: torch.Tensor, on_device: bool = True) -> ttnn.Tensor:
@@ -96,30 +100,30 @@ class FunctionalModel(LightweightModule):
         """-> [1, 1, S, vocab / chips], each chip its part of the vocabulary"""
         return self.ops.linear(self.ops.norm(x, self.norm, self.cfg.rms_norm_eps), self.head, dtype=ttnn.float32)
 
-    def prefill(self, ids: torch.Tensor, start: int, on_pass=None) -> ttnn.Tensor:
-        """ids [S] of the chunk at ``start``, filled up to a whole chunk -> the output of the last layer"""
-        step = PrefillInputs.build(self.device, self.cfg, start, self.layout)
+    def prefill(self, ids: torch.Tensor, start: int, on_pass=None, user: int = 0) -> ttnn.Tensor:
+        """ids [S] of a user's chunk at ``start``, filled up to a whole chunk -> the output of the last layer"""
+        step = PrefillInputs.build(self.device, self.cfg, start, self.layout, user)
         ids = torch.nn.functional.pad(ids, (0, self.layout.chunk - ids.numel()))
         return self.run(self.tokens(ids), step, on_pass)
 
-    def decode(self, token: int, position: int) -> torch.Tensor:
-        """-> logits [vocab], without a trace"""
-        step = DecodeInputs.build(self.device, self.cfg, position, self.layout)
-        return self.read_row(self.one_row(self.run(self.tokens(torch.tensor([token])), step)))
+    def decode(self, tokens: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
+        """One token of each user, position -1 for a user without one -> logits [users, vocab], without a trace"""
+        step = DecodeInputs.build(self.device, self.cfg, positions, self.layout)
+        return self.read_rows(self.every_logit(self.run(self.tokens(torch.tensor(tokens)), step)))
 
     def row_logits(self, x: ttnn.Tensor, row: int) -> torch.Tensor:
         """-> logits [vocab] of one row on the host. The row is an input of the matmul, so each row uses the same program."""
         pick = torch.zeros(1, 1, 1, x.shape[2])
         pick[0, 0, 0, row] = 1.0
-        return self.read_row(self.one_row(self.ops.linear(copied(pick, self.device), x)))
+        return self.read_rows(self.every_logit(self.ops.linear(copied(pick, self.device), x)))[0]
 
-    def one_row(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        """x [1, 1, 1, hidden] -> its logits for the whole vocabulary on every chip, in row-major layout"""
+    def every_logit(self, x: ttnn.Tensor) -> ttnn.Tensor:
+        """x [1, 1, S, hidden] -> logits for the whole vocabulary on every chip, in row-major layout"""
         return ttnn.to_layout(self.ops.gather(self.logits(x), dim=3), ttnn.ROW_MAJOR_LAYOUT)
 
-    def read_row(self, logits: ttnn.Tensor) -> torch.Tensor:
-        """-> [vocab], from the first chip"""
-        return ttnn.to_torch(ttnn.get_device_tensors(logits)[0]).reshape(-1)[: self.cfg.vocab_size]
+    def read_rows(self, logits: ttnn.Tensor) -> torch.Tensor:
+        """-> [S, vocab], from the first chip"""
+        return ttnn.to_torch(ttnn.get_device_tensors(logits)[0])[0, 0, :, : self.cfg.vocab_size]
 
     def to_host(self, logits: ttnn.Tensor) -> torch.Tensor:
         """-> [S, vocab]"""
@@ -137,31 +141,31 @@ class FunctionalModel(LightweightModule):
         logits = torch.cat([self.forward(ids, n * chunk) for n, ids in enumerate(prompt.split(chunk))])
         new = [int(logits[-1].argmax())]
         for start in range(len(prompt), len(prompt) + steps - 1):
-            new.append(int(self.decode(new[-1], start).argmax()))
+            new.append(int(self.decode(new[-1:], [start])[0].argmax()))
         return logits, torch.tensor(new)
 
 
 class DecodeTrace:
-    """One decode token as a trace: a call writes the token and its position into fixed buffers and replays the step."""
+    """One decode step as a trace: a call writes the tokens and positions into fixed buffers and replays the step."""
 
-    def __init__(self, model: FunctionalModel, token: int, position: int):
-        """Runs the step for ``token`` at ``position`` (the compile run and the capture write the same cache row)."""
+    def __init__(self, model: FunctionalModel):
+        """Compiles and captures a step without tokens, so no cache changes."""
         self.model, device = model, model.device
-        self.step = DecodeInputs.build(device, model.cfg, position, model.layout)
-        self.tokens = model.tokens(torch.tensor([token]))
-        model.one_row(model.run(self.tokens, self.step))
+        self.step = DecodeInputs.build(device, model.cfg, [-1] * model.users, model.layout)
+        self.tokens = model.tokens(torch.zeros(model.users))
+        model.every_logit(model.run(self.tokens, self.step))
         self.trace = ttnn.begin_trace_capture(device, cq_id=0)
         self.step.set_masks()
-        self.logits = model.one_row(model.run(self.tokens, self.step))
+        self.logits = model.every_logit(model.run(self.tokens, self.step))
         ttnn.end_trace_capture(device, self.trace, cq_id=0)
 
-    def __call__(self, token: int, position: int) -> torch.Tensor:
-        """-> logits [vocab]"""
+    def __call__(self, tokens: Sequence[int], positions: Sequence[int]) -> torch.Tensor:
+        """As ``FunctionalModel.decode``"""
         model = self.model
-        ttnn.copy_host_to_device_tensor(model.tokens(torch.tensor([token]), on_device=False), self.tokens)
-        self.step.move(model.device, model.cfg, position)
+        ttnn.copy_host_to_device_tensor(model.tokens(torch.tensor(tokens), on_device=False), self.tokens)
+        self.step.move(model.device, model.cfg, positions)
         ttnn.execute_trace(model.device, self.trace, cq_id=0, blocking=True)
-        return model.read_row(self.logits)
+        return model.read_rows(self.logits)
 
     def release(self) -> None:
         ttnn.release_trace(self.model.device, self.trace)

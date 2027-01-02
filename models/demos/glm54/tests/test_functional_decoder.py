@@ -173,7 +173,7 @@ def run_layer(device, checkpoint, layer: int, x: torch.Tensor, steps, shared=Non
     topk, outputs, model.keep_attention = [], [], True
     for n, (start, length) in enumerate(steps):
         kind, fill = (DecodeInputs, 0) if length == 1 else (PrefillInputs, layout.chunk - length)
-        step = kind.build(device, cfg, start, layout)
+        step = kind.build(device, cfg, [start] if length == 1 else start, layout)
         if length == 1:
             check_masks(step, cfg, start)
         on_chip = lambda t: to_device(torch.nn.functional.pad(t, (0, 0, 0, fill)), device)

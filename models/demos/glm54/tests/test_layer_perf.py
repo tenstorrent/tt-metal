@@ -20,7 +20,14 @@ from loguru import logger
 import ttnn
 from models.demos.glm53_flash.tt.mesh import mesh_device_params
 from models.demos.glm54.reference.weights import Checkpoint
-from models.demos.glm54.tt.functional_decoder import CacheLayout, DecodeInputs, FunctionalLayer, PrefillInputs, copied
+from models.demos.glm54.tt.functional_decoder import (
+    TILE,
+    CacheLayout,
+    DecodeInputs,
+    FunctionalLayer,
+    PrefillInputs,
+    copied,
+)
 
 MODEL, CACHE = os.environ.get("GLM54_HF_MODEL"), os.environ.get("GLM54_CACHE")
 LAYER, REPLAYS = 26, 10
@@ -33,17 +40,22 @@ LAYER, REPLAYS = 26, 10
     [pytest.param((8, 4), mesh_device_params(8, 4, trace_region_size=200_000_000), id="8x4")],
     indirect=True,
 )
-@pytest.mark.parametrize("tokens", [1, 1024, 8192], ids=["decode", "prefill", "prefill8k"])
+@pytest.mark.parametrize(
+    "tokens", [1, 8, 32, 1024, 8192], ids=["decode", "decode8", "decode32", "prefill", "prefill8k"]
+)  # decode: the users
 def test_parts(mesh_device, tokens, max_seq):
+    torch.manual_seed(0)  # the choice of the experts sets the time
     checkpoint = Checkpoint(MODEL)
     cfg, cache = checkpoint.cfg, None if CACHE is None else Path(CACHE) / f"layer{LAYER:02d}"
-    chunk = max(tokens, 1024)
-    if chunk > max_seq:
-        pytest.skip("the cache is shorter than the chunk")
+    decode = tokens <= TILE
+    users, chunk = (tokens, 1024) if decode else (1, tokens)
+    if chunk > max_seq or users * max_seq > 2**20:
+        pytest.skip("the cache is shorter than the chunk, or the caches are too large")
     layout = CacheLayout(32, max_seq, chunk // 32)
-    layer = FunctionalLayer(mesh_device, cfg, LAYER, checkpoint.lazy_layer(LAYER), layout=layout, cache=cache)
-    kind = PrefillInputs if tokens > 1 else DecodeInputs
-    step = kind.build(mesh_device, cfg, max_seq - chunk, layout)
+    weights = checkpoint.lazy_layer(LAYER)
+    layer = FunctionalLayer(mesh_device, cfg, LAYER, weights, layout=layout, users=users, cache=cache)
+    kind = DecodeInputs if decode else PrefillInputs
+    step = kind.build(mesh_device, cfg, [max_seq - chunk] * users if decode else max_seq - chunk, layout)
     random = lambda *shape: copied(torch.randn(*shape) * 0.1, mesh_device)
     x, q_latent = random(1, 1, tokens, cfg.hidden_size), random(1, 1, tokens, cfg.q_lora_rank)
     q, experts = random(1, cfg.num_attention_heads, tokens, cfg.kvpe_dim), cfg.n_routed_experts // layer.chips
@@ -51,7 +63,7 @@ def test_parts(mesh_device, tokens, max_seq):
     both, partial = layer.linear(x, layer.down), ttnn.typecast(x, ttnn.float32)
     small, row = random(1, 1, tokens, cfg.qk_rope_head_dim), random(1, 1, tokens, cfg.kvpe_dim)
     attend = lambda: layer._attend_decode(q, [(layer.cache[0], step.mask)])
-    if tokens > 1:
+    if not decode:
         attend = lambda: layer._attend_prefill(q[:, : layer.heads], step, 0)
     parts = {
         "pass, cycle 0": lambda: layer.forward(x, step, 0),
@@ -66,12 +78,12 @@ def test_parts(mesh_device, tokens, max_seq):
         "sum over the chips": lambda: layer.sum(partial),
         "layer norm": lambda: layer.norm(x, layer.attn_norm, cfg.rms_norm_eps),
         "shared expert": lambda: layer._swiglu(x, layer.mlp),
-        "router and experts": lambda: layer._experts(x),
-        "router": lambda: layer.router.forward(x, dense_only=True, prefill=tokens > 1),
+        "router and experts": lambda: layer._experts(x, step),
+        "router": lambda: layer.router.forward(x, dense_only=True, prefill=not decode),
     }
     if layer.indexer is not None:
         parts["indexer"] = lambda: layer.indexer.forward(x, q_latent, step)
-    label = "decode" if tokens == 1 else f"prefill of {tokens}"
+    label = (f"decode of {users}" if users > 1 else "decode") if decode else f"prefill of {tokens}"
 
     def replay(part, times: int) -> float:
         """Seconds of a trace with the part ``times`` times"""
@@ -89,6 +101,6 @@ def test_parts(mesh_device, tokens, max_seq):
 
     for name, part in parts.items():
         part()
-        times = 16 if tokens == 1 and "pass" not in name else 3
+        times = 16 if decode and "pass" not in name else 3
         seconds = (replay(part, 2 * times) - replay(part, times)) / times
         logger.info(f"GLM54_PERF {label} {max_seq} | {name} | {seconds * 1e6:.0f} us")
