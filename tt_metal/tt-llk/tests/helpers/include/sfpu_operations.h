@@ -139,6 +139,7 @@
 #include "llk_sfpu/ckernel_sfpu_unary_shift.h"
 #include "llk_sfpu/ckernel_sfpu_where.h"
 #include "llk_sfpu/ckernel_sfpu_xielu.h"
+#include "sfpu/macro/asin_bw.h"
 #include "sfpu/macro/prelu.h"
 
 // rand defaults (as sfpu_operations_quasar.h); RAND_RANGE / RAND_SEED override them, and
@@ -174,7 +175,6 @@
 // config reaches, so they are left out of the Wormhole build.
 #include "llk_sfpu/ckernel_sfpu_abs_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_acos_bw_bf16.h"
-#include "llk_sfpu/ckernel_sfpu_asin_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_asinh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_atanh_bw_bf16.h"
 #include "llk_sfpu/ckernel_sfpu_cosh_bw_bf16.h"
@@ -213,7 +213,6 @@
 #define SFPU_BW_BF16_OPS(X)          \
     X(ABS_BW, abs)                   \
     X(ACOS_BW, acos)                 \
-    X(ASIN_BW, asin)                 \
     X(ASINH_BW, asinh)               \
     X(ATANH_BW, atanh)               \
     X(COSH_BW, cosh)                 \
@@ -2063,6 +2062,10 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // must match DST_ACCUM_MODE used by the paired call_binary_sfpu_operation().
         SFPU_BINARY_INIT_FN(add1, sfpu::calculate_sfpu_atan2_init, (APPROXIMATION_MODE, DST_ACCUM_MODE));
     }
+    else if constexpr (BINOP == BinaryOp::ASIN_BW)
+    {
+        llk::sfpu::AsinBw::init();
+    }
     else if constexpr (BINOP == BinaryOp::MUL_INT32)
     {
         // The init loads the 11-bit chunk masks
@@ -2279,7 +2282,9 @@ void call_binary_sfpu_operation(
     // therefore be 8 (one face's worth of SFPU rows), not 32 (a full tile),
     // matching how every production llk_math_eltwise_binary_sfpu_* wrapper
     // dispatches into _calculate_sfpu_binary_ / _calculate_*_shift_.
-    static_assert(ITERATIONS == 8 || ITERATIONS == 32, "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
+    static_assert(
+        ITERATIONS == 8 || ITERATIONS == 32 || BINOP == BinaryOp::ASIN_BW,
+        "Binary SFPU tests support legacy 8/32 iteration values; execution uses 8 rows per face.");
     static_assert(
         DST_ROUNDING == ckernel::DstRoundingMode::Default || ((BINOP == BinaryOp::ADD || BINOP == BinaryOp::SUB || BINOP == BinaryOp::RSUB) && !DST_ACCUM_MODE),
         "A non-Default DST_ROUNDING is applied only for ADD/SUB/RSUB with a 16-bit Dest");
@@ -2668,6 +2673,17 @@ void call_binary_sfpu_operation(
             dst_index_in1,
             dst_index_out,
             vector_mode);
+    }
+    else if constexpr (BINOP == BinaryOp::ASIN_BW)
+    {
+        // x at in0, grad at in1, grad * asin'(x) at out. RC with 32 iterations is the whole tile, as
+        // asin_bw_tile(idst) runs it; any other mode or count walks the shape with_legacy_shape maps it to.
+        static_assert(!DST_ACCUM_MODE, "asin_bw_tile evaluates a BF16 Dest");
+        constexpr int WHOLE_TILE_ITERATIONS = 32;
+        llk::sfpu::detail::with_legacy_shape<ITERATIONS == WHOLE_TILE_ITERATIONS ? PER_FACE_ITERATIONS : ITERATIONS>(
+            vector_mode,
+            [&](auto shape) __attribute__((always_inline))
+            { llk::sfpu::AsinBw::execute<DST_SYNC_MODE, decltype(shape)::value>(dst_index_out, dst_index_in0, dst_index_in1); });
     }
     else if constexpr (BINOP == BinaryOp::MUL_INT32)
     {
