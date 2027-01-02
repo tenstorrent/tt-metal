@@ -253,7 +253,8 @@ All implementation details are in `tt::tt_fabric::detail` namespace:
 4. **ConsistencyChecker**: Local and forward consistency validation during DFS
 5. **PathGraphDetector**: Fast path optimization for path graphs (O(n) instead of exponential)
 6. **DFSSearchEngine**: Core backtracking search with memoization (stateful - maintains internal state during search)
-7. **MappingValidator**: Final mapping validation and result building
+7. **SatSearchEngine**: SAT-based search (CaDiCaL) using one incremental session; each solved mapping is blocked so the next solve yields a different mapping. The SAT backend lives in `topology_solver_sat.cpp`
+8. **MappingValidator**: Final mapping validation and result building
 
 ### Algorithm Flow
 
