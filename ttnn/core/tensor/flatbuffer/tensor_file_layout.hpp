@@ -27,8 +27,8 @@ namespace ttnn {
 // derives every position from the file itself. The alignment is a writer-side choice that the format does not
 // encode, so a file whose data region is aligned to at least `kMinTensorDataAlignment` loads correctly.
 //
-// `write_tensor_file` below is the only writer; the readers live in `ttnn/core/tensor/serialization.cpp` and
-// `ttnn/core/tensor/overlapped_serialization.cpp`.
+// `write_tensor_file` below is the only writer; the readers live in `ttnn/core/tensor/serialization.cpp`,
+// `ttnn/core/tensor/overlapped_serialization.cpp` and `ttnn/core/tensor/flatbuffer/tensor_file_staging.cpp`.
 
 // Alignment of the tensor data region and of every shard buffer within it, so that a reader which `mmap`s the file
 // gets shard pointers a device transfer can use as a pinned DMA source directly, instead of paying for a staging
@@ -83,5 +83,9 @@ void write_tensor_file(
 // ENODEV unless the server allows it. The mapping then falls back to MAP_PRIVATE, which loads correctly and pays the
 // copy above on a pinned upload.
 std::shared_ptr<void> map_tensor_file(int fd, size_t file_size, std::string_view file_name);
+
+// Checks the `header_size` read from the start of a `file_size`-byte tensor file before a reader verifies the header:
+// the header must fit in the file and in a flatbuffer. `file_name` is used for error reporting only.
+void check_tensor_header_size(uint64_t header_size, size_t file_size, std::string_view file_name);
 
 }  // namespace ttnn

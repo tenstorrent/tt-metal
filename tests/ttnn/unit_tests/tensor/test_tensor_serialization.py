@@ -16,6 +16,12 @@ from tests.ttnn.utils_for_testing import tt_dtype_to_torch_dtype, TORCH_INTEGER_
 pytestmark = pytest.mark.use_module_device
 
 
+def skip_unless_loads_stage(device):
+    # Without pinnable host memory a large load takes the mapped path, so a staging test would pass without staging.
+    if not ttnn._ttnn.tensor._can_stage_loads(device):
+        pytest.skip("this device cannot pin host memory, so large loads are not staged")
+
+
 @pytest.mark.parametrize("shape", [(2, 3, 64, 96)])
 @pytest.mark.parametrize(
     "tt_dtype",
@@ -74,11 +80,53 @@ def test_large_read_only_file_backed_tensor_upload(tmp_path, device):
     file_name = tmp_path / "large_read_only.tensorbin"
     ttnn.dump_tensor(str(file_name), host_tensor)
 
-    # load_tensor opens the file O_RDONLY and maps it PROT_READ | MAP_SHARED (MAP_PRIVATE where the
-    # filesystem refuses a shared mapping) before uploading.
-    device_tensor = ttnn.load_tensor(str(file_name), device=device)
+    # A host load opens the file O_RDONLY and maps it PROT_READ | MAP_SHARED (MAP_PRIVATE where the
+    # filesystem refuses a shared mapping), so the upload starts from that read-only mapping. Loading
+    # straight onto a device that can pin would read into writable staging buffers instead.
+    device_tensor = ttnn.to_device(ttnn.load_tensor(str(file_name)), device)
     result = ttnn.to_torch(device_tensor)
     assert torch.equal(result, torch_tensor)
+
+
+def test_consecutive_large_loads_do_not_reuse_stale_staging(tmp_path, device):
+    # Large loads onto a device reuse one set of staging buffers. Loading files of different sizes and data
+    # types back to back, then the first one again, catches a load that returns another file's bytes or a
+    # buffer still typed or sized for a previous file.
+    skip_unless_loads_stage(device)
+    cases = [
+        ((1, 1, 1024, 9216), torch.float32, ttnn.float32),  # 36 MiB
+        ((1, 1, 2048, 10240), torch.bfloat16, ttnn.bfloat16),  # 40 MiB
+        ((1, 1, 1024, 9216), torch.float32, ttnn.float32),
+    ]
+    files = []
+    for i, (shape, torch_dtype, tt_dtype) in enumerate(cases[:2]):
+        numel = shape[-1] * shape[-2]
+        torch_tensor = (torch.arange(numel, dtype=torch.float32) * (i + 1)).reshape(shape).to(torch_dtype)
+        file_name = tmp_path / f"large_{i}.tensorbin"
+        ttnn.dump_tensor(str(file_name), ttnn.from_torch(torch_tensor, dtype=tt_dtype))
+        files.append((file_name, torch_tensor))
+    files.append(files[0])
+
+    for file_name, expected in files:
+        result = ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device))
+        assert result.dtype == expected.dtype
+        assert torch.equal(result, expected)
+
+
+def test_large_load_after_releasing_staging(tmp_path, device):
+    # Releasing the staging buffers between large loads must leave later loads correct, and releasing twice or
+    # before any load is harmless.
+    skip_unless_loads_stage(device)
+    ttnn._ttnn.tensor.release_load_staging(device)
+    shape = (1, 1, 1024, 9216)  # 36 MiB of float32, so the load is staged
+    expected = torch.arange(shape[-1] * shape[-2], dtype=torch.float32).reshape(shape)
+    file_name = tmp_path / "large.tensorbin"
+    ttnn.dump_tensor(str(file_name), ttnn.from_torch(expected, dtype=ttnn.float32))
+
+    assert torch.equal(ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device)), expected)
+    ttnn._ttnn.tensor.release_load_staging(device)
+    ttnn._ttnn.tensor.release_load_staging(device)
+    assert torch.equal(ttnn.to_torch(ttnn.load_tensor(str(file_name), device=device)), expected)
 
 
 core_ranges = ttnn.num_cores_to_corerangeset(56, [8, 7], True)
