@@ -696,21 +696,18 @@ ttnn::device_operation::ProgramArtifacts SDPAOperation::SDPAProgramFactory::crea
             .unique_id = OUT, .entry_size = out_tile_size, .num_entries = out0_t, .data_format_metadata = out_df},
     };
     // The non-streaming STANDARD path (no attention sink) merges the running-sum ping-pong (SUM_A/
-    // SUM_B) into a single 3-deep DFB bound to SUM_A (depth 3*statistics_tiles): the kernel keeps prev
-    // at the ring front [0,statistics_tiles) and appends cur behind it, reading both from that
-    // contiguous layout (fma_block_merged_sum) and re-basing the running sum to the front. SUM_B is
-    // dropped, reclaiming one self-loop counter. (Since the native SrcA-transpose QK^T removed the kt
-    // DFB, the op now fits Quasar's 8-DFB budget without this merge too; the merge is kept as-is.)
-    // Merging sum (not max) avoids the
-    // reduce_c prev==out in-place hazard. This runs on WH too so WH exercises the same merged code
-    // path. The streaming path and the attention-sink block keep two separate sum DFBs. See
-    // compute_common.hpp sdpa_inner_loop (merged_sum).
+    // SUM_B) into a single DFB bound to SUM_A (depth 3*statistics_tiles): the kernel writes the rescaled
+    // running sum behind prev, accumulates the new partial sums onto it and pops prev, so at most
+    // 2*statistics_tiles are in use. SUM_B is dropped, reclaiming one self-loop counter. (Since the native
+    // SrcA-transpose QK^T removed the kt DFB, the op now fits Quasar's 8-DFB budget without this merge too; the merge
+    // is kept as-is.) Merging sum (not max) avoids the reduce_c prev==out in-place hazard. This runs on WH too so WH
+    // exercises the same merged code path. The streaming path and the attention-sink block keep two separate sum DFBs.
+    // See compute_common.hpp sdpa_inner_loop (merged_sum).
     const bool merge_sum = !use_streaming_compute && !use_attention_sink;
     if (merge_sum) {
         for (auto& dfb : dfbs) {
             if (dfb.unique_id == SUM_A) {
-                // 3-deep: prev [0,statistics_tiles), cur [statistics_tiles,2*), and the running-sum
-                // region [2*,3*) that fma_block_merged_sum reserves before re-basing to the front.
+                // A multiple of statistics_tiles, so a running-sum block never wraps the ring.
                 dfb.num_entries = 3 * statistics_tiles;
             }
         }

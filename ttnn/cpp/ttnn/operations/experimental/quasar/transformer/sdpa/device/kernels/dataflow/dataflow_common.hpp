@@ -474,6 +474,49 @@ void fill_causal_diagonal_tile_bf16(Noc noc, DFB& dfb, uint32_t tile_id) {
     }
 }
 
+// Tiles 0-1 of the bf16 causal mask (-inf, diagonal): face 0 by 64-bit stores, the other faces by local NoC copy
+// and NoC zero-fill.
+template <uint32_t tile_bytes, typename DFB>
+void fill_neginf_and_causal_diagonal_tiles_bf16(Noc noc, DFB& dfb) {
+    constexpr uint64_t NEG4 = 0xFF80FF80FF80FF80ull;
+    constexpr uint32_t face_bytes = tt::constants::FACE_HW * 2;
+    constexpr uint32_t words_per_face = face_bytes / sizeof(uint64_t);
+    constexpr uint32_t bf16_per_word = sizeof(uint64_t) / 2;
+    constexpr uint32_t words_per_row = tt::constants::FACE_WIDTH / bf16_per_word;
+    const uint32_t neg_addr = dfb.get_write_ptr();
+    const uint32_t diag_addr = neg_addr + tile_bytes;
+    volatile tt_l1_ptr uint64_t* neg = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(neg_addr);
+    volatile tt_l1_ptr uint64_t* diag = reinterpret_cast<volatile tt_l1_ptr uint64_t*>(diag_addr);
+    for (uint32_t i = 0; i < words_per_face; i++) {
+        neg[i] = NEG4;
+    }
+    for (uint32_t r = 0; r < tt::constants::FACE_HEIGHT; r++) {
+        for (uint32_t w = 0; w < words_per_row; w++) {
+            const uint32_t first = bf16_per_word * w;
+            const uint32_t keep = r + 1 > first ? (r + 1 - first < bf16_per_word ? r + 1 - first : bf16_per_word) : 0;
+            diag[r * words_per_row + w] = keep == bf16_per_word ? 0 : NEG4 << (16 * keep);
+        }
+    }
+#if defined(ARCH_QUASAR) && defined(COMPILE_FOR_DM)
+    flush_l2_cache_range(neg_addr, face_bytes);
+    flush_l2_cache_range(diag_addr, face_bytes);
+#endif
+    const uint8_t noc_id = noc.get_noc_id();
+    auto local_copy = [&](uint32_t src, uint32_t dst, uint32_t bytes) {
+        UnicastEndpoint ep;
+        noc.async_read(
+            ep, CoreLocalMem<uint32_t>(dst), bytes, {.noc_x = my_x[noc_id], .noc_y = my_y[noc_id], .addr = src}, {});
+    };
+    local_copy(neg_addr, neg_addr + face_bytes, face_bytes);
+    local_copy(neg_addr, diag_addr + face_bytes, face_bytes);
+    local_copy(diag_addr, diag_addr + 3 * face_bytes, face_bytes);
+    noc.async_write_zeros(dfb, face_bytes, {.offset_bytes = tile_bytes + 2 * face_bytes});
+    noc.async_read_barrier();
+    local_copy(neg_addr, neg_addr + 2 * face_bytes, 2 * face_bytes);
+    noc.async_read_barrier();
+    noc.write_zeros_l1_barrier();
+}
+
 /**
  * Fill a bf16 tile with a diagonal-edge mask pattern relative to `boundary_col = row + diagonal_offset`:
  *   - leading edge (leading_edge=true):  col c is -inf if c < boundary_col
@@ -604,16 +647,18 @@ void generate_lightweight_mask_tiles(Noc noc, DFB& dfb) {
 
     dfb.reserve_back(total_mask_tiles);
 
-    // Tile 0: neginf tile
-    fill_neginf_tile<mask_tile_size_bytes>(dfb, 0);
-
     uint32_t tile_idx = 1;
-
-    if constexpr (has_sliding_window) {
-        fill_sliding_window_edge_tiles<sliding_window_size, is_causal_lw, mask_tile_size_bytes>(noc, dfb, tile_idx);
-        tile_idx += kSlidingWindowEdgeTiles;
-    } else if constexpr (is_causal_lw) {
-        fill_causal_diagonal_tile_bf16<mask_tile_size_bytes>(noc, dfb, tile_idx++);
+    if constexpr (!has_sliding_window && is_causal_lw && mask_tile_size_bytes == tt::constants::TILE_HW * 2) {
+        fill_neginf_and_causal_diagonal_tiles_bf16<mask_tile_size_bytes>(noc, dfb);
+        tile_idx++;
+    } else {
+        fill_neginf_tile<mask_tile_size_bytes>(dfb, 0);
+        if constexpr (has_sliding_window) {
+            fill_sliding_window_edge_tiles<sliding_window_size, is_causal_lw, mask_tile_size_bytes>(noc, dfb, tile_idx);
+            tile_idx += kSlidingWindowEdgeTiles;
+        } else if constexpr (is_causal_lw) {
+            fill_causal_diagonal_tile_bf16<mask_tile_size_bytes>(noc, dfb, tile_idx++);
+        }
     }
 
     // Subsequent tiles: partial mask tiles for boundary conditions
