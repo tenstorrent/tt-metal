@@ -11,27 +11,31 @@
 // For each tensor of a PREFETCH slot the reader makes passes over every receiver, reading the next block
 // of each one that has room in its share of the stage ring and a ready block, and skipping the rest. Each pass's
 // reads carry one of the kernel's transaction ids, so up to one pass per id is in flight, across the tensors of a
-// request; passes land and are published in the order they were issued. Reading for whichever receiver has room, rather
-// than draining one receiver's slab before starting the next, is what keeps a consumer that needs all of its receivers
-// to progress together from deadlocking against a sender that is waiting on one of them.
+// request and across back-to-back PREFETCH slots; passes land and are published in the order they were issued. Reading
+// for whichever receiver has room, rather than draining one receiver's slab before starting the next, is what keeps a
+// consumer that needs all of its receivers to progress together from deadlocking against a sender that is waiting on
+// one of them.
 //
 // A receiver's share of the stage ring stays put from one tensor and request to the next as long as the receiver
-// count does (tensor_prefetcher_fifo.hpp), so the reader runs on into the next tensor while the pusher
-// is still sending the last one's blocks.
+// count does (tensor_prefetcher_fifo.hpp), so the reader runs on into the next tensor and queued PREFETCH slot while
+// the pusher is still sending earlier blocks.
 //
 // A reader that is the first kernel in tensor_prefetcher_kernels() plans each tensor (kPlansBlocks): its source
 // decides how many blocks each receiver gets, and the reader publishes that in the slot's plan. A reader further
 // down follows the plan the first kernel published.
 //
 // A BlockSource has these members, `i` naming a receiver of the tensor's TensorStream:
+//   void begin_request(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, const uint32_t* lane_receivers)
+//       Before the reader serves the tensors of `slot`, with each lane's receiver count as its pipe config gives it
+//       for this slot (count_receivers).
 //   uint32_t plan_blocks(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream,
-//                        uint32_t read_trid)
+//                        uint32_t layout_offset, uint32_t read_trid)
 //       Only in a planning reader: how many blocks each receiver gets of tensor `e` of `slot`, planned as
-//       `stream`. GroupSelection (tensor_prefetcher_groups.h) picks a grouped tensor's groups. Any reads it
-//       issues carry `read_trid` and it waits for them itself; of the reads in flight, at most the oldest pass's
-//       carry that id too.
+//       `stream` with deduplicated layout at `layout_offset`. GroupSelection (tensor_prefetcher_groups.h) picks a
+//       grouped tensor's groups. Any reads it issues carry `read_trid` and it waits for them itself; of the reads in
+//       flight, at most the oldest pass's carry that id too.
 //   void begin_tensor(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, const TensorStream& stream,
-//                     uint32_t blocks)
+//                     uint32_t layout_offset, uint32_t blocks)
 //       Before the reader stages `blocks` blocks of tensor `e` for each receiver.
 //   bool ready(uint32_t i, uint32_t block)
 //       Whether receiver `i`'s block `block` can be read now. A block that is not ready waits for a later
@@ -75,10 +79,10 @@ struct reads_runs<BlockSource, std::void_t<decltype(std::declval<const BlockSour
 
 // Waits until the pusher has sent everything staged for receivers [0, num_receivers), so the stage ring
 // may be laid out for a different receiver count. False if termination was requested first.
-inline bool wait_for_pusher(const FifoConsumer& requests, uint32_t num_receivers) {
+[[gnu::cold, gnu::noinline]] inline bool wait_for_pusher(const FifoConsumer& requests, uint32_t num_receivers) {
     WAYPOINT("TRPW");
     for (uint32_t i = 0; i < num_receivers; ++i) {
-        while (*region.pushed(i) != *region.staged(i)) {
+        while (stage_counts::unpushed(i) != 0) {
             if (requests.terminate_requested()) {
                 return false;
             }
@@ -98,13 +102,13 @@ struct ReaderState {
     StageCursor land[fifo::kMaxReceivers];
     // Bytes of each receiver's share staged: published (`staged`), and counting the reads in flight (`issued`). And
     // the pusher's count for it as last read: it only grows, so the reader reads it again only when the count it has
-    // does not leave room for the longest run it could read. The host zeroes the shared counts before launch, and
-    // this kernel is the only writer of `staged`, so these start at 0 with them.
+    // does not leave room for the longest run it could read. The shared counts start at 0 (stage_counts), and this
+    // kernel is the only one that adds to `staged`, so these start at 0 with them.
     uint32_t staged[fifo::kMaxReceivers] = {};
     uint32_t issued[fifo::kMaxReceivers] = {};
     uint32_t pushed_seen[fifo::kMaxReceivers] = {};
-    // The passes in flight, possibly from earlier tensors of the request: the receivers each one reads for, how many
-    // blocks it reads for each, and how its tensor's blocks lie. Slot k's reads carry kTrids[k].
+    // The passes in flight, possibly from earlier tensors or earlier queued PREFETCH slots: the receivers each one
+    // reads for, how many blocks it reads for each, and how its tensor's blocks lie. Slot k's reads carry kTrids[k].
     uint32_t pass_receivers[kMaxPasses] = {};
     uint16_t pass_blocks[kMaxPasses][fifo::kMaxReceivers] = {};
     StageGeometry pass_geometry[kMaxPasses] = {};
@@ -144,9 +148,10 @@ FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
         for (uint32_t receivers = state.pass_receivers[slot]; receivers != 0; receivers &= receivers - 1) {
             const uint32_t i = __builtin_ctz(receivers);
             const uint32_t num_blocks = state.pass_blocks[slot][i];
-            state.staged[i] += state.land[i].run_bytes_taken(geometry, num_blocks);
+            const uint32_t taken = state.land[i].run_bytes_taken(geometry, num_blocks);
+            state.staged[i] += taken;
             state.land[i].place_run(geometry, num_blocks);
-            *region.staged(i) = state.staged[i];
+            stage_counts::add_staged(i, taken);
             if constexpr (releases_blocks<BlockSource>::value) {
                 source.release(i, num_blocks * geometry.block_bytes);
             }
@@ -157,17 +162,23 @@ FORCE_INLINE bool land_passes(ReaderState& state, BlockSource& source) {
     return landed;
 }
 
+// Termination: waits for every read in flight to land, without publishing it.
+[[gnu::cold, gnu::noinline]] inline void abandon_passes(ReaderState& state) {
+    for (uint32_t k = 0; k < ReaderState::kMaxPasses; ++k) {
+        noc_async_read_barrier_with_trid(kTrids[k]);
+    }
+    state.queue.in_flight = 0;
+}
+
 // Waits for every read in flight to land and publishes it. False, with nothing in flight, if termination was
 // requested first.
 template <typename BlockSource>
-bool land_all_passes(const FifoConsumer& requests, ReaderState& state, BlockSource& source) {
+[[gnu::cold, gnu::noinline]] bool land_all_passes(
+    const FifoConsumer& requests, ReaderState& state, BlockSource& source) {
     WAYPOINT("TRLW");
     while (state.queue.in_flight > 0) {
         if (!land_passes(state, source) && requests.terminate_requested()) {
-            for (uint32_t k = 0; k < ReaderState::kMaxPasses; ++k) {
-                noc_async_read_barrier_with_trid(kTrids[k]);
-            }
-            state.queue.in_flight = 0;
+            abandon_passes(state);
             return false;
         }
     }
@@ -176,12 +187,13 @@ bool land_all_passes(const FifoConsumer& requests, ReaderState& state, BlockSour
 }
 
 // Issues the reads of `blocks` blocks of one tensor for each receiver, publishing them as they land. Returns once
-// every read is issued: the last ones may still be in flight, to land while the next tensor's reads go out. False if
-// termination was requested first.
+// every read is issued: the last ones may still be in flight, to land while the next tensor's or queued slot's reads
+// go out. False if termination was requested first.
 template <typename BlockSource>
-bool stage_tensor(
+[[gnu::hot, gnu::noinline]] bool stage_tensor(
     const FifoConsumer& requests,
     const TensorStream& stream,
+    uint32_t max_run_blocks,
     uint32_t blocks,
     BlockSource& source,
     ReaderState& state) {
@@ -189,15 +201,14 @@ bool stage_tensor(
     for (uint32_t i = 0; i < stream.num_receivers; ++i) {
         next_block[i] = 0;
     }
-    const uint32_t max_run_blocks = reads_runs<BlockSource>::value ? stream.max_run_blocks() : 1;
     uint32_t to_issue = stream.num_receivers * blocks;
+    uint32_t idle_passes = 0;
     WAYPOINT("TRSW");
     while (to_issue > 0) {
         bool progressed = land_passes(state, source);
         bool waiting_on_pusher = false;
         if (!state.queue.full()) {
             const uint32_t slot = state.queue.next();
-            noc_async_read_set_trid(kTrids[slot]);
             uint32_t reading = 0;
             for (uint32_t i = 0; i < stream.num_receivers; ++i) {
                 if (next_block[i] == blocks) {
@@ -208,10 +219,21 @@ bool stage_tensor(
                 const uint32_t blocks_left = blocks - next_block[i];
                 const uint32_t longest =
                     cursor.run_blocks(stream, blocks_left < max_run_blocks ? blocks_left : max_run_blocks);
+                const uint32_t needed = cursor.run_bytes_taken(stream, longest);
                 uint32_t free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
-                if (free_bytes < cursor.run_bytes_taken(stream, longest)) {
-                    state.pushed_seen[i] = *region.pushed(i);
-                    free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
+                if (free_bytes < needed) {
+                    // Even if the pusher had pushed everything staged (unpushed == 0), free bytes cannot exceed
+                    // share_bytes - (issued - staged). Skip the RoCC occupancy read when in-flight reads alone fill
+                    // the share, or when pushed_seen has already caught up to staged.
+                    const uint32_t max_possible_free = stream.share_bytes - (state.issued[i] - state.staged[i]);
+                    if (max_possible_free < first_taken) {
+                        waiting_on_pusher = true;
+                        continue;
+                    }
+                    if (state.pushed_seen[i] != state.staged[i]) {
+                        state.pushed_seen[i] = state.staged[i] - stage_counts::unpushed(i);
+                        free_bytes = stream.share_bytes - (state.issued[i] - state.pushed_seen[i]);
+                    }
                     if (free_bytes < first_taken) {
                         waiting_on_pusher = true;
                         continue;
@@ -225,6 +247,9 @@ bool stage_tensor(
                 if constexpr (reads_runs<BlockSource>::value) {
                     num_blocks = 1 + blocks_in(free_bytes - first_taken, stream.block_footprint, longest - 1);
                     num_blocks = source.contiguous_blocks(i, next_block[i], num_blocks);
+                }
+                if (reading == 0) {
+                    noc_async_read_set_trid(kTrids[slot]);
                 }
                 state.issued[i] += cursor.run_bytes_taken(stream, num_blocks);
                 const uint32_t dst = stream.stage_addr(i, cursor.place_run(stream, num_blocks));
@@ -256,71 +281,121 @@ bool stage_tensor(
             } else {
                 WAYPOINT("TRSB");
             }
-            if (requests.terminate_requested()) {
+            if (requests.terminate_requested_throttled(++idle_passes)) {
                 land_all_passes(requests, state, source);
                 return false;
             }
             continue;
         }
+        idle_passes = 0;
         WAYPOINT("TRSW");
     }
     WAYPOINT("TRSD");
     return true;
 }
 
-// Stages every tensor of a PREFETCH slot, one tensor at a time, and returns once every block has landed.
-// `layout_receivers` is the receiver count the stage ring is laid out for (0 before the first request); a request
-// for a different count first waits for the pusher to empty the ring. False if termination was requested.
+// The stage-ring layout, kept across slots so consecutive PREFETCH slots with the same receiver count skip the
+// divisions.
+struct StageLayout {
+    uint32_t num_receivers = 0;
+    uint32_t share_bytes = 0;
+};
+
+// Stages every tensor of a PREFETCH slot, keeping reads in flight across tensors and into a queued PREFETCH slot.
+// `layout` caches the stage-ring layout; a request for a different receiver count first drains
+// in-flight passes and waits for the pusher to empty the ring. False if termination was requested.
 template <typename BlockSource>
 bool stage_request(
     const FifoConsumer& requests,
     volatile tt_l1_ptr fifo::SlotHeader* slot,
-    uint32_t& layout_receivers,
+    StageLayout& layout,
     ReaderState& state,
     BlockSource& source) {
-    ASSERT(slot->num_lanes > 0);
-    volatile tt_l1_ptr TensorPrefetcherRequestHeader* header = LanePage(slot, 0).header();
+    const uint32_t num_lanes = slot->num_lanes;
+    ASSERT(num_lanes > 0);
+    const LanePage page0(slot, 0);
+    volatile tt_l1_ptr TensorPrefetcherRequestHeader* header = page0.header();
     if (header->base.cmd_id != tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH) {
         return true;  // DRAIN is the pusher's alone.
     }
+    // Publish any passes from the previous slot that have already landed before stalling on uncached slot loads.
+    land_passes(state, source);
     const uint32_t num_tensors = header->prefetch.num_entries;
-    TensorStream stream;
-    for (uint32_t e = 0; e < num_tensors; ++e) {
-        plan_tensor(slot, e, stream);
-        if (stream.num_receivers != layout_receivers) {
-            // Every tensor of a request has the same receivers, so this is its first tensor.
-            ASSERT(e == 0);
-            if (!wait_for_pusher(requests, layout_receivers)) {
+    if (num_tensors != 0) {
+        uint32_t lane_receivers[TENSOR_PREFETCHER_LANES];
+        const uint32_t num_receivers = count_receivers(slot, num_lanes, lane_receivers);
+        uint32_t share_bytes = layout.share_bytes;
+        if (num_receivers != layout.num_receivers) {
+            // Drain any in-flight reads from the old layout before waiting for the pusher and resetting shares.
+            if (state.queue.in_flight > 0 && !land_all_passes(requests, state, source)) {
                 return false;
             }
-            layout_receivers = stream.num_receivers;
+            if (!wait_for_pusher(requests, layout.num_receivers)) {
+                return false;
+            }
+            share_bytes = fifo::stage_share_bytes(stage_ring_size, num_receivers);
+            layout.num_receivers = num_receivers;
+            layout.share_bytes = share_bytes;
             state.empty_shares();
         }
-        uint32_t blocks = 0;
-        if constexpr (kPlansBlocks) {
-            // The next pass's id: free, or the oldest pass's, which lands first anyway.
-            blocks = source.plan_blocks(slot, e, stream, kTrids[state.queue.next()]);
-            *tensor_blocks(slot, e) = blocks;
-        } else if (!wait_for_tensor_blocks(requests, slot, e, blocks)) {
-            land_all_passes(requests, state, source);
-            return false;
-        }
-        source.begin_tensor(slot, e, stream, blocks);
-        if (!stage_tensor(requests, stream, blocks, source, state)) {
-            return false;
+
+        TensorStream stream;
+        stream.num_receivers = num_receivers;
+        stream.share_bytes = share_bytes;
+        source.begin_request(slot, num_lanes, lane_receivers);
+
+        uint32_t prev_layout_offset = ~0u;
+        uint32_t max_run_blocks = 1;
+        for (uint32_t e = 0; e < num_tensors; ++e) {
+            if (e > 0) {
+                land_passes(state, source);
+            }
+            const uint32_t layout_offset = page0.entry(e)->layout_offset;
+            if (layout_offset != prev_layout_offset) {
+                volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout0 =
+                    staged_layout(page0, layout_offset, share_bytes);
+                stream.block_bytes = layout0->page_bytes_per_recv;
+                stream.block_count = layout0->block_count;
+                stream.block_footprint = fifo::stage_block_footprint(stream.block_bytes);
+                max_run_blocks = reads_runs<BlockSource>::value ? stream.max_run_blocks() : 1;
+                prev_layout_offset = layout_offset;
+            }
+            uint32_t blocks = 0;
+            if constexpr (kPlansBlocks) {
+                blocks = source.plan_blocks(slot, e, stream, layout_offset, kTrids[state.queue.next()]);
+                *tensor_blocks(slot, e) = blocks;
+            } else if (!wait_for_tensor_blocks(requests, slot, e, blocks)) {
+                land_all_passes(requests, state, source);
+                return false;
+            }
+            if (blocks == 0) {
+                continue;
+            }
+            source.begin_tensor(slot, e, stream, layout_offset, blocks);
+            if (!stage_tensor(requests, stream, max_run_blocks, blocks, source, state)) {
+                return false;
+            }
         }
     }
-    // Nothing stays in flight past the request: the next one may lay the ring out for other receivers, or not come.
+    // Keep passes in flight into a queued PREFETCH slot; otherwise land them all now.
+    if (next_prefetch_slot(requests) != nullptr) {
+        land_passes(state, source);
+        return true;
+    }
     return land_all_passes(requests, state, source);
 }
 
 // Serves the request FIFO, staging every PREFETCH slot's blocks from `source`, until termination.
 template <typename BlockSource>
 void run_reader(BlockSource& source) {
-    uint32_t layout_receivers = 0;
+    stage_counts::reset();
+    StageLayout layout;
     serve_requests([&](const FifoConsumer& requests, volatile tt_l1_ptr fifo::SlotHeader* slot) {
-        return stage_request(requests, slot, layout_receivers, reader_state, source);
+        return stage_request(requests, slot, layout, reader_state, source);
     });
+    if (reader_state.queue.in_flight > 0) {
+        abandon_passes(reader_state);
+    }
 }
 
 }  // namespace tensor_prefetcher

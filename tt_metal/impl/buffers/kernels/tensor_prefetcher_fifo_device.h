@@ -26,6 +26,9 @@
 #include "api/debug/waypoint.h"
 #include "internal/prefetcher_pipe_init.h"
 #include "internal/risc_attribs.h"
+#ifdef ARCH_QUASAR
+#include "internal/tt-2xx/quasar/overlay/llk_intf_api.hpp"
+#endif
 #include "tt_metal/impl/buffers/tensor_prefetcher_fifo.hpp"
 #include "tt_metal/impl/buffers/tensor_prefetcher_request.hpp"
 #include "tt_metal/impl/dispatch/kernels/dispatch_noc_trids.hpp"
@@ -103,6 +106,55 @@ inline constexpr Region region{
         .lanes = TENSOR_PREFETCHER_LANES, .kernel_state_bytes = TENSOR_PREFETCHER_KERNEL_STATE_BYTES}};
 inline constexpr uint32_t stage_ring_base = region.stage_ring_base();
 inline constexpr uint32_t stage_ring_size = TENSOR_PREFETCHER_STAGE_RING_SIZE;
+
+// What the reader and the pusher tell each other about a receiver's share of the stage ring: the bytes the reader has
+// staged that the pusher has not yet pushed (sent on, so the reader may stage into them again), counting the gaps
+// blocks skip at the share's end. The reader adds what lands, the pusher adds what it has pushed, and either reads the
+// difference.
+namespace stage_counts {
+#ifdef ARCH_QUASAR
+// A tile counter per receiver, in two of the dispatch engine's four groups of 16; nothing else on it uses them. The
+// reader posts, the pusher acks, and the occupancy is the difference, each one access through the RoCC interface
+// (10 cycles to read, against about 38 for an uncached L1 word). A counter counts kLineBytes units in 16 bits: shares,
+// block footprints and end-of-share gaps are whole lines, and the ring is under 4 MiB.
+static_assert(fifo::kMaxReceivers <= 2 * overlay::LLK_INTF_COUNTER_SIZE);
+static_assert(stage_ring_size / fifo::kLineBytes <= 0xFFFF, "A tile counter counts a share's lines in 16 bits");
+FORCE_INLINE constexpr uint64_t group(uint32_t i) { return i / overlay::LLK_INTF_COUNTER_SIZE; }
+FORCE_INLINE constexpr uint64_t counter(uint32_t i) { return i % overlay::LLK_INTF_COUNTER_SIZE; }
+// The first of the L1 words the other builds count in says the counters are reset. The host zeroes it before launch.
+FORCE_INLINE volatile tt_l1_ptr uint32_t* ready_word() { return region.staged(0); }
+
+// The reader, before it serves anything: every count to 0, then the word the pusher waits for.
+FORCE_INLINE void reset() {
+    for (uint32_t i = 0; i < fifo::kMaxReceivers; ++i) {
+        overlay::fast_llk_intf_reset(group(i), counter(i));
+        overlay::fast_llk_intf_set_capacity(group(i), counter(i), 0xFFFF);
+    }
+    // The counter writes must land before the pusher can see the word and read the counters (llk_intf_api.hpp).
+    asm volatile("fence w, w" ::: "memory");
+    *ready_word() = 1;
+}
+// The pusher, before it serves anything.
+FORCE_INLINE bool ready() { return *ready_word() != 0; }
+FORCE_INLINE void add_staged(uint32_t i, uint32_t bytes) {
+    overlay::fast_llk_intf_inc_posted(group(i), counter(i), bytes / fifo::kLineBytes);
+}
+FORCE_INLINE void add_pushed(uint32_t i, uint32_t bytes) {
+    overlay::fast_llk_intf_inc_acked(group(i), counter(i), bytes / fifo::kLineBytes);
+}
+FORCE_INLINE uint32_t unpushed(uint32_t i) {
+    return static_cast<uint32_t>(overlay::fast_llk_intf_get_occupancy(group(i), counter(i))) * fifo::kLineBytes;
+}
+#else
+// Two L1 words per receiver, each with one writer, which the host zeroes before launch.
+FORCE_INLINE void reset() {}
+FORCE_INLINE bool ready() { return true; }
+FORCE_INLINE void add_staged(uint32_t i, uint32_t bytes) { *region.staged(i) = *region.staged(i) + bytes; }
+FORCE_INLINE void add_pushed(uint32_t i, uint32_t bytes) { *region.pushed(i) = *region.pushed(i) + bytes; }
+FORCE_INLINE uint32_t unpushed(uint32_t i) { return *region.staged(i) - *region.pushed(i); }
+#endif
+}  // namespace stage_counts
+
 inline constexpr uint32_t kernel_state_base = TENSOR_PREFETCHER_STATE_BASE;
 inline constexpr uint32_t kernel_state_size = TENSOR_PREFETCHER_STATE_SIZE;
 
@@ -116,6 +168,16 @@ public:
         rd_count_(*rd_) {}
 
     FORCE_INLINE bool terminate_requested() const { return *terminate_ != 0; }
+
+    // Polling the uncached terminate word costs an L1 round trip (~38 cycles). Checking every 32 idle passes keeps
+    // shutdown reaction under ~1 us while keeping the active poll loop free of uncached stalls.
+    static constexpr uint32_t kIdlePollPeriod = 32;
+    static_assert((kIdlePollPeriod & (kIdlePollPeriod - 1)) == 0, "The idle pass count is masked, not divided");
+    // terminate_requested(), checked only on every kIdlePollPeriod-th of a busy loop's idle passes (`idle_passes`
+    // counts them, and the loop zeroes it whenever it makes progress).
+    FORCE_INLINE bool terminate_requested_throttled(uint32_t idle_passes) const {
+        return (idle_passes & (kIdlePollPeriod - 1)) == 0 && terminate_requested();
+    }
 
     // Waits for the next unretired slot. Returns nullptr if termination was requested first.
     FORCE_INLINE volatile tt_l1_ptr fifo::SlotHeader* wait_for_slot() const {
@@ -162,14 +224,59 @@ public:
     FORCE_INLINE volatile tt_l1_ptr TensorPrefetcherEntry* entry(uint32_t e) const {
         return reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherEntry*>(body_words()) + e;
     }
-    FORCE_INLINE volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout_of(
-        volatile tt_l1_ptr TensorPrefetcherEntry* entry) const {
-        return reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherTensorLayout*>(bytes_ + entry->layout_offset);
+    // The tensor layout an entry names by its layout_offset: entries that share a layout share its offset.
+    FORCE_INLINE volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout_at(uint32_t layout_offset) const {
+        return reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherTensorLayout*>(bytes_ + layout_offset);
     }
 
 private:
     volatile tt_l1_ptr uint8_t* bytes_;
 };
+
+// The slot after the one `requests` is serving, if the host has written it already and it is a PREFETCH request;
+// nullptr otherwise. A kernel may keep its transfers in flight into such a slot.
+FORCE_INLINE volatile tt_l1_ptr fifo::SlotHeader* next_prefetch_slot(const FifoConsumer& requests) {
+    volatile tt_l1_ptr fifo::SlotHeader* next = requests.next_slot();
+    if (next == nullptr || next->command != fifo::kSlotRequest ||
+        LanePage(next, 0).header()->base.cmd_id != tt::tt_metal::DRAM_PREFETCHER_CMD_PREFETCH) {
+        return nullptr;
+    }
+    return next;
+}
+
+// The receivers of the first `num_lanes` lanes of PREFETCH slot `slot`, numbered in lane order as TensorStream numbers
+// them, from each lane's sender config page the host stamped into this core's L1. Stores each lane's count in
+// `lane_receivers` when it is given. A pipe created after another is freed may take the same config page with a
+// different receiver count, so a count read for one slot says nothing about the next.
+FORCE_INLINE uint32_t
+count_receivers(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t num_lanes, uint32_t* lane_receivers = nullptr) {
+    uint32_t total = 0;
+    for (uint32_t l = 0; l < num_lanes; ++l) {
+        const uint32_t receivers = experimental::load_prefetcher_pipe_config_word(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                LanePage(slot, l).header()->prefetch.target_config_page_addr),
+            REMOTE_DFB_CFG_NUM_RECEIVERS);
+        if (lane_receivers != nullptr) {
+            lane_receivers[l] = receivers;
+        }
+        total += receivers;
+    }
+    ASSERT(total > 0 && total <= fifo::kMaxReceivers);
+    return total;
+}
+
+// The layout at `layout_offset` of `page`'s tensors, as the kernels stage it: receiver-contiguous and batched, with
+// blocks that fit a share of `share_bytes`. The host rejects other layouts for this placement and checks the fit at
+// queue time.
+FORCE_INLINE volatile tt_l1_ptr TensorPrefetcherTensorLayout* staged_layout(
+    const LanePage& page, uint32_t layout_offset, [[maybe_unused]] uint32_t share_bytes) {
+    volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_at(layout_offset);
+    ASSERT(
+        layout->layout_mode == static_cast<uint32_t>(TensorPrefetcherLayoutMode::ReceiverContiguous) &&
+        layout->streaming == 0);
+    ASSERT(layout->page_bytes_per_recv <= fifo::max_stage_block_bytes(share_bytes));
+    return layout;
+}
 
 // The first kernel in tensor_prefetcher_kernels() plans each tensor of a PREFETCH slot: it reads the tensor's
 // source and decides how many blocks each receiver gets, which it publishes in the slot's plan. Every later
@@ -281,8 +388,6 @@ struct TensorStream : StageGeometry {
     uint32_t num_receivers = 0;
     // Blocks of each of the tensor's groups per receiver; a group selector decides how many groups arrive.
     uint32_t block_count = 0;
-    uint8_t lane[fifo::kMaxReceivers];
-    uint8_t receiver_in_lane[fifo::kMaxReceivers];
 
     // The L1 address `offset` bytes into receiver `i`'s share of the stage ring.
     uint32_t stage_addr(uint32_t i, uint32_t offset) const { return stage_ring_base + i * share_bytes + offset; }
@@ -303,9 +408,10 @@ FORCE_INLINE uint32_t blocks_in(uint32_t bytes, uint32_t footprint, uint32_t max
     return bytes >= max_blocks * footprint ? max_blocks : bytes / footprint;
 }
 
-// Where one receiver's blocks go in its share of the stage ring. The reader and the pusher each keep one per receiver
-// and place the same blocks in the same order, so they agree on every block's offset. Each starts its shares over
-// when the receiver count changes, which happens only while the stage ring is empty.
+// Where one receiver's blocks go in its share of the stage ring. The reader keeps one per receiver, and the pusher
+// places its runs by the same rule (plan_run in tensor_prefetcher_pusher.cpp); both place the same blocks in the same
+// order, so they agree on every block's offset. Each starts its shares over when the receiver count changes, which
+// happens only while the stage ring is empty.
 class StageCursor {
 public:
     // The bytes the next block takes: its footprint, and before it the end of the share if it does not fit there.
@@ -341,42 +447,5 @@ private:
 
     uint32_t offset_ = 0;
 };
-
-// Plans tensor `e` of a PREFETCH slot. The host serializes one page per lane for the same tensors, so every
-// lane agrees on the geometry and differs only in its bank, its receivers and their slabs.
-FORCE_INLINE void plan_tensor(volatile tt_l1_ptr fifo::SlotHeader* slot, uint32_t e, TensorStream& stream) {
-    const uint32_t num_lanes = slot->num_lanes;
-    stream.num_receivers = 0;
-    for (uint32_t l = 0; l < num_lanes; ++l) {
-        const LanePage page(slot, l);
-        volatile tt_l1_ptr TensorPrefetcherEntry* entry = page.entry(e);
-        volatile tt_l1_ptr TensorPrefetcherTensorLayout* layout = page.layout_of(entry);
-        // Receiver-contiguous and batched: the host rejects the rest for this placement.
-        ASSERT(
-            layout->layout_mode == static_cast<uint32_t>(TensorPrefetcherLayoutMode::ReceiverContiguous) &&
-            layout->streaming == 0);
-        const uint32_t block_bytes = layout->page_bytes_per_recv;
-        const uint32_t block_count = layout->block_count;
-        if (l == 0) {
-            stream.block_bytes = block_bytes;
-            stream.block_count = block_count;
-        }
-        ASSERT(stream.block_bytes == block_bytes && stream.block_count == block_count);
-        // The lane's pipe receivers, from the sender config page the host stamped into this core's L1.
-        const uint32_t lane_receivers = experimental::load_prefetcher_pipe_config_word(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(page.header()->prefetch.target_config_page_addr),
-            REMOTE_DFB_CFG_NUM_RECEIVERS);
-        for (uint32_t r = 0; r < lane_receivers; ++r) {
-            const uint32_t i = stream.num_receivers++;
-            ASSERT(i < fifo::kMaxReceivers);
-            stream.lane[i] = l;
-            stream.receiver_in_lane[i] = r;
-        }
-    }
-    stream.share_bytes = fifo::stage_share_bytes(stage_ring_size, stream.num_receivers);
-    stream.block_footprint = fifo::stage_block_footprint(stream.block_bytes);
-    // The host checks the fit at queue time.
-    ASSERT(stream.block_bytes <= fifo::max_stage_block_bytes(stream.share_bytes));
-}
 
 }  // namespace tensor_prefetcher
