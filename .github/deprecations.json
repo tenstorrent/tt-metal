@@ -276,6 +276,22 @@
       "owners": [
         "vtsilytskyiTT"
       ]
+    },
+    {
+      "id": "ttnn-env-less-serialize-cluster-descriptor",
+      "description": "ttnn.cluster.serialize_cluster_descriptor and ttnn::cluster::serialize_cluster_descriptor reach the process-default context instead of an explicit ttnn.MetalEnv (tt-metal#63377). Replace with ttnn.MetalEnv.serialize_cluster_descriptor() in Python and tt::tt_metal::MetalEnv::serialize_cluster_descriptor() in C++. The cleanup PR removes ttnn::cluster::serialize_cluster_descriptor, its nanobind binding, and test_cluster_serialize_descriptor_deprecated.",
+      "files": [
+        "ttnn/api/ttnn/cluster.hpp",
+        "ttnn/core/cluster.cpp",
+        "ttnn/cpp/ttnn-nanobind/cluster.cpp",
+        "tests/ttnn/unit_tests/base_functionality/test_cluster.py"
+      ],
+      "introduced_by_pr": null,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": [
+        "vtsilytskyiTT"
+      ]
     }
   ]
 }

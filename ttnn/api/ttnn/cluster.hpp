@@ -19,6 +19,9 @@ namespace cluster {
     "Reads the process-default context. This is deprecated and will be removed. Replace with "
     "tt::tt_metal::MetalEnv::get_cluster_type().")]]
 tt::tt_metal::ClusterType get_cluster_type();
+[[deprecated(
+    "Reads the process-default context. This is deprecated and will be removed. Replace with "
+    "tt::tt_metal::MetalEnv::serialize_cluster_descriptor().")]]
 std::string serialize_cluster_descriptor();
 
 // Resolve a FabricNodeId (mesh_id, chip_id) to the chip's hardware-stable 64-bit ASIC unique id.

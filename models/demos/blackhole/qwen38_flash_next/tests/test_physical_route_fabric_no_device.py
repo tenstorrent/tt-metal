@@ -138,7 +138,8 @@ def _system_mesh(monkeypatch, tmp_path, descriptor, fabric, shape=(1, 4)):
     asked, built = [], []
 
     class SystemMesh:
-        def __init__(self):
+        def __init__(self, env=None):
+            assert env is not None
             built.append(shape)
 
         def shape(self):
@@ -148,11 +149,15 @@ def _system_mesh(monkeypatch, tmp_path, descriptor, fabric, shape=(1, 4)):
             asked.append(tuple(int(value) for value in coordinate))
             return fabric[asked[-1][1]]
 
+    class FakeEnv:
+        def serialize_cluster_descriptor(self):
+            return str(path)
+
     for name in ("shape", "get_device_id"):  # the built bindings the lookup calls
         assert callable(getattr(ttnn._ttnn.multi_device.SystemMeshDescriptor, name, None)), name
     path = tmp_path / "cluster_descriptor.yaml"
     path.write_text(yaml.safe_dump(descriptor))
-    monkeypatch.setattr(ttnn.cluster, "serialize_cluster_descriptor", lambda: str(path))
+    monkeypatch.setattr(ttnn, "MetalEnv", FakeEnv)
     monkeypatch.setattr(ttnn._ttnn.multi_device, "SystemMeshDescriptor", SystemMesh)
     monkeypatch.delattr(ttnn.cluster, "get_chip_unique_id_from_fabric_node_id", raising=False)
     return asked, built

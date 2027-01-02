@@ -60,9 +60,16 @@ void bind_ttnn_cluster(nb::module_& mod) {
 
     mod.def(
         "serialize_cluster_descriptor",
-        &ttnn::cluster::serialize_cluster_descriptor,
+        []() {
+            ttnn::warn_deprecated(
+                "ttnn.cluster.serialize_cluster_descriptor", "ttnn.MetalEnv.serialize_cluster_descriptor()");
+            return ttnn::cluster::serialize_cluster_descriptor();
+        },
         R"doc(
             Serialize cluster descriptor to a file.
+
+            .. deprecated:: 0.86
+               Use ``ttnn.MetalEnv.serialize_cluster_descriptor()`` instead.
 
             Returns:
                 str: Path to the serialized cluster descriptor file.

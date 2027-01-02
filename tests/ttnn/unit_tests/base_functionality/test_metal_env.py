@@ -20,13 +20,18 @@ HAS_PHYSICAL_HARDWARE = os.path.exists("/dev/tenstorrent")
 HAS_DEFAULT_MOCK = bool(os.environ.get("TT_METAL_MOCK_CLUSTER_DESC_PATH"))
 
 
-def test_metal_env_mock_queries():
+def test_metal_env_mock_queries(tmp_path, monkeypatch):
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     env = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
 
     assert env.is_mock_device
     assert env.get_num_available_devices() == 1
     assert env.get_num_pcie_devices() >= 0
     assert env.get_cluster_type() == ttnn.cluster.ClusterType.N150
+    desc_path = env.serialize_cluster_descriptor()
+    assert isinstance(desc_path, str) and os.path.isfile(desc_path) and os.path.getsize(desc_path) > 0
+    assert os.path.commonpath([str(tmp_path), desc_path]) == str(tmp_path)
+    assert ".. deprecated:: 0.86" in (ttnn.cluster.serialize_cluster_descriptor.__doc__ or "")
 
     props = env.get_device_properties()
     assert "wormhole" in props.arch_name.lower()
@@ -35,6 +40,29 @@ def test_metal_env_mock_queries():
     assert props.node_local_mem_size > 0
     assert 0 < props.max_worker_node_local_mem_unreserved_size <= props.node_local_mem_size
     assert props.num_dataflow_buffers > 0
+
+
+def test_serialize_cluster_descriptor_matches_each_mock_env(tmp_path, monkeypatch):
+    """Each MetalEnv serializes its own cluster descriptor rather than a process-global one."""
+    import yaml
+
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    env_wh = ttnn.MetalEnv(mock_cluster_desc_path=MOCK_WORMHOLE_1_CHIP)
+    env_bh = ttnn.MetalEnv(mock_cluster_desc_path="blackhole_P300_both_mmio.yaml")
+
+    wh_path = env_wh.serialize_cluster_descriptor()
+    bh_path = env_bh.serialize_cluster_descriptor()
+    assert wh_path != bh_path
+    assert os.path.commonpath([str(tmp_path), wh_path]) == str(tmp_path)
+    assert os.path.commonpath([str(tmp_path), bh_path]) == str(tmp_path)
+
+    with open(wh_path) as f:
+        wh_desc = yaml.safe_load(f)
+    with open(bh_path) as f:
+        bh_desc = yaml.safe_load(f)
+
+    assert wh_desc["arch"] == {0: "wormhole_b0"}
+    assert bh_desc["arch"] == {0: "blackhole", 1: "blackhole"}
 
 
 def test_open_mesh_device_keeps_env_alive():

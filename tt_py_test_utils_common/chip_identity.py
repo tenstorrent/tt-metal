@@ -29,9 +29,10 @@ def chip_identities(chips, cluster_yaml=None):
     host = socket.gethostname()
     try:
         if cluster_yaml is None:
-            import ttnn
+            from tt_py_test_utils_common.metal_env_provider import serialized_cluster_descriptor, shared_provider
 
-            cluster_yaml = Path(ttnn.cluster.serialize_cluster_descriptor()).read_text()
+            with serialized_cluster_descriptor(shared_provider().active_env) as path:
+                cluster_yaml = Path(path).read_text()
         # BaseLoader keeps every value a string; YAML 1.1 would read a BDF like 0000:01:00.0 as a number.
         desc = yaml.load(cluster_yaml, Loader=yaml.BaseLoader)
         if not isinstance(desc, dict):

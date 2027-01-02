@@ -5,10 +5,13 @@
 """The MetalEnv that test fixtures open devices in."""
 
 import builtins
+import contextlib
 import dataclasses
 import gc
 import os
 import sys
+import tempfile
+import threading
 import traceback
 from typing import Any, Optional
 
@@ -209,6 +212,35 @@ def get_cluster_type(env=None):
     import ttnn
 
     return ttnn.cluster.get_cluster_type() if env is None else env.get_cluster_type()
+
+
+_TMPDIR_LOCK = threading.Lock()
+
+
+def serialize_cluster_descriptor(env=None, *, ttnn_module=None):
+    if env is not None:
+        return env.serialize_cluster_descriptor()
+    if ttnn_module is None:
+        import ttnn as ttnn_module
+
+    return ttnn_module.cluster.serialize_cluster_descriptor()
+
+
+@contextlib.contextmanager
+def serialized_cluster_descriptor(env=None, *, ttnn_module=None):
+    """Serialize the cluster descriptor into an isolated temp directory, yield its path, and clean up on exit."""
+    with tempfile.TemporaryDirectory(prefix="tt_cluster_desc_") as tmp_dir:
+        with _TMPDIR_LOCK:
+            prev_tmpdir = os.environ.get("TMPDIR")
+            os.environ["TMPDIR"] = tmp_dir
+            try:
+                path = serialize_cluster_descriptor(env, ttnn_module=ttnn_module)
+            finally:
+                if prev_tmpdir is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = prev_tmpdir
+        yield path
 
 
 # TODO: Remove this when TG clusters are deprecated.

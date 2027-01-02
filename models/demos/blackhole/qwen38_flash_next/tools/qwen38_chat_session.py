@@ -11,7 +11,10 @@ object; ``Qwen38TracedChain`` is the hardware one.
 
 from __future__ import annotations
 
+import gc
 import json
+import os
+import tempfile
 import time
 from dataclasses import dataclass, field, replace
 from functools import partial
@@ -1705,42 +1708,62 @@ def template_decoder(template: Any) -> Callable[[list[int]], str]:
 # -- hardware ----------------------------------------------------------------------------------
 
 
-def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHardwareProfile, dict]:
+def resolve_route(
+    hardware_profile: ResidentHardwareProfile, *, env: Any = None
+) -> tuple[ResidentHardwareProfile, dict]:
     """The profile with its route derived from the cluster descriptor (no device is opened): adopted when the
     profile leaves it ``None``, checked against the pinned one otherwise."""
 
     import yaml
 
     lane = f"{hardware_profile.host} partition-{hardware_profile.partition.upper()}"
-    descriptor_path = Path(ttnn.cluster.serialize_cluster_descriptor()).resolve(strict=True)
-    document = yaml.safe_load(descriptor_path.read_bytes())
-    chips_with_mmio = physical_route.parse_chips_with_mmio(
-        document, expected_device_nodes=set(hardware_profile.device_nodes)
-    )
-    derivation: dict[str, Any] = {"cluster_descriptor": str(descriptor_path), "chips_with_mmio": chips_with_mmio}
-    if hardware_profile.ethernet_graph == "line":
-        route = physical_route.derive_canonical_line_route(document, chips_with_mmio)
-        derivation["route_derivation"] = physical_route.derive_canonical_line_route.__name__
-    else:
-        # A ring under the 1x4 LINE descriptor: the fabric's topology solver chose which three of the four links
-        # carry the line, and the mesh must open in that order (the ring walk can put a neighbour pair on the unused
-        # link). The walk is recorded next to the route for comparison.
-        route = physical_route.derive_fabric_line_route(
-            document, chips_with_mmio, hardware_profiles.system_mesh_chip_id
+    owned_env = None
+    if env is None:
+        owned_env = ttnn.MetalEnv()
+        env = owned_env
+    try:
+        prev_tmpdir = os.environ.get("TMPDIR")
+        with tempfile.TemporaryDirectory(prefix="tt_cluster_desc_") as tmp_dir:
+            os.environ["TMPDIR"] = tmp_dir
+            try:
+                descriptor_path = Path(env.serialize_cluster_descriptor()).resolve(strict=True)
+            finally:
+                if prev_tmpdir is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = prev_tmpdir
+            document = yaml.safe_load(descriptor_path.read_bytes())
+        chips_with_mmio = physical_route.parse_chips_with_mmio(
+            document, expected_device_nodes=set(hardware_profile.device_nodes)
         )
-        ring_walk = physical_route.derive_ring_walk_route(document, chips_with_mmio)
-        derivation["route_derivation"] = physical_route.derive_fabric_line_route.__name__
-        derivation["ring_walk_route"] = list(ring_walk)
-        derivation["ring_walk_agrees"] = ring_walk == route
-    route_nodes = physical_route.route_device_nodes(route, chips_with_mmio)
-    if hardware_profile.route is None:
-        hardware_profile = replace(hardware_profile, route=route, route_nodes=route_nodes)
-    elif route != hardware_profile.route or route_nodes != hardware_profile.route_nodes:
-        raise Qwen38ChatChainError(
-            f"{lane} route actual=(logical={route}, nodes={route_nodes}) "
-            f"expected=(logical={hardware_profile.route}, nodes={hardware_profile.route_nodes})"
-        )
-    return hardware_profile, derivation
+        derivation: dict[str, Any] = {"cluster_descriptor": str(descriptor_path), "chips_with_mmio": chips_with_mmio}
+        if hardware_profile.ethernet_graph == "line":
+            route = physical_route.derive_canonical_line_route(document, chips_with_mmio)
+            derivation["route_derivation"] = physical_route.derive_canonical_line_route.__name__
+        else:
+            # A ring under the 1x4 LINE descriptor: the fabric's topology solver chose which three of the four links
+            # carry the line, and the mesh must open in that order (the ring walk can put a neighbour pair on the unused
+            # link). The walk is recorded next to the route for comparison.
+            route = physical_route.derive_fabric_line_route(
+                document, chips_with_mmio, partial(hardware_profiles.system_mesh_chip_id, env=env)
+            )
+            ring_walk = physical_route.derive_ring_walk_route(document, chips_with_mmio)
+            derivation["route_derivation"] = physical_route.derive_fabric_line_route.__name__
+            derivation["ring_walk_route"] = list(ring_walk)
+            derivation["ring_walk_agrees"] = ring_walk == route
+        route_nodes = physical_route.route_device_nodes(route, chips_with_mmio)
+        if hardware_profile.route is None:
+            hardware_profile = replace(hardware_profile, route=route, route_nodes=route_nodes)
+        elif route != hardware_profile.route or route_nodes != hardware_profile.route_nodes:
+            raise Qwen38ChatChainError(
+                f"{lane} route actual=(logical={route}, nodes={route_nodes}) "
+                f"expected=(logical={hardware_profile.route}, nodes={hardware_profile.route_nodes})"
+            )
+        return hardware_profile, derivation
+    finally:
+        if owned_env is not None:
+            del owned_env, env
+            gc.collect()
 
 
 def open_partition_b_mesh(
@@ -1749,29 +1772,33 @@ def open_partition_b_mesh(
     """Open the profile's four devices as the logical 1x4 mesh on FABRIC_1D, in the profile's route order.
 
     ``command_queues=2`` opens a second queue for the MTP pass's early rows read; nothing but buffer reads may run on
-    it. A check before the fabric enable raises with the fabric untouched; a failure after it disables the fabric
-    before re-raising, so the caller owns the fabric only once this returns.
+    it. The mesh owns its ``MetalEnv`` and fabric configuration, tearing the fabric down when the mesh closes.
     """
 
     if isinstance(command_queues, bool) or type(command_queues) is not int or command_queues not in (1, 2):
         raise Qwen38ChatChainError(f"the mesh opens with 1 or 2 command queues, got {command_queues!r}")
     lane = f"{hardware_profile.host} partition-{hardware_profile.partition.upper()}"
-    discovered = (int(ttnn.GetNumAvailableDevices()), int(ttnn.get_num_pcie_devices()), int(ttnn.get_num_devices()))
+    env = ttnn.MetalEnv()
+    discovered = (
+        int(env.get_num_available_devices()),
+        int(env.get_num_pcie_devices()),
+        int(env.get_num_available_devices()),
+    )
     if discovered != (4, 4, 4):
         raise Qwen38ChatChainError(f"{lane} visibility actual={discovered} expected=(4, 4, 4)")
-    descriptor = ttnn._ttnn.multi_device.SystemMeshDescriptor()
+    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
+    marker("before-fabric-enable")
+    env.configure_fabric(**FABRIC_CONFIG)
+    descriptor = ttnn._ttnn.multi_device.SystemMeshDescriptor(env)
     physical_shape = tuple(int(value) for value in descriptor.local_shape())
     if physical_shape != hardware_profile.system_mesh_local_shape or not bool(descriptor.all_local()):
         raise Qwen38ChatChainError(
             f"{lane} physical mesh is not one local {hardware_profile.system_mesh_local_shape} line: "
             f"actual={physical_shape}, all_local={bool(descriptor.all_local())}"
         )
-    hardware_profile, derivation = resolve_route(hardware_profile)
+    hardware_profile, derivation = resolve_route(hardware_profile, env=env)
     chips_with_mmio = derivation["chips_with_mmio"]
     route, route_nodes = hardware_profile.route, hardware_profile.route_nodes
-    lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
-    marker("before-fabric-enable")
-    ttnn.set_fabric_config(**FABRIC_CONFIG)
     mesh = None
     try:
         marker("before-mesh-open")
@@ -1780,6 +1807,7 @@ def open_partition_b_mesh(
             physical_device_ids=list(route),
             l1_small_size=24576,
             trace_region_size=0,
+            env=env,
             **({"num_command_queues": command_queues} if command_queues != 1 else {}),
         )
         if tuple(int(value) for value in mesh.shape) != MESH_SHAPE:
@@ -1788,9 +1816,8 @@ def open_partition_b_mesh(
         live_mapping = hardware_profiles.live_mapping(mesh, chips_with_mmio, hardware_profile)
         mesh.enable_program_cache()
     except BaseException:
-        if mesh is not None:  # a failed identity check after the open: release the cards before the fabric
+        if mesh is not None:  # a failed identity check after the open: release the cards and fabric
             ttnn.close_mesh_device(mesh)
-        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         raise
     return mesh, {
         "partition": hardware_profile.partition,

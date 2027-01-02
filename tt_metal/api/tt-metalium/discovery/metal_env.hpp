@@ -76,6 +76,11 @@ public:
     /// process-default context.
     ClusterType get_cluster_type() const;
 
+    /// @return Path to a newly written temporary file containing the serialized cluster descriptor for this
+    /// environment. The caller owns the returned file and is responsible for removing it when no longer needed.
+    /// Unlike SerializeClusterDescriptor(), this never reaches the process-default context.
+    std::string serialize_cluster_descriptor() const;
+
     /// @return Hardware properties of the devices in this environment. The returned object is a non-owning view
     /// and is valid only while this MetalEnv is alive.
     MetalDeviceProperties get_device_properties() const;
