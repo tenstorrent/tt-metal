@@ -220,23 +220,31 @@ inline void calculate_nez_uint32() {
 
 template <bool APPROXIMATION_MODE, SfpuType COMP_MODE, int ITERATIONS = 8>
 inline void calculate_comp_unary_int(int scalar) {
+    static_assert(
+        COMP_MODE == SfpuType::unary_eq || COMP_MODE == SfpuType::unary_ne,
+        "calculate_comp_unary_int supports only unary_eq and unary_ne");
+    // The Int32 Dest word and the host scalar are both two's complement, so v == s is an
+    // equality of raw words: lz(v ^ s) is 32 exactly when v ^ s is zero, INT_MIN included (sfpi's
+    // default vInt Dest access on Blackhole is DataLayout::I32; spelled out so the intent survives
+    // a default change). The 0/1 result needs no predicate, and the store goes through ADDR_MOD_6
+    // (Dest += 2, the Blackhole SFPU invariant), as in calculate_comp_int.
+    constexpr unsigned SIGN_BIT_SHIFT = 31;  // moves bit 31 to bit 0
+    constexpr int LZ_OF_ZERO = 32;           // sfpi::lz of the all-zero word
+    constexpr unsigned LOG2_LZ_OF_ZERO = 5;  // moves bit 5 of the count, set only for 32, to bit 0
+
+    const vInt s = scalar;
+
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
-        vInt v = dst_reg[0];
-        vInt val = 0;
-
-        // a[i] != scalar
-        if constexpr (COMP_MODE == SfpuType::unary_ne) {
-            v_if(v != scalar) { val = 1; }
-            v_endif;
+        const vInt v = dst_reg[0].mode<sfpi::DataLayout::I32>();
+        const vInt n = lz(v ^ s);
+        vUInt r;
+        if constexpr (COMP_MODE == SfpuType::unary_eq) {
+            r = as<vUInt>(n) >> LOG2_LZ_OF_ZERO;
+        } else {
+            r = as<vUInt>(n - LZ_OF_ZERO) >> SIGN_BIT_SHIFT;
         }
-        // a[i] == scalar
-        else if constexpr (COMP_MODE == SfpuType::unary_eq) {
-            v_if(v == scalar) { val = 1; }
-            v_endif;
-        }
-        dst_reg[0] = val;
-        dst_reg++;
+        dst_reg[0].mode<sfpi::DataLayout::I32>(ADDR_MOD_6) = as<vInt>(r);
     }
 }
 
